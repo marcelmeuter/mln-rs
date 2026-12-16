@@ -361,6 +361,16 @@ pub struct MslSourceJson {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HlslSourceJson {
+    #[serde(default)]
+    pub shared: String,
+    pub vertex: String,
+    pub fragment: String,
+    #[serde(default)]
+    pub draw_offsets: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GlslSourceJson {
     pub vertex: String,
     pub fragment: String,
@@ -415,6 +425,8 @@ pub struct ProgramDescJson {
     pub wgsl: Option<WgslSourceJson>,
     #[serde(default)]
     pub msl: Option<MslSourceJson>,
+    #[serde(default)]
+    pub hlsl: Option<HlslSourceJson>,
     #[serde(default)]
     pub glsl: Option<GlslSourceJson>,
     #[serde(default)]

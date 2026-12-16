@@ -19,9 +19,9 @@ use mln_gfx::gpu::{
     VertexStep, WindowRing, destroy_unused,
 };
 use mln_gfx::shaders::bindings::{BufferBinding, TextureSlot};
+use mln_gfx::shaders::layout;
 use mln_gfx::texture2d::SamplerState;
 use mln_gfx::util_hash::{HashMap, HashSet};
-use mln_glsl::layout;
 use windows::Win32::Foundation::{E_OUTOFMEMORY, HANDLE, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
 use windows::Win32::Graphics::Direct3D12::{
@@ -1213,38 +1213,27 @@ impl Gpu for D3d12Gpu {
     /// Compiles the program to DXIL on the job's thread, into the
     /// process's programs (`ShaderCompiler::compile`).
     fn prepare_shader(&mut self, key: &ShaderKey) -> Option<CompileJob> {
-        self.compiler.prepare(key, key.program().sources.glsl?)
+        self.compiler.prepare(key)
     }
 
     fn create_shader(&mut self, key: &ShaderKey) -> Result<ShaderId, GpuError> {
         let declared = key.program();
-        let source =
-            declared.sources.glsl.ok_or_else(|| GpuError::Unsupported(format!("{} has no GLSL", declared.name)))?;
-        let program = self.compiler.compile(key, source)?;
-        let mut reads: Vec<ShaderBinding> = Vec::new();
+        let program = self.compiler.compile(key)?;
+        let mut reads = Vec::new();
         let mut buffers = Vec::new();
         let mut textures = Vec::new();
-        for resource in &program.resources {
-            match layout::resource_for(key.program(), resource.set, resource.binding)?.1 {
-                layout::Resource::Buffer(id) => {
-                    let (parameter, view) = root_signature::buffer_parameter(resource.set, resource.binding)
-                        .ok_or_else(|| {
-                            GpuError::Invalid(format!(
-                                "{}: no buffer at set {} binding {}",
-                                program.name, resource.set, resource.binding
-                            ))
-                        })?;
-                    if ShaderBinding::merge(&mut reads, ShaderBinding::Buffer { id, min_size: resource.size }) {
-                        buffers.push((id, parameter, view));
-                    }
-                }
-                layout::Resource::Texture(slot) | layout::Resource::Sampler(slot) => {
-                    let depth_compare = declared.is_depth_compare(slot);
-                    if ShaderBinding::merge(&mut reads, ShaderBinding::Texture { slot, depth_compare }) {
-                        textures.push(slot);
-                    }
-                }
-            }
+        for buffer in key.buffers() {
+            let (parameter, view) = layout::buffer_binding(&buffer)
+                .and_then(|(set, binding)| root_signature::buffer_parameter(set.set_index(), binding))
+                .ok_or_else(|| {
+                    GpuError::Invalid(format!("{}: no root parameter for {}", declared.name, buffer.name))
+                })?;
+            reads.push(ShaderBinding::Buffer { id: buffer.id, min_size: buffer.min_size() as u64 });
+            buffers.push((buffer.id, parameter, view));
+        }
+        for (slot, _) in key.textures() {
+            reads.push(ShaderBinding::Texture { slot, depth_compare: declared.is_depth_compare(slot) });
+            textures.push(slot);
         }
         Ok(self.shaders.insert(Shader { key: key.clone(), program, reads, buffers, textures }))
     }
@@ -1877,7 +1866,7 @@ fn create_pipeline_state(
                 )));
             }
             elements.push(D3D12_INPUT_ELEMENT_DESC {
-                // naga's HLSL names a vertex input of location N `LOC`N.
+                // The vertex shader names a vertex input of location N `LOC`N.
                 SemanticName: s!("LOC"),
                 SemanticIndex: location,
                 Format: format,

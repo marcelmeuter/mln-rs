@@ -9,12 +9,21 @@
 pub(crate) struct Sources {
     pub wgsl_vertex: &'static str,
     pub wgsl_fragment: &'static str,
+    #[cfg(windows)]
+    pub hlsl: mln_plugin::HlslSource<'static>,
     pub glsl_vertex: &'static str,
     pub glsl_fragment: &'static str,
     pub msl: &'static str,
 }
 
 pub(crate) const BACKDROP: Sources = Sources {
+    #[cfg(windows)]
+    hlsl: mln_plugin::HlslSource {
+        shared: include_str!("backdrop.shared.hlsl"),
+        vertex: include_str!("backdrop.vertex.hlsl"),
+        fragment: include_str!("backdrop.fragment.hlsl"),
+        draw_offsets: false,
+    },
     wgsl_vertex: include_str!("backdrop.vert.wgsl"),
     wgsl_fragment: include_str!("backdrop.frag.wgsl"),
     glsl_vertex: include_str!("backdrop.vert.glsl"),
@@ -23,6 +32,13 @@ pub(crate) const BACKDROP: Sources = Sources {
 };
 
 pub(crate) const STARS: Sources = Sources {
+    #[cfg(windows)]
+    hlsl: mln_plugin::HlslSource {
+        shared: include_str!("stars.shared.hlsl"),
+        vertex: include_str!("stars.vertex.hlsl"),
+        fragment: include_str!("stars.fragment.hlsl"),
+        draw_offsets: false,
+    },
     wgsl_vertex: include_str!("stars.vert.wgsl"),
     wgsl_fragment: include_str!("stars.frag.wgsl"),
     glsl_vertex: include_str!("stars.vert.glsl"),

@@ -2,12 +2,12 @@
 //! `shaders::hlsl` puts the shaders' resources in: `ubo_index` as a root
 //! constant, each buffer as a root CBV or SRV (a vertex buffer that a
 //! shader reads as a storage buffer too), the textures and sampler heap as
-//! separate tables, the sampler indices as a root SRV, and naga's special
-//! constants as root constants. Both stages can sample textures. Binding a
+//! separate tables, the sampler indices as a root SRV, and the base vertex
+//! and first instance as root constants. Both stages can sample textures. Binding a
 //! draw sets GPU addresses and constants only.
 
 use mln_gfx::gpu::GpuError;
-use mln_glsl::layout::DescriptorSetType;
+use mln_gfx::shaders::layout::DescriptorSetType;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::{
     D3D_ROOT_SIGNATURE_VERSION_1, D3D12_DESCRIPTOR_RANGE, D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
@@ -50,8 +50,7 @@ pub(crate) const TEXTURE_TABLE: u32 = ROOT_CONSTANTS + 1 + buffer_count();
 pub(crate) const SAMPLER_INDICES: u32 = TEXTURE_TABLE + 1;
 /// The parameter of the sampler heap's table.
 pub(crate) const SAMPLER_TABLE: u32 = SAMPLER_INDICES + 1;
-/// The parameter of naga's special constants, whose first value, a draw's
-/// base vertex, a vertex stage's vertex index includes.
+/// Base vertex and first instance for shaders that use zero-based system IDs.
 pub(crate) const SPECIAL_CONSTANTS: u32 = SAMPLER_TABLE + 1;
 
 /// How a buffer binds.

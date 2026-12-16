@@ -197,6 +197,26 @@ pub struct MslSource<'a> {
     pub fast_math: bool,
 }
 
+/// HLSL 2021 source required for D3D12. Both stages see the variant's
+/// defines, generated declarations, backend helpers and `shared` before
+/// their own `main` entry point. Use `shared` for the struct passed from
+/// the vertex stage to the pixel stage, including `SV_Position`.
+///
+/// `VertexInput` has a field `a_<name>` for each active attribute. Buffers
+/// use their declared names. Read per-draw storage at `[ubo_index]`.
+/// Matrices are column-major and transform a vector with `mul(matrix, v)`.
+/// A texture named `image` becomes `image_texture`, with `image_sampler`
+/// for sampled reads. The pixel stage returns a color with `SV_Target`.
+#[derive(Clone, Copy, Debug)]
+pub struct HlslSource<'a> {
+    pub shared: &'a str,
+    pub vertex: &'a str,
+    pub fragment: &'a str,
+    /// Declare and bind `first_vertex` and `first_instance` in the vertex stage
+    /// to add to `SV_VertexID` and `SV_InstanceID`.
+    pub draw_offsets: bool,
+}
+
 /// Vulkan GLSL 450 shader source strings.
 #[derive(Clone, Copy, Debug)]
 pub struct GlslSource<'a> {
@@ -242,6 +262,7 @@ pub struct ProgramDesc<'a> {
     pub properties: &'a [&'a str],
     pub wgsl: Option<WgslSource<'a>>,
     pub msl: Option<MslSource<'a>>,
+    pub hlsl: Option<HlslSource<'a>>,
     pub glsl: Option<GlslSource<'a>>,
     pub glsl_es: Option<GlslEsSource<'a>>,
 }

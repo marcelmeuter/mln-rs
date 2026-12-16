@@ -13,7 +13,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 
 use mln_gfx::disk_cache::{self, DiskCache};
-use mln_glsl::Stage;
+use mln_gfx::shaders::program::Stage;
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::Graphics::Direct3D::Dxc::{
     CLSID_DxcCompiler, CLSID_DxcValidator, DXC_ARG_OPTIMIZATION_LEVEL3, DXC_CP_UTF8, DxcBuffer, IDxcBlob,
@@ -26,8 +26,14 @@ use windows::Win32::System::LibraryLoader::{
 };
 use windows::core::{GUID, HRESULT, Interface, PCWSTR, s, w};
 
-use super::hlsl::Hlsl;
 use crate::log_target;
+
+#[derive(Clone, Copy)]
+pub(super) enum EntryPoint<'a> {
+    Program,
+    /// Hosts supply their own entry point and use HLSL 2018.
+    Host(&'a str),
+}
 
 /// `DxcCreateInstance`.
 type CreateInstance = unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
@@ -114,8 +120,18 @@ impl Dxc {
 
     /// Compiles a stage's HLSL to DXIL, for shader model 6.0, or loads what
     /// a compile of the same left in `cache`.
-    pub(crate) fn compile(&self, stage: Stage, hlsl: &Hlsl, cache: Option<&DiskCache>) -> Result<Vec<u8>, String> {
-        let entry_point: Vec<u16> = hlsl.entry_point.encode_utf16().chain([0]).collect();
+    pub(super) fn compile(
+        &self,
+        stage: Stage,
+        hlsl: &str,
+        entry: EntryPoint<'_>,
+        cache: Option<&DiskCache>,
+    ) -> Result<Vec<u8>, String> {
+        let (name, version) = match entry {
+            EntryPoint::Program => ("main", w!("2021")),
+            EntryPoint::Host(name) => (name, w!("2018")),
+        };
+        let entry_point: Vec<u16> = name.encode_utf16().chain([0]).collect();
         let profile = match stage {
             Stage::Vertex => w!("vs_6_0"),
             Stage::Fragment => w!("ps_6_0"),
@@ -125,9 +141,8 @@ impl Dxc {
             PCWSTR(entry_point.as_ptr()),
             w!("-T"),
             profile,
-            // naga writes HLSL 2018.
             w!("-HV"),
-            w!("2018"),
+            version,
             DXC_ARG_OPTIMIZATION_LEVEL3,
             w!("-no-warnings"),
         ];
@@ -140,7 +155,7 @@ impl Dxc {
             }
             key.extend_from_slice(&[0, 0]);
         }
-        key.extend_from_slice(hlsl.source.as_bytes());
+        key.extend_from_slice(hlsl.as_bytes());
         let name = disk_cache::entry_name("dxil", &key);
         if let Some(dxil) = cache.load(&name, &key) {
             return Ok(dxil);
@@ -150,8 +165,8 @@ impl Dxc {
         Ok(dxil)
     }
 
-    fn compile_uncached(&self, hlsl: &Hlsl, arguments: &[PCWSTR]) -> Result<Vec<u8>, String> {
-        let source = DxcBuffer { Ptr: hlsl.source.as_ptr().cast(), Size: hlsl.source.len(), Encoding: DXC_CP_UTF8.0 };
+    fn compile_uncached(&self, hlsl: &str, arguments: &[PCWSTR]) -> Result<Vec<u8>, String> {
+        let source = DxcBuffer { Ptr: hlsl.as_ptr().cast(), Size: hlsl.len(), Encoding: DXC_CP_UTF8.0 };
         // SAFETY: the buffer and the arguments outlive the call.
         let result: IDxcResult = unsafe { self.compiler.Compile(&raw const source, Some(arguments), None) }
             .map_err(|error| format!("DXC: {error}"))?;
