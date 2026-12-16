@@ -24,9 +24,8 @@ use crate::layer::layer_type::{ErasedEvaluatedLayer, EvaluatedLayer};
 use crate::map::MapMode;
 use crate::storage::stub_file_source::{ResponseType, StubFileSource};
 use crate::storage::{FileSource, Kind, Response};
-use crate::tile::OverscaledTileID;
+use crate::tile::DataTileID;
 use crate::tile::vector_tile_test::{bytes_field, mutate, mutation, varint, varint_field};
-use crate::tile_store::TileLodMode;
 use crate::tile_store::store::StoreEvent;
 use crate::tile_store::tile_parameters::TileParameters;
 
@@ -65,11 +64,7 @@ fn load(tile: Vec<u8>, layers: &[Arc<dyn ErasedEvaluatedLayer>]) -> Outcome {
 
     let file_source = StubFileSource::on_queue(&run_loop, ResponseType::Asynchronous);
     let tile = Arc::new(tile);
-    file_source.set_response(Kind::Tile, move |_resource| {
-        let mut response = Response::new();
-        response.data = Some(Arc::clone(&tile));
-        Some(response)
-    });
+    file_source.set_response(Kind::Tile, move |_resource| Some(Response::ok(Arc::clone(&tile))));
 
     let style_source = crate::tests::ready(vector_source("source", None, tileset));
     // A loaded sprite with the icon "v" answers the symbol layer's request,
@@ -98,15 +93,12 @@ fn load(tile: Vec<u8>, layers: &[Arc<dyn ErasedEvaluatedLayer>]) -> Outcome {
             mode: MapMode::Continuous,
             time: None,
             prefetch_zoom_delta: 0,
-            tile_lod_min_radius: 3.0,
-            tile_lod_scale: 1.0,
-            tile_lod_pitch_threshold: (60.0 / 180.0) * std::f64::consts::PI,
+            tile_lod_zoom_tolerance: crate::tile_store::DEFAULT_ZOOM_TOLERANCE,
             tile_lod_zoom_shift: 0.0,
-            tile_lod_mode: TileLodMode::Default,
             subdivision_granularity: SubdivisionGranularitySetting::none(),
             global_state: None,
             font_faces: None,
-            glyph_pbfs: true,
+            glyph_url: "glyphs/{fontstack}/{range}.pbf",
             placement_commits: 0,
             terrain: None,
         },
@@ -284,7 +276,7 @@ fn query_of_a_bad_value_is_an_error() {
         &mut result,
         &crate::query::SourceQueryOptions::default(),
         None,
-        &OverscaledTileID::from_zxy(0, 0, 0),
+        &DataTileID::from_zxy(0, 0, 0),
         &mln_style::crs::WorldMapping::default(),
     )
     .unwrap_err();

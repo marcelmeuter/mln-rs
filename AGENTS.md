@@ -14,14 +14,15 @@ correctness, not another renderer's code.
 - `src/`: the `mln-rs` facade crate.
 - `crates/`: the published Rust libraries (`core/`, `backends/`, `plugin-sdk/`,
   `plugins/`).
-- `ffi/`: the C API (`c/`), C plugin adapter (`plugin-c/`), runtime
-  (`runtime/`), and browser font-shaper module (`web-shaper/`).
+- `ffi/`: the C API (`c/`), plugin ABI (`plugin-abi/`), C plugin adapter
+  (`plugin-c/`), runtime (`runtime/`), and browser font-shaper module
+  (`web-shaper/`).
 - `examples/`: apps that run mln-rs.
 - `tools/`: tools for developing mln-rs.
 
 ## The C API
 
-`ffi/c` holds the MapLibre Native C API's headers and implements them.
+`ffi/c` holds mln-rs's C API: its headers, and the crate that implements them.
 maplibre-native-ffi builds that crate and generates its language bindings from
 the headers. Read `ffi/c/README.md` before you design, change or review the C
 API.
@@ -113,7 +114,9 @@ A test:
   those are the contract;
 - reads time from a held clock and waits on events, never on the wall clock or a
   sleep: nextest ends a test that hangs;
-- folds cases that differ only in their inputs into one table;
+- spells out its cases as idiomatic Rust: a few simple ones as one assert per
+  line, and ones that need their own setup or name as `#[rstest]` cases with a
+  descriptive name;
 - answers to mln-rs's contracts, not to the shape of another renderer's suite:
   no mocks copied from another codebase, and no names or markers from its tests.
 
@@ -157,7 +160,7 @@ not the code.
 
 Use Conventional Commits for commit and PR titles, and credit AI tools with
 `Assisted-by:`, never as author, committer or `Co-authored-by:`. CI checks
-commit titles and authorship; don't flag them in code review.
+commit authorship; don't flag authorship in code review.
 
 Open a PR as a draft until it's ready to merge.
 

@@ -63,16 +63,50 @@ pub(super) struct Ring {
     pub(super) area: f64,
 }
 
+/// A polygon, or what cutting left of one.
+#[derive(Clone, Debug)]
+pub(super) struct Polygon {
+    /// The rings, the outer one first.
+    pub(super) rings: Vec<Ring>,
+    /// Whether the rings are what cutting left of the polygon's.
+    pub(super) cut: bool,
+    /// The polygon before it was cut, which its parts in each tile share,
+    /// unless it was too large to keep whole.
+    pub(super) whole: Option<Arc<Whole>>,
+}
+
+impl Polygon {
+    /// A polygon that wasn't cut.
+    pub(super) fn new(rings: Vec<Ring>) -> Self {
+        Polygon { rings, cut: false, whole: None }
+    }
+}
+
+/// A polygon before it was cut.
+#[derive(Clone, Debug)]
+pub(super) struct Whole {
+    pub(super) rings: Vec<Ring>,
+    /// The outer ring's bounds.
+    pub(super) bbox: Bbox,
+}
+
+impl Whole {
+    /// Whether a polygon of bounds `bbox` is less than `size` across, both
+    /// ways.
+    pub(super) fn is_under(bbox: Bbox, size: f64) -> bool {
+        bbox.max.x - bbox.min.x < size && bbox.max.y - bbox.min.y < size
+    }
+}
+
 /// A geometry's parts, held inline when there's one, as most often.
 pub(super) type Parts<T> = SmallVec<[T; 1]>;
 
-/// A feature's geometry: one or more points, lines or polygons. A polygon is
-/// its rings, the outer one first.
+/// A feature's geometry: one or more points, lines or polygons.
 #[derive(Clone, Debug)]
 pub(super) enum Geometry {
     Points(Parts<Vertex>),
     Lines(Parts<Line>),
-    Polygons(Parts<Vec<Ring>>),
+    Polygons(Parts<Polygon>),
 }
 
 impl Geometry {
@@ -83,10 +117,11 @@ impl Geometry {
             Geometry::Polygons(polygons) => (None, None, Some(polygons)),
         };
         let lines = lines.into_iter().flatten().flat_map(|line| &line.points);
-        let rings = polygons.into_iter().flatten().flatten().flat_map(|ring| &ring.points);
+        let rings = polygons.into_iter().flatten().flat_map(|polygon| &polygon.rings).flat_map(|ring| &ring.points);
         points.into_iter().flatten().chain(lines).chain(rings)
     }
 
+    /// The vertices, but those of a polygon before it was cut.
     pub(super) fn vertices_mut(&mut self) -> impl Iterator<Item = &mut Vertex> {
         let (points, lines, polygons) = match self {
             Geometry::Points(points) => (Some(points), None, None),
@@ -94,7 +129,8 @@ impl Geometry {
             Geometry::Polygons(polygons) => (None, None, Some(polygons)),
         };
         let lines = lines.into_iter().flatten().flat_map(|line| &mut line.points);
-        let rings = polygons.into_iter().flatten().flatten().flat_map(|ring| &mut ring.points);
+        let rings =
+            polygons.into_iter().flatten().flat_map(|polygon| &mut polygon.rings).flat_map(|ring| &mut ring.points);
         points.into_iter().flatten().chain(lines).chain(rings)
     }
 }
@@ -147,10 +183,19 @@ impl Feature {
         (num_points > 0).then_some(Feature { geometry, properties, id, bbox, num_points })
     }
 
-    /// Moves the feature by `dx` along the x axis.
+    /// Moves the feature by `dx` along the x axis, and with it its
+    /// polygons before they were cut.
     pub(super) fn shift_x(&mut self, dx: f64) {
         for v in self.geometry.vertices_mut() {
             v.x += dx;
+        }
+        if let Geometry::Polygons(polygons) = &mut self.geometry {
+            for whole in polygons.iter_mut().filter_map(|polygon| polygon.whole.as_mut()) {
+                let whole = Arc::make_mut(whole);
+                whole.rings.iter_mut().flat_map(|ring| &mut ring.points).for_each(|v| v.x += dx);
+                whole.bbox.min.x += dx;
+                whole.bbox.max.x += dx;
+            }
         }
         self.bbox.min.x += dx;
         self.bbox.max.x += dx;

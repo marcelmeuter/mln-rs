@@ -33,24 +33,47 @@ impl TileTimes {
     }
 }
 
+/// Where a tile's latest load stands, independent of what the tile shows and
+/// what its worker pipeline is doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LoadStatus {
+    /// Waiting for first answer, an explicit refresh (`reload`), or a retry.
+    Loading,
+    /// Origin delivered data/empty/missing or kept existing data.
+    Ready,
+    /// Last load or worker job failed. `retrying` = `fail_retrying` (cache evicts non-renderable).
+    Failed { retrying: bool },
+}
+
+/// Which tiles may stand in for a non-renderable tile during cover planning.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum StandIn {
+    /// Normal tile: children or any ancestor may stand in while non-renderable.
+    #[default]
+    Normal,
+    /// Source confirmed no tile here: no children/prefetched stand-ins; only ancestors
+    /// down to `lowest_zoom` (or any ancestor if `None`) may stand in.
+    Missing { lowest_zoom: Option<u8> },
+}
+
 /// A tile's loading: what the cover asks of it, its latest load, and its
 /// origin's state of it.
 pub(crate) struct Load {
-    /// How much the cover last needed the tile.
-    pub(crate) necessity: TileNecessity,
+    /// How much the cover last needed the tile; `None` until assigned.
+    pub(crate) necessity: Option<TileNecessity>,
     /// When the tile's requests start among those waiting, shared with
     /// them.
     pub(crate) order: RequestOrder,
     /// The load whose replies apply.
     pub(crate) current: Option<u64>,
+    /// Where the tile's latest load stands.
+    pub(crate) status: LoadStatus,
+    /// Which tiles may stand in while this tile is non-renderable.
+    pub(crate) stand_in: StandIn,
     /// The tile has done what it can while optional.
     pub(crate) tried_optional: bool,
-    /// The origin's last word on the tile was that its load failed and
-    /// waits for a retry
-    /// ([`LoadContext::fail_retrying`](crate::source::LoadContext::fail_retrying)),
-    /// and nothing has begun or brought anything since. Such a tile isn't
-    /// loading: the cache lets go of it rather than wait for it.
-    pub(crate) failed: bool,
+    /// The `TileOrigin::source_version` this tile has caught up to.
+    pub(crate) source_version: u64,
     pub(crate) times: TileTimes,
     /// The origin's state of the tile: `None` until the origin starts the
     /// tile, and while one of its hooks has it.
@@ -64,14 +87,33 @@ impl Load {
         let order = RequestOrder::default();
         order.set(TileLoadOrder::UNWANTED.value());
         Load {
-            necessity: TileNecessity::Optional,
+            necessity: None,
             order,
             current: None,
+            status: LoadStatus::Loading,
+            stand_in: StandIn::Normal,
             tried_optional: false,
-            failed: false,
+            source_version: 0,
             times: TileTimes::default(),
             state: None,
         }
+    }
+
+    /// How much the cover currently needs the tile (`Optional` before first assignment).
+    pub(crate) fn necessity(&self) -> TileNecessity {
+        self.necessity.unwrap_or(TileNecessity::Optional)
+    }
+
+    /// Whether the tile's latest load has answered (ready or failed), rather
+    /// than still waiting for an answer.
+    pub(crate) fn is_settled(&self) -> bool {
+        !matches!(self.status, LoadStatus::Loading)
+    }
+
+    /// Whether the origin's last word on the tile was `fail_retrying`: the
+    /// cache evicts such a non-renderable tile rather than wait out a retry.
+    pub(crate) fn is_failed_retrying(&self) -> bool {
+        matches!(self.status, LoadStatus::Failed { retrying: true })
     }
 
     /// Whether the replies of load `load` apply.

@@ -3,6 +3,7 @@
 
 use approx::assert_abs_diff_eq;
 use geo_types::{Coord, Geometry, LineString, MultiPoint, Point};
+use mln_engine::tile::{FeatureParts, WholePolygon};
 use mln_style::feature::{Feature, Value};
 
 use super::mercator::project_features;
@@ -144,9 +145,112 @@ fn a_world_without_wrap_has_no_tile_beside_it_and_copies_nothing_across_the_anti
     assert_eq!(index.tile(1, 1, 1).unwrap().len(), 1);
 }
 
+/// The least and greatest x and y of `polygon`.
+fn bounds(polygon: &geo_types::Polygon<i16>) -> [i16; 4] {
+    let ring = &polygon.exterior().0;
+    let (xs, ys) = (ring.iter().map(|p| p.x), ring.iter().map(|p| p.y));
+    [xs.clone().min().unwrap(), ys.clone().min().unwrap(), xs.max().unwrap(), ys.max().unwrap()]
+}
+
+/// The bounds of the one polygon that `tile` has.
+#[track_caller]
+fn part_bounds(tile: &FeatureParts) -> [i16; 4] {
+    let [Feature { geometry: Some(Geometry::Polygon(polygon)), .. }] = &tile.features[..] else { panic!("{tile:?}") };
+    bounds(polygon)
+}
+
+/// A rectangle in the world square, from `x1` to `x2`, a fifth of a tile
+/// of zoom 2 high, in the tiles at y = 1 there.
+fn rectangle(x1: f64, x2: f64) -> Vec<Feature<f64>> {
+    vec![Feature::new(geo_types::Rect::new((x1, 0.30), (x2, 0.35)).to_polygon())]
+}
+
+#[test]
+fn a_tile_holds_a_polygon_under_two_tiles_across_whole_beside_its_part_of_it() {
+    // 1.4 tiles of zoom 2 across, from the tile at x = 0 to the one at
+    // x = 2.
+    let index = TileIndex::new(&rectangle(0.20, 0.55), Options::default());
+    for (x, part, whole) in [
+        (0, [3277, 819, 4160, 1638], [3277, 819, 9011, 1638]),
+        (1, [-64, 819, 4160, 1638], [-819, 819, 4915, 1638]),
+        (2, [-64, 819, 819, 1638], [-4915, 819, 819, 1638]),
+    ] {
+        let tile = index.parts(2, x, 1).unwrap();
+        let [WholePolygon { feature: 0, part: 0, polygon }] = &tile.whole_polygons[..] else { panic!("{tile:?}") };
+        assert_eq!(part_bounds(&tile), part, "the part in the tile at x = {x}");
+        assert_eq!(bounds(polygon), whole, "the whole in the tile at x = {x}");
+    }
+}
+
+#[test]
+fn a_tile_holds_no_polygon_whole_that_it_holds_all_of_or_that_is_two_tiles_across() {
+    // 2.2 tiles of zoom 2 across, which a tile there holds its part of,
+    // and 1.1 tiles of zoom 1.
+    let index = TileIndex::new(&rectangle(0.20, 0.75), Options::default());
+    let tile = index.parts(2, 1, 1).unwrap();
+    assert_eq!(part_bounds(&tile), [-64, 819, 4160, 1638]);
+    assert!(tile.whole_polygons.is_empty(), "{tile:?}");
+    let tile = index.parts(1, 0, 0).unwrap();
+    assert_eq!(bounds(&tile.whole_polygons[0].polygon), [1638, 2458, 6144, 2867]);
+
+    // Within the one tile of zoom 0.
+    let tile = index.parts(0, 0, 0).unwrap();
+    assert!(tile.whole_polygons.is_empty(), "{tile:?}");
+}
+
+#[test]
+fn a_tile_holds_no_polygon_whole_that_has_more_points_than_a_buildings_footprint() {
+    // As wide as the rectangle that tiles hold whole, with 2000 points
+    // along its top.
+    let top = (0..2000).map(|i| (0.20 + 0.35 * f64::from(i) / 1999.0, 0.30));
+    let ring: Vec<(f64, f64)> = top.chain([(0.55, 0.35), (0.20, 0.35), (0.20, 0.30)]).collect();
+    let polygon = geo_types::Polygon::new(ring.into(), Vec::new());
+    let index = TileIndex::new(&[Feature::new(polygon)], Options::default());
+    let tile = index.parts(2, 1, 1).unwrap();
+    assert_eq!(part_bounds(&tile), [-64, 819, 4160, 1638]);
+    assert!(tile.whole_polygons.is_empty(), "{:?}", tile.whole_polygons);
+}
+
 #[test]
 fn cut_tile_puts_a_feature_in_its_tiles_units() {
     let tile = cut_tile(&[Feature::new(Point::new(0.75, 0.25))], 1, 1, 0, &TileOptions::default(), false, false);
     let [feature] = &tile[..] else { panic!("{tile:?}") };
     assert_eq!(feature.geometry, Some(Geometry::Point(Point::new(2048, 2048))));
+}
+
+/// A line that ends past the coordinates that a tile's vertices hold is cut
+/// where they end, so that it keeps its direction: without clipping, and
+/// with a buffer that reaches farther than they do.
+#[rstest::rstest]
+#[case::unclipped(64, false)]
+#[case::unclipped_with_a_wide_buffer(16384, false)]
+#[case::clipped_at_a_wide_buffer(16384, true)]
+fn cut_tile_keeps_the_direction_of_a_line_that_ends_far_from_the_tile(#[case] buffer: u16, #[case] clip: bool) {
+    // From the middle of tile 5/10/10 to 10 tiles east and 2 south of it.
+    let line = LineString::from(vec![(10.5 / 32.0, 10.5 / 32.0), (20.5 / 32.0, 12.5 / 32.0)]);
+    let options = TileOptions { extent: 8192, buffer, ..TileOptions::default() };
+    let tile = cut_tile(&[Feature::new(line)], 5, 10, 10, &options, false, clip);
+    let [feature] = &tile[..] else { panic!("{tile:?}") };
+    let Some(Geometry::LineString(line)) = &feature.geometry else { panic!("{feature:?}") };
+    let [start, end] = line.0[..] else { panic!("{line:?}") };
+    assert_eq!(start, Coord { x: 4096, y: 4096 });
+    // The farthest coordinate of a vertex that keeps a flag beside it.
+    assert_eq!(end.x, i16::MAX / 2);
+    let slope = f64::from(end.y - start.y) / f64::from(end.x - start.x);
+    assert_abs_diff_eq!(slope, 0.2, epsilon = 1e-3);
+}
+
+/// A tile keeps what its vertices' coordinates reach whole, which is
+/// farther before its edges than after them: two tiles before.
+#[rstest::rstest]
+#[case::within_reach(8.5, -12288)]
+#[case::past_reach(0.5, i16::MIN / 2)]
+fn cut_tile_keeps_an_unclipped_line_as_far_before_the_tile_as_its_vertices_reach(#[case] from: f64, #[case] x: i16) {
+    // Along the middle of tile 5/10/10, from column `from` to the tile's own.
+    let line = LineString::from(vec![(from / 32.0, 10.5 / 32.0), (10.5 / 32.0, 10.5 / 32.0)]);
+    let options = TileOptions { extent: 8192, ..TileOptions::default() };
+    let tile = cut_tile(&[Feature::new(line)], 5, 10, 10, &options, false, false);
+    let [feature] = &tile[..] else { panic!("{tile:?}") };
+    let Some(Geometry::LineString(line)) = &feature.geometry else { panic!("{feature:?}") };
+    assert_eq!(line.0[..], [Coord { x, y: 4096 }, Coord { x: 4096, y: 4096 }]);
 }

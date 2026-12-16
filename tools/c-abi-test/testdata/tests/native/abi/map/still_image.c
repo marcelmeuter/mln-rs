@@ -6,7 +6,7 @@
 #include "support/test_support.h"
 
 static mln_map create_map_in_mode(mln_runtime runtime, uint32_t map_mode) {
-  mln_map_options options = mln_test_map_options();
+  mln_map_create_options options = mln_test_map_options();
   options.initial_extent =
     (mln_logical_extent){.width = 64, .height = 64, .scale_factor = 1.0};
   options.map_mode = map_mode;
@@ -20,8 +20,8 @@ static void read_center_pixel(
   uint8_t out_rgba[4]
 ) {
   mln_test_completion readback = mln_test_completion_readback();
-  MLN_TEST_OK(mln_render_session_read_texture(
-    fixture->session, &readback.descriptor, NULL
+  MLN_TEST_OK(mln_map_read_texture(
+    fixture->map, &readback.descriptor, NULL
   ));
   MLN_TEST_OK(mln_test_render_fixture_finish_operation(fixture, &readback));
   mln_texture_readback_result image = {0};
@@ -88,10 +88,10 @@ static void a_tile_map_session_resizes_between_still_images(void) {
 
   MLN_TEST_RENDER_AWAIT(
     MLN_STATUS_OK, &fixture,
-    mln_render_session_resize(
-      fixture.session,
-      mln_test_session_extent(
-        fixture.session, (mln_logical_size){.width = 96, .height = 48}
+    mln_map_resize(
+      fixture.map,
+      mln_test_render_extent(
+        fixture.map, (mln_logical_size){.width = 96, .height = 48}
       ),
       &completion.descriptor, NULL
     )
@@ -104,7 +104,7 @@ static void a_tile_map_session_resizes_between_still_images(void) {
 
   MLN_TEST_RENDER_AWAIT(
     MLN_STATUS_OK, &fixture,
-    mln_render_session_detach(fixture.session, &completion.descriptor, NULL)
+    mln_map_detach_target(fixture.map, &completion.descriptor, NULL)
   );
   mln_test_render_fixture_destroy(&fixture);
   mln_test_destroy_map(map);
@@ -178,14 +178,14 @@ static void render_until_tile_requested(
   ));
 }
 
-// Copies the one frame result queued on `session`, which needs no service.
-static mln_render_frame_result drain_one_result(mln_render_session session) {
+// Copies the one frame result queued on `map`, which needs no service.
+static mln_render_frame_result drain_one_result(mln_map map) {
   mln_render_frame_batch batch = MLN_HANDLE_NULL;
-  MLN_TEST_OK(mln_test_drain_frame_results(session, &batch, NULL));
+  MLN_TEST_OK(mln_test_drain_frame_results(map, &batch, NULL));
   const mln_render_frame_batch_view view = mln_test_render_batch_view(batch);
   TEST_ASSERT_EQUAL_size_t(1, view.result_count);
   const mln_render_frame_result result = *mln_test_render_view_result(&view, 0);
-  mln_render_frame_batch_release(batch);
+  mln_handle_dispose(batch, NULL);
   return result;
 }
 
@@ -199,9 +199,9 @@ static void a_still_image_waits_for_the_next_session(void) {
   render_until_tile_requested(&first, &held);
   MLN_TEST_RENDER_AWAIT(
     MLN_STATUS_OK, &first,
-    mln_render_session_detach(first.session, &completion.descriptor, NULL)
+    mln_map_detach_target(first.map, &completion.descriptor, NULL)
   );
-  const mln_render_frame_result ended = drain_one_result(first.session);
+  const mln_render_frame_result ended = drain_one_result(first.map);
   TEST_ASSERT_EQUAL_UINT64(MLN_FRAME_DEMAND_TOKEN_STILL_IMAGE, ended.token);
   TEST_ASSERT_EQUAL_UINT32(
     MLN_RENDER_RESULT_TARGET_NOT_READY, ended.disposition
@@ -229,11 +229,11 @@ static void a_barrier_ends_a_still_image_demand_until_the_next(void) {
   mln_test_render_fixture fixture = {0};
   TEST_ASSERT_TRUE(mln_test_render_fixture_create_borrowed(map, &fixture));
   MLN_TEST_OK(mln_test_render_still_image(&fixture, map));
-  mln_render_session_capabilities capabilities = {
-    .size = sizeof(mln_render_session_capabilities)
+  mln_render_capabilities capabilities = {
+    .size = sizeof(mln_render_capabilities)
   };
   MLN_TEST_OK(
-    mln_render_session_get_capabilities(fixture.session, &capabilities, NULL)
+    mln_map_get_render_capabilities(fixture.map, &capabilities, NULL)
   );
   TEST_ASSERT_EQUAL_UINT32(2, capabilities.texture_ring_depth);
   mln_acquired_frame first = mln_test_render_and_acquire(&fixture, 1);
@@ -252,7 +252,7 @@ static void a_barrier_ends_a_still_image_demand_until_the_next(void) {
   );
   MLN_TEST_RENDER_AWAIT(
     MLN_STATUS_OK, &fixture,
-    mln_render_session_barrier(fixture.session, &completion.descriptor, NULL)
+    mln_map_render_barrier(fixture.map, &completion.descriptor, NULL)
   );
   mln_render_frame_result ended = {0};
   mln_test_render_wait_for_result_list(&fixture, 1, &ended);
@@ -285,13 +285,13 @@ static void host_demands_and_a_still_image_demand_never_replace_each_other(
   demand.flags = MLN_FRAME_DEMAND_WAIT_FOR_UPDATE;
   demand.token = MLN_FRAME_DEMAND_TOKEN_STILL_IMAGE;
   MLN_TEST_STATUS(
-    MLN_STATUS_INVALID_ARGUMENT, mln_render_session_demand_frame(
-                                   fixture.session, &demand, MLN_TEST_DIAGNOSTIC
+    MLN_STATUS_INVALID_ARGUMENT, mln_map_demand_frame(
+                                   fixture.map, &demand, MLN_TEST_DIAGNOSTIC
                                  )
   );
   TEST_ASSERT_NOT_NULL(strstr(mln_test_last_error(), "reserved"));
   demand.token = 7;
-  MLN_TEST_OK(mln_render_session_demand_frame(fixture.session, &demand, NULL));
+  MLN_TEST_OK(mln_map_demand_frame(fixture.map, &demand, NULL));
 
   answer_held_tile(&held);
   MLN_TEST_OK(mln_test_render_fixture_finish_operation(&fixture, &still));
@@ -300,7 +300,7 @@ static void host_demands_and_a_still_image_demand_never_replace_each_other(
   // map publishes only for its next still image, so a barrier ends its wait.
   MLN_TEST_RENDER_AWAIT(
     MLN_STATUS_OK, &fixture,
-    mln_render_session_barrier(fixture.session, &completion.descriptor, NULL)
+    mln_map_render_barrier(fixture.map, &completion.descriptor, NULL)
   );
   mln_render_frame_result results[2] = {0};
   mln_test_render_wait_for_result_list(&fixture, 2, results);
@@ -340,6 +340,7 @@ static void a_continuous_map_refuses_a_still_image(void) {
 static void map_release_cancels_the_pending_still_image(void) {
   mln_runtime runtime = mln_test_create_runtime();
   mln_map map = create_map_in_mode(runtime, MLN_MAP_MODE_STATIC);
+  mln_test_load_style_and_wait(map, mln_test_red_background_style_json);
 
   // Without a render session the first request waits for one.
   mln_test_completion pending = mln_test_completion_default(0);

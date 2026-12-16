@@ -49,7 +49,9 @@ mod worker_side;
 
 pub use envelope::Encoded;
 #[cfg(feature = "bench")]
-pub(crate) use envelope::{read_job_id, read_reply_header};
+pub(crate) use envelope::read_job_id;
+#[cfg(any(feature = "bench", target_arch = "wasm32"))]
+pub(crate) use envelope::read_reply_header;
 pub use host::TileWorkerHost;
 #[cfg(feature = "bench")]
 pub(crate) use map_side::MapCodec;

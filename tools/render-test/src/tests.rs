@@ -7,16 +7,16 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
+use mln_engine::geo::EdgeInsets;
 use mln_engine::image::encode_png;
 use mln_engine::tile::feature::Feature;
 use mln_style::bitmap::PremultipliedImage;
 use mln_style::size::Size;
 
-use crate::cli::{Arguments, Command, parse_arguments};
-use crate::manifest::load;
+use crate::cli::{Arguments, Command, default_timeout, parse_arguments};
+use crate::manifest::{LevelOfDetail, load};
 use crate::operations::{Camera, FeatureSelector, Operation, parse_operations};
 use crate::options::{MapMode, Query, TestOptions, parse_options};
-use crate::padding::Padding;
 use crate::report::Status;
 use crate::runner::{RunResult, run};
 use crate::test_map::{MapError, MapFactory, TestMap, TileId};
@@ -119,8 +119,8 @@ impl TestMap for MockMap {
         Ok(Vec::new())
     }
 
-    fn padding(&mut self) -> Result<Padding, MapError> {
-        Ok(Padding::default())
+    fn padding(&mut self) -> Result<EdgeInsets, MapError> {
+        Ok(EdgeInsets::default())
     }
 }
 
@@ -210,6 +210,10 @@ fn a_manifest_lists_its_suites_tests() {
     let tests = load(&manifest).unwrap();
     let ids: Vec<&str> = tests.iter().map(|test| test.id.as_str()).collect();
     assert_eq!(ids, ["query/b/two", "static/a/one", "static/c/three"]);
+    assert!(tests.iter().all(|test| test.level_of_detail == LevelOfDetail::GlJs));
+    write_manifest(r#", "level_of_detail": "map""#);
+    assert!(load(&manifest).unwrap().iter().all(|test| test.level_of_detail == LevelOfDetail::Map));
+    write_manifest("");
     let one = &tests[1];
     assert_eq!(one.dir, suite.path("suite/tests/static/a/one"));
     assert_eq!(one.assets, [suite.path("suite/assets"), suite.path("shared")]);
@@ -288,7 +292,7 @@ fn operations_parse() {
         ["removeFeatureState", {"source": "a"}],
         ["setFeatureState", {"source": "a", "sourceLayer": "b", "id": 7}, {"hover": true}],
         ["setTerrain"],
-        ["setTileLodMode", "distance"],
+        ["setTileLodZoomShift", 2],
         ["setVerticalFieldOfView", 90]
     ]))
     .unwrap();
@@ -311,13 +315,14 @@ fn operations_parse() {
 
     let padding = serde_json::json!({"top": 1, "left": 2, "bottom": 3, "right": 4});
     let operations = parse(serde_json::json!([["setPadding", padding], ["easeTo", {"padding": padding, "zoom": 2}]]));
-    let padding = Some(Padding { top: 1.0, left: 2.0, bottom: 3.0, right: 4.0 });
+    let padding = EdgeInsets { top: 1.0, left: 2.0, bottom: 3.0, right: 4.0 };
     assert_eq!(
         operations.unwrap(),
         [
-            Operation::Camera(Camera { padding, ..Camera::default() }),
+            Operation::SetPadding(padding),
             Operation::EaseTo {
-                camera: Camera { zoom: Some(2.0), padding, ..Camera::default() },
+                camera: Camera { zoom: Some(2.0), ..Camera::default() },
+                padding: Some(padding),
                 duration: Duration::from_millis(500)
             },
         ]
@@ -475,4 +480,13 @@ fn arguments_parse() {
     assert_eq!(parse(&["--jobs"]), Err("--jobs needs a value".to_owned()));
     assert_eq!(parse(&["--frobnicate"]), Err("unknown option \"--frobnicate\"".to_owned()));
     assert!(parse(&["--manifest", "m", "--output", "o", "--timeout", "1e300"]).is_err());
+}
+
+#[test]
+fn the_timeout_scale_multiplies_the_default_timeout() {
+    assert_eq!(default_timeout(None), Duration::from_secs(60));
+    assert_eq!(default_timeout(Some("3")), Duration::from_secs(180));
+    assert_eq!(default_timeout(Some("0")), Duration::from_secs(60));
+    assert_eq!(default_timeout(Some("101")), Duration::from_secs(60));
+    assert_eq!(default_timeout(Some("slow")), Duration::from_secs(60));
 }

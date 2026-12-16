@@ -114,7 +114,7 @@ impl LiveLocationProbe {
         .to_string()
     }
 
-    fn attach(&self, cx: &ProbeCx<'_>) {
+    fn attach(&self, cx: &mut ProbeCx<'_>) {
         cx.remove_layer(PUCK_LAYER);
         cx.remove_layer(ROUTE_LAYER);
         cx.remove_source(ROUTE_SOURCE);
@@ -140,7 +140,7 @@ impl LiveLocationProbe {
         cx.add_layer_json(&self.puck_layer_json(), None);
     }
 
-    fn sync_puck_layer(&self, cx: &ProbeCx<'_>) {
+    fn sync_puck_layer(&self, cx: &mut ProbeCx<'_>) {
         cx.set_layer_property(PUCK_LAYER, "puck-position", &serde_json::json!(self.position).to_string());
         cx.set_layer_property(PUCK_LAYER, "puck-bearing", &format!("{:.2}", self.bearing));
     }
@@ -150,13 +150,11 @@ impl LiveLocationProbe {
             return;
         }
         if let Ok(center) = LatLng::new(self.position[1], self.position[0]) {
+            let bearing = (self.follow == "heading")
+                .then(|| cx.bearing_for_heading_at(&center, self.bearing).unwrap_or(self.bearing));
             cx.camera(CameraUpdate {
                 mode: if ease { CameraUpdateMode::Ease } else { CameraUpdateMode::Jump },
-                camera: CameraOptions {
-                    center: Some(center),
-                    bearing: (self.follow == "heading").then_some(self.bearing),
-                    ..Default::default()
-                },
+                camera: CameraOptions { center: Some(center), bearing, ..Default::default() },
                 animation: if ease {
                     AnimationOptions::new(Duration::from_millis(RECENTER_EASE_MS as u64))
                 } else {

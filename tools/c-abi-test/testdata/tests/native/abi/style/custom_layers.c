@@ -297,8 +297,7 @@ static mln_runtime create_runtime_with_hosts(
 ) {
   mln_registry_builder builder = MLN_HANDLE_NULL;
   mln_registry registry = MLN_HANDLE_NULL;
-  MLN_TEST_OK(mln_registry_builder_create(&builder, NULL));
-  MLN_TEST_OK(mln_registry_builder_register_builtins(builder, NULL));
+  MLN_TEST_OK(mln_registry_builder_create(true, &builder, NULL));
   recording_plugin_args args = {.host_a = host_a, .host_b = host_b};
   const mln_plugin_module module = {
     .size = sizeof(mln_plugin_module),
@@ -313,13 +312,13 @@ static mln_runtime create_runtime_with_hosts(
     mln_test_last_error()
   );
   MLN_TEST_OK(mln_registry_builder_build(builder, &registry, NULL));
-  mln_registry_builder_release(builder);
+  mln_handle_dispose(builder, NULL);
   mln_runtime runtime =
     mln_test_create_runtime_with_options((mln_runtime_options){
       .size = sizeof(mln_runtime_options),
       .registry = registry,
     });
-  mln_registry_release(registry);
+  mln_handle_dispose(registry, NULL);
   return runtime;
 }
 
@@ -501,7 +500,7 @@ static mln_status invalid_registration_entry(
 
 static void a_rejected_registration_validates_descriptor(void) {
   mln_registry_builder builder = MLN_HANDLE_NULL;
-  MLN_TEST_OK(mln_registry_builder_create(&builder, NULL));
+  MLN_TEST_OK(mln_registry_builder_create(false, &builder, NULL));
 
   // Null plugin module pointer -> INVALID_ARGUMENT.
   TEST_ASSERT_EQUAL_INT(
@@ -588,7 +587,7 @@ static void a_rejected_registration_validates_descriptor(void) {
   ));
   TEST_ASSERT_EQUAL_INT(0, atomic_load(&unused_host.releases));
 
-  mln_registry_builder_release(builder);
+  mln_handle_dispose(builder, NULL);
 }
 
 static void attach(mln_map map, mln_test_render_fixture* fixture) {
@@ -715,7 +714,7 @@ static void an_abandoned_session_loses_its_layers_context(void) {
   mln_render_abandon_result abandoned = {
     .size = sizeof(mln_render_abandon_result)
   };
-  MLN_TEST_OK(mln_render_session_abandon(fixture.session, &abandoned, NULL));
+  MLN_TEST_OK(mln_map_abandon_target(fixture.map, false, &abandoned, NULL));
   TEST_ASSERT_EQUAL_INT(1, atomic_load(&host.context_losses));
   TEST_ASSERT_EQUAL_INT(0, atomic_load(&host.deinitializations));
   mln_test_render_fixture_destroy(&fixture);

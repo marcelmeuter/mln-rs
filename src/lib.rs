@@ -1,8 +1,12 @@
 //! A MapLibre map renderer written in Rust.
 //!
-//! The root holds the thread-safe handles of `mln_runtime`: a [`Runtime`]
-//! and its [`Map`]s, whose commands run on the runtime's thread and report
-//! through a [`Completion`], and the [`RenderSession`]s that draw them.
+//! The root re-exports the unified API of `mln_engine` assembled with
+//! `mln_builtins`: call [`context`] to create a passive, shared [`Context`]
+//! preloaded with the built-in [`registry`], then create single-owner [`Map`]s
+//! that drive style loading, camera state, queries, and an attached GPU
+//! [`MapTarget`] directly on the caller's thread without an actor thread.
+//! [`BuiltinSourcesExt`] adds GeoJSON and image source helpers
+//! ([`GeoJsonSourceOptions`], [`parse_geojson`]) on [`Map`].
 //!
 //! The library crates of <https://github.com/maplibre/mln-rs> are re-exported
 //! here under their crate names: `mln_rs::mln_engine`, `mln_rs::mln_style`,
@@ -26,10 +30,10 @@
 //! registers it in the [`RegistryBuilder`](mln_engine::RegistryBuilder) of the
 //! map's [`Registry`](mln_engine::Registry) via
 //! [`RegistryBuilder::add_layer_plugin`](mln_engine::RegistryBuilder::add_layer_plugin)
-//! ([`Runtime::with_registry`]). Lower-level engine-internal layer and source
+//! ([`Context::with_registry`]). Lower-level engine-internal layer and source
 //! contracts live in [`layer`] and [`source`].
 //!
-//! [`Runtime::new`] registers every built-in layer and source type. An app
+//! [`context`] registers every built-in layer and source type. An app
 //! that draws only some of them, such as a browser build that wants a smaller
 //! module, builds its registry from `mln_builtins`' parts instead: the
 //! expression functions and projections, and only the layer and source types
@@ -39,10 +43,10 @@
 //! use mln_rs::mln_builtins::{layers, sources::VectorSource};
 //! use mln_rs::mln_engine::{RegistryBuilder, register_builtin_projections};
 //! use mln_rs::mln_style::expression::functions::register_builtin_functions;
-//! use mln_rs::{Runtime, RuntimeOptions};
+//! use mln_rs::{Context, ContextOptions};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! # let options = RuntimeOptions::default();
+//! # let options = ContextOptions::default();
 //! let mut builder = RegistryBuilder::new();
 //! register_builtin_functions(builder.functions_mut())?;
 //! register_builtin_projections(&mut builder)?;
@@ -51,8 +55,8 @@
 //! layers::line::register(&mut builder)?;
 //! layers::symbol::register(&mut builder)?;
 //! builder.add_source_type::<VectorSource>()?;
-//! let runtime = Runtime::with_registry(&options, builder.build())?;
-//! # drop(runtime);
+//! let context = Context::with_registry(&options, builder.build())?;
+//! # drop(context);
 //! # Ok(())
 //! # }
 //! ```
@@ -75,8 +79,8 @@
 //! directory or turns the cache off; Android and `OpenHarmony` have none
 //! until the app sets one.
 //!
-//! The `sqlite-cache` feature, on by default, gives a native runtime its cache
-//! database: the ambient cache, offline regions and `mbtiles://` sources.
+//! The `sqlite-cache` feature, on by default, gives a native [`Context`] its
+//! cache database: the ambient cache, offline regions and `mbtiles://` sources.
 //! An app links one `sqlite3`, so with this feature the app's own `rusqlite`,
 //! if it has one, must accept a version that mln-rs accepts too. An app that
 //! doesn't need the cache database can turn the feature off and keep the
@@ -86,12 +90,12 @@
 //! cargo add mln-rs --no-default-features --features metal,vulkan,d3d12,gl
 //! ```
 //!
-//! Without it, [`RuntimeOptions::cache_path`] and [`Runtime::offline`] fail
-//! with `ErrorKind::Unsupported`, as in the browser build, which leaves
+//! Without it, [`ContextOptions::cache_path`] and [`Context::offline`] fail
+//! with [`ErrorKind::Unsupported`], as in the browser build, which leaves
 //! caching to the browser. Add the `memory-cache` feature to keep an ambient
-//! cache in memory instead: [`Runtime::set_maximum_ambient_cache_size`] and
-//! [`Runtime::run_cache_database_operation`] then work on it. Without either
-//! feature they fail with `ErrorKind::Unsupported` too. With both features,
+//! cache in memory instead: [`Context::set_maximum_ambient_cache_size`] and
+//! [`Context::run_cache_database_operation`] then work on it. Without either
+//! feature they fail with [`ErrorKind::Unsupported`] too. With both features,
 //! SQLite is used and `memory-cache` has no effect.
 //!
 //! ```sh
@@ -111,11 +115,32 @@ pub use geo_types;
 pub use geojson;
 pub use glam;
 pub mod layer;
-pub use mln_builtins;
+pub use mln_builtins::{self, BuiltinSourcesExt, Features, GeoJsonSourceOptions, Page, parse_geojson, registry};
+/// Creates a shared [`Context`] populated with the built-in [`registry`].
+pub fn context(options: &ContextOptions) -> Result<Context, Error> {
+    Context::with_registry(options, registry())
+}
 /// Empty except on Windows.
 #[cfg(feature = "d3d12")]
 pub use mln_d3d12;
-pub use mln_engine;
+pub use mln_engine::camera::{
+    AxisElasticity, BearingLimit, CameraElasticity, CameraFitArea, CameraFitOptions, CameraFitUpdate, CameraProjection,
+    ClipDepthRange, FrameTransform, GlobePanMode, LogicalExtent, NorthDirection, PaddingKeep, PitchLimit, Pole, Spring,
+    TileOptions, ViewConverter, ViewportOptions,
+};
+pub use mln_engine::map::MapSnapshot;
+pub use mln_engine::query::{RenderedQueryGeometry, RenderedQueryOptions, SourceQueryOptions};
+pub use mln_engine::resources::{CacheDatabaseOperation, ResourceProvider, ResourceRequest, is_managed_http_header};
+pub use mln_engine::storage::network_status::{
+    NetworkController, NetworkGuard, NetworkMode, NetworkStatus, Status as NetworkReachability,
+};
+pub use mln_engine::target::*;
+#[cfg(target_family = "wasm")]
+pub use mln_engine::web;
+pub use mln_engine::{
+    self, Context, ContextOptions, FeatureState, FeatureStateSelector, Map, MapOptions, MapTarget, Offline,
+    frame_pacer, network_mode, network_status, set_network_mode,
+};
 pub use mln_gfx;
 #[cfg(feature = "gl")]
 pub use mln_gl;
@@ -123,13 +148,47 @@ pub use mln_gl;
 #[cfg(feature = "metal")]
 pub use mln_mtl;
 pub use mln_plugin;
-// Every runtime type is at the root, so the root can't miss one that a
-// root type's methods take or return.
-pub use mln_runtime::{self, *};
 pub use mln_style;
+pub use mln_style::error::{Error, ErrorKind};
 /// Empty on Apple platforms and in the browser build.
 #[cfg(feature = "vulkan")]
 pub use mln_vulkan;
 #[cfg(feature = "webgpu")]
 pub use mln_webgpu;
 pub mod source;
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[test]
+    fn context_uses_builtin_registry() {
+        let ctx = context(&ContextOptions::default()).expect("context");
+        assert!(Arc::ptr_eq(ctx.registry(), &registry()));
+    }
+
+    #[test]
+    fn facade_exports_ring_target_types() {
+        fn assert_types(
+            _: fn(&mut Map) -> Result<Option<AcquiredFrame>, Error>,
+            _: fn(&Map) -> Option<RingPlan>,
+            _: fn(&mut Map, AcquiredFrame, ConsumerSync) -> Result<(), ReleaseFrameError>,
+            _: fn(&mut Map, AcquiredFrame) -> Result<(), DiscardFrameError>,
+            _: fn(&mut Map, LogicalExtent, BorrowedRing) -> Result<GpuSync, Error>,
+            _: fn(&mut Map) -> Result<Option<GpuSync>, Error>,
+            _: fn(&mut Map, LogicalExtent) -> Result<(), Error>,
+        ) {
+        }
+        assert_types(
+            Map::acquire_frame,
+            Map::ring_plan,
+            Map::release_frame,
+            Map::discard_frame,
+            Map::set_ring,
+            Map::release_target,
+            Map::restore_exported,
+        );
+    }
+}

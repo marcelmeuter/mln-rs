@@ -29,11 +29,11 @@ static uint32_t render_frame(
   mln_frame_demand demand = {.size = sizeof(mln_frame_demand)};
   demand.flags = MLN_FRAME_DEMAND_FORCE;
   demand.token = token;
-  MLN_TEST_OK(mln_render_session_demand_frame(fixture->session, &demand, NULL));
+  MLN_TEST_OK(mln_map_demand_frame(fixture->map, &demand, NULL));
   const mln_render_frame_batch batch =
     mln_test_render_wait_for_results(fixture);
   const mln_render_frame_result result = mln_test_render_batch_result(batch, 0);
-  mln_render_frame_batch_release(batch);
+  mln_handle_dispose(batch, NULL);
   TEST_ASSERT_EQUAL_UINT64(token, result.token);
   return result.disposition;
 }
@@ -42,8 +42,8 @@ static uint32_t render_frame(
 // when it is refused or of the completion when it is accepted.
 static mln_status read_back(const mln_test_render_fixture* fixture) {
   mln_test_completion readback = mln_test_completion_readback();
-  const mln_status submitted = mln_render_session_read_texture(
-    fixture->session, &readback.descriptor, NULL
+  const mln_status submitted = mln_map_read_texture(
+    fixture->map, &readback.descriptor, NULL
   );
   if (submitted != MLN_STATUS_OK) {
     mln_test_completion_reject(&readback);
@@ -56,14 +56,14 @@ static mln_status read_back(const mln_test_render_fixture* fixture) {
   return status;
 }
 
-static mln_render_session_snapshot read_snapshot(
+static mln_render_snapshot read_snapshot(
   const mln_test_render_fixture* fixture
 ) {
-  mln_render_session_snapshot snapshot = {
-    .size = sizeof(mln_render_session_snapshot)
+  mln_render_snapshot snapshot = {
+    .size = sizeof(mln_render_snapshot)
   };
   MLN_TEST_OK(
-    mln_render_session_get_snapshot(fixture->session, &snapshot, NULL)
+    mln_map_get_render_snapshot(fixture->map, &snapshot, NULL)
   );
   return snapshot;
 }
@@ -112,7 +112,7 @@ static uint32_t acquire_ring_frame(
   const mln_test_render_fixture* fixture, mln_acquired_frame* out_frame
 ) {
   MLN_TEST_OK(
-    mln_render_session_acquire_frame(fixture->session, out_frame, NULL)
+    mln_map_acquire_frame(fixture->map, out_frame, NULL)
   );
   mln_gpu_sync producer = {.size = sizeof(mln_gpu_sync)};
   MLN_TEST_OK(
@@ -140,15 +140,15 @@ static void a_borrowed_ring_hands_each_frame_to_the_host(void) {
     ),
     mln_test_graphics_last_error()
   );
-  mln_render_session_capabilities capabilities = {
-    .size = sizeof(mln_render_session_capabilities)
+  mln_render_capabilities capabilities = {
+    .size = sizeof(mln_render_capabilities)
   };
   MLN_TEST_OK(
-    mln_render_session_get_capabilities(fixture.session, &capabilities, NULL)
+    mln_map_get_render_capabilities(fixture.map, &capabilities, NULL)
   );
   TEST_ASSERT_EQUAL_UINT32(2, capabilities.texture_ring_depth);
   TEST_ASSERT_EQUAL_HEX32(
-    MLN_RENDER_SESSION_CAPABILITY_FRAME_ACQUISITION, capabilities.flags
+    MLN_RENDER_CAPABILITY_FRAME_ACQUISITION, capabilities.flags
   );
   TEST_ASSERT_EQUAL_UINT32(
     MLN_GPU_SYNC_CPU_COMPLETE, capabilities.producer_sync_kind
@@ -189,17 +189,17 @@ static void a_borrowed_ring_hands_each_frame_to_the_host(void) {
   mln_test_render_demand_forced(&fixture, 3);
   MLN_TEST_RENDER_AWAIT(
     MLN_STATUS_OK, &fixture,
-    mln_render_session_reduce_memory_use(
-      fixture.session, &completion.descriptor, NULL
+    mln_map_reduce_memory_use(
+      fixture.map, &completion.descriptor, NULL
     )
   );
   mln_render_frame_batch batch = MLN_HANDLE_NULL;
-  MLN_TEST_OK(mln_test_drain_frame_results(fixture.session, &batch, NULL));
+  MLN_TEST_OK(mln_test_drain_frame_results(fixture.map, &batch, NULL));
   TEST_ASSERT_EQUAL_UINT64(MLN_HANDLE_NULL, batch);
   mln_test_render_release_frame(&first);
   batch = mln_test_render_wait_for_results(&fixture);
   const mln_render_frame_result result = mln_test_render_batch_result(batch, 0);
-  mln_render_frame_batch_release(batch);
+  mln_handle_dispose(batch, NULL);
   TEST_ASSERT_EQUAL_UINT64(3, result.token);
   TEST_ASSERT_EQUAL_UINT32(MLN_RENDER_RESULT_RENDERED, result.disposition);
   mln_acquired_frame third = MLN_HANDLE_NULL;
@@ -219,8 +219,8 @@ static void a_borrowed_ring_hands_each_frame_to_the_host(void) {
   mln_test_completion resize = mln_test_completion_default(0);
   MLN_TEST_STATUS(
     MLN_STATUS_UNSUPPORTED,
-    mln_render_session_resize(
-      fixture.session, mln_test_session_extent(fixture.session, smaller),
+    mln_map_resize(
+      fixture.map, mln_test_render_extent(fixture.map, smaller),
       &resize.descriptor, MLN_TEST_DIAGNOSTIC
     )
   );
@@ -246,11 +246,11 @@ static void queue_ordered_frames_share_the_hosts_queue(void) {
     ),
     mln_test_graphics_last_error()
   );
-  mln_render_session_capabilities capabilities = {
-    .size = sizeof(mln_render_session_capabilities)
+  mln_render_capabilities capabilities = {
+    .size = sizeof(mln_render_capabilities)
   };
   MLN_TEST_OK(
-    mln_render_session_get_capabilities(fixture.session, &capabilities, NULL)
+    mln_map_get_render_capabilities(fixture.map, &capabilities, NULL)
   );
   TEST_ASSERT_EQUAL_UINT32(
     MLN_GPU_SYNC_QUEUE_ORDER, capabilities.producer_sync_kind
@@ -267,7 +267,7 @@ static void queue_ordered_frames_share_the_hosts_queue(void) {
     );
     mln_acquired_frame frame = MLN_HANDLE_NULL;
     MLN_TEST_OK(
-      mln_render_session_acquire_frame(fixture.session, &frame, NULL)
+      mln_map_acquire_frame(fixture.map, &frame, NULL)
     );
     mln_gpu_sync producer = {.size = sizeof(mln_gpu_sync)};
     MLN_TEST_OK(mln_acquired_frame_get_producer_sync(frame, &producer, NULL));
@@ -293,7 +293,7 @@ static void queue_ordered_frames_share_the_hosts_queue(void) {
     MLN_RENDER_RESULT_RENDERED, render_frame(&fixture, 3)
   );
   mln_acquired_frame last = MLN_HANDLE_NULL;
-  MLN_TEST_OK(mln_render_session_acquire_frame(fixture.session, &last, NULL));
+  MLN_TEST_OK(mln_map_acquire_frame(fixture.map, &last, NULL));
   const mln_gpu_sync queued = {
     .size = sizeof(mln_gpu_sync), .kind = MLN_GPU_SYNC_QUEUE_ORDER
   };
@@ -343,7 +343,7 @@ static void a_queue_ordered_ring_takes_new_textures_after_the_hosts_reads(
     );
     mln_acquired_frame frame = MLN_HANDLE_NULL;
     MLN_TEST_OK(
-      mln_render_session_acquire_frame(fixture.session, &frame, NULL)
+      mln_map_acquire_frame(fixture.map, &frame, NULL)
     );
     if (smaller != NULL) {
       uint32_t slot = UINT32_MAX;
@@ -382,11 +382,11 @@ static void vulkan_timelines_order_frame_reads_and_slot_reuse(void) {
     ),
     mln_test_graphics_last_error()
   );
-  mln_render_session_capabilities capabilities = {
-    .size = sizeof(mln_render_session_capabilities)
+  mln_render_capabilities capabilities = {
+    .size = sizeof(mln_render_capabilities)
   };
   MLN_TEST_OK(
-    mln_render_session_get_capabilities(fixture.session, &capabilities, NULL)
+    mln_map_get_render_capabilities(fixture.map, &capabilities, NULL)
   );
   if (
     capabilities.producer_sync_kind != MLN_GPU_SYNC_VULKAN_TIMELINE_SEMAPHORE
@@ -420,7 +420,7 @@ static void vulkan_timelines_order_frame_reads_and_slot_reuse(void) {
     MLN_RENDER_RESULT_RENDERED, render_frame(&fixture, 1)
   );
   mln_acquired_frame first = MLN_HANDLE_NULL;
-  MLN_TEST_OK(mln_render_session_acquire_frame(fixture.session, &first, NULL));
+  MLN_TEST_OK(mln_map_acquire_frame(fixture.map, &first, NULL));
   mln_gpu_sync producer = {.size = sizeof(mln_gpu_sync)};
   MLN_TEST_OK(mln_acquired_frame_get_producer_sync(first, &producer, NULL));
   TEST_ASSERT_EQUAL_UINT32(
@@ -460,7 +460,7 @@ static void vulkan_timelines_order_frame_reads_and_slot_reuse(void) {
     MLN_RENDER_RESULT_RENDERED, render_frame(&fixture, 2)
   );
   mln_acquired_frame second = MLN_HANDLE_NULL;
-  MLN_TEST_OK(mln_render_session_acquire_frame(fixture.session, &second, NULL));
+  MLN_TEST_OK(mln_map_acquire_frame(fixture.map, &second, NULL));
   MLN_TEST_OK(mln_acquired_frame_get_producer_sync(second, &producer, NULL));
   TEST_ASSERT_EQUAL_UINT64(produced, producer.handle);
   TEST_ASSERT_GREATER_THAN_UINT64(first_value, producer.value);
@@ -486,7 +486,7 @@ static void vulkan_timelines_order_frame_reads_and_slot_reuse(void) {
   // The host's timeline stays valid until detach completes.
   MLN_TEST_RENDER_AWAIT(
     MLN_STATUS_OK, &fixture,
-    mln_render_session_detach(fixture.session, &completion.descriptor, NULL)
+    mln_map_detach_target(fixture.map, &completion.descriptor, NULL)
   );
   mln_test_graphics_vulkan_timeline_destroy(graphics, consumed);
   mln_test_render_fixture_destroy(&fixture);
@@ -514,7 +514,7 @@ static void vulkan_images_go_to_their_owner_between_frames(void) {
     );
     mln_acquired_frame frame = MLN_HANDLE_NULL;
     MLN_TEST_OK(
-      mln_render_session_acquire_frame(fixture.session, &frame, NULL)
+      mln_map_acquire_frame(fixture.map, &frame, NULL)
     );
     mln_gpu_sync producer = {.size = sizeof(mln_gpu_sync)};
     MLN_TEST_OK(mln_acquired_frame_get_producer_sync(frame, &producer, NULL));
@@ -556,11 +556,11 @@ static void sync_files_order_frame_reads_and_slot_reuse(void) {
     ),
     mln_test_graphics_last_error()
   );
-  mln_render_session_capabilities capabilities = {
-    .size = sizeof(mln_render_session_capabilities)
+  mln_render_capabilities capabilities = {
+    .size = sizeof(mln_render_capabilities)
   };
   MLN_TEST_OK(
-    mln_render_session_get_capabilities(fixture.session, &capabilities, NULL)
+    mln_map_get_render_capabilities(fixture.map, &capabilities, NULL)
   );
   if (capabilities.producer_sync_kind != MLN_GPU_SYNC_SYNC_FD) {
     TEST_ASSERT_FALSE_MESSAGE(
@@ -590,7 +590,7 @@ static void sync_files_order_frame_reads_and_slot_reuse(void) {
     );
     mln_acquired_frame frame = MLN_HANDLE_NULL;
     MLN_TEST_OK(
-      mln_render_session_acquire_frame(fixture.session, &frame, NULL)
+      mln_map_acquire_frame(fixture.map, &frame, NULL)
     );
     mln_gpu_sync producer = {.size = sizeof(mln_gpu_sync)};
     MLN_TEST_OK(mln_acquired_frame_get_producer_sync(frame, &producer, NULL));
@@ -650,11 +650,11 @@ static void d3d12_fences_order_frame_reads_and_slot_reuse(void) {
     ),
     mln_test_graphics_last_error()
   );
-  mln_render_session_capabilities capabilities = {
-    .size = sizeof(mln_render_session_capabilities)
+  mln_render_capabilities capabilities = {
+    .size = sizeof(mln_render_capabilities)
   };
   MLN_TEST_OK(
-    mln_render_session_get_capabilities(fixture.session, &capabilities, NULL)
+    mln_map_get_render_capabilities(fixture.map, &capabilities, NULL)
   );
   if (capabilities.producer_sync_kind != MLN_GPU_SYNC_D3D12_FENCE) {
     TEST_ASSERT_FALSE_MESSAGE(
@@ -684,7 +684,7 @@ static void d3d12_fences_order_frame_reads_and_slot_reuse(void) {
     MLN_RENDER_RESULT_RENDERED, render_frame(&fixture, 1)
   );
   mln_acquired_frame first = MLN_HANDLE_NULL;
-  MLN_TEST_OK(mln_render_session_acquire_frame(fixture.session, &first, NULL));
+  MLN_TEST_OK(mln_map_acquire_frame(fixture.map, &first, NULL));
   mln_gpu_sync producer = {.size = sizeof(mln_gpu_sync)};
   MLN_TEST_OK(mln_acquired_frame_get_producer_sync(first, &producer, NULL));
   TEST_ASSERT_EQUAL_UINT32(MLN_GPU_SYNC_D3D12_FENCE, producer.kind);
@@ -729,7 +729,7 @@ static void d3d12_fences_order_frame_reads_and_slot_reuse(void) {
     MLN_RENDER_RESULT_RENDERED, render_frame(&fixture, 2)
   );
   mln_acquired_frame second = MLN_HANDLE_NULL;
-  MLN_TEST_OK(mln_render_session_acquire_frame(fixture.session, &second, NULL));
+  MLN_TEST_OK(mln_map_acquire_frame(fixture.map, &second, NULL));
   MLN_TEST_OK(mln_acquired_frame_get_producer_sync(second, &producer, NULL));
   TEST_ASSERT_EQUAL_UINT64(produced_handle, producer.handle);
   TEST_ASSERT_GREATER_THAN_UINT64(first_value, producer.value);
@@ -755,7 +755,7 @@ static void d3d12_fences_order_frame_reads_and_slot_reuse(void) {
   // The host's fence handle stays open until detach completes.
   MLN_TEST_RENDER_AWAIT(
     MLN_STATUS_OK, &fixture,
-    mln_render_session_detach(fixture.session, &completion.descriptor, NULL)
+    mln_map_detach_target(fixture.map, &completion.descriptor, NULL)
   );
   mln_test_graphics_d3d12_fence_close(consumed_handle);
   mln_test_graphics_vulkan_timeline_destroy(graphics, consumed);
@@ -792,11 +792,11 @@ static void metal_shared_events_order_frame_reads_and_slot_reuse(void) {
     ),
     mln_test_graphics_last_error()
   );
-  mln_render_session_capabilities capabilities = {
-    .size = sizeof(mln_render_session_capabilities)
+  mln_render_capabilities capabilities = {
+    .size = sizeof(mln_render_capabilities)
   };
   MLN_TEST_OK(
-    mln_render_session_get_capabilities(fixture.session, &capabilities, NULL)
+    mln_map_get_render_capabilities(fixture.map, &capabilities, NULL)
   );
   TEST_ASSERT_EQUAL_UINT32(
     MLN_GPU_SYNC_METAL_SHARED_EVENT, capabilities.producer_sync_kind
@@ -809,7 +809,7 @@ static void metal_shared_events_order_frame_reads_and_slot_reuse(void) {
     MLN_RENDER_RESULT_RENDERED, render_frame(&fixture, 1)
   );
   mln_acquired_frame first = MLN_HANDLE_NULL;
-  MLN_TEST_OK(mln_render_session_acquire_frame(fixture.session, &first, NULL));
+  MLN_TEST_OK(mln_map_acquire_frame(fixture.map, &first, NULL));
   mln_gpu_sync producer = {.size = sizeof(mln_gpu_sync)};
   MLN_TEST_OK(mln_acquired_frame_get_producer_sync(first, &producer, NULL));
   TEST_ASSERT_EQUAL_UINT32(MLN_GPU_SYNC_METAL_SHARED_EVENT, producer.kind);
@@ -844,7 +844,7 @@ static void metal_shared_events_order_frame_reads_and_slot_reuse(void) {
     MLN_RENDER_RESULT_RENDERED, render_frame(&fixture, 2)
   );
   mln_acquired_frame second = MLN_HANDLE_NULL;
-  MLN_TEST_OK(mln_render_session_acquire_frame(fixture.session, &second, NULL));
+  MLN_TEST_OK(mln_map_acquire_frame(fixture.map, &second, NULL));
   MLN_TEST_OK(mln_acquired_frame_get_producer_sync(second, &producer, NULL));
   TEST_ASSERT_EQUAL_UINT64(
     (uint64_t)(uintptr_t)produced.event, producer.handle
@@ -865,7 +865,7 @@ static void metal_shared_events_order_frame_reads_and_slot_reuse(void) {
   // The host's event stays valid until detach completes.
   MLN_TEST_RENDER_AWAIT(
     MLN_STATUS_OK, &fixture,
-    mln_render_session_detach(fixture.session, &completion.descriptor, NULL)
+    mln_map_detach_target(fixture.map, &completion.descriptor, NULL)
   );
   mln_test_graphics_metal_shared_event_release(consumed);
   mln_test_render_fixture_destroy(&fixture);
@@ -904,7 +904,7 @@ static void borrowed_opengl_frames_support_gpu_fences(void) {
     MLN_RENDER_RESULT_RENDERED, render_frame(&fixture, 1)
   );
   mln_acquired_frame first = MLN_HANDLE_NULL;
-  MLN_TEST_OK(mln_render_session_acquire_frame(fixture.session, &first, NULL));
+  MLN_TEST_OK(mln_map_acquire_frame(fixture.map, &first, NULL));
   mln_gpu_sync producer = {.size = sizeof(mln_gpu_sync)};
   MLN_TEST_OK(mln_acquired_frame_get_producer_sync(first, &producer, NULL));
   TEST_ASSERT_EQUAL_UINT32(MLN_GPU_SYNC_OPEN_GL_FENCE, producer.kind);
@@ -934,7 +934,7 @@ static void borrowed_opengl_frames_support_gpu_fences(void) {
   first = MLN_HANDLE_NULL;
   MLN_TEST_RENDER_AWAIT(
     MLN_STATUS_OK, &fixture,
-    mln_render_session_barrier(fixture.session, &completion.descriptor, NULL)
+    mln_map_render_barrier(fixture.map, &completion.descriptor, NULL)
   );
   TEST_ASSERT_FALSE(is_sync((void*)(uintptr_t)consumer.handle));
 
@@ -943,7 +943,7 @@ static void borrowed_opengl_frames_support_gpu_fences(void) {
     MLN_RENDER_RESULT_RENDERED, render_frame(&fixture, 2)
   );
   mln_acquired_frame second = MLN_HANDLE_NULL;
-  MLN_TEST_OK(mln_render_session_acquire_frame(fixture.session, &second, NULL));
+  MLN_TEST_OK(mln_map_acquire_frame(fixture.map, &second, NULL));
   MLN_TEST_OK(mln_acquired_frame_get_producer_sync(second, &producer, NULL));
   TEST_ASSERT_EQUAL_UINT32(MLN_GPU_SYNC_OPEN_GL_FENCE, producer.kind);
   TEST_ASSERT_TRUE(is_sync((void*)(uintptr_t)producer.handle));
@@ -961,7 +961,7 @@ static void borrowed_opengl_frames_support_gpu_fences(void) {
   mln_test_render_release_frame(&second);
   MLN_TEST_RENDER_AWAIT(
     MLN_STATUS_OK, &fixture,
-    mln_render_session_detach(fixture.session, &completion.descriptor, NULL)
+    mln_map_detach_target(fixture.map, &completion.descriptor, NULL)
   );
   TEST_ASSERT_FALSE(is_sync((void*)(uintptr_t)producer.handle));
   mln_test_render_fixture_destroy(&fixture);
@@ -987,15 +987,15 @@ static void a_surface_presents_frames_and_takes_a_resize(void) {
   const mln_logical_size size = {.width = 48, .height = 32};
   MLN_TEST_RENDER_AWAIT(
     MLN_STATUS_OK, &fixture,
-    mln_render_session_resize(
-      fixture.session, mln_test_session_extent(fixture.session, size),
+    mln_map_resize(
+      fixture.map, mln_test_render_extent(fixture.map, size),
       &completion.descriptor, NULL
     )
   );
   TEST_ASSERT_EQUAL_UINT32(
     MLN_RENDER_RESULT_RENDERED, render_frame(&fixture, 2)
   );
-  const mln_render_session_snapshot snapshot = read_snapshot(&fixture);
+  const mln_render_snapshot snapshot = read_snapshot(&fixture);
   TEST_ASSERT_EQUAL_UINT32(48, snapshot.extent.width);
   TEST_ASSERT_EQUAL_UINT32(32, snapshot.extent.height);
 

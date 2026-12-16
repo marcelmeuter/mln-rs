@@ -196,7 +196,7 @@ static void callback_events_lend_terminated_messages(void) {
   MLN_TEST_OK(mln_test_map_set_style_url(map, "custom://missing-style.json"));
   TEST_ASSERT_TRUE(mln_test_wait_for_flag(&lent.failed));
   MLN_TEST_AWAIT_OK(
-    mln_runtime_clear_event_handler(runtime, &completion.descriptor, NULL)
+    mln_runtime_set_event_handler(runtime, NULL, &completion.descriptor, NULL)
   );
 
   TEST_ASSERT_GREATER_THAN_INT(1, atomic_load(&lent.events));
@@ -240,11 +240,14 @@ static void log_callback_body(void) {
   MLN_TEST_OK(mln_log_set_callback(&handler, NULL));
   mln_runtime runtime = mln_test_create_runtime();
   mln_map map = mln_test_create_map(runtime);
-  MLN_TEST_OK(mln_test_map_set_style_json(map, mln_test_empty_style_json));
-  MLN_TEST_AWAIT_OK(mln_map_dump_debug_logs(map, &completion.descriptor, NULL));
+  // A command that fails without a completion logs a warning.
+  MLN_TEST_OK(
+    mln_map_remove_style_layer(map, MLN_BUFFER_LITERAL("missing"), NULL, NULL)
+  );
+  MLN_TEST_OK(mln_test_map_fence(map));
   mln_test_destroy_map(map);
   mln_test_destroy_runtime(runtime);
-  MLN_TEST_OK(mln_log_clear_callback(NULL));
+  MLN_TEST_OK(mln_log_set_callback(NULL, NULL));
 
   TEST_ASSERT_GREATER_THAN_INT(0, atomic_load(&lent.records));
   TEST_ASSERT_EQUAL_INT(0, atomic_load(&lent.unterminated));
@@ -256,7 +259,7 @@ static void log_callbacks_lend_terminated_messages(void) {
   if (TEST_PROTECT()) {
     log_callback_body();
   }
-  (void)mln_log_clear_callback(NULL);
+  (void)mln_log_set_callback(NULL, NULL);
   (void)mln_log_set_async_severity_mask(MLN_LOG_SEVERITY_FLAG_DEFAULT, NULL);
 }
 

@@ -1,0 +1,97 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 256,
+      "height": 256,
+      "description": "On sloped terrain, a negative fill-extrusion-base reaches down into the hillside where a 0 m base stops 10 m below its centroid."
+    }
+  },
+  "center": [
+    0,
+    0
+  ],
+  "zoom": 14,
+  "pitch": 65,
+  "bearing": 15,
+  "sources": {
+    "dem": {
+      "type": "raster-dem",
+      "tiles": [
+        "local://tiles/slope-north/{z}-{x}-{y}.terrain.png"
+      ],
+      "tileSize": 256,
+      "maxzoom": 14
+    },
+    "buildings": {
+      "type": "geojson",
+      "data": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {
+              "base": 0,
+              "height": 40,
+              "color": "#9fb4c7"
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [-0.0045, -0.002],
+                  [-0.0008, -0.002],
+                  [-0.0008, 0.002],
+                  [-0.0045, 0.002],
+                  [-0.0045, -0.002]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "base": -60,
+              "height": 40,
+              "color": "#c9966b"
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [0.0008, -0.002],
+                  [0.0045, -0.002],
+                  [0.0045, 0.002],
+                  [0.0008, 0.002],
+                  [0.0008, -0.002]
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "#dce4d5"
+      }
+    },
+    {
+      "id": "buildings",
+      "type": "fill-extrusion",
+      "source": "buildings",
+      "paint": {
+        "fill-extrusion-base": ["get", "base"],
+        "fill-extrusion-height": ["get", "height"],
+        "fill-extrusion-color": ["get", "color"]
+      }
+    }
+  ],
+  "terrain": {
+    "source": "dem"
+  }
+}

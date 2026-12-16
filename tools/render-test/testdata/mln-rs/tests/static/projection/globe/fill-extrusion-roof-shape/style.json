@@ -1,0 +1,187 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 256,
+      "height": 192,
+      "description": "On the globe, roofs that aren't flat stand on their extrusions as on the flat map."
+    }
+  },
+  "sources": {
+    "geojson": {
+      "type": "geojson",
+      "data": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {
+              "shape": "gabled"
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -0.0002156,
+                    7.636e-05
+                  ],
+                  [
+                    -5.39e-05,
+                    7.636e-05
+                  ],
+                  [
+                    -5.39e-05,
+                    0.00017517
+                  ],
+                  [
+                    -0.0002156,
+                    0.00017517
+                  ],
+                  [
+                    -0.0002156,
+                    7.636e-05
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "shape": "hipped"
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    5.39e-05,
+                    7.636e-05
+                  ],
+                  [
+                    0.0002156,
+                    7.636e-05
+                  ],
+                  [
+                    0.0002156,
+                    0.00017517
+                  ],
+                  [
+                    5.39e-05,
+                    0.00017517
+                  ],
+                  [
+                    5.39e-05,
+                    7.636e-05
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "shape": "dome"
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -0.0002156,
+                    -0.00017517
+                  ],
+                  [
+                    -5.39e-05,
+                    -0.00017517
+                  ],
+                  [
+                    -5.39e-05,
+                    -7.636e-05
+                  ],
+                  [
+                    -0.0002156,
+                    -7.636e-05
+                  ],
+                  [
+                    -0.0002156,
+                    -0.00017517
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "shape": "skillion"
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    5.39e-05,
+                    -0.00017517
+                  ],
+                  [
+                    0.0002156,
+                    -0.00017517
+                  ],
+                  [
+                    0.0002156,
+                    -7.636e-05
+                  ],
+                  [
+                    5.39e-05,
+                    -7.636e-05
+                  ],
+                  [
+                    5.39e-05,
+                    -0.00017517
+                  ]
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "center": [
+    0.0,
+    5.389891743126024e-05
+  ],
+  "zoom": 17.8,
+  "pitch": 50,
+  "bearing": -20,
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "#e8e4dc"
+      }
+    },
+    {
+      "id": "extrusion",
+      "type": "fill-extrusion",
+      "source": "geojson",
+      "paint": {
+        "fill-extrusion-height": 12,
+        "fill-extrusion-color": "#d9cfc0",
+        "fill-extrusion-roof-color": "#b4533a"
+      },
+      "layout": {
+        "fill-extrusion-roof-shape": [
+          "get",
+          "shape"
+        ]
+      }
+    }
+  ],
+  "projection": {
+    "type": "globe"
+  }
+}

@@ -2,15 +2,16 @@
 //! registry, and its views, conversions and camera helpers follow it.
 
 use approx::{assert_abs_diff_eq, assert_relative_eq};
-use mln_style::crs::WorldMapping;
+use mln_style::crs::{MERCATOR, WorldMapping};
 use mln_style::error::ErrorKind;
 use mln_style::geo::{LatLng, LatLngBounds, WrapMode};
 use mln_style::size::Size;
 
-use crate::camera::{BoundOptions, CameraFitOptions, CameraOptions, ConstrainMode, MapProjection, ViewProjection};
+use crate::camera::{
+    CameraFitOptions, CameraOptions, CameraSettingsOptions, ConstrainMode, ViewConverter, ViewProjection,
+};
 use crate::exec::queue::Queue;
-use crate::geo::ScreenCoordinate;
-use crate::geo::projection::Projection;
+use crate::geo::{ScreenCoordinate, world_size};
 use crate::map::{Map, MapOptions};
 use crate::storage::stub_file_source::{ResponseType, StubFileSource};
 use crate::tests::log_capture::LogCapture;
@@ -54,9 +55,9 @@ fn a_projection_from_a_view_converts_in_its_registered_projection() {
     map.jump_to(&CameraOptions { bearing: Some(20.0), pitch: Some(30.0), ..CameraOptions::default() });
 
     let view = map.snapshot().view;
-    assert_eq!(ViewProjection::Registered(map.transform_state().view().world().clone()), view.projection);
-    let projection = MapProjection::from_view(&view).unwrap();
-    let from_map = MapProjection::new(&map);
+    assert_eq!(ViewProjection::planar(map.transform_state().view().world().clone()), view.projection);
+    let projection = ViewConverter::from_view(&view).unwrap();
+    let from_map = ViewConverter::new(&map);
     for lat_lng in [ll(70.0, 45.0), ll(75.0, 10.0), ll(66.0, 80.0)] {
         let expected = from_map.pixel_for_lat_lng(&lat_lng);
         let actual = projection.pixel_for_lat_lng(&lat_lng);
@@ -79,22 +80,22 @@ fn a_projection_from_a_view_converts_in_its_registered_projection() {
 fn a_kept_globe_view_draws_the_globe_and_the_maps_new_views_draw_flat() {
     let run_loop = Queue::<()>::new();
     let mut map = map(512, Vec::new(), &run_loop);
-    let degree_of_latitude = |projection: &MapProjection| {
+    let degree_of_latitude = |projection: &ViewConverter| {
         projection.pixel_for_lat_lng(&ll(21.0, 10.0)).y - projection.pixel_for_lat_lng(&ll(20.0, 10.0)).y
     };
     map.load_style_json(&style("globe", [10.0, 20.0], 2.0));
     let kept = map.snapshot().view;
-    assert!(matches!(kept.projection, ViewProjection::BuiltIn(_)), "{:?}", kept.projection);
-    let on_the_globe = degree_of_latitude(&MapProjection::from_view(&kept).unwrap()).abs();
+    assert!(kept.projection.from().is_spherical(), "{:?}", kept.projection);
+    let on_the_globe = degree_of_latitude(&ViewConverter::from_view(&kept).unwrap()).abs();
     assert!(on_the_globe < 7.0, "{on_the_globe}");
 
     map.load_style_json(&style("identity", [10.0, 20.0], 2.0));
     let flat = map.snapshot().view;
-    assert!(matches!(flat.projection, ViewProjection::Registered(_)), "{:?}", flat.projection);
-    assert_eq!(on_the_globe, degree_of_latitude(&MapProjection::from_view(&kept).unwrap()).abs());
+    assert_eq!(flat.projection.from().name(), "identity", "{:?}", flat.projection);
+    assert_eq!(on_the_globe, degree_of_latitude(&ViewConverter::from_view(&kept).unwrap()).abs());
     let kept_camera_flat = crate::camera::MapView { projection: flat.projection.clone(), ..kept };
     for view in [flat, kept_camera_flat] {
-        let projection = MapProjection::from_view(&view).unwrap();
+        let projection = ViewConverter::from_view(&view).unwrap();
         assert_relative_eq!(degree_of_latitude(&projection).abs(), 2048.0 / 180.0, max_relative = 1e-6);
     }
 }
@@ -112,7 +113,7 @@ fn a_style_draws_in_the_registered_projection_it_names() {
     assert_eq!("identity", view.world().name());
     assert_eq!(ll(45.0, 45.0), view.center(WrapMode::Unwrapped));
 
-    let projection = MapProjection::from_view(&map.snapshot().view).unwrap();
+    let projection = ViewConverter::from_view(&map.snapshot().view).unwrap();
     let middle = projection.pixel_for_lat_lng(&ll(45.0, 45.0));
     assert_abs_diff_eq!(256.0, middle.x, epsilon = 1e-9);
     assert_abs_diff_eq!(256.0, middle.y, epsilon = 1e-9);
@@ -188,9 +189,9 @@ fn a_view_whose_center_the_projection_has_no_place_for_is_refused() {
     let map = map(256, Vec::new(), &run_loop);
     let mut view = map.snapshot().view;
     view.camera.center = ll(-10.0, 0.0);
-    view.projection = ViewProjection::Registered(crs::mapping(northern));
+    view.projection = ViewProjection::planar(crs::mapping(northern));
 
-    let error = MapProjection::from_view(&view).err().map(|error| error.kind);
+    let error = ViewConverter::from_view(&view).err().map(|error| error.kind);
     assert_eq!(Some(ErrorKind::InvalidArgument), error);
 }
 
@@ -295,6 +296,11 @@ fn the_camera_for_a_polar_cap_centers_on_the_pole() {
 fn the_camera_for_a_polar_cap_fits_it_at_any_bearing() {
     let run_loop = Queue::<()>::new();
     let mut map = map(512, vec![crs::polar_stereographic("test:polar")], &run_loop);
+    map.set_camera_settings(&CameraSettingsOptions {
+        bearing: Some(crate::camera::BearingLimit::Free),
+        ..Default::default()
+    })
+    .unwrap();
     map.load_style_json(&style("test:polar", [0.0, 70.0], 2.0));
 
     let cap = LatLngBounds::hull(ll(60.0, -180.0), ll(90.0, 180.0));
@@ -381,7 +387,8 @@ fn max_bounds_inside_the_identity_keep_the_center_or_with_screen_the_view() {
         let mut map = super::test_map(StubFileSource::on_queue(&run_loop, ResponseType::Asynchronous), options);
         map.load_style_json(&style("identity", [0.0, 0.0], 4.0));
         let bounds = LatLngBounds::hull(ll(-10.0, -10.0), ll(10.0, 10.0));
-        map.set_bounds(&BoundOptions { bounds: Some(bounds), ..BoundOptions::default() }).unwrap();
+        map.set_camera_settings(&CameraSettingsOptions { bounds: Some(bounds), ..CameraSettingsOptions::default() })
+            .unwrap();
 
         map.jump_to(&CameraOptions { center: Some(ll(80.0, 80.0)), ..CameraOptions::default() });
         let center = map.transform_state().view().center(WrapMode::Unwrapped);
@@ -399,7 +406,7 @@ fn a_center_beyond_the_pole_stays_inside_the_max_bounds_of_a_polar_cap() {
     let mut map = map(512, vec![crs::polar_stereographic("test:polar")], &run_loop);
     map.load_style_json(&style("test:polar", [0.0, 70.0], 3.0));
     let cap = LatLngBounds::hull(ll(60.0, -180.0), ll(90.0, 180.0));
-    map.set_bounds(&BoundOptions { bounds: Some(cap), ..BoundOptions::default() }).unwrap();
+    map.set_camera_settings(&CameraSettingsOptions { bounds: Some(cap), ..CameraSettingsOptions::default() }).unwrap();
 
     map.jump_to(&CameraOptions { center: Some(ll(70.0, 45.0)), ..CameraOptions::default() });
     let center = map.transform_state().view().center(WrapMode::Unwrapped);
@@ -417,10 +424,9 @@ fn meters_per_pixel_are_the_projections() {
     let run_loop = Queue::<()>::new();
     let mut mercator = map(512, Vec::new(), &run_loop);
     mercator.load_style_json(&style("mercator", [10.0, 40.0], 3.5));
-    let mercator = MapProjection::new(&mercator);
+    let mercator = ViewConverter::new(&mercator);
     for latitude in [0.0, 40.0, -70.0] {
-        let scale = Projection::meters_per_pixel_at_latitude(latitude, 3.5);
-        assert_eq!(scale, mercator.meters_per_pixel_at_latitude(latitude));
+        let scale = MERCATOR.height_meters_per_world_unit(&ll(latitude, 0.0)) / world_size(2.0f64.powf(3.5));
         assert_eq!(scale, mercator.meters_per_pixel_at(&ll(latitude, 20.0)));
     }
 
@@ -443,46 +449,49 @@ fn meters_per_pixel_are_the_projections() {
     ];
     for (center, zoom, location, meters) in cameras {
         map.jump_to(&camera(center, zoom, 0.0, 0.0));
-        assert_meters(meters, MapProjection::new(&map).meters_per_pixel_at(&location));
+        assert_meters(meters, ViewConverter::new(&map).meters_per_pixel_at(&location));
     }
     let (center, zoom, location, meters) = cameras[0];
     map.jump_to(&camera(center, zoom, 0.0, 45.0));
-    assert_meters(meters, MapProjection::new(&map).meters_per_pixel_at(&location));
-    // At the latitude, on the center's meridian.
-    assert_meters(meters, MapProjection::new(&map).meters_per_pixel_at_latitude(location.latitude()));
+    assert_meters(meters, ViewConverter::new(&map).meters_per_pixel_at(&location));
 }
 
-/// In the identity projection, a degree of longitude spans less ground than
-/// a degree of latitude away from the equator. At bearing 0 the screen's x
+/// In an equirectangular projection, a degree of longitude spans less ground
+/// than a degree of latitude away from the equator. At bearing 0 the screen's x
 /// axis runs along the parallel at 20 N; at bearing 90 it runs south, and
 /// 100 pixels at zoom 2, where the square's 180 degrees are 2048 pixels,
 /// span that many degrees of a meridian, on the sphere of 6,371,008.8 m.
 #[test]
 fn meters_per_pixel_follow_the_screens_x_axis() {
     let run_loop = Queue::<()>::new();
-    let mut map = map(512, Vec::new(), &run_loop);
-    map.load_style_json(&style("identity", [10.0, 20.0], 2.0));
+    let mut map = map(512, vec![crs::equirectangular("test:equirectangular")], &run_loop);
+    map.set_camera_settings(&CameraSettingsOptions {
+        bearing: Some(crate::camera::BearingLimit::Free),
+        ..Default::default()
+    })
+    .unwrap();
+    map.load_style_json(&style("test:equirectangular", [10.0, 20.0], 2.0));
     let location = ll(20.0, 10.0);
-    assert_abs_diff_eq!(9_182.565_332_549_524, MapProjection::new(&map).meters_per_pixel_at(&location), epsilon = 1e-6);
+    assert_abs_diff_eq!(9_182.565_332_549_524, ViewConverter::new(&map).meters_per_pixel_at(&location), epsilon = 1e-6);
 
     map.jump_to(&CameraOptions { bearing: Some(90.0), ..CameraOptions::default() });
     let degrees = 100.0 * 180.0 / 2048.0;
     let along_the_meridian = 6_371_008.8 * f64::to_radians(degrees) / 100.0;
-    assert_abs_diff_eq!(along_the_meridian, MapProjection::new(&map).meters_per_pixel_at(&location), epsilon = 1e-6);
+    assert_abs_diff_eq!(along_the_meridian, ViewConverter::new(&map).meters_per_pixel_at(&location), epsilon = 1e-6);
 }
 
-/// At zoom 25, the 100 pixels that the identity's meters per pixel are
-/// measured across are 6 cm of the parallel at 60 N, which the spherical law
+/// At zoom 25, the 100 pixels that an equirectangular projection's meters per
+/// pixel are measured across are 6 cm of the parallel at 60 N, which the spherical law
 /// of cosines rounds to no distance at all: a pixel still spans its share of
 /// the parallel, whose length is half the earth's mean circumference there.
 #[test]
 fn meters_per_pixel_hold_at_the_highest_zoom() {
     let run_loop = Queue::<()>::new();
-    let mut map = map(512, Vec::new(), &run_loop);
-    map.load_style_json(&style("identity", [10.0, 60.0], 2.0));
+    let mut map = map(512, vec![crs::equirectangular("test:equirectangular")], &run_loop);
+    map.load_style_json(&style("test:equirectangular", [10.0, 60.0], 2.0));
     let mut view = map.snapshot().view;
     view.camera.zoom = 25.0;
-    let projection = MapProjection::from_view(&view).unwrap();
+    let projection = ViewConverter::from_view(&view).unwrap();
     let half_parallel = std::f64::consts::PI * 6_371_008.8 * 60f64.to_radians().cos();
     let expected = half_parallel / (512.0 * 2f64.powi(25));
     assert_relative_eq!(expected, projection.meters_per_pixel_at(&ll(60.0, 10.0)), max_relative = 1e-6);
@@ -498,12 +507,12 @@ fn a_registered_projection_set_from_rust_draws_the_map_in_it() {
     assert!(map.transform_state().view().world().wraps());
 
     let mut projection = mln_style::projection::Projection::new();
-    projection.set_registered_name("test:polar").unwrap();
+    projection.set_name("test:polar").unwrap();
     map.edit_style(|style| style.apply(mln_style::Edit::SetProjection(projection))).unwrap();
 
     let view = map.transform_state().view();
     assert_eq!("test:polar", view.world().name());
-    assert_eq!(Some("test:polar"), map.style().projection().registered_name());
+    assert_eq!(Some("test:polar"), map.style().projection().plain_name());
     assert_abs_diff_eq!(70.0, view.center(WrapMode::Unwrapped).latitude(), epsilon = 1e-9);
     assert_abs_diff_eq!(45.0, view.center(WrapMode::Unwrapped).longitude(), epsilon = 1e-9);
 }
@@ -522,11 +531,11 @@ fn ground_hits_are_located_through_the_registered_projection() {
     let ground = super::ground::Slope { x: 0.5, height: 10.0, rise: 20.0 };
     let view = map.transform_state().view();
 
-    for (x, y) in [(256.0, 256.0), (100.0, 150.0), (400.0, 60.0)] {
-        // Measured from the bottom edge.
+    for (x, y) in [(256.0, 256.0), (100.0, 362.0), (400.0, 452.0)] {
         let point = ScreenCoordinate::new(x, y);
-        let hit = view.ground_under(&point, &ground).expect("the ground");
-        let location = view.screen_coordinate_to_lat_lng_on(&point, &ground, WrapMode::Unwrapped).unwrap();
+        let hit = view.ground_at_pixel(&point, &ground).expect("the ground");
+        let location =
+            crate::camera::view_converter::lat_lng_for_pixel(view, Some(&ground), &point, WrapMode::Unwrapped).unwrap();
         let expected =
             view.world().lat_lng_from_world(&mln_style::geometry::Point::new(hit.world.x, hit.world.y)).unwrap();
         assert_eq!(expected, location);
@@ -534,8 +543,265 @@ fn ground_hits_are_located_through_the_registered_projection() {
 
         let drawn = view.drawn_height_at(&location, &ground).unwrap();
         assert_abs_diff_eq!(hit.height, drawn, epsilon = 1e-3);
-        let back = view.lat_lng_to_screen_coordinate_on(&location, &ground);
+        let back = crate::camera::view_converter::pixel_for_lat_lng(view, Some(&ground), &location);
         assert_abs_diff_eq!(x, back.x, epsilon = 1e-4);
         assert_abs_diff_eq!(y, back.y, epsilon = 1e-4);
     }
+}
+
+/// A queued terrain elevation report from a previous coordinate system is
+/// ignored after the style switches to another CRS, and a `ViewConverter`
+/// never attaches ground drawn in another world mapping.
+#[test]
+fn stale_terrain_report_from_previous_crs_is_ignored_after_switch() {
+    let terrain_style = |projection: &str| {
+        format!(
+            r#"{{"version":8,"projection":{{"type":"{projection}"}},"terrain":{{"source":"dem"}},"sources":{{"dem":{{"type":"raster-dem","tiles":["https://example.invalid/{{z}}/{{x}}/{{y}}.png"]}}}},"layers":[]}}"#
+        )
+    };
+    let run_loop = Queue::<()>::new();
+    let mut map = map(256, Vec::new(), &run_loop);
+    map.load_style_json(&terrain_style("mercator"));
+    let mercator_ground = super::ground::flat(Some(1000.0), 1000.0);
+    super::ground::report(&mut map, super::ground::ground_event(&mercator_ground));
+    assert!(map.ground().is_some());
+
+    // Switching to `identity` drops Mercator terrain, and a queued Mercator
+    // terrain report arriving afterward is rejected rather than restoring it.
+    map.load_style_json(&terrain_style("identity"));
+    assert!(map.ground().is_none());
+    super::ground::report(&mut map, super::ground::ground_event(&mercator_ground));
+    assert!(map.ground().is_none());
+
+    // Direct `ViewConverter::with_ground` also ignores ground from another CRS.
+    let identity_converter = ViewConverter::from_view(&map.snapshot().view).unwrap().with_ground(Some(mercator_ground));
+    assert!(identity_converter.elevation(&LatLng::new(10.0, 20.0).unwrap()).is_none());
+}
+
+/// In a wrapping registered CRS, `lat_lng_bounds_for_camera` keeps longitudes
+/// wrapped to `[-180, 180]`, while `lat_lng_bounds_for_camera_unwrapped`
+/// stays continuous across the antimeridian and normalized to the center's
+/// wrapped world copy.
+#[test]
+fn wrapping_registered_bounds_respect_unwrapped_and_antimeridian() {
+    let mut world_crs = crs::crs("test:wrap4326", |p| p, |p| p, [-180.0, 180.0], 360.0);
+    world_crs.wraps = true;
+
+    let run_loop = Queue::<()>::new();
+    let mut map = map(512, vec![world_crs], &run_loop);
+    // At zoom 2, a 512px view spans 90° horizontally (±45° around center).
+    map.load_style_json(&style("test:wrap4326", [175.0, 0.0], 2.0));
+
+    let wrapped = map.lat_lng_bounds_for_camera(&CameraOptions::default()).unwrap();
+    assert_abs_diff_eq!(-180.0, wrapped.west(), epsilon = 1e-6);
+    assert_abs_diff_eq!(180.0, wrapped.east(), epsilon = 1e-6);
+    assert!(wrapped.contains(&LatLng::new(0.0, 179.0).unwrap()));
+    assert!(wrapped.contains(&LatLng::new(0.0, -179.0).unwrap()));
+
+    let unwrapped = map.lat_lng_bounds_for_camera_unwrapped(&CameraOptions::default()).unwrap();
+    assert_abs_diff_eq!(130.0, unwrapped.west(), epsilon = 1e-6);
+    assert_abs_diff_eq!(220.0, unwrapped.east(), epsilon = 1e-6);
+
+    // Panned one full world copy east (`365°` = `5°` in copy +1):
+    // both wrapped and unwrapped bounds normalize around `5°`.
+    let copy_east = CameraOptions {
+        center: Some(LatLng::with_mode(0.0, 365.0, WrapMode::Unwrapped).unwrap()),
+        ..Default::default()
+    };
+    let wrapped_copy = map.lat_lng_bounds_for_camera(&copy_east).unwrap();
+    let unwrapped_copy = map.lat_lng_bounds_for_camera_unwrapped(&copy_east).unwrap();
+    assert_abs_diff_eq!(-40.0, wrapped_copy.west(), epsilon = 1e-6);
+    assert_abs_diff_eq!(50.0, wrapped_copy.east(), epsilon = 1e-6);
+    assert_abs_diff_eq!(-40.0, unwrapped_copy.west(), epsilon = 1e-6);
+    assert_abs_diff_eq!(50.0, unwrapped_copy.east(), epsilon = 1e-6);
+}
+
+#[test]
+fn north_direction_and_bearing_for_heading_follow_projection_and_camera() {
+    use crate::camera::{NorthDirection, NorthOrientation, Pole, ViewportOptions};
+
+    #[derive(Debug)]
+    struct EmptyGround(WorldMapping);
+    impl crate::camera::Elevation for EmptyGround {
+        fn at(&self, _: LatLng) -> Option<f64> {
+            None
+        }
+        fn min_at(&self, _: LatLng) -> Option<f64> {
+            None
+        }
+        fn surface_at(&self, _: glam::DVec2) -> Option<f64> {
+            None
+        }
+        fn range(&self) -> Option<(f64, f64)> {
+            None
+        }
+        fn world(&self) -> WorldMapping {
+            self.0.clone()
+        }
+    }
+
+    let run_loop = Queue::<()>::new();
+    let mut map = map(
+        512,
+        vec![crs::north_polar_stereographic("test:polar"), crs::equirectangular("test:eq4326"), crs::disc("test:disc")],
+        &run_loop,
+    );
+    map.set_camera_settings(&CameraSettingsOptions {
+        bearing: Some(crate::camera::BearingLimit::Free),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // 1. Mercator: bearing, roll, north_orientation, and pole handling.
+    map.load_style_json(&style("mercator", [0.0, 20.0], 3.0));
+    map.jump_to(&CameraOptions { bearing: Some(35.0), roll: Some(15.0), ..CameraOptions::default() });
+    let conv = map.view_converter();
+    assert!(conv.is_geographic());
+    assert_abs_diff_eq!(-50.0, conv.north_direction().angle_degrees().unwrap(), epsilon = 1e-6);
+    assert_eq!(map.snapshot().north_direction, conv.north_direction());
+    assert_eq!(NorthDirection::AtPole(Pole::North), conv.north_direction_at(&ll(90.0, 0.0)));
+    assert_eq!(NorthDirection::AtPole(Pole::South), conv.north_direction_at(&ll(-90.0, 0.0)));
+    assert_abs_diff_eq!(90.0, conv.bearing_for_heading_at(&ll(20.0, 0.0), 90.0).unwrap(), epsilon = 1e-6);
+    assert_eq!(None, conv.bearing_for_heading_at(&ll(90.0, 0.0), 0.0));
+
+    map.set_viewport_options(&ViewportOptions {
+        north_orientation: Some(NorthOrientation::Rightwards),
+        ..Default::default()
+    });
+    assert_abs_diff_eq!(40.0, map.view_converter().north_direction().angle_degrees().unwrap(), epsilon = 1e-6);
+    map.set_viewport_options(&ViewportOptions {
+        north_orientation: Some(NorthOrientation::Upwards),
+        ..Default::default()
+    });
+    map.jump_to(&CameraOptions { bearing: Some(0.0), roll: Some(0.0), ..CameraOptions::default() });
+
+    // 2. Globe: convergence off-center, occlusion on far side, and poles.
+    map.load_style_json(&style("globe", [0.0, 0.0], 1.0));
+    map.jump_to(&CameraOptions {
+        center: Some(ll(0.0, 0.0)),
+        zoom: Some(1.0),
+        bearing: Some(25.0),
+        ..CameraOptions::default()
+    });
+    let globe = map.view_converter();
+    assert!(globe.is_geographic());
+    assert_abs_diff_eq!(-25.0, globe.north_direction().angle_degrees().unwrap(), epsilon = 1e-6);
+    assert_eq!(NorthDirection::Unavailable, globe.north_direction_at(&ll(0.0, 180.0)));
+    // Off-center in northern-eastern hemisphere tilts meridian toward the pole.
+    let ne = globe.north_direction_at(&ll(45.0, 45.0)).angle_degrees().unwrap();
+    assert!(ne < -25.0, "expected meridian convergence toward pole, got {ne}");
+
+    // 3. Polar stereographic: north points toward the pole, bearing_for_heading_at
+    //    resets true North to screen-up, and the pole reports AtPole(North).
+    map.load_style_json(&style("test:polar", [90.0, 70.0], 3.0));
+    map.jump_to(&CameraOptions {
+        center: Some(ll(70.0, 90.0)),
+        zoom: Some(3.0),
+        bearing: Some(0.0),
+        ..CameraOptions::default()
+    });
+    let polar = map.view_converter();
+    assert!(polar.is_geographic());
+    assert_abs_diff_eq!(-90.0, polar.north_direction().angle_degrees().unwrap(), epsilon = 1e-3);
+    assert_abs_diff_eq!(
+        -90.0,
+        polar.north_direction_at_pixel(&ScreenCoordinate::new(256.0, 256.0)).angle_degrees().unwrap(),
+        epsilon = 1e-3
+    );
+    let reset_bearing = polar.bearing_for_heading_at(&ll(70.0, 90.0), 0.0).unwrap();
+    assert_abs_diff_eq!(-90.0, reset_bearing, epsilon = 1e-3);
+    map.jump_to(&CameraOptions { bearing: Some(reset_bearing), ..CameraOptions::default() });
+    assert_abs_diff_eq!(0.0, map.snapshot().north_direction.angle_degrees().unwrap(), epsilon = 1e-3);
+    assert_eq!(NorthDirection::AtPole(Pole::North), map.view_converter().north_direction_at(&ll(90.0, 0.0)));
+    assert_eq!(None, map.view_converter().bearing_for_heading_at(&ll(90.0, 0.0), 0.0));
+
+    // 4. Non-conformal equirectangular at 60°N (cos 60° = 0.5):
+    //    a 45° geographic heading projects to atan2(2, 1) ≈ 63.4349°.
+    map.load_style_json(&style("test:eq4326", [0.0, 60.0], 3.0));
+    map.jump_to(&CameraOptions {
+        center: Some(ll(60.0, 0.0)),
+        zoom: Some(3.0),
+        bearing: Some(0.0),
+        ..CameraOptions::default()
+    });
+    let eq = map.view_converter();
+    assert!(eq.is_geographic());
+    assert_abs_diff_eq!(0.0, eq.north_direction().angle_degrees().unwrap(), epsilon = 1e-4);
+    assert_abs_diff_eq!(
+        2.0_f64.atan2(1.0).to_degrees(),
+        eq.bearing_for_heading_at(&ll(60.0, 0.0), 45.0).unwrap(),
+        epsilon = 1e-3
+    );
+
+    // 5. Out-of-domain pixel and coordinate in a bounded disc projection report Unavailable / None,
+    //    even when terrain ground is attached.
+    map.load_style_json(&style("test:disc", [0.0, 0.0], 0.0));
+    map.jump_to(&CameraOptions {
+        center: Some(ll(0.0, 0.0)),
+        zoom: Some(0.0),
+        bearing: Some(0.0),
+        ..CameraOptions::default()
+    });
+    let disc = map.view_converter();
+    assert_eq!(NorthDirection::Unavailable, disc.north_direction_at_pixel(&ScreenCoordinate::new(2.0, 2.0)));
+    assert_eq!(NorthDirection::Unavailable, disc.north_direction_at(&ll(70.0, 70.0)));
+    assert_eq!(None, disc.bearing_for_heading_at(&ll(70.0, 70.0), 0.0));
+
+    let disc_world = map.transform_state().view().world().clone();
+    let disc_with_ground = disc.with_ground(Some(std::sync::Arc::new(EmptyGround(disc_world))));
+    assert_eq!(
+        NorthDirection::Unavailable,
+        disc_with_ground.north_direction_at_pixel(&ScreenCoordinate::new(2.0, 2.0))
+    );
+
+    // 6. Planar projection (`identity`) is non-geographic.
+    map.load_style_json(&style("identity", [0.0, 0.0], 2.0));
+    map.jump_to(&CameraOptions {
+        center: Some(ll(0.0, 0.0)),
+        zoom: Some(2.0),
+        bearing: Some(0.0),
+        ..CameraOptions::default()
+    });
+    let id = map.view_converter();
+    assert!(!id.is_geographic());
+    assert_eq!(NorthDirection::Unavailable, id.north_direction());
+    assert_eq!(NorthDirection::Unavailable, map.snapshot().north_direction);
+    assert_eq!(None, id.bearing_for_heading_at(&ll(0.0, 0.0), 0.0));
+}
+
+#[test]
+fn view_converter_world_points_match_the_active_projection() {
+    let run_loop = Queue::<()>::new();
+    let mut map = map(512, vec![crs::north_polar_stereographic("test:polar"), crs::disc("test:disc")], &run_loop);
+    map.load_style_json(&style("test:polar", [45.0, 70.0], 3.0));
+
+    let conv = map.view_converter();
+    let samples = [ll(90.0, 0.0), ll(70.0, 45.0), ll(65.0, -120.0)];
+    let batched = conv.world_points_for_lat_lngs(&samples);
+    assert_abs_diff_eq!(0.5, batched[0].x, epsilon = 1e-12);
+    assert_abs_diff_eq!(0.5, batched[0].y, epsilon = 1e-12);
+    for (coord, world) in samples.iter().zip(&batched) {
+        assert_eq!(*world, conv.world_for_lat_lng(coord));
+        let back = conv.lat_lng_for_world(world, WrapMode::Unwrapped).unwrap();
+        assert_abs_diff_eq!(coord.latitude(), back.latitude(), epsilon = 1e-7);
+        if coord.latitude() < 90.0 {
+            assert_abs_diff_eq!(coord.longitude(), back.longitude(), epsilon = 1e-7);
+        }
+    }
+    let back_batch = conv.lat_lngs_for_world_points(&batched, WrapMode::Unwrapped).unwrap();
+    assert_eq!(back_batch.len(), samples.len());
+    assert_eq!(
+        ErrorKind::InvalidArgument,
+        conv.lat_lng_for_world(&mln_style::geometry::Point::new(f64::NAN, 0.5), WrapMode::Wrapped).unwrap_err().kind
+    );
+
+    // Out-of-domain world points on a bounded disc projection are rejected rather than clamped.
+    map.load_style_json(&style("test:disc", [0.0, 0.0], 0.0));
+    let disc = map.view_converter();
+    let outside = mln_style::geometry::Point::new(1.0, 1.0);
+    assert_eq!(ErrorKind::InvalidArgument, disc.lat_lng_for_world(&outside, WrapMode::Wrapped).unwrap_err().kind);
+    assert_eq!(
+        ErrorKind::InvalidArgument,
+        disc.lat_lngs_for_world_points(&[outside], WrapMode::Wrapped).unwrap_err().kind
+    );
 }

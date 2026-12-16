@@ -158,15 +158,10 @@ mod tests {
     fn circles_draw_in_sort_key_order() {
         // Without a key, circles draw in source order; features whose set
         // keys tie draw in reverse source order.
-        let cases = [
-            ("undefined", None, [0, 1, 2]),
-            ("constant", Some(json!(5)), [2, 1, 0]),
-            ("zoom-dependent", Some(json!(["step", ["zoom"], 5, 10, 10])), [2, 1, 0]),
-            ("data-driven", Some(json!(["number", ["get", "rank"]])), [1, 2, 0]),
-        ];
-        for (name, sort_key, expected) in cases {
-            assert_eq!(order(sort_key), expected, "{name}");
-        }
+        assert_eq!(order(None), [0, 1, 2]);
+        assert_eq!(order(Some(json!(5))), [2, 1, 0]);
+        assert_eq!(order(Some(json!(["step", ["zoom"], 5, 10, 10]))), [2, 1, 0]);
+        assert_eq!(order(Some(json!(["number", ["get", "rank"]]))), [1, 2, 0]);
     }
 
     #[test]

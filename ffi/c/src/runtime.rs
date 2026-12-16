@@ -19,7 +19,7 @@ use crate::generated::types::{
     MLN_CACHE_DATABASE_OPERATION_CLEAR, MLN_CACHE_DATABASE_OPERATION_INVALIDATE, MLN_CACHE_DATABASE_OPERATION_PACK,
     MLN_CACHE_DATABASE_OPERATION_RESET, MLN_NETWORK_MODE_AUTOMATIC, MLN_NETWORK_MODE_OFFLINE, MLN_NETWORK_MODE_ONLINE,
     MLN_NETWORK_STATUS_OFFLINE, MLN_NETWORK_STATUS_ONLINE, mln_cache_database_operation, mln_completion,
-    mln_diagnostic, mln_network_mode, mln_network_status, mln_runtime, mln_runtime_event_handler, mln_runtime_options,
+    mln_diagnostic, mln_network_mode, mln_network_state, mln_runtime, mln_runtime_event_handler, mln_runtime_options,
     mln_status,
 };
 use crate::handles::{self, HandleKind, HandleTable};
@@ -148,33 +148,20 @@ pub(crate) unsafe extern "C" fn mln_runtime_release(
         // SAFETY: the caller's contract.
         let pending = unsafe { PendingCompletion::new(completion) }?;
         let object = resolve(runtime)?;
-        let released = object.runtime.release()?;
-        // Another release can win the race to the table, and then reported
-        // the runtime as released already.
-        let _ = RUNTIMES.remove(runtime);
         let keep_alive = Arc::clone(&object.keep_alive);
-        completion::forward(released, Some(pending.accept()), move |result| {
+        let reply = completion::reply(Some(pending), move |result| {
             let _keep_alive = keep_alive;
             (result.map_err(Error::from), Generations::default())
         });
+        object.runtime.release(reply)?;
+        // Another release can win the race to the table, and then reported
+        // the runtime as released already.
+        let _ = RUNTIMES.remove(runtime);
         Ok(())
     })
 }
 
-/// `mln_runtime_dispose()`.
-///
-/// # Safety
-///
-/// `out_diagnostic` is null or valid for the header's use of it.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_runtime_dispose(
-    runtime: mln_runtime,
-    out_diagnostic: *mut mln_diagnostic,
-) -> mln_status {
-    export!(out_diagnostic, { dispose(runtime) })
-}
-
-/// Releases `runtime` without waiting, as `mln_runtime_dispose()` does. A
+/// Releases `runtime` without waiting, as `mln_handle_dispose()` does. A
 /// runtime that was released or disposed already leaves nothing to do.
 pub(crate) fn dispose(runtime: mln_runtime) -> Result<(), Error> {
     if let Some(object) = RUNTIMES.retire(runtime)? {
@@ -183,16 +170,15 @@ pub(crate) fn dispose(runtime: mln_runtime) -> Result<(), Error> {
     Ok(())
 }
 
-/// Sends a runtime command's result to its optional completion.
-pub(crate) fn complete_command(
-    command: Result<::mln_runtime::Completion<()>, mln_style::error::Error>,
-    pending: Option<PendingCompletion>,
-) -> Result<(), Error> {
-    let command = command?;
-    completion::forward(command, pending.map(PendingCompletion::accept), |result| {
-        (result.map_err(Error::from), Generations::default())
-    });
-    Ok(())
+/// Builds a runtime [`Reply`](::mln_runtime::Reply) for an optional C
+/// completion (zero-allocating when `pending` is `None`).
+pub(crate) fn command_reply(pending: Option<PendingCompletion>) -> ::mln_runtime::Reply<()> {
+    match pending {
+        Some(pending) => {
+            completion::reply(Some(pending), |result| (result.map_err(Error::from), Generations::default()))
+        }
+        None => completion::discard_reply(),
+    }
 }
 
 /// `mln_runtime_set_event_handler()`.
@@ -209,18 +195,22 @@ pub(crate) unsafe extern "C" fn mln_runtime_set_event_handler(
 ) -> mln_status {
     export!(out_diagnostic, {
         let object = resolve(runtime)?;
+        if handler.is_null() {
+            // SAFETY: the caller's contract.
+            let pending = unsafe { PendingCompletion::optional(completion) }?;
+            object.runtime.clear_event_handler(command_reply(pending))?;
+            return Ok(());
+        }
         // SAFETY: the caller's contract.
         let handler = unsafe { abi::read_sized(handler) }?;
-        let Some(callback) = handler.callback else {
-            return Err(Error::invalid_argument("event handler requires a callback"));
-        };
-        let registration = Arc::new(Registration::new(
+        let (callback, registration) = Registration::new(
             "event handler",
-            true,
+            handler.callback,
             handler.user_data,
             handler.release_user_data,
             handler.queue,
-        )?);
+        )?;
+        let registration = Arc::new(registration);
         // SAFETY: the caller's contract.
         let pending = unsafe { PendingCompletion::optional(completion) }?;
         let maps = Arc::clone(&object.maps);
@@ -228,43 +218,29 @@ pub(crate) unsafe extern "C" fn mln_runtime_set_event_handler(
         // The registration owns the user data from before the command goes
         // out, since the runtime may replace the handler, and drop it, before
         // this call returns.
-        registration.accept();
-        let command = object.runtime.set_event_handler(move |events: &[RuntimeEvent]| {
-            let batch = {
-                let maps = maps.lock();
-                EventBatch::new(events, runtime, |id| maps.get(&id).copied().unwrap_or(handles::NULL))
-            };
-            delivery.deliver(move |user_data| {
-                batch.lend(|view| {
-                    // SAFETY: the host's event callback, with its user data
-                    // and a batch that stays valid until it returns.
-                    unsafe { callback(user_data.get(), view) }
+        let claim = registration.claim();
+        let command = object.runtime.set_event_handler(
+            move |events: &[RuntimeEvent]| {
+                let batch = {
+                    let maps = maps.lock();
+                    EventBatch::new(events, runtime, |id| maps.get(&id).copied().unwrap_or(handles::NULL))
+                };
+                delivery.deliver(move |user_data| {
+                    batch.lend(|view| {
+                        // SAFETY: the host's event callback, with its user data
+                        // and a batch that stays valid until it returns.
+                        unsafe { callback(user_data.get(), view) }
+                    });
                 });
-            });
-        });
-        if command.is_err() {
-            registration.revoke();
+            },
+            command_reply(pending),
+        );
+        if command.is_ok() {
+            claim.commit();
+        } else {
+            drop(claim);
         }
-        complete_command(command, pending)
-    })
-}
-
-/// `mln_runtime_clear_event_handler()`.
-///
-/// # Safety
-///
-/// Each pointer is null or valid for the header's use of it.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_runtime_clear_event_handler(
-    runtime: mln_runtime,
-    completion: *const mln_completion,
-    out_diagnostic: *mut mln_diagnostic,
-) -> mln_status {
-    export!(out_diagnostic, {
-        let object = resolve(runtime)?;
-        // SAFETY: the caller's contract.
-        let pending = unsafe { PendingCompletion::optional(completion) }?;
-        complete_command(object.runtime.clear_event_handler(), pending)
+        command.map_err(Error::from)
     })
 }
 
@@ -294,7 +270,8 @@ pub(crate) unsafe extern "C" fn mln_runtime_run_cache_database_operation(
         let object = resolve(runtime)?;
         // SAFETY: the caller's contract.
         let pending = unsafe { PendingCompletion::new(completion) }?;
-        complete_command(object.runtime.run_cache_database_operation(operation), Some(pending))
+        object.runtime.run_cache_database_operation(operation, command_reply(Some(pending)))?;
+        Ok(())
     })
 }
 
@@ -314,50 +291,37 @@ pub(crate) unsafe extern "C" fn mln_runtime_set_maximum_ambient_cache_size(
         let object = resolve(runtime)?;
         // SAFETY: the caller's contract.
         let pending = unsafe { PendingCompletion::new(completion) }?;
-        complete_command(object.runtime.set_maximum_ambient_cache_size(size), Some(pending))
+        object.runtime.set_maximum_ambient_cache_size(size, command_reply(Some(pending)))?;
+        Ok(())
     })
 }
 
-/// `mln_network_get_status()`.
+/// `mln_network_get_state()`.
 ///
 /// # Safety
 ///
 /// Each pointer is null or valid for the header's use of it.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_network_get_status(
-    out_status: *mut mln_network_status,
+pub(crate) unsafe extern "C" fn mln_network_get_state(
+    out_state: *mut mln_network_state,
     out_diagnostic: *mut mln_diagnostic,
 ) -> mln_status {
-    export!(out_diagnostic, non_null(out_status), {
-        let status = match NetworkController::global().effective_status() {
-            Status::Online => MLN_NETWORK_STATUS_ONLINE,
-            Status::Offline => MLN_NETWORK_STATUS_OFFLINE,
+    export!(out_diagnostic, non_null(out_state), {
+        let (mode, status) = NetworkController::global().mode_and_status();
+        let state = mln_network_state {
+            size: 0,
+            mode: match mode {
+                NetworkMode::Automatic => MLN_NETWORK_MODE_AUTOMATIC,
+                NetworkMode::Online => MLN_NETWORK_MODE_ONLINE,
+                NetworkMode::Offline => MLN_NETWORK_MODE_OFFLINE,
+            },
+            status: match status {
+                Status::Online => MLN_NETWORK_STATUS_ONLINE,
+                Status::Offline => MLN_NETWORK_STATUS_OFFLINE,
+            },
         };
-        // SAFETY: non-null, and the caller's contract.
-        unsafe { out_status.write(status) };
-        Ok(())
-    })
-}
-
-/// `mln_network_get_mode()`.
-///
-/// # Safety
-///
-/// Each pointer is null or valid for the header's use of it.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_network_get_mode(
-    out_mode: *mut mln_network_mode,
-    out_diagnostic: *mut mln_diagnostic,
-) -> mln_status {
-    export!(out_diagnostic, non_null(out_mode), {
-        let mode = match NetworkController::global().mode() {
-            NetworkMode::Automatic => MLN_NETWORK_MODE_AUTOMATIC,
-            NetworkMode::Online => MLN_NETWORK_MODE_ONLINE,
-            NetworkMode::Offline => MLN_NETWORK_MODE_OFFLINE,
-        };
-        // SAFETY: non-null, and the caller's contract.
-        unsafe { out_mode.write(mode) };
-        Ok(())
+        // SAFETY: the caller's contract.
+        unsafe { abi::write_sized(out_state, &state) }
     })
 }
 
@@ -465,37 +429,37 @@ pub(crate) mod tests {
         assert_eq!(waiter.status(), MLN_STATUS_OK);
     }
 
+    fn network_state() -> mln_network_state {
+        // SAFETY: zeros are a valid state.
+        let mut state =
+            mln_network_state { size: size_of::<mln_network_state>() as u32, ..unsafe { core::mem::zeroed() } };
+        // SAFETY: a local out-parameter and null diagnostic.
+        assert_eq!(unsafe { mln_network_get_state(&raw mut state, NO_DIAGNOSTIC) }, MLN_STATUS_OK);
+        state
+    }
+
     #[test]
     fn network_mode_defaults_to_automatic_and_switches_cleanly() {
-        let mut mode = 0;
-        // SAFETY: a local out-parameter and null diagnostic.
-        assert_eq!(unsafe { mln_network_get_mode(&raw mut mode, NO_DIAGNOSTIC) }, MLN_STATUS_OK);
-        assert_eq!(mode, MLN_NETWORK_MODE_AUTOMATIC);
+        let state = network_state();
+        assert_eq!((state.mode, state.status), (MLN_NETWORK_MODE_AUTOMATIC, MLN_NETWORK_STATUS_ONLINE));
 
-        let mut status = 0;
-        // SAFETY: a local out-parameter and null diagnostic.
-        assert_eq!(unsafe { mln_network_get_status(&raw mut status, NO_DIAGNOSTIC) }, MLN_STATUS_OK);
-        assert_eq!(status, MLN_NETWORK_STATUS_ONLINE);
-
-        // Creating and releasing a runtime in automatic mode exercises the live
-        // OS reachability monitor start/teardown path.
+        // A runtime in automatic mode leaves the status online, or as the OS
+        // monitor saw it if one of its maps loaded a resource.
         let runtime = create();
-        // SAFETY: a local out-parameter and null diagnostic.
-        assert_eq!(unsafe { mln_network_get_status(&raw mut status, NO_DIAGNOSTIC) }, MLN_STATUS_OK);
-        assert!(matches!(status, MLN_NETWORK_STATUS_ONLINE | MLN_NETWORK_STATUS_OFFLINE));
+        assert!(matches!(network_state().status, MLN_NETWORK_STATUS_ONLINE | MLN_NETWORK_STATUS_OFFLINE));
         release(runtime);
 
-        // SAFETY: valid enum values and null diagnostic.
-        assert_eq!(unsafe { mln_network_set_mode(MLN_NETWORK_MODE_OFFLINE, NO_DIAGNOSTIC) }, MLN_STATUS_OK);
-        assert_eq!(unsafe { mln_network_get_mode(&raw mut mode, NO_DIAGNOSTIC) }, MLN_STATUS_OK);
-        assert_eq!(mode, MLN_NETWORK_MODE_OFFLINE);
-        assert_eq!(unsafe { mln_network_get_status(&raw mut status, NO_DIAGNOSTIC) }, MLN_STATUS_OK);
-        assert_eq!(status, MLN_NETWORK_STATUS_OFFLINE);
+        for (mode, status) in [
+            (MLN_NETWORK_MODE_OFFLINE, MLN_NETWORK_STATUS_OFFLINE),
+            (MLN_NETWORK_MODE_ONLINE, MLN_NETWORK_STATUS_ONLINE),
+        ] {
+            // SAFETY: a valid enum value and null diagnostic.
+            assert_eq!(unsafe { mln_network_set_mode(mode, NO_DIAGNOSTIC) }, MLN_STATUS_OK);
+            let state = network_state();
+            assert_eq!((state.mode, state.status), (mode, status));
+        }
 
-        assert_eq!(unsafe { mln_network_set_mode(MLN_NETWORK_MODE_ONLINE, NO_DIAGNOSTIC) }, MLN_STATUS_OK);
-        assert_eq!(unsafe { mln_network_get_status(&raw mut status, NO_DIAGNOSTIC) }, MLN_STATUS_OK);
-        assert_eq!(status, MLN_NETWORK_STATUS_ONLINE);
-
+        // SAFETY: a valid enum value and null diagnostic.
         assert_eq!(unsafe { mln_network_set_mode(MLN_NETWORK_MODE_AUTOMATIC, NO_DIAGNOSTIC) }, MLN_STATUS_OK);
     }
 }

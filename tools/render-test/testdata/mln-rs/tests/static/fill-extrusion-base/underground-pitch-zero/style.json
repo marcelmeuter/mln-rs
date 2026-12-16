@@ -1,0 +1,78 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 256,
+      "height": 256,
+      "description": "At pitch 0, underground extrusions stay inside the extended far plane and a slab in an adjacent tile whose ground footprint lies outside the viewport is still selected and drawn."
+    }
+  },
+  "center": [
+    -0.00142,
+    0.001
+  ],
+  "pitch": 0,
+  "zoom": 16,
+  "sources": {
+    "slab": {
+      "type": "geojson",
+      "buffer": 0,
+      "data": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {},
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [-0.00192, 0.0005],
+                  [-0.00192, 0.0015],
+                  [-0.00092, 0.0015],
+                  [-0.00092, 0.0005],
+                  [-0.00192, 0.0005]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {},
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [0.00005, 0.0005],
+                  [0.00005, 0.0015],
+                  [0.0004, 0.0015],
+                  [0.0004, 0.0005],
+                  [0.00005, 0.0005]
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "#e8ece6"
+      }
+    },
+    {
+      "id": "slab",
+      "type": "fill-extrusion",
+      "source": "slab",
+      "paint": {
+        "fill-extrusion-base": -120,
+        "fill-extrusion-height": -100,
+        "fill-extrusion-color": "#b98a63"
+      }
+    }
+  ]
+}

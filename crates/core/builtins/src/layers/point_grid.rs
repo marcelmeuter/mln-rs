@@ -241,18 +241,14 @@ mod tests {
         let z2 = 1.0 / 326.0;
         let z3 = 1.0 / 652.0;
         let z5 = 1.0 / 2608.0;
-        let cases = [
-            ("mercator transition zero", 0.0, z1, 40.0, MAX_QUAD_SAG_PX, false),
-            ("zero radius", 1.0, z1, 0.0, MAX_QUAD_SAG_PX, false),
-            ("small circle at z2", 1.0, z2, 5.0, MAX_QUAD_SAG_PX, false),
-            ("normal circle at z5", 1.0, z5, 25.0, MAX_QUAD_SAG_PX, false),
-            ("circle-planet z1 r24", 1.0, z1, 24.0, MAX_QUAD_SAG_PX, true),
-            ("map-scale z3 r40", 1.0, z3, 40.0, MAX_QUAD_SAG_PX, true),
-            ("heatmap z2 r12 half-res", 1.0, z2, 12.0 * 1.28, 2.0 * MAX_QUAD_SAG_PX, false),
-            ("heatmap z1 r60 half-res", 1.0, z1, 60.0 * 1.28, 2.0 * MAX_QUAD_SAG_PX, true),
-        ];
-        for (name, transition, scale, radius, max_sag, expected) in cases {
-            assert_eq!(needs_globe_grid(transition, scale, radius, max_sag), expected, "{name}");
-        }
+        assert!(!needs_globe_grid(0.0, z1, 40.0, MAX_QUAD_SAG_PX));
+        assert!(!needs_globe_grid(1.0, z1, 0.0, MAX_QUAD_SAG_PX));
+        assert!(!needs_globe_grid(1.0, z2, 5.0, MAX_QUAD_SAG_PX));
+        assert!(!needs_globe_grid(1.0, z5, 25.0, MAX_QUAD_SAG_PX));
+        assert!(needs_globe_grid(1.0, z1, 24.0, MAX_QUAD_SAG_PX));
+        assert!(needs_globe_grid(1.0, z3, 40.0, MAX_QUAD_SAG_PX));
+        // A heatmap draws at half resolution.
+        assert!(!needs_globe_grid(1.0, z2, 12.0 * 1.28, 2.0 * MAX_QUAD_SAG_PX));
+        assert!(needs_globe_grid(1.0, z1, 60.0 * 1.28, 2.0 * MAX_QUAD_SAG_PX));
     }
 }

@@ -11,7 +11,7 @@ use unicode_linebreak::{BreakOpportunity, linebreaks};
 use crate::text::atlas::ImagePositions;
 use crate::text::glyph::GlyphPositions;
 use crate::text::shaping::glyph_advances;
-use crate::text::tagged_string::{SHAPED_GLYPH, TaggedString};
+use crate::text::tagged_string::{SHAPED_GLYPH, Section, TaggedString};
 
 /// Zero width space, which suggests where a label may break, as in Japanese
 /// labels.
@@ -41,7 +41,7 @@ fn is_mandatory_break(c: char) -> bool {
 fn line_text(text: &TaggedString) -> String {
     (0..text.len())
         .map(|i| match text.text()[i] {
-            SHAPED_GLYPH if text.section_of(i).shaped.is_some() => SHAPED_GLYPH_STAND_IN,
+            SHAPED_GLYPH if matches!(text.section_of(i), Section::Shaped { .. }) => SHAPED_GLYPH_STAND_IN,
             c => c,
         })
         .collect()
@@ -59,7 +59,7 @@ fn opportunities<'a>(text: &'a TaggedString, line: &'a str) -> impl Iterator<Ite
         let before = previous.replace(c)?;
         let uax14_break = uax14.next_if(|&(offset, _)| offset == byte_offset);
         let breaks = uax14_break.is_some()
-            || text.section_of(index - 1).image_id.is_some()
+            || matches!(text.section_of(index - 1), Section::Image { .. })
             || (c == '(' && index + 1 < len && before.is_alphanumeric());
         let mandatory = uax14_break.is_some_and(|(_, opportunity)| opportunity == BreakOpportunity::Mandatory);
         breaks.then_some(Opportunity { index, mandatory })

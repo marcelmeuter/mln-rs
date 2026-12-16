@@ -1,7 +1,8 @@
-// mln_map_options.tile_cache_enabled sets whether each source keeps the tiles
-// that leave the view. Each case renders a still image of one view, one of a
-// view elsewhere, and one of the first view again, and counts the tile requests
-// that the last image loads: a tile the source kept is only revalidated.
+// mln_map_create_options.tile_cache_enabled sets whether each source keeps the
+// tiles that leave the view. Each case renders a still image of one view, one
+// of a view elsewhere, and one of the first view again, and counts the tile
+// requests that the last image loads: a tile the source kept is only
+// revalidated.
 //
 // Every tile is the same recorded MLT tile. A request that carries the expiry
 // of an earlier response is a revalidation, which the provider answers as not
@@ -90,12 +91,12 @@ static int render_and_return(
     runtime, &provider, &completion.descriptor, NULL
   ));
 
-  mln_map_options options = mln_test_map_options();
+  mln_map_create_options options = mln_test_map_options();
   options.initial_extent =
     (mln_logical_extent){.width = 256, .height = 256, .scale_factor = 1.0};
   options.map_mode = MLN_MAP_MODE_STATIC;
   if (tile_cache_enabled != NULL) {
-    options.fields |= MLN_MAP_OPTION_TILE_CACHE_ENABLED;
+    options.fields |= MLN_MAP_CREATE_OPTION_TILE_CACHE_ENABLED;
     options.tile_cache_enabled = *tile_cache_enabled;
   }
   mln_map map = mln_test_create_map_with_options(runtime, &options);

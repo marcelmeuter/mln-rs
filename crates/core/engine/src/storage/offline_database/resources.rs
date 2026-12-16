@@ -9,7 +9,7 @@ use crate::log_target;
 use crate::storage::chrono::{Timestamp, now};
 use crate::storage::compression::{compress, decompress};
 use crate::storage::resource::Resource;
-use crate::storage::response::{Caching, Response};
+use crate::storage::response::{Caching, Response, ResponseBody};
 
 /// The columns that `read_caching` reads.
 pub(super) const CACHING_COLUMNS: &str = "expires, must_revalidate";
@@ -74,19 +74,6 @@ impl DatabaseSizeChangeStats {
 }
 
 impl OfflineDatabase {
-    /// Single-point transformer for offline storage keys. For sources where
-    /// the URL is not enough to guarantee uniqueness (eg. PMTiles where all
-    /// requests resolve to the same URL), this function creates a synthetic
-    /// key based on the requested data range.
-    #[must_use]
-    pub(crate) fn cache_key(resource: &Resource) -> String {
-        let Some((first, second)) = resource.data_range else {
-            return resource.url.clone();
-        };
-        let sep = if resource.url.contains('?') { '&' } else { '?' };
-        format!("{}{}_mlnRange={}-{}", resource.url, sep, first, second)
-    }
-
     /// Sets the callback that runs after a cache hit leaves `accessed`
     /// timestamps waiting to be written; the owner then calls
     /// [`flush_accessed`](Self::flush_accessed) later. It runs inside `get`
@@ -179,7 +166,7 @@ impl OfflineDatabase {
             Stored::Tile(t) => (
                 "SELECT etag, modified, data, compressed, id, expires, must_revalidate FROM tiles \
                  WHERE url_template = ? AND pixel_ratio = ? AND x = ? AND y = ? AND z = ?",
-                params![t.url_template, t.pixel_ratio, t.x, t.y, t.z],
+                params![t.template, t.pixel_ratio, t.x, t.y, t.z],
             ),
             Stored::Resource { url, .. } => (
                 "SELECT etag, modified, data, compressed, id, expires, must_revalidate FROM resources WHERE url = ?",
@@ -201,32 +188,28 @@ impl OfflineDatabase {
         Ok(Some((response, size)))
     }
 
-    /// The stored size and caching rules of the copy of `resource`; `None`
-    /// without one, or for a copy without data.
+    /// The stored size and caching rules of a saved response, including one with no body.
     pub(super) fn has_internal(&mut self, resource: &Resource) -> DbResult<Option<(u64, Caching)>> {
         let stored = Stored::of(resource);
         let (sql, params) = match &stored {
             Stored::Tile(t) => (
                 "SELECT length(data), expires, must_revalidate FROM tiles \
                  WHERE url_template = ? AND pixel_ratio = ? AND x = ? AND y = ? AND z = ?",
-                params![t.url_template, t.pixel_ratio, t.x, t.y, t.z],
+                params![t.template, t.pixel_ratio, t.x, t.y, t.z],
             ),
             Stored::Resource { url, .. } => {
                 ("SELECT length(data), expires, must_revalidate FROM resources WHERE url = ?", params![*url])
             }
         };
-        let row = self.query_row(sql, params, |row| {
-            let size: Option<i64> = row.get(0)?;
-            size.map(|size| Ok((size as u64, read_caching(row, 1)?))).transpose()
-        })?;
-        Ok(row.flatten())
+        self.query_row(sql, params, |row| {
+            Ok((row.get::<_, Option<i64>>(0)?.unwrap_or_default() as u64, read_caching(row, 1)?))
+        })
     }
 
-    /// `put(const Resource&, const Response&)`: (inserted, stored size). The ambient cache doesn't
-    /// keep a tile the tileset doesn't have (`Response::tile_not_found`), since it would read back as
-    /// an empty tile.
+    /// Stores a response in the ambient cache, which skips absent tiles.
+    /// Returns whether it added a row and the stored size.
     pub(crate) fn put(&mut self, resource: &Resource, response: &Response) -> (bool, u64) {
-        if self.read_only || response.tile_not_found {
+        if self.read_only || response.is_absent_tile() {
             return (false, 0);
         }
 
@@ -256,7 +239,7 @@ impl OfflineDatabase {
         self.check_flags()?;
 
         // An error isn't stored, nor what the server forbids storing.
-        if response.error.is_some() || response.no_store {
+        if response.is_error() || response.no_store {
             return Ok((false, 0));
         }
 
@@ -267,19 +250,13 @@ impl OfflineDatabase {
 
         // A copy the database has, as for a 304, only renews its caching
         // rules.
-        let renews = renews(response);
-        let compressed = match &response.data {
-            Some(data) if !renews => {
-                Some(compress(data).map_err(DatabaseError::Failed)?).filter(|c| c.len() < data.len())
-            }
-            _ => None,
+        let renews = response.is_not_modified();
+        let compressed = match response.data() {
+            Some(data) => Some(compress(data).map_err(DatabaseError::Failed)?).filter(|c| c.len() < data.len()),
+            None => None,
         };
-        let data = if renews {
-            &[]
-        } else {
-            compressed.as_deref().or(response.data.as_deref().map(Vec::as_slice)).unwrap_or_default()
-        };
-        let size = data.len() as u64;
+        let data = compressed.as_deref().or_else(|| response.data().map(|d| d.as_slice()));
+        let size = data.map_or(0, |bytes| bytes.len() as u64);
 
         // A renewal only updates caching headers on an existing row and adds
         // no payload bytes, so it does not trigger eviction or size scanning.
@@ -288,7 +265,7 @@ impl OfflineDatabase {
             // before `stats` snapshots page counts.
             self.ambient_cache_size()?;
             let stats = DatabaseSizeChangeStats::new(self)?;
-            if !self.evict(size, &stats, true)? {
+            if !self.evict(Some(size), &stats)? {
                 tracing::info!(target: log_target::DATABASE, "Unable to make space for entry");
                 return Ok((false, 0));
             }
@@ -309,24 +286,42 @@ impl OfflineDatabase {
     /// Writes `response`, with `data` as its stored bytes, to the row of
     /// `stored`, and gives whether it added the row. A copy the database has
     /// (`renews`) updates only its caching rules.
-    fn write(&mut self, stored: &Stored<'_>, response: &Response, data: &[u8], compressed: bool) -> DbResult<bool> {
+    fn write(
+        &mut self,
+        stored: &Stored<'_>,
+        response: &Response,
+        data: Option<&[u8]>,
+        compressed: bool,
+    ) -> DbResult<bool> {
         let secs = |time: Option<Timestamp>| time.map(Timestamp::secs_since_epoch);
         let (expires, modified) = (secs(response.caching.expires), secs(response.modified));
         let accessed = now().secs_since_epoch();
-        // An empty body is an empty blob, and no content is NULL.
-        let data = (!response.no_content).then_some(data);
-        let compressed = compressed && data.is_some();
+        // A blob, even an empty one, holds bytes. With NULL there is nothing
+        // to decompress, so the bit distinguishes an absent tile from a 204.
+        let compressed = compressed || response.is_absent_tile();
 
         let must_revalidate = response.caching.must_revalidate;
 
         // Not REPLACE, which would change the row's id. A copy that renews
         // only updates; another inserts the row when there's none to update.
-        let (update, insert, params) = match (stored, renews(response)) {
+        let (update, insert, params) = match (stored, response.is_not_modified()) {
             (Stored::Tile(t), true) => (
-                "UPDATE tiles SET accessed = ?, expires = ?, must_revalidate = ? \
+                "UPDATE tiles SET accessed = ?, expires = ?, must_revalidate = ?, \
+                 etag = COALESCE(?, etag), modified = COALESCE(?, modified) \
                  WHERE url_template = ? AND pixel_ratio = ? AND x = ? AND y = ? AND z = ?",
                 None,
-                params![accessed, expires, must_revalidate, t.url_template, t.pixel_ratio, t.x, t.y, t.z],
+                params![
+                    accessed,
+                    expires,
+                    must_revalidate,
+                    response.etag,
+                    modified,
+                    t.template,
+                    t.pixel_ratio,
+                    t.x,
+                    t.y,
+                    t.z
+                ],
             ),
             (Stored::Tile(t), false) => (
                 "UPDATE tiles SET accessed = ?, expires = ?, must_revalidate = ?, \
@@ -344,7 +339,7 @@ impl OfflineDatabase {
                     modified,
                     data,
                     compressed,
-                    t.url_template,
+                    t.template,
                     t.pixel_ratio,
                     t.x,
                     t.y,
@@ -352,9 +347,10 @@ impl OfflineDatabase {
                 ],
             ),
             (Stored::Resource { url, .. }, true) => (
-                "UPDATE resources SET accessed = ?, expires = ?, must_revalidate = ? WHERE url = ?",
+                "UPDATE resources SET accessed = ?, expires = ?, must_revalidate = ?, \
+                 etag = COALESCE(?, etag), modified = COALESCE(?, modified) WHERE url = ?",
                 None,
-                params![accessed, expires, must_revalidate, *url],
+                params![accessed, expires, must_revalidate, response.etag, modified, *url],
             ),
             (Stored::Resource { url, kind }, false) => (
                 "UPDATE resources SET accessed = ?, expires = ?, must_revalidate = ?, \
@@ -439,38 +435,23 @@ impl OfflineDatabase {
         self.report(result, "clear ambient cache")
     }
 
-    // Remove least-recently used resources and tiles until the used database
-    // size, as calculated by multiplying the number of in-use pages by the
-    // page size, is less than the maximum cache size. Returns false if this
-    // condition cannot be satisfied.
-    //
-    // SQLite database never shrinks in size unless we call VACUUM. We here
-    // are monitoring the soft limit (i.e. number of free pages in the file)
-    // and as it approaches to the hard limit (i.e. the actual file size) we
-    // delete an arbitrary number of old cache entries. The free pages
-    // approach saves us from calling VACUUM or keeping a running total,
-    // which can be costly.
-    //
-    // `apply_accessed` (put only) writes the pending `accessed` timestamps in
-    // the caller's transaction before choosing what to evict.
-    pub(super) fn evict(
-        &mut self,
-        needed_free_size: u64,
-        stats: &DatabaseSizeChangeStats,
-        apply_accessed: bool,
-    ) -> DbResult<bool> {
+    /// Frees enough pages to fit the ambient cache and any incoming copy,
+    /// oldest first. A put applies pending hits in its own transaction.
+    pub(super) fn evict(&mut self, incoming: Option<u64>, stats: &DatabaseSizeChangeStats) -> DbResult<bool> {
         self.check_flags()?;
-        let mut new_ambient_cache_size =
-            self.ambient_cache_size()?.saturating_add(needed_free_size).saturating_add(stats.page_size());
-
-        if apply_accessed
-            && new_ambient_cache_size > self.maximum_ambient_cache_size
-            && self.pending_accessed_count() > 0
-        {
+        let reserve = incoming.unwrap_or_default().saturating_add(stats.page_size());
+        if incoming.is_some() && reserve > self.maximum_ambient_cache_size {
+            return Ok(false);
+        }
+        let needed = self.ambient_cache_size()?.saturating_add(reserve).saturating_sub(self.maximum_ambient_cache_size);
+        if needed == 0 {
+            return Ok(true);
+        }
+        if incoming.is_some() && self.pending_accessed_count() > 0 {
             self.apply_pending_accessed()?;
             self.pending_applied_for_eviction = true;
         }
-        while new_ambient_cache_size > self.maximum_ambient_cache_size {
+        loop {
             let accessed = self.query_row(
                 "SELECT max(accessed) \
                  FROM ( \
@@ -518,17 +499,13 @@ impl OfflineDatabase {
                 params![accessed],
             )?;
 
-            // Update current ambient cache size, based on how many bytes were
-            // released.
-            let released = stats.bytes_released(self)?;
-            new_ambient_cache_size = new_ambient_cache_size.saturating_sub(released);
-
             if resource_changes == 0 && tile_changes == 0 {
                 return Ok(false);
             }
+            if stats.bytes_released(self)? >= needed {
+                return Ok(true);
+            }
         }
-
-        Ok(true)
     }
 
     /// The size of the ambient cache's rows, which it reads once and then
@@ -564,7 +541,7 @@ impl OfflineDatabase {
             self.maximum_ambient_cache_size = size;
             if current > size {
                 let stats = DatabaseSizeChangeStats::new(self)?;
-                self.evict(0, &stats, false)?;
+                self.evict(None, &stats)?;
                 if self.autopack {
                     self.vacuum()?;
                 }
@@ -588,27 +565,25 @@ impl OfflineDatabase {
     }
 }
 
-/// Whether `response` brings a copy the database has: a 304, or the copy
-/// the request carried, which a 304 delivered.
-fn renews(response: &Response) -> bool {
-    response.not_modified || response.prior
-}
-
 /// Reads `etag, modified, data, compressed, id`, then the caching columns:
 /// the response, its stored size, and its row id.
 fn read_response(row: &Row<'_>) -> DbResult<(Response, u64, i64)> {
-    let mut response = Response::new();
     let mut size = 0u64;
-    response.etag = row.get(0)?;
-    response.modified = row.get::<_, Option<i64>>(1)?.map(Timestamp::from_secs);
-    match row.get_ref(2)?.as_bytes_or_null()? {
-        None => response.no_content = true,
+    let body = match row.get_ref(2)?.as_bytes_or_null()? {
+        None if row.get(3)? => ResponseBody::AbsentTile,
+        None => ResponseBody::NoContent,
         Some(data) => {
             size = data.len() as u64;
             let data = if row.get(3)? { decompress(data).map_err(DatabaseError::Failed)? } else { data.to_vec() };
-            response.data = Some(Arc::new(data));
+            ResponseBody::Data(Arc::new(data))
         }
-    }
-    response.caching = read_caching(row, 5)?;
+    };
+    let response = Response {
+        body,
+        etag: row.get(0)?,
+        modified: row.get::<_, Option<i64>>(1)?.map(Timestamp::from_secs),
+        caching: read_caching(row, 5)?,
+        no_store: false,
+    };
     Ok((response, size, row.get(4)?))
 }

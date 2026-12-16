@@ -1,5 +1,7 @@
 //! Panics that the library survives. A panic is a bug in the library: the
 //! work that hit it fails, with the panic's message, instead of the process.
+//! That needs a build that unwinds on a panic; one that aborts, as this
+//! workspace's release builds do, ends the process instead.
 
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};

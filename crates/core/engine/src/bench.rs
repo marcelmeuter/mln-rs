@@ -30,7 +30,7 @@ use crate::layer::layer_type::{ErasedEvaluatedLayer, EvaluatedLayer};
 use crate::layer::render_layer::{Hosted, Layer, RenderLayer};
 use crate::layer::tile_layout::{Dependencies, LayoutParams, Resolved};
 use crate::map::MapMode;
-use crate::placement::{BucketKey, LaidBuckets, Placement, PlacementBuckets, PlacingLayer};
+use crate::placement::{BucketKey, LaidBuckets, Placement, PlacingLayer};
 use crate::query::FeatureIndex;
 use crate::render::paint_parameters::TransformParameters;
 use crate::render::tile::RenderTile;
@@ -40,7 +40,7 @@ use crate::text::glyph::{GlyphMap, glyph_range, style_font_faces};
 use crate::text::glyph_pbf::parse_glyph_pbf;
 use crate::text::glyph_store::ShapeResults;
 use crate::text::tagged_string::font_stack_hash;
-use crate::tile::{OverscaledTileID, TileData, UnwrappedTileID};
+use crate::tile::{DataTileID, OverscaledTileID, TileData, UnwrappedTileID};
 use crate::tile_store::contents::LayoutResult;
 use crate::tile_store::store::TileStore;
 use crate::worker::job::{
@@ -108,11 +108,11 @@ impl TileLayout {
         let mut layers: Vec<Arc<dyn ErasedEvaluatedLayer>> = Vec::new();
         for layer in style.layers() {
             let base = layer.style().base();
-            if base.source != source || base.visibility == VisibilityType::None || !include(layer.info().name) {
+            if base.source != source || base.visibility == VisibilityType::None || !include(layer.style().type_name()) {
                 continue;
             }
             let mut render_layer = registry
-                .layer_type(layer.info().name)
+                .layer_type(layer.style().type_name())
                 .and_then(|layer_type| layer_type.create_render_layer(layer.style()))
                 .ok_or_else(|| Error::invalid_argument(format!("no render layer for {}", layer.id())))?;
             render_layer.evaluate(&parameters);
@@ -124,9 +124,10 @@ impl TileLayout {
             style: Arc::new(SourceStyle {
                 version: 0,
                 layers,
+                transforms: Arc::default(),
                 global_state: Some(Arc::clone(style.global_state())),
                 font_faces: style_font_faces(style.font_faces().map(|faces| &**faces), None),
-                glyph_pbfs: !style.glyph_url().is_empty(),
+                glyph_url: style.glyph_url().to_owned(),
                 world: style.world(),
                 layer_groups: std::sync::OnceLock::new(),
             }),
@@ -179,12 +180,13 @@ impl TileLayout {
 
     /// The job of `data`'s layout, as the tile's `generation`th.
     fn run_of(&self, data: TileData, generation: u64) -> Run {
-        let tile = TileKey { source: SourceKey(1), id: self.id };
+        let tile = TileKey { source: SourceKey(1), id: self.id.data_id() };
         let key = DataKey { source: SourceKey(1), tile: self.id.canonical, load: generation };
         let job = LayoutJob {
             style: Arc::clone(&self.style),
             available_images: Arc::clone(&self.available_images),
             data: DataInput::Full { key, data: Some(data) },
+            aux_tiles: Vec::new(),
             params: self.params,
             resolved: Arc::clone(&self.resolved),
         };
@@ -245,7 +247,7 @@ pub fn place_alone<P: Placement>(
     participant: &mut P,
     layers: &[PlacingLayer],
     update: &UpdateParameters,
-    buckets: &mut HeldBuckets,
+    buckets: &HeldBuckets,
 ) {
     crate::placement::place_alone(participant, layers, update, buckets);
 }
@@ -312,7 +314,7 @@ impl HeldBuckets {
         bucket.downcast_ref::<B>()?;
         self.0.push(Some(bucket.clone_bucket()));
         let bucket = self.0.len() - 1;
-        Some(BucketKey { bucket, slot: tile.slot(), tile: *tile.overscaled_tile_id(), source: SourceKey(0) })
+        Some(BucketKey { bucket, slot: tile.slot(), tile: tile.data_id(), source: SourceKey(0) })
     }
 
     /// Frees the bucket of `key`. The indexes start again once no bucket is
@@ -338,11 +340,6 @@ impl HeldBuckets {
     pub fn restore(self) {
         HELD_BUCKETS.set(self.0);
     }
-
-    /// The buckets as a participant reads and changes them.
-    pub fn placement(&mut self) -> PlacementBuckets<'_> {
-        PlacementBuckets::new(self)
-    }
 }
 
 impl LaidBuckets for HeldBuckets {
@@ -352,10 +349,6 @@ impl LaidBuckets for HeldBuckets {
 
     fn bucket(&self, key: &BucketKey) -> Option<&dyn ErasedBucket> {
         Some(&**self.0.get(key.bucket)?.as_ref()?)
-    }
-
-    fn bucket_mut(&mut self, key: &BucketKey) -> Option<&mut dyn ErasedBucket> {
-        Some(&mut **self.0.get_mut(key.bucket)?.as_mut()?)
     }
 }
 
@@ -405,7 +398,7 @@ impl Codec {
         match self.map.decode_result(body, encoded.payloads) {
             JobResult::Laid(output) => {
                 let tile = reply.0.id.tile().ok_or_else(|| Error::failed("the reply isn't a tile job"))?;
-                Ok(LaidOut { id: tile.id, result: output.result })
+                Ok(LaidOut { id: tile.id.unwrap_to(0), result: output.result })
             }
             JobResult::Failed(error) => Err(error),
             JobResult::NeedsDeps(_)
@@ -433,21 +426,20 @@ mod region_worker {
     use std::sync::Arc;
 
     use crate::Registry;
-    use crate::offline::Downloads;
     use crate::storage::FileSource;
-    use crate::storage::database_file_source::{DatabaseQueue, DatabaseWorker};
+    use crate::storage::database_file_source::{DatabaseFileSource, DatabaseQueue, DatabaseWorker};
     use crate::storage::offline::{
         OfflineRegionDefinition, OfflineRegionDownloadState, OfflineRegionMetadata, OfflineRegionObserver,
     };
     use crate::storage::offline_database::DatabaseError;
 
     /// An offline database and its regions' downloads, as
-    /// [`region_database`](crate::offline::region_database) makes them, whose
-    /// worker runs on the caller's thread: what they're sent, a response from
-    /// the network included, waits for [`run`](Self::run).
+    /// [`DatabaseFileSource::with_offline`] makes them, whose worker runs on
+    /// the caller's thread: what they're sent, a response from the network
+    /// included, waits for [`run`](Self::run).
     pub struct RegionWorker {
-        queue: DatabaseQueue<Downloads>,
-        worker: DatabaseWorker<Downloads>,
+        queue: DatabaseQueue,
+        worker: DatabaseWorker,
     }
 
     impl RegionWorker {
@@ -455,7 +447,7 @@ mod region_worker {
         /// and read their styles against `registry`.
         #[must_use]
         pub fn new(cache_path: &str, network: Arc<dyn FileSource>, registry: Arc<Registry>) -> RegionWorker {
-            let (queue, worker) = crate::offline::region_worker(cache_path, network, registry);
+            let (queue, worker) = DatabaseFileSource::region_worker(cache_path, network, registry);
             RegionWorker { queue, worker }
         }
 
@@ -466,9 +458,11 @@ mod region_worker {
             definition: &OfflineRegionDefinition,
             observer: Box<dyn OfflineRegionObserver>,
         ) -> Result<(), DatabaseError> {
-            let DatabaseWorker { db, extension } = &mut self.worker;
+            let DatabaseWorker { db, downloads } = &mut self.worker;
+            let downloads =
+                downloads.as_mut().ok_or_else(|| DatabaseError::Failed("Offline downloads unavailable.".to_owned()))?;
             let region = db.create_region(definition, &OfflineRegionMetadata::new())?;
-            let download = extension.download(db, region.id)?;
+            let download = downloads.download(db, region.id)?;
             download.set_observer(Some(observer));
             download.set_state(OfflineRegionDownloadState::Active);
             Ok(())
@@ -524,7 +518,7 @@ fn resolve(
         .cloned()
         .collect();
 
-    let mut atlas = DynamicTextureAtlas::new();
+    let mut atlas = DynamicTextureAtlas::default();
     let glyph_page = atlas.pack_glyphs(&glyphs);
     let image_page = atlas.pack_images(&icons, &patterns);
     Ok(Resolved {
@@ -605,7 +599,7 @@ pub(crate) fn observe_cover(view: &View, store: &TileStore) {
 /// gives a tile's share of the view.
 fn cover_coverage(
     ideal: &[OverscaledTileID],
-    rendered: &[(UnwrappedTileID, OverscaledTileID)],
+    rendered: &[(UnwrappedTileID, DataTileID)],
     area: impl Fn(&UnwrappedTileID) -> f64,
 ) -> Coverage {
     let mut coverage = Coverage::default();
@@ -838,7 +832,7 @@ mod tests {
         // Four tiles of zoom 2 fill the view, each a quarter of it.
         let ideal = [tile(2, 0, 0), tile(2, 1, 0), tile(2, 0, 1), tile(2, 1, 1)];
         let area = |id: &UnwrappedTileID| 0.25 / f64::from(1u32 << (2 * (id.canonical.z - 2)));
-        let drawn = |id: OverscaledTileID| (id.to_unwrapped(), id);
+        let drawn = |id: OverscaledTileID| (id.to_unwrapped(), id.data_id());
         let rendered = [
             // The first, at its own zoom.
             drawn(tile(2, 0, 0)),

@@ -23,7 +23,9 @@ static void host_string_views_reject_nul_and_null_data_with_a_length(void) {
   mln_map map = mln_test_create_map(runtime);
   for (size_t index = 0; index < sizeof(invalid) / sizeof(invalid[0]);
        ++index) {
-    MLN_TEST_INVALID(mln_map_set_style_url(map, invalid[index], NULL, NULL));
+    MLN_TEST_INVALID(
+      mln_map_set_style(map, MLN_TEST_JSON_URL(invalid[index]), NULL, NULL)
+    );
     MLN_TEST_INVALID(
       mln_runtime_merge_offline_regions(runtime, invalid[index], NULL, NULL)
     );
@@ -70,8 +72,8 @@ static void an_asset_style_resolves_under_the_runtime_asset_path(void) {
   const size_t url_size = strlen(url);
   url[url_size] = '!';
   url[url_size + 1] = '\0';
-  MLN_TEST_AWAIT_OK(mln_map_set_style_url(
-    map, (mln_buffer_view){.data = url, .size = url_size},
+  MLN_TEST_AWAIT_OK(mln_map_set_style(
+    map, MLN_TEST_JSON_URL((mln_buffer_view){.data = url, .size = url_size}),
     &completion.descriptor, NULL
   ));
   TEST_ASSERT_TRUE_MESSAGE(mln_test_await_style_loaded(runtime, map), url);

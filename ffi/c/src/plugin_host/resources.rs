@@ -3,11 +3,10 @@
 
 use core::ffi::c_void;
 
-use glam::Vec2;
 use mln_engine::draw::ground::{GroundHeights, height_binding};
 use mln_engine::draw::{
-    Composite, Depth, Draw, DrawRange, Draws, GpuEnd, LendAt, Mesh, MeshDesc, Resources, SendAfterGpu, Textures,
-    Uniforms, VertexAttribute, VertexBinding,
+    Composite, Depth, Draw, DrawRange, Draws, GpuEnd, LendAt, Mesh, MeshDesc, Resources, SendAfterGpu, SubLayer,
+    Textures, Uniforms, VertexAttribute, VertexBinding,
 };
 use mln_engine::layer::dynamic::{DynamicPrepareCx, DynamicTileCx};
 use mln_engine::plugin::PLUGIN_MAX_TEXTURES;
@@ -27,8 +26,8 @@ use mln_plugin_abi::pod::{GpuEndPod, LendAtPod};
 use mln_plugin_abi::wire::{
     BoolReply, CreateTargetReq, CreateTextureReq, CreateVerticesReq, DrawsSetCompositeReq, GroundHeightsApplyReq,
     HandleReq, MeshBindVerticesReq, MeshInfoReply, MeshSetPaintReq, MeshSetSamplerReq, MeshSetTextureReq,
-    TargetSetSizeReq, TextureInfoReply, WireColorMode, WireCullFaceMode, WireCullFaceSide, WireCullFaceWinding,
-    WireDepthMode, WireDrawMode, WireDrawOptions, WireLayerBlend, WireMeshDesc, WireSamplerState,
+    SHADOW_DRAW_GROUP, TargetSetSizeReq, TextureInfoReply, WireColorMode, WireCullFaceMode, WireCullFaceSide,
+    WireCullFaceWinding, WireDepthMode, WireDrawMode, WireDrawOptions, WireLayerBlend, WireMeshDesc, WireSamplerState,
     WireTextureChannelType, WireTextureFilter, WireTextureFormat, WireTextureWrap, WireVertexBinding, WriteTextureReq,
     decode_draws_push_borrowed, decode_draws_set_block_req_borrowed,
 };
@@ -47,9 +46,7 @@ use crate::plugin_host::{
     parse_registration_target, to_projection_variant_wire, unwrapped_tile_id, with_render_handles,
 };
 
-// ---------------------------------------------------------------------------
 // Scoped Resources & Draws wrappers
-// ---------------------------------------------------------------------------
 
 type ResourcesAccess = unsafe fn(*mut c_void, &mut dyn FnMut(&mut Resources<'_>));
 
@@ -118,9 +115,7 @@ fn borrow_draws<'a>(handle: u64) -> Result<&'a mut Draws, Error> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Conversion helpers
-// ---------------------------------------------------------------------------
 
 pub(crate) fn to_channel_type(ty: WireTextureChannelType) -> TextureChannelDataType {
     match ty {
@@ -141,6 +136,7 @@ pub(crate) fn from_channel_type(ty: TextureChannelDataType) -> WireTextureChanne
 fn to_color_mode(mode: WireColorMode) -> ColorMode {
     match mode {
         WireColorMode::AlphaBlended => ColorMode::alpha_blended(),
+        WireColorMode::DestinationOver => ColorMode::destination_over(),
         WireColorMode::Unblended => ColorMode::unblended(),
         WireColorMode::Additive => ColorMode::additive(),
         WireColorMode::Disabled => ColorMode::disabled(),
@@ -177,7 +173,6 @@ fn to_texture_format(fmt: WireTextureFormat) -> TextureFormat {
     match fmt {
         WireTextureFormat::Rgba8Unorm => TextureFormat::Rgba8Unorm,
         WireTextureFormat::R8Unorm => TextureFormat::R8Unorm,
-        WireTextureFormat::A8Unorm => TextureFormat::A8Unorm,
         WireTextureFormat::R16Float => TextureFormat::R16Float,
         WireTextureFormat::R32Float => TextureFormat::R32Float,
         WireTextureFormat::Rgba16Float => TextureFormat::Rgba16Float,
@@ -200,6 +195,7 @@ fn to_sampler(s: WireSamplerState) -> SamplerState {
         wrap_v: wrap(s.wrap_v),
         max_anisotropy: s.max_anisotropy.max(1),
         mipmapped: s.mipmapped,
+        compare: None,
     }
 }
 
@@ -225,10 +221,16 @@ fn to_layer_blend(blend: WireLayerBlend) -> LayerBlendType {
     }
 }
 
-fn to_draw_options(opts: WireDrawOptions) -> Draw {
+fn to_draw_options(opts: WireDrawOptions) -> Result<Draw, Error> {
     let depth = match opts.depth {
         WireDepthMode::Layer { sub_layer, write } => {
             let mask = if write { DepthMaskType::ReadWrite } else { DepthMaskType::ReadOnly };
+            let sub_layer = match sub_layer {
+                0 => SubLayer::L0,
+                1 => SubLayer::L1,
+                2 => SubLayer::L2,
+                _ => return Err(Error::invalid_argument("depth sub_layer must be below 3")),
+            };
             Depth::Layer { sub_layer, mask }
         }
         WireDepthMode::Off => Depth::Off,
@@ -237,7 +239,7 @@ fn to_draw_options(opts: WireDrawOptions) -> Draw {
             Depth::Volume { mask }
         }
     };
-    Draw { order: opts.order, opaque: opts.opaque, depth, clip: opts.clip }
+    Ok(Draw { order: opts.order, opaque: opts.opaque, depth, clip: opts.clip })
 }
 
 fn convert_vertex_binding(
@@ -259,9 +261,7 @@ fn convert_vertex_binding(
     Ok(VertexBinding::new(&buf, binding.stride, attrs).starting_at(binding.first_vertex))
 }
 
-// ---------------------------------------------------------------------------
 // 0x0700: GPU Resources
-// ---------------------------------------------------------------------------
 
 pub(crate) fn create_vertices(owner: HandleOwner, handle: u64, req: &[u8], payload: &[u8]) -> Result<HostReply, Error> {
     let res = borrow_resources(handle)?;
@@ -439,7 +439,10 @@ pub(crate) fn create_mesh(owner: HandleOwner, handle: u64, req: &[u8]) -> Result
     let mut shader = res.with_result(|r| Ok(r.shader_key(program, uniforms, variant)))?;
     for define in &desc.extra_defines {
         if !define.is_empty() {
-            shader = shader.with_define(define);
+            let (name, value) = define.split_once('=').unwrap_or((define, ""));
+            shader = shader
+                .with_named_define(name, value)
+                .map_err(|error| Error::invalid_argument(format!("mesh_desc.extra_defines: {error}")))?;
         }
     }
 
@@ -647,16 +650,20 @@ pub(crate) fn mesh_release(owner: HandleOwner, handle: u64) -> HostReply {
     HostReply::empty()
 }
 
-// ---------------------------------------------------------------------------
 // 0x0105..0x0107: GroundHeights
-// ---------------------------------------------------------------------------
 
-pub(crate) fn ground_heights_create(owner: HandleOwner) -> HostReply {
+/// Creates a ground-heights cache in the render thread's handle table. `handle`
+/// must be the borrowed `Resources` of a tile or prepare call: that pins
+/// creation to the thread whose `GroundHeightsApply` calls find the cache.
+pub(crate) fn ground_heights_create(owner: HandleOwner, handle: u64) -> Result<HostReply, Error> {
+    if !matches!(lookup_borrowed(handle), Some(BorrowedEntry::Resources(_))) {
+        return Err(Error::invalid_argument(format!("invalid resources handle {handle}")));
+    }
     let id = next_handle();
     with_render_handles(|tables| {
         tables.ground_heights.insert(owner, id, GroundHeights::default());
     });
-    HostReply::reply(pod::encode_u64(id).to_vec())
+    Ok(HostReply::reply(pod::encode_u64(id).to_vec()))
 }
 
 pub(crate) fn ground_heights_release(owner: HandleOwner, handle: u64) -> HostReply {
@@ -689,34 +696,18 @@ pub(crate) fn ground_heights_apply(
     let Some(ground) = frame.inner.ground.as_deref() else {
         return Ok(HostReply::empty());
     };
+    let (chunks, rem) = payload.as_chunks::<4>();
+    if !rem.is_empty() {
+        return Err(Error::invalid_argument("invalid ground_heights centers payload stride"));
+    }
+    let centers = chunks.iter().map(|c| [i16::from_le_bytes([c[0], c[1]]), i16::from_le_bytes([c[2], c[3]])]);
     with_render_handles(|tables| -> Result<(), Error> {
-        let already = tables
-            .ground_heights
-            .get(owner, handle)
-            .ok_or_else(|| Error::invalid_argument(format!("unknown ground_heights handle {handle}")))?
-            .are_of(ground);
-        if already {
-            return Ok(());
-        }
-        let (chunks, rem) = payload.as_chunks::<4>();
-        if !rem.is_empty() {
-            return Err(Error::invalid_argument("invalid ground_heights centers payload stride"));
-        }
-        let tile_ground = ground.tile(tile);
-        let sampled: Vec<f32> = chunks
-            .iter()
-            .map(|c| {
-                let x = i16::from_le_bytes([c[0], c[1]]);
-                let y = i16::from_le_bytes([c[2], c[3]]);
-                tile_ground.height(Vec2::new(f32::from(x), f32::from(y)))
-            })
-            .collect();
         let vb = {
             let heights = tables
                 .ground_heights
                 .get_mut(owner, handle)
                 .ok_or_else(|| Error::invalid_argument(format!("unknown ground_heights handle {handle}")))?;
-            res.with_result(|r| Ok(heights.write(r, ground, &sampled)))?
+            res.with_result(|r| Ok(heights.stand(r, ground, tile, centers)))?
         };
         if let Some(vb) = vb {
             let mesh = tables
@@ -734,30 +725,43 @@ pub(crate) fn ground_heights_apply(
     Ok(HostReply::empty())
 }
 
-// ---------------------------------------------------------------------------
 // 0x0800: Draws & AfterGpu
-// ---------------------------------------------------------------------------
+
+enum ResolvedGroup {
+    Main,
+    Shadow,
+    Target(mln_engine::draw::Target),
+}
+
+fn resolve_draw_group(owner: HandleOwner, target_handle: Option<u64>) -> Result<ResolvedGroup, Error> {
+    match target_handle {
+        None => Ok(ResolvedGroup::Main),
+        Some(SHADOW_DRAW_GROUP) => Ok(ResolvedGroup::Shadow),
+        Some(th) => with_render_handles(|tables| tables.targets.get(owner, th).cloned())
+            .map(ResolvedGroup::Target)
+            .ok_or_else(|| Error::invalid_argument(format!("unknown target handle {th}"))),
+    }
+}
+
+fn select_group<'a>(draws: &'a mut Draws, target: &ResolvedGroup) -> &'a mut mln_engine::draw::Group {
+    match target {
+        ResolvedGroup::Target(t) => draws.target(t),
+        ResolvedGroup::Shadow => draws.shadow(),
+        ResolvedGroup::Main => draws.main(),
+    }
+}
 
 pub(crate) fn draws_push(owner: HandleOwner, handle: u64, req: &[u8], payload: &[u8]) -> Result<HostReply, Error> {
     let draws = borrow_draws(handle)?;
     decode_draws_push_borrowed(req, payload, |target_handle, mesh_handle, tile, options, slices| {
-        let draw = to_draw_options(options);
-        let target = match target_handle {
-            Some(th) => Some(
-                with_render_handles(|tables| tables.targets.get(owner, th).cloned())
-                    .ok_or_else(|| Error::invalid_argument(format!("unknown target handle {th}")))?,
-            ),
-            None => None,
-        };
+        let draw = to_draw_options(options)?;
+        let target = resolve_draw_group(owner, target_handle)?;
         with_render_handles(|tables| -> Result<(), Error> {
             let mesh = tables
                 .meshes
                 .get(owner, mesh_handle)
                 .ok_or_else(|| Error::invalid_argument(format!("unknown mesh handle {mesh_handle}")))?;
-            let group = match target.as_ref() {
-                Some(t) => draws.target(t),
-                None => draws.main(),
-            };
+            let group = select_group(draws, &target);
             if let Some(tile_at) = tile {
                 let tile_id = overscaled_tile_id(tile_at.tile_id)?;
                 let ubo = projection_ubo_from_wire(tile_at.projection);
@@ -777,34 +781,21 @@ pub(crate) fn draws_set_block(owner: HandleOwner, handle: u64, req: &[u8], paylo
     let (target_handle, program_handle, buffer_name) = decode_draws_set_block_req_borrowed(req).map_err(abi_error)?;
     let program = resolve_program(owner, program_handle)?;
     let block = resolve_uniform_block(program, buffer_name)?;
-    let target = match target_handle {
-        Some(th) => Some(
-            with_render_handles(|tables| tables.targets.get(owner, th).cloned())
-                .ok_or_else(|| Error::invalid_argument(format!("unknown target handle {th}")))?,
-        ),
-        None => None,
-    };
-    let group = match target.as_ref() {
-        Some(t) => draws.target(t),
-        None => draws.main(),
-    };
-    group.block_raw(block, payload)?;
+    let target = resolve_draw_group(owner, target_handle)?;
+    select_group(draws, &target).block_raw(block, payload)?;
     Ok(HostReply::empty())
 }
 
 pub(crate) fn draws_set_composite(owner: HandleOwner, handle: u64, req: &[u8]) -> Result<HostReply, Error> {
     let draws = borrow_draws(handle)?;
     let DrawsSetCompositeReq { target_handle, composite } = decode_wire(req).map_err(abi_error)?;
-    let target = match target_handle {
-        Some(th) => Some(
-            with_render_handles(|tables| tables.targets.get(owner, th).cloned())
-                .ok_or_else(|| Error::invalid_argument(format!("unknown target handle {th}")))?,
-        ),
-        None => None,
-    };
-    let group = match target.as_ref() {
-        Some(t) => draws.target(t),
-        None => draws.main(),
+    let target = resolve_draw_group(owner, target_handle)?;
+    let group = match &target {
+        ResolvedGroup::Target(t) => draws.target(t),
+        ResolvedGroup::Main => draws.main(),
+        ResolvedGroup::Shadow => {
+            return Err(Error::invalid_argument("shadow draw group cannot be composited"));
+        }
     };
     let composite =
         composite.map(|c| Composite { opacity: c.opacity, blend: to_layer_blend(c.blend), frame_depth: c.frame_depth });
@@ -877,4 +868,29 @@ pub(crate) fn after_gpu_push(owner: HandleOwner, handle: u64, req: &[u8], payloa
         });
         Ok(())
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use mln_plugin_abi::wire::{WireDepthMode, WireDrawOptions};
+
+    use super::to_draw_options;
+    use crate::error::Error;
+
+    #[test]
+    fn draw_options_reject_a_sub_layer_beyond_the_layers_depth_steps() {
+        let options = |sub_layer| WireDrawOptions {
+            order: 0,
+            opaque: false,
+            depth: WireDepthMode::Layer { sub_layer, write: false },
+            clip: false,
+        };
+        for sub_layer in [3, 255] {
+            let error = to_draw_options(options(sub_layer)).map(|_| ()).unwrap_err();
+            assert_eq!(error, Error::invalid_argument("depth sub_layer must be below 3"), "sub_layer {sub_layer}");
+        }
+        for sub_layer in [0, 1, 2] {
+            assert!(to_draw_options(options(sub_layer)).is_ok(), "sub_layer {sub_layer}");
+        }
+    }
 }

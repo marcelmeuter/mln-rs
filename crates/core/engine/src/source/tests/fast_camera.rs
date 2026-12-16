@@ -107,9 +107,7 @@ impl Network {
                 continue;
             }
             if failing {
-                let mut response = Response::new();
-                response.error = Some(Box::new(ResourceError::new(Reason::Connection, "NetworkError")));
-                pending.responder.send(response);
+                pending.responder.send(Response::error(ResourceError::new(Reason::Connection, "NetworkError")));
                 let mut requests = self.requests.lock();
                 requests.failed.insert(pending.tile.clone());
                 requests.retrying.push(pending);
@@ -121,9 +119,8 @@ impl Network {
 
     /// Answers `pending` with its tile, fresh for an hour.
     fn answer(&self, pending: &Pending) {
-        let mut response = Response::new();
         let data = if pending.tile.starts_with("vector") { &self.vector_tile } else { &self.raster_tile };
-        response.data = Some(Arc::clone(data));
+        let mut response = Response::ok(Arc::clone(data));
         response.caching.expires = Some(Timestamp::from_secs(now().secs_since_epoch() + 3600));
         pending.responder.send(response);
     }
@@ -175,7 +172,7 @@ impl FileSource for Network {
         let tile = format!("{source}/{}/{}/{}", data.z, data.x, data.y);
         // A tile that is still fresh, which the online file source holds
         // until it expires: never answered.
-        if resource.prior_caching.expires.is_some_and(|expires| expires > now()) {
+        if resource.prior.as_ref().is_some_and(|prior| prior.caching.expires.is_some_and(|expires| expires > now())) {
             return;
         }
         let mut requests = self.requests.lock();
@@ -202,8 +199,8 @@ struct Scene {
     raster: Source,
     fill_layers: Vec<Arc<dyn ErasedEvaluatedLayer>>,
     raster_layers: Vec<Arc<dyn ErasedEvaluatedLayer>>,
-    vector_render_source: Box<dyn RenderSource>,
-    raster_render_source: Box<dyn RenderSource>,
+    vector_render_source: RenderSource,
+    raster_render_source: RenderSource,
     store: TileStore,
     laid_out: bool,
 }
@@ -461,6 +458,26 @@ fn pan_to_a_new_world_copy_draws_it_at_once() {
         assert!(scene.is_complete(), "the copies' tiles laid out the data of the loaded ones");
     }
     assert_eq!(BTreeMap::new(), scene.network.requested_again());
+}
+
+/// When multiple world copies of the same tile are visible simultaneously,
+/// the source fetches and lays out the canonical tile once and renders all
+/// visible world copies from that single tile.
+#[test]
+fn two_world_copies_fetch_and_lay_out_once_and_render_both() {
+    let mut scene = Scene::new(Size::new(1024, 256));
+    scene.frames_until_complete(0.0, (0.0, 0.0));
+    scene.frame(0.0, (0.0, 0.0));
+
+    let vector = scene.pyramids()[0];
+    let wraps = scene.vector_wraps();
+    assert!(wraps.len() >= 2, "expected multiple world copies visible simultaneously, got {wraps:?}");
+    assert_eq!(vector.slots().count(), 1, "one canonical tile in the store");
+    let rendered: Vec<_> = vector.rendered().collect();
+    assert_eq!(rendered.len(), wraps.len(), "one rendered entry per visible world copy");
+    let slot = rendered[0].slot;
+    assert!(rendered.iter().all(|entry| entry.slot == slot), "all world copies share the single canonical tile slot");
+    assert_eq!(BTreeMap::new(), scene.network.requested_again(), "each canonical tile is fetched once");
 }
 
 /// A fly from far away into a view at zoom 14 whose tile requests fail, as

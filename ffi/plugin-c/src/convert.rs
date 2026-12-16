@@ -6,15 +6,15 @@ use mln_plugin::{
     CollisionItem, CollisionShape, CollisionShapeKind, Color, ColorMode, Composite, CrsBounds, CrsPoint, CullFaceMode,
     CullFaceSide, CullFaceWinding, D3d12Encoder, D3d12Pass, DepthMode, DistanceMetric, DrawMode, DrawOptions,
     DrawRange, Error, Evaluation, ExprCapabilities, ExprParams, ExprType, FeatureId, FeatureType, FrameInfo,
-    GlslEsAttributePrecision, GlslEsMemberPrecision, GlslEsSource, GlslPrecision, GlslSource, GpuEnd, ImageAlpha,
-    LatLng, LayerBlend, LayerDesc, LayerInput, LendAt, LendEncoder, LendFrame, LendPass, LendStage, LightAnchor,
-    LightInfo, MapMode, MemberPlace, MetalEncoder, MetalPass, MslSource, OpenGlEncoder, OpenGlPass, OverlapMode,
-    PlacementItemState, PlacementParams, PointI16, ProgramDesc, ProjectedPoint, ProjectionDesc, ProjectionMode,
-    ProjectionUbo, ProjectionVariant, PropertyDefault, PropertyDesc, PropertyScope, RenderBackend, ResourceUse,
-    SamplerState, ScreenPoint, ShaderStages, SharedTargetInfo, Status, StyleImageInfo, TerrainMode, TextureChannelType,
-    TextureDesc, TextureFilter, TextureFormat, TextureRead, TextureWrap, TileId, TileMatrixSet, TileOrder,
-    TileTransform, Variants, Vec2, ViewInfo, VulkanContextDescriptor, VulkanEncoder, VulkanPass, WebGpuEncoder,
-    WgslSource,
+    GlslEsAttributePrecision, GlslEsMemberPrecision, GlslEsSource, GlslPrecision, GlslSource, GpuEnd, GroundFrame,
+    ImageAlpha, LatLng, LayerBlend, LayerDesc, LayerInput, LendAt, LendEncoder, LendFrame, LendPass, LendStage,
+    LightAnchor, LightInfo, MapMode, MemberPlace, MetalEncoder, MetalPass, MslSource, OpenGlEncoder, OpenGlPass,
+    OverlapMode, PlacementItemState, PlacementParams, PointI16, ProgramDesc, ProjectedPoint, ProjectionDesc,
+    ProjectionUbo, ProjectionUniforms, ProjectionVariant, PropertyDefault, PropertyDesc, PropertyScope, RenderBackend,
+    ResourceUse, SamplerState, ScreenPoint, ShaderStages, ShadowFrameReceiver, ShadowParams, ShadowTileReceiver,
+    SharedTargetInfo, Status, StyleImageInfo, SubLayer, TerrainMode, TextureChannelType, TextureDesc, TextureFilter,
+    TextureFormat, TextureRead, TextureWrap, TileId, TileMatrixSet, TileOrder, TileTransform, Variants, Vec2, ViewInfo,
+    VulkanContextDescriptor, VulkanEncoder, VulkanPass, WebGpuEncoder, WgslSource,
 };
 use mln_plugin_abi::json::{
     AttributeDescJson, AttributeFormatJson, BlockDescJson, BlockMemberJson, BlockMemberTypeJson, BufferDescJson,
@@ -34,16 +34,14 @@ use mln_plugin_abi::raw;
 use mln_plugin_abi::wire::{
     WireAlignment, WireAttributeFormat, WireCollisionItem, WireCollisionShape, WireCollisionShapeKind, WireColor,
     WireColorMode, WireComposite, WireCullFaceMode, WireCullFaceSide, WireCullFaceWinding, WireDepthMode, WireDrawMode,
-    WireDrawOptions, WireDrawRange, WireFeatureId, WireFeatureType, WireFrameInfo, WireImageAlpha, WireLatLng,
-    WireLayerBlend, WireLightAnchor, WireLightInfo, WireMapMode, WirePlacementItemState, WirePointI16,
-    WireProjectedPoint, WireProjectionUbo, WireProjectionVariant, WireSamplerState, WireScreenPoint,
-    WireSharedTargetInfo, WireStyleImageInfo, WireTextureChannelType, WireTextureFilter, WireTextureFormat,
-    WireTextureWrap, WireTileId, WireTileTransform, WireVec2, WireViewInfo,
+    WireDrawOptions, WireDrawRange, WireFeatureId, WireFeatureType, WireFrameInfo, WireGroundFrame, WireImageAlpha,
+    WireLatLng, WireLayerBlend, WireLightAnchor, WireLightInfo, WireMapMode, WirePlacementItemState, WirePointI16,
+    WireProjectedPoint, WireProjectionUbo, WireProjectionVariant, WireSamplerState, WireScreenPoint, WireShadowFrame,
+    WireShadowTileReceiver, WireSharedTargetInfo, WireStyleImageInfo, WireTextureChannelType, WireTextureFilter,
+    WireTextureFormat, WireTextureWrap, WireTileId, WireTileTransform, WireVec2, WireViewInfo,
 };
 
-// ---------------------------------------------------------------------------
 // Status & Error conversions
-// ---------------------------------------------------------------------------
 
 #[must_use]
 pub(crate) const fn status_from_raw(code: raw::Status) -> Status {
@@ -84,9 +82,7 @@ pub(crate) fn abi_err(err: mln_plugin_abi::AbiError) -> Error {
     Error::native(err.to_string())
 }
 
-// ---------------------------------------------------------------------------
 // Shared scalar & geometry wire conversions
-// ---------------------------------------------------------------------------
 
 #[must_use]
 pub(crate) const fn color_to_wire(c: Color) -> WireColor {
@@ -276,6 +272,16 @@ pub(crate) const fn feature_type_from_wire(ft: WireFeatureType) -> FeatureType {
 }
 
 #[must_use]
+pub(crate) const fn feature_type_to_wire(ft: FeatureType) -> WireFeatureType {
+    match ft {
+        FeatureType::Unknown => WireFeatureType::Unknown,
+        FeatureType::Point => WireFeatureType::Point,
+        FeatureType::LineString => WireFeatureType::LineString,
+        FeatureType::Polygon => WireFeatureType::Polygon,
+    }
+}
+
+#[must_use]
 pub(crate) fn feature_id_from_wire(id: WireFeatureId) -> FeatureId {
     match id {
         WireFeatureId::U64(v) => FeatureId::U64(v),
@@ -340,7 +346,10 @@ pub(crate) const fn collision_item_to_wire(c: CollisionItem) -> WireCollisionIte
         elevation: c.elevation,
         base_box_px: c.base_box_px,
         sort_key: c.sort_key,
-        cross_tile_key: c.cross_tile_key,
+        cross_tile_key: match c.cross_tile_key {
+            Some(key) => key.get(),
+            None => 0,
+        },
         feature_index: c.feature_index,
     }
 }
@@ -387,6 +396,11 @@ pub(crate) const fn view_info_from_wire(v: WireViewInfo) -> ViewInfo {
 }
 
 #[must_use]
+pub(crate) const fn ground_frame_from_wire(f: WireGroundFrame) -> GroundFrame {
+    GroundFrame { east: vec2_from_wire(f.east), north: vec2_from_wire(f.north) }
+}
+
+#[must_use]
 pub(crate) const fn projected_point_from_wire(p: WireProjectedPoint) -> ProjectedPoint {
     ProjectedPoint {
         clip_x: p.clip_x,
@@ -400,6 +414,7 @@ pub(crate) const fn projected_point_from_wire(p: WireProjectedPoint) -> Projecte
 pub(crate) const fn color_mode_to_wire(m: ColorMode) -> WireColorMode {
     match m {
         ColorMode::AlphaBlended => WireColorMode::AlphaBlended,
+        ColorMode::DestinationOver => WireColorMode::DestinationOver,
         ColorMode::Unblended => WireColorMode::Unblended,
         ColorMode::Additive => WireColorMode::Additive,
         ColorMode::Disabled => WireColorMode::Disabled,
@@ -436,7 +451,14 @@ pub(crate) const fn draw_mode_to_wire(m: DrawMode) -> WireDrawMode {
 #[must_use]
 pub(crate) const fn draw_options_to_wire(o: DrawOptions) -> WireDrawOptions {
     let depth = match o.depth {
-        DepthMode::Layer { sub_layer, write } => WireDepthMode::Layer { sub_layer, write },
+        DepthMode::Layer { sub_layer, write } => {
+            let sub_layer = match sub_layer {
+                SubLayer::L0 => 0,
+                SubLayer::L1 => 1,
+                SubLayer::L2 => 2,
+            };
+            WireDepthMode::Layer { sub_layer, write }
+        }
         DepthMode::Off => WireDepthMode::Off,
         DepthMode::Volume { write } => WireDepthMode::Volume { write },
     };
@@ -448,7 +470,6 @@ pub(crate) const fn texture_format_to_wire(f: TextureFormat) -> WireTextureForma
     match f {
         TextureFormat::Rgba8Unorm => WireTextureFormat::Rgba8Unorm,
         TextureFormat::R8Unorm => WireTextureFormat::R8Unorm,
-        TextureFormat::A8Unorm => WireTextureFormat::A8Unorm,
         TextureFormat::R16Float => WireTextureFormat::R16Float,
         TextureFormat::R32Float => WireTextureFormat::R32Float,
         TextureFormat::Rgba16Float => WireTextureFormat::Rgba16Float,
@@ -548,9 +569,7 @@ pub(crate) const fn attribute_format_to_wire(f: AttributeFormat) -> WireAttribut
     }
 }
 
-// ---------------------------------------------------------------------------
 // POD conversions (Evaluation, Lend, GpuEnd)
-// ---------------------------------------------------------------------------
 
 #[must_use]
 pub(crate) const fn lend_at_to_pod(at: LendAt) -> LendAtPod {
@@ -607,8 +626,29 @@ pub(crate) const fn evaluation_to_pod(e: Evaluation) -> EvaluationResultPod {
         reads_collision_shapes: e.reads_collision_shapes,
         reads_backdrop: e.reads_backdrop,
         blends: e.blends,
+        casts_shadow: e.casts_shadow,
         placement,
     }
+}
+
+#[must_use]
+pub(crate) const fn shadow_frame_from_wire(s: WireShadowFrame) -> (ShadowParams, ShadowFrameReceiver) {
+    (
+        ShadowParams {
+            intensity: s.intensity,
+            ground_darkening: s.ground_darkening,
+            normal_bias_m: s.normal_bias_m,
+            depth_bias: s.depth_bias,
+            slope_bias: s.slope_bias,
+            texel_size: s.texel_size,
+        },
+        ShadowFrameReceiver { flat_z: s.flat_z, globe_rows: s.globe_rows },
+    )
+}
+
+#[must_use]
+pub(crate) const fn shadow_tile_receiver_from_wire(rx: WireShadowTileReceiver) -> ShadowTileReceiver {
+    ShadowTileReceiver { flat: rx.flat, globe: rx.globe }
 }
 
 #[must_use]
@@ -739,9 +779,7 @@ pub(crate) fn lend_stage_from_pod(pod: &LendParametersPod) -> LendStage<'_> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Cold-path JSON descriptor conversions
-// ---------------------------------------------------------------------------
 
 #[must_use]
 pub(crate) fn layer_desc_to_json(desc: &LayerDesc<'_>) -> LayerDescJson {
@@ -749,6 +787,7 @@ pub(crate) fn layer_desc_to_json(desc: &LayerDesc<'_>) -> LayerDescJson {
         LayerInput::Frame => LayerInputJson::Frame,
         LayerInput::ViewportTiles => LayerInputJson::ViewportTiles,
         LayerInput::GeometryTiles => LayerInputJson::GeometryTiles,
+        LayerInput::GeometryData => LayerInputJson::GeometryData,
         LayerInput::RasterTiles => LayerInputJson::RasterTiles,
         LayerInput::RasterDemTiles => LayerInputJson::RasterDemTiles,
         LayerInput::SourceTiles => LayerInputJson::SourceTiles,
@@ -821,9 +860,9 @@ pub(crate) fn program_desc_to_json(desc: &ProgramDesc<'_>) -> ProgramDescJson {
         buffers: desc.buffers.iter().map(buffer_desc_to_json).collect(),
         paint_params: desc.paint_params.map(shader_stages_to_json),
         projection: match desc.projection {
-            ProjectionMode::None => ProjectionModeJson::None,
-            ProjectionMode::PerDraw => ProjectionModeJson::PerDraw,
-            ProjectionMode::Own => ProjectionModeJson::Own,
+            ProjectionUniforms::None => ProjectionModeJson::None,
+            ProjectionUniforms::PerDraw => ProjectionModeJson::PerDraw,
+            ProjectionUniforms::Own => ProjectionModeJson::Own,
         },
         attributes: desc.attributes.iter().map(attribute_desc_to_json).collect(),
         instance_attributes: desc.instance_attributes.iter().map(attribute_desc_to_json).collect(),
@@ -941,6 +980,7 @@ fn texture_desc_to_json(t: &TextureDesc<'_>) -> TextureDescJson {
         TextureRead::Filtered => TextureReadJson::Filtered,
         TextureRead::Unfiltered => TextureReadJson::Unfiltered,
         TextureRead::Texels => TextureReadJson::Texels,
+        TextureRead::DepthCompare => TextureReadJson::DepthCompare,
     };
     TextureDescJson {
         name: t.name.to_owned(),

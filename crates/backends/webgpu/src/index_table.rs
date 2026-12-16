@@ -21,6 +21,10 @@ pub(crate) struct IndexTable {
     stride: u32,
     /// The buffer, the bind group over it and the entries it holds.
     table: Option<(wgpu::Buffer, wgpu::BindGroup, u32)>,
+    /// Replaced buffers waiting to be destroyed once any commands referencing
+    /// them have been submitted.
+    #[cfg(target_family = "wasm")]
+    retired: Vec<wgpu::Buffer>,
 }
 
 impl IndexTable {
@@ -40,7 +44,13 @@ impl IndexTable {
         });
         let alignment = device.limits().min_uniform_buffer_offset_alignment;
         let stride = (INDEX_ENTRY_SIZE as u32).next_multiple_of(alignment);
-        IndexTable { layout, stride, table: None }
+        IndexTable {
+            layout,
+            stride,
+            table: None,
+            #[cfg(target_family = "wasm")]
+            retired: Vec::new(),
+        }
     }
 
     /// The layout of the group, which every shader's index group uses.
@@ -85,8 +95,22 @@ impl IndexTable {
             }],
         });
         let size = buffer.size();
-        self.table = Some((buffer, bind_group, capacity));
+        if let Some((old_buffer, _, _)) = self.table.replace((buffer, bind_group, capacity)) {
+            #[cfg(target_family = "wasm")]
+            self.retired.push(old_buffer);
+            #[cfg(not(target_family = "wasm"))]
+            drop(old_buffer);
+        }
         Some((replaced, size))
+    }
+
+    /// Explicitly destroys replaced index table buffers once any commands
+    /// referencing them have been submitted.
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn destroy_retired(&mut self) {
+        for buffer in self.retired.drain(..) {
+            buffer.destroy();
+        }
     }
 
     /// The bind group and the dynamic offset that select `index`, `None` if
@@ -94,6 +118,16 @@ impl IndexTable {
     pub(crate) fn get(&self, index: u32) -> Option<(&wgpu::BindGroup, u32)> {
         let (_, bind_group, capacity) = self.table.as_ref()?;
         (index < *capacity).then(|| (bind_group, index * self.stride))
+    }
+}
+
+#[cfg(target_family = "wasm")]
+impl Drop for IndexTable {
+    fn drop(&mut self) {
+        self.destroy_retired();
+        if let Some((buffer, _, _)) = self.table.take() {
+            buffer.destroy();
+        }
     }
 }
 

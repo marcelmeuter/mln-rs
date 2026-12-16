@@ -240,6 +240,7 @@ static bool log_contains(const event_log* log, uint32_t type, uint64_t source) {
 
 typedef enum scenario {
   SCENARIO_CAMERA,
+  SCENARIO_NOTCH,
   SCENARIO_RENDER,
   SCENARIO_STILL_IMAGE_FAILURE,
   SCENARIO_OFFLINE,
@@ -288,20 +289,43 @@ static void check_render_frame(
   );
 }
 
+static void check_camera_notch(
+  const recorded_event* record, const scenario_context* context
+) {
+  (void)context;
+  const mln_runtime_event_camera_notch notch = record->event.payload.camera_notch;
+  TEST_ASSERT_EQUAL_UINT32(MLN_CAMERA_AXIS_ZOOM, notch.axis);
+  TEST_ASSERT_EQUAL_DOUBLE(0.5, notch.value);
+  TEST_ASSERT_EQUAL_UINT32(7, notch.kind);
+  TEST_ASSERT_EQUAL_UINT32(MLN_CAMERA_NOTCH_SOURCE_ACTIVE, notch.source);
+}
+
+static void check_camera_motion(
+  const recorded_event* record, const scenario_context* context
+) {
+  (void)context;
+  const mln_runtime_event_camera_motion motion =
+    record->event.payload.camera_motion;
+  if (record->event.type == MLN_RUNTIME_EVENT_MAP_CAMERA_IS_CHANGING) {
+    TEST_ASSERT_TRUE(motion.transition_in_progress);
+  }
+  TEST_ASSERT_FALSE(motion.gesture_in_progress);
+}
+
 static void check_camera_change(
   const recorded_event* record, const scenario_context* context
 ) {
   (void)context;
-  const uint32_t mode = record->event.payload.camera_change.mode;
+  const mln_runtime_event_camera_change change =
+    record->event.payload.camera_change;
   TEST_ASSERT_TRUE(
-    mode == MLN_CAMERA_CHANGE_MODE_IMMEDIATE ||
-    mode == MLN_CAMERA_CHANGE_MODE_ANIMATED
+    change.mode == MLN_CAMERA_CHANGE_MODE_IMMEDIATE ||
+    change.mode == MLN_CAMERA_CHANGE_MODE_ANIMATED
   );
   // The scenario's changes are commands, which report no parts.
-  TEST_ASSERT_EQUAL_UINT32(
-    MLN_CAMERA_CHANGE_SOURCE_COMMAND, record->event.payload.camera_change.source
-  );
-  TEST_ASSERT_EQUAL_UINT32(0, record->event.payload.camera_change.parts);
+  TEST_ASSERT_EQUAL_UINT32(MLN_CAMERA_CHANGE_SOURCE_COMMAND, change.source);
+  TEST_ASSERT_EQUAL_UINT32(0, change.parts);
+  TEST_ASSERT_FALSE(change.gesture_in_progress);
 }
 
 // The scenario's only failed load is a style JSON that doesn't parse.
@@ -338,7 +362,7 @@ static void check_tile_action(
   TEST_ASSERT_EQUAL_STRING(geojson_source_id, record->strings[0]);
   const mln_runtime_event_tile_action* action =
     &record->event.payload.tile_action;
-  TEST_ASSERT_LESS_OR_EQUAL_UINT32(MLN_TILE_OPERATION_NULL, action->operation);
+  TEST_ASSERT_LESS_OR_EQUAL_UINT32(MLN_TILE_OPERATION_CANCELLED, action->operation);
   const mln_tile_id* tile = &action->tile_id;
   TEST_ASSERT_LESS_OR_EQUAL_UINT32(tile->overscaled_z, tile->canonical_z);
   TEST_ASSERT_LESS_THAN_UINT32(32, tile->canonical_z);
@@ -421,10 +445,18 @@ static const payload_row payload_rows[] = {
   {MLN_RUNTIME_EVENT_MAP_CAMERA_WILL_CHANGE, SCENARIO_CAMERA, MAP,
    MLN_RUNTIME_EVENT_PAYLOAD_CAMERA_CHANGE,
    sizeof(mln_runtime_event_camera_change), .check = check_camera_change},
-  {MLN_RUNTIME_EVENT_MAP_CAMERA_IS_CHANGING, SCENARIO_RENDER, MAP},
+  {MLN_RUNTIME_EVENT_MAP_CAMERA_IS_CHANGING, SCENARIO_RENDER, MAP,
+   MLN_RUNTIME_EVENT_PAYLOAD_CAMERA_MOTION,
+   sizeof(mln_runtime_event_camera_motion), .check = check_camera_motion},
   {MLN_RUNTIME_EVENT_MAP_CAMERA_DID_CHANGE, SCENARIO_CAMERA, MAP,
    MLN_RUNTIME_EVENT_PAYLOAD_CAMERA_CHANGE,
    sizeof(mln_runtime_event_camera_change), .check = check_camera_change},
+  {MLN_RUNTIME_EVENT_MAP_CAMERA_NOTCH, SCENARIO_NOTCH, MAP,
+   MLN_RUNTIME_EVENT_PAYLOAD_CAMERA_NOTCH,
+   sizeof(mln_runtime_event_camera_notch), .check = check_camera_notch},
+  {MLN_RUNTIME_EVENT_MAP_CAMERA_MOTION_CHANGED, SCENARIO_CAMERA, MAP,
+   MLN_RUNTIME_EVENT_PAYLOAD_CAMERA_MOTION,
+   sizeof(mln_runtime_event_camera_motion), .check = check_camera_motion},
   {MLN_RUNTIME_EVENT_MAP_STYLE_LOADED, SCENARIO_RENDER, MAP},
   {MLN_RUNTIME_EVENT_MAP_LOADING_STARTED, SCENARIO_RENDER, MAP},
   {MLN_RUNTIME_EVENT_MAP_LOADING_FINISHED, SCENARIO_RENDER, MAP},
@@ -603,6 +635,33 @@ static size_t log_next(
   return log->count;
 }
 
+static void a_zoom_delta_reports_a_map_notch_without_a_tick(void) {
+  mln_runtime runtime = mln_test_create_runtime();
+  mln_map map = mln_test_create_map(runtime);
+  mln_map_options options = {.size = sizeof(options), .fields = MLN_MAP_OPTION_NOTCHES};
+  options.notches.zoom.notch_count = 1;
+  options.notches.zoom.notches[0] = (mln_axis_notch){.spacing = 1, .offset = 0.5, .kind = 7};
+  MLN_TEST_AWAIT_OK(mln_map_set_options(map, &options, &completion.descriptor, NULL));
+  mln_gesture_recognizer recognizer = MLN_HANDLE_NULL;
+  MLN_TEST_OK(mln_gesture_recognizer_create(map, NULL, &recognizer, NULL));
+  mln_gesture_input delta = {
+    .size = sizeof(delta), .type = MLN_GESTURE_INPUT_DELTA
+  };
+  delta.data.delta.zoom = 1;
+  mln_gesture_result result = {.size = sizeof(result)};
+  MLN_TEST_OK(mln_gesture_recognizer_handle(recognizer, &delta, 0, &result, NULL));
+  TEST_ASSERT_TRUE(result.handled);
+  TEST_ASSERT_EQUAL_size_t(0, result.event_count);
+  MLN_TEST_OK(mln_test_map_fence(map));
+  const scenario_context context = {.runtime = runtime, .map = map};
+  log_reset(&scenario_log);
+  log_drain(runtime, &scenario_log);
+  check_scenario_rows(SCENARIO_NOTCH, &scenario_log, &context);
+  mln_handle_dispose(recognizer, NULL);
+  mln_test_destroy_map(map);
+  mln_test_destroy_runtime(runtime);
+}
+
 static void camera_events_carry_their_change_mode(void) {
   mln_runtime runtime = mln_test_create_runtime();
   mln_map map = mln_test_create_map(runtime);
@@ -620,11 +679,19 @@ static void camera_events_carry_their_change_mode(void) {
     MLN_CAMERA_CHANGE_MODE_IMMEDIATE,
     jump_will->event.payload.camera_change.mode
   );
+  TEST_ASSERT_FALSE(jump_will->event.payload.camera_change.gesture_in_progress);
+  TEST_ASSERT_FALSE(
+    jump_will->event.payload.camera_change.transition_in_progress
+  );
   const recorded_event* jump_did =
     log_find(log, MLN_RUNTIME_EVENT_MAP_CAMERA_DID_CHANGE, map);
   TEST_ASSERT_NOT_NULL(jump_did);
   TEST_ASSERT_EQUAL_UINT32(
     MLN_CAMERA_CHANGE_MODE_IMMEDIATE, jump_did->event.payload.camera_change.mode
+  );
+  TEST_ASSERT_FALSE(jump_did->event.payload.camera_change.gesture_in_progress);
+  TEST_ASSERT_FALSE(
+    jump_did->event.payload.camera_change.transition_in_progress
   );
 
   const size_t ease_start = log->count;
@@ -640,9 +707,27 @@ static void camera_events_carry_their_change_mode(void) {
     MLN_CAMERA_CHANGE_MODE_ANIMATED,
     log->events[ease_will].event.payload.camera_change.mode
   );
+  TEST_ASSERT_FALSE(
+    log->events[ease_will].event.payload.camera_change.gesture_in_progress
+  );
+  TEST_ASSERT_TRUE(
+    log->events[ease_will].event.payload.camera_change.transition_in_progress
+  );
+  const size_t ease_motion_start = log_next(
+    log, ease_will, MLN_RUNTIME_EVENT_MAP_CAMERA_MOTION_CHANGED, map
+  );
+  TEST_ASSERT_LESS_THAN_size_t(log->count, ease_motion_start);
+  TEST_ASSERT_FALSE(
+    log->events[ease_motion_start]
+      .event.payload.camera_motion.gesture_in_progress
+  );
+  TEST_ASSERT_TRUE(
+    log->events[ease_motion_start]
+      .event.payload.camera_motion.transition_in_progress
+  );
   // Stopping the animation ends it with an animated change.
   MLN_TEST_AWAIT_OK(
-    mln_map_cancel_camera_transitions(map, &completion.descriptor, NULL)
+    mln_map_cancel_camera_transitions(map, NULL, &completion.descriptor, NULL)
   );
   log_drain(runtime, log);
   const size_t ease_did =
@@ -651,6 +736,22 @@ static void camera_events_carry_their_change_mode(void) {
   TEST_ASSERT_EQUAL_UINT32(
     MLN_CAMERA_CHANGE_MODE_ANIMATED,
     log->events[ease_did].event.payload.camera_change.mode
+  );
+  TEST_ASSERT_FALSE(
+    log->events[ease_did].event.payload.camera_change.gesture_in_progress
+  );
+  TEST_ASSERT_FALSE(
+    log->events[ease_did].event.payload.camera_change.transition_in_progress
+  );
+  const size_t ease_motion_end =
+    log_next(log, ease_did, MLN_RUNTIME_EVENT_MAP_CAMERA_MOTION_CHANGED, map);
+  TEST_ASSERT_LESS_THAN_size_t(log->count, ease_motion_end);
+  TEST_ASSERT_FALSE(
+    log->events[ease_motion_end].event.payload.camera_motion.gesture_in_progress
+  );
+  TEST_ASSERT_FALSE(
+    log->events[ease_motion_end]
+      .event.payload.camera_motion.transition_in_progress
   );
 
   check_scenario_rows(SCENARIO_CAMERA, log, &context);
@@ -663,10 +764,10 @@ static void render_one_frame(
   const mln_test_render_fixture* fixture, mln_runtime runtime, event_log* log
 ) {
   mln_frame_demand demand = {.size = sizeof(mln_frame_demand)};
-  MLN_TEST_OK(mln_render_session_demand_frame(fixture->session, &demand, NULL));
+  MLN_TEST_OK(mln_map_demand_frame(fixture->map, &demand, NULL));
   const mln_render_frame_batch frames =
     mln_test_render_wait_for_results(fixture);
-  mln_render_frame_batch_release(frames);
+  mln_handle_dispose(frames, NULL);
   if (log != NULL) {
     log_drain(runtime, log);
   }
@@ -697,8 +798,9 @@ static void rendering_a_style_to_idle_reports_its_lifecycle(void) {
   event_log* log = &scenario_log;
   log_reset(log);
 
-  MLN_TEST_AWAIT_OK(mln_map_set_style_json(
-    map, MLN_BUFFER_LITERAL(render_style_json), &completion.descriptor, NULL
+  MLN_TEST_AWAIT_OK(mln_map_set_style(
+    map, MLN_TEST_JSON_TEXT(MLN_BUFFER_LITERAL(render_style_json)),
+    &completion.descriptor, NULL
   ));
   render_until_logged(&fixture, runtime, log, MLN_RUNTIME_EVENT_MAP_IDLE, map);
 
@@ -738,11 +840,11 @@ static void rendering_a_style_to_idle_reports_its_lifecycle(void) {
 }
 
 static mln_map create_static_map(mln_runtime runtime, uint64_t event_mask) {
-  mln_map_options options = mln_test_map_options();
+  mln_map_create_options options = mln_test_map_options();
   options.map_mode = MLN_MAP_MODE_STATIC;
   options.initial_extent.width = 64;
   options.initial_extent.height = 64;
-  options.fields |= MLN_MAP_OPTION_EVENT_MASK;
+  options.fields |= MLN_MAP_CREATE_OPTION_EVENT_MASK;
   options.event_mask = event_mask;
   return mln_test_create_map_with_options(runtime, &options);
 }
@@ -819,13 +921,14 @@ static void failed_loads_report_their_text(void) {
 
   MLN_TEST_AWAIT_COMMAND(
     MLN_STATUS_INVALID_ARGUMENT,
-    mln_map_set_style_json(
-      map, MLN_BUFFER_LITERAL("{"), &completion.descriptor, NULL
+    mln_map_set_style(
+      map, MLN_TEST_JSON_TEXT(MLN_BUFFER_LITERAL("{")), &completion.descriptor,
+      NULL
     )
   );
-  MLN_TEST_AWAIT_OK(mln_map_set_style_json(
-    map, MLN_BUFFER_LITERAL(remote_source_style_json), &completion.descriptor,
-    NULL
+  MLN_TEST_AWAIT_OK(mln_map_set_style(
+    map, MLN_TEST_JSON_TEXT(MLN_BUFFER_LITERAL(remote_source_style_json)),
+    &completion.descriptor, NULL
   ));
   char still_diagnostic[MLN_DIAGNOSTIC_MESSAGE_CAPACITY] = "";
   MLN_TEST_STATUS(
@@ -869,8 +972,9 @@ static void expect_style_url_failure(
   log_reset(&scenario_log);
   MLN_TEST_AWAIT_COMMAND(
     MLN_STATUS_NATIVE_ERROR,
-    mln_map_set_style_url(
-      map, mln_buffer_view_from_cstr(url), &completion.descriptor, NULL
+    mln_map_set_style(
+      map, MLN_TEST_JSON_URL(mln_buffer_view_from_cstr(url)),
+      &completion.descriptor, NULL
     )
   );
   log_drain(runtime, &scenario_log);
@@ -1002,8 +1106,9 @@ static void a_callback_handler_reads_the_ids_in_its_payloads(void) {
   mln_test_render_fixture fixture = {0};
   TEST_ASSERT_TRUE(mln_test_render_fixture_create_offscreen(map, &fixture));
 
-  MLN_TEST_AWAIT_OK(mln_map_set_style_json(
-    map, MLN_BUFFER_LITERAL(id_style_json), &completion.descriptor, NULL
+  MLN_TEST_AWAIT_OK(mln_map_set_style(
+    map, MLN_TEST_JSON_TEXT(MLN_BUFFER_LITERAL(id_style_json)),
+    &completion.descriptor, NULL
   ));
   const mln_test_deadline deadline = mln_test_deadline_default();
   mln_test_watchdog_note("rendering until every payload ID arrives");
@@ -1015,7 +1120,7 @@ static void a_callback_handler_reads_the_ids_in_its_payloads(void) {
   }
   mln_test_watchdog_note(NULL);
   MLN_TEST_AWAIT_OK(
-    mln_runtime_clear_event_handler(runtime, &completion.descriptor, NULL)
+    mln_runtime_set_event_handler(runtime, NULL, &completion.descriptor, NULL)
   );
 
   mln_test_render_fixture_destroy(&fixture);
@@ -1030,17 +1135,14 @@ static void an_observed_offline_download_reports_status_and_errors(void) {
 
   const mln_offline_region_definition definition = {
     .size = sizeof(mln_offline_region_definition),
+    .style_url = mln_buffer_view_from_cstr(offline_style_url),
+    .min_zoom = 0.0,
+    .max_zoom = 1.0,
+    .pixel_ratio = 1.0F,
     .type = MLN_OFFLINE_REGION_DEFINITION_TILE_PYRAMID,
-    .data.tile_pyramid = {
-      .style_url = mln_buffer_view_from_cstr(offline_style_url),
-      .bounds =
-        {
-          .southwest = {.latitude = 1.0, .longitude = 2.0},
-          .northeast = {.latitude = 3.0, .longitude = 4.0},
-        },
-      .min_zoom = 0.0,
-      .max_zoom = 1.0,
-      .pixel_ratio = 1.0F,
+    .shape.bounds = {
+      .southwest = {.latitude = 1.0, .longitude = 2.0},
+      .northeast = {.latitude = 3.0, .longitude = 4.0},
     },
   };
   mln_test_completion create =
@@ -1054,12 +1156,22 @@ static void an_observed_offline_download_reports_status_and_errors(void) {
   mln_test_drain_all(runtime);
   log_reset(&scenario_log);
 
-  MLN_TEST_AWAIT_OK(mln_runtime_set_offline_region_observed(
-    runtime, info.id, MLN_RUNTIME_EVENT_FLAG_ALL_RUNTIME_EVENTS,
+  MLN_TEST_AWAIT_OK(mln_runtime_update_offline_region(
+    runtime, info.id,
+    &(mln_offline_region_update){
+      .size = sizeof(mln_offline_region_update),
+      .fields = MLN_OFFLINE_REGION_UPDATE_OBSERVED_EVENTS,
+      .observed_events = MLN_RUNTIME_EVENT_FLAG_ALL_RUNTIME_EVENTS
+    },
     &completion.descriptor, NULL
   ));
-  MLN_TEST_AWAIT_OK(mln_runtime_set_offline_region_download_state(
-    runtime, info.id, MLN_OFFLINE_REGION_DOWNLOAD_ACTIVE,
+  MLN_TEST_AWAIT_OK(mln_runtime_update_offline_region(
+    runtime, info.id,
+    &(mln_offline_region_update){
+      .size = sizeof(mln_offline_region_update),
+      .fields = MLN_OFFLINE_REGION_UPDATE_DOWNLOAD_STATE,
+      .download_state = MLN_OFFLINE_REGION_DOWNLOAD_ACTIVE
+    },
     &completion.descriptor, NULL
   ));
   TEST_ASSERT_TRUE(mln_test_await(
@@ -1067,8 +1179,13 @@ static void an_observed_offline_download_reports_status_and_errors(void) {
     "offline status and response error events"
   ));
   log_drain(runtime, &scenario_log);
-  MLN_TEST_AWAIT_OK(mln_runtime_set_offline_region_download_state(
-    runtime, info.id, MLN_OFFLINE_REGION_DOWNLOAD_INACTIVE,
+  MLN_TEST_AWAIT_OK(mln_runtime_update_offline_region(
+    runtime, info.id,
+    &(mln_offline_region_update){
+      .size = sizeof(mln_offline_region_update),
+      .fields = MLN_OFFLINE_REGION_UPDATE_DOWNLOAD_STATE,
+      .download_state = MLN_OFFLINE_REGION_DOWNLOAD_INACTIVE
+    },
     &completion.descriptor, NULL
   ));
   log_drain(runtime, &scenario_log);
@@ -1084,27 +1201,6 @@ static bool source_change_logged(void* context) {
          log_contains(
            &scenario_log, MLN_RUNTIME_EVENT_MAP_SOURCE_CHANGED, scenario->map
          );
-}
-
-typedef struct attribution_probe {
-  atomic_bool done;
-  mln_status status;
-  char attribution[32];
-} attribution_probe;
-
-static void copy_attribution(
-  void* user_data, const mln_completion_result* result
-) {
-  attribution_probe* probe = user_data;
-  probe->status = result->status;
-  if (result->status == MLN_STATUS_OK && result->value_count == 1) {
-    const mln_style_source_info* info = result->value;
-    snprintf(
-      probe->attribution, sizeof(probe->attribution), "%.*s",
-      (int)info->attribution.size, (const char*)info->attribution.data
-    );
-  }
-  mln_test_flag_set(&probe->done);
 }
 
 static void a_source_reports_the_description_its_tilejson_brings(void) {
@@ -1124,8 +1220,9 @@ static void a_source_reports_the_description_its_tilejson_brings(void) {
   mln_test_drain_all(runtime);
   log_reset(&scenario_log);
 
-  MLN_TEST_AWAIT_OK(mln_map_set_style_json(
-    map, MLN_BUFFER_LITERAL(tilejson_style_json), &completion.descriptor, NULL
+  MLN_TEST_AWAIT_OK(mln_map_set_style(
+    map, MLN_TEST_JSON_TEXT(MLN_BUFFER_LITERAL(tilejson_style_json)),
+    &completion.descriptor, NULL
   ));
   TEST_ASSERT_TRUE(mln_test_await(
     source_change_logged, &context, mln_test_deadline_default(),
@@ -1133,19 +1230,13 @@ static void a_source_reports_the_description_its_tilejson_brings(void) {
   ));
   check_scenario_rows(SCENARIO_SOURCE_DESCRIPTION, &scenario_log, &context);
 
-  attribution_probe probe = {.status = MLN_STATUS_INVALID_STATE};
-  atomic_init(&probe.done, false);
-  const mln_completion query = {
-    .size = sizeof(mln_completion),
-    .callback = copy_attribution,
-    .user_data = &probe,
-  };
-  MLN_TEST_OK(mln_map_get_style_source(
-    map, mln_buffer_view_from_cstr(tilejson_source_id), &query, NULL
-  ));
-  TEST_ASSERT_TRUE(mln_test_wait_for_flag(&probe.done));
-  MLN_TEST_OK(probe.status);
-  TEST_ASSERT_EQUAL_STRING("Served tiles", probe.attribution);
+  char json[512];
+  TEST_ASSERT_TRUE(
+    mln_test_style_read_source(map, tilejson_source_id, json, sizeof(json))
+  );
+  TEST_ASSERT_NOT_NULL_MESSAGE(
+    strstr(json, "\"attribution\":\"Served tiles\""), json
+  );
 
   mln_test_destroy_map(map);
   mln_test_destroy_runtime(runtime);
@@ -1161,10 +1252,10 @@ static void sprites_and_glyphs_name_the_resource_they_report(void) {
   mln_test_provider_install(runtime, provider);
   // Neither range has "A", which the system's fonts would then draw: their
   // glyph events would come at a time of their own, from a font face.
-  mln_map_options options = mln_test_map_options();
+  mln_map_create_options options = mln_test_map_options();
   options.initial_extent.width = 64;
   options.initial_extent.height = 64;
-  options.fields |= MLN_MAP_OPTION_SYSTEM_FONTS_ENABLED;
+  options.fields |= MLN_MAP_CREATE_OPTION_SYSTEM_FONTS_ENABLED;
   options.system_fonts_enabled = false;
   mln_map map = mln_test_create_map_with_options(runtime, &options);
   const scenario_context context = {.runtime = runtime, .map = map};
@@ -1174,8 +1265,9 @@ static void sprites_and_glyphs_name_the_resource_they_report(void) {
   event_log* log = &scenario_log;
   log_reset(log);
 
-  MLN_TEST_AWAIT_OK(mln_map_set_style_json(
-    map, MLN_BUFFER_LITERAL(resource_style_json), &completion.descriptor, NULL
+  MLN_TEST_AWAIT_OK(mln_map_set_style(
+    map, MLN_TEST_JSON_TEXT(MLN_BUFFER_LITERAL(resource_style_json)),
+    &completion.descriptor, NULL
   ));
   static const uint32_t awaited[] = {
     MLN_RUNTIME_EVENT_MAP_SPRITE_REQUESTED,
@@ -1217,12 +1309,12 @@ static void a_failed_sprite_names_itself_to_a_failed_still_image(void) {
   TEST_ASSERT_TRUE(mln_test_render_fixture_create_offscreen(map, &fixture));
   log_reset(&scenario_log);
 
-  MLN_TEST_AWAIT_OK(mln_map_set_style_json(
+  MLN_TEST_AWAIT_OK(mln_map_set_style(
     map,
-    MLN_BUFFER_LITERAL(
+    MLN_TEST_JSON_TEXT(MLN_BUFFER_LITERAL(
       "{\"version\":8,\"sprite\":\"test://sprites/bad\",\"sources\":{},"
       "\"layers\":[{\"id\":\"bg\",\"type\":\"background\"}]}"
-    ),
+    )),
     &completion.descriptor, NULL
   ));
   char still_diagnostic[MLN_DIAGNOSTIC_MESSAGE_CAPACITY] = "";
@@ -1255,8 +1347,9 @@ static void a_failed_sprite_names_itself_to_a_failed_still_image(void) {
 static void a_map_created_with_an_empty_mask_queues_nothing(void) {
   mln_runtime runtime = mln_test_create_runtime();
   mln_map map = create_static_map(runtime, MLN_RUNTIME_EVENT_FLAG_NONE);
-  MLN_TEST_AWAIT_OK(mln_map_set_style_json(
-    map, mln_test_background_style_json, &completion.descriptor, NULL
+  MLN_TEST_AWAIT_OK(mln_map_set_style(
+    map, MLN_TEST_JSON_TEXT(mln_test_background_style_json),
+    &completion.descriptor, NULL
   ));
   submit_camera(map, MLN_CAMERA_UPDATE_MODE_JUMP, 2.0, 0, 0.0);
   mln_test_render_fixture fixture = {0};
@@ -1276,6 +1369,7 @@ static void a_map_created_with_an_empty_mask_queues_nothing(void) {
 MLN_TEST_GROUP {
   RUN_TEST(every_event_type_has_one_payload_row);
   RUN_TEST(camera_events_carry_their_change_mode);
+  RUN_TEST(a_zoom_delta_reports_a_map_notch_without_a_tick);
   RUN_TEST(rendering_a_style_to_idle_reports_its_lifecycle);
   RUN_TEST(failed_loads_report_their_text);
   RUN_TEST(a_failed_style_load_names_its_kind);

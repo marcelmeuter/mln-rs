@@ -92,7 +92,7 @@ static void dart_wakes_post_zero_per_wake_and_one_on_release(void) {
 // it to an owner token.
 static mln_map create_untracked_map(mln_runtime runtime) {
   mln_test_completion completion = mln_test_completion_default(0);
-  const mln_map_options options = mln_test_map_options();
+  const mln_map_create_options options = mln_test_map_options();
   mln_map map = MLN_HANDLE_NULL;
   MLN_TEST_OK(mln_runtime_create_map(
     runtime, &options, &map, &completion.descriptor, NULL
@@ -155,14 +155,11 @@ static void a_failed_finalization_logs_one_error(void) {
   static finalization_failure_probe probe;
   memset(&probe, 0, sizeof(probe));
   atomic_init(&probe.errors, 0);
-  mln_runtime runtime = mln_test_create_runtime();
-  mln_map map = mln_test_create_map(runtime);
-  // A released projection's handle is stale, and releasing it again fails.
-  mln_map_projection projection = MLN_HANDLE_NULL;
-  MLN_TEST_OK(mln_map_projection_create(map, NULL, &projection, NULL));
-  void* token = mln_binding_owner_token_create(projection);
+  // A value that the library never issued is no handle, so disposing of it
+  // fails.
+  const uint64_t not_a_handle = UINT64_C(0xFF00000000000001);
+  void* token = mln_binding_owner_token_create(not_a_handle);
   TEST_ASSERT_NOT_NULL(token);
-  mln_map_projection_release(projection);
 
   // Error records are synchronous under the default async mask.
   const mln_log_handler handler = {
@@ -172,7 +169,7 @@ static void a_failed_finalization_logs_one_error(void) {
   };
   MLN_TEST_OK(mln_log_set_callback(&handler, NULL));
   mln_binding_owner_finalize(token);
-  MLN_TEST_OK(mln_log_clear_callback(NULL));
+  MLN_TEST_OK(mln_log_set_callback(NULL, NULL));
 
   TEST_ASSERT_EQUAL_UINT32(1, atomic_load(&probe.errors));
   TEST_ASSERT_EQUAL_UINT32(MLN_LOG_SEVERITY_ERROR, probe.severity);
@@ -180,33 +177,30 @@ static void a_failed_finalization_logs_one_error(void) {
   char expected[64];
   snprintf(
     expected, sizeof(expected), "handle=%llu status=",
-    (unsigned long long)projection
+    (unsigned long long)not_a_handle
   );
   TEST_ASSERT_NOT_NULL(strstr(probe.message, expected));
-  mln_test_destroy_map(map);
-  mln_test_destroy_runtime(runtime);
 }
 
-static void an_acquired_frame_token_discards_before_or_after_its_session(void) {
+static void an_acquired_frame_token_discards_before_or_after_its_map(void) {
   static finalization_failure_probe probe;
-  for (int session_first = 0; session_first <= 1; session_first += 1) {
+  for (int map_first = 0; map_first <= 1; map_first += 1) {
     memset(&probe, 0, sizeof(probe));
     atomic_init(&probe.errors, 0);
 
     mln_runtime runtime = mln_test_create_runtime();
-    mln_map map = mln_test_create_map(runtime);
+    mln_map map =
+      map_first ? create_untracked_map(runtime) : mln_test_create_map(runtime);
     mln_test_render_prepare_map(map);
     mln_test_render_fixture fixture = {0};
     TEST_ASSERT_TRUE(mln_test_render_fixture_create_borrowed(map, &fixture));
 
     mln_test_render_demand_forced(&fixture, 1);
     mln_render_frame_batch batch = mln_test_render_wait_for_results(&fixture);
-    mln_render_frame_batch_release(batch);
+    mln_handle_dispose(batch, NULL);
 
     mln_acquired_frame frame = MLN_HANDLE_NULL;
-    MLN_TEST_OK(
-      mln_render_session_acquire_frame(fixture.session, &frame, NULL)
-    );
+    MLN_TEST_OK(mln_map_acquire_frame(fixture.map, &frame, NULL));
     TEST_ASSERT_NOT_EQUAL_UINT64(MLN_HANDLE_NULL, frame);
 
     void* frame_token = mln_binding_owner_token_create(frame);
@@ -218,26 +212,22 @@ static void an_acquired_frame_token_discards_before_or_after_its_session(void) {
       .user_data = &probe,
     };
     MLN_TEST_OK(mln_log_set_callback(&handler, NULL));
-    if (session_first) {
-      void* session_token = mln_binding_owner_token_create(fixture.session);
-      TEST_ASSERT_NOT_NULL(session_token);
-      mln_binding_owner_finalize(session_token);
+    if (map_first) {
+      void* map_token = mln_binding_owner_token_create(fixture.map);
+      TEST_ASSERT_NOT_NULL(map_token);
+      mln_binding_owner_finalize(map_token);
     }
     mln_binding_owner_finalize(frame_token);
-    MLN_TEST_OK(mln_log_clear_callback(NULL));
+    MLN_TEST_OK(mln_log_set_callback(NULL, NULL));
 
     TEST_ASSERT_EQUAL_UINT32(0, atomic_load(&probe.errors));
     mln_render_frame_result result = {.size = sizeof(mln_render_frame_result)};
     MLN_TEST_INVALID_STATE(
       mln_acquired_frame_get_result(frame, &result, NULL)
     );
-    if (!session_first) {
-      mln_render_session_snapshot snapshot = {
-        .size = sizeof(mln_render_session_snapshot)
-      };
-      MLN_TEST_OK(
-        mln_render_session_get_snapshot(fixture.session, &snapshot, NULL)
-      );
+    if (!map_first) {
+      mln_render_snapshot snapshot = {.size = sizeof(mln_render_snapshot)};
+      MLN_TEST_OK(mln_map_get_render_snapshot(fixture.map, &snapshot, NULL));
       TEST_ASSERT_EQUAL_UINT32(0, snapshot.acquired_frame_count);
     }
 
@@ -245,7 +235,9 @@ static void an_acquired_frame_token_discards_before_or_after_its_session(void) {
     mln_test_render_fixture_keep_graphics_until_exit(&fixture);
 #endif
     mln_test_render_fixture_destroy(&fixture);
-    mln_test_destroy_map(map);
+    if (!map_first) {
+      mln_test_destroy_map(map);
+    }
     mln_test_destroy_runtime(runtime);
   }
 }
@@ -254,5 +246,5 @@ MLN_TEST_GROUP {
   RUN_TEST(dart_wakes_post_zero_per_wake_and_one_on_release);
   RUN_TEST(an_owner_token_disposes_its_owner_only_when_finalized);
   RUN_TEST(a_failed_finalization_logs_one_error);
-  RUN_TEST(an_acquired_frame_token_discards_before_or_after_its_session);
+  RUN_TEST(an_acquired_frame_token_discards_before_or_after_its_map);
 }

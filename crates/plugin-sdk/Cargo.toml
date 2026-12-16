@@ -1,4 +1,4 @@
-# Safe, host-agnostic Rust Plugin SDK for MapLibre Native (`mln-rs`).
+# Safe, host-agnostic Rust Plugin SDK for mln-rs.
 #
 # Plugins written against `mln_plugin` have zero dependency on `mln_engine`,
 # `mln_style`, `mln_gfx`, or `mln_c`: the same plugin crate registers directly

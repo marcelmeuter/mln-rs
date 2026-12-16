@@ -1,7 +1,7 @@
-use std::time::Duration;
+use std::sync::mpsc;
 
 use approx::assert_abs_diff_eq;
-use mln_runtime::Completion;
+use mln_runtime::Reply;
 
 use super::*;
 use crate::diagnostic::tests::{diagnostic, message};
@@ -78,6 +78,18 @@ fn held(recognizer: mln_gesture_recognizer) -> GestureOptions {
     RECOGNIZERS.get(recognizer).unwrap().lock().gestures.options().clone()
 }
 
+fn camera_of(map: mln_map) -> mln_engine::camera::Camera {
+    let (tx, rx) = mpsc::sync_channel(1);
+    map::resolve(map)
+        .unwrap()
+        .map
+        .camera(Reply::callback(move |result| {
+            let _ = tx.send(result);
+        }))
+        .unwrap();
+    rx.recv().unwrap().unwrap().camera
+}
+
 #[test]
 fn a_drag_moves_the_recognizers_map() {
     let runtime = create();
@@ -95,24 +107,22 @@ fn a_drag_moves_the_recognizers_map() {
     }
     // Held still past the release window, so no glide follows.
     handle(recognizer, &pointer(MLN_GESTURE_INPUT_POINTER_UP, 1, 40.0, 16.0), 1000.0);
-    let camera = map::resolve(map).unwrap().map.camera().and_then(Completion::wait).unwrap().camera;
+    let camera = camera_of(map);
     assert!(camera.center.longitude() < 0.0, "{:?}", camera.center);
 
-    mln_gesture_recognizer_release(recognizer);
+    crate::base::tests::dispose(recognizer);
     release_map(map);
     release(runtime);
 }
 
 fn tick(recognizer: mln_gesture_recognizer, time: f64) -> mln_gesture_result {
-    let mut result = empty_result();
-    // SAFETY: local arguments.
-    let status = unsafe { mln_gesture_recognizer_tick(recognizer, time, &raw mut result, NO_DIAGNOSTIC) };
+    let (status, result) = handle(recognizer, &input(MLN_GESTURE_INPUT_TICK, zeroed()), time);
     assert_eq!(status, MLN_STATUS_OK);
     result
 }
 
 fn zoom(map: mln_map) -> f64 {
-    map::resolve(map).unwrap().map.camera().and_then(Completion::wait).unwrap().camera.zoom
+    camera_of(map).zoom
 }
 
 /// A result asks for a tick every frame while something moves, at a time
@@ -161,7 +171,7 @@ fn a_result_says_when_the_recognizer_next_needs_a_tick() {
     let single_tap = unsafe { confirm.events[0].data.single_tap };
     assert_eq!((single_tap.id, single_tap.position.x, single_tap.position.y), (3, 24.0, 20.0));
 
-    mln_gesture_recognizer_release(recognizer);
+    crate::base::tests::dispose(recognizer);
     release_map(map);
     release(runtime);
 }
@@ -216,7 +226,7 @@ fn deltas_end_with_the_platforms_fling_or_cancel() {
     };
     assert!(handle(recognizer, &input(MLN_GESTURE_INPUT_DELTA, mln_gesture_input_data { delta }), 100.0).1.handled);
     assert!(handle(recognizer, &cancel, 116.0).1.handled);
-    mln_gesture_recognizer_release(recognizer);
+    crate::base::tests::dispose(recognizer);
     release_map(map);
     release(runtime);
 }
@@ -227,7 +237,7 @@ fn options_change_only_what_their_bits_set() {
     let map = create_map(runtime, &map_options(1.0));
     let defaults = create_recognizer(map, None).unwrap();
     assert_eq!(held(defaults), GestureOptions::default());
-    mln_gesture_recognizer_release(defaults);
+    crate::base::tests::dispose(defaults);
 
     // The options a recognizer is created with are read the same way.
     let mut created = options();
@@ -240,19 +250,10 @@ fn options_change_only_what_their_bits_set() {
     expected.gestures.double_tap.anchor = GestureAnchor::CameraCenter;
     assert_eq!(held(recognizer), expected);
 
-    // A new model starts from its defaults: a curve from Android's fling.
     let mut next = options();
-    next.axes.pan.fields = MLN_GESTURE_PAN_OPTION_MOMENTUM;
-    next.axes.pan.momentum.fields = MLN_MOMENTUM_DECAY_MODEL | MLN_MOMENTUM_DECAY_MIN_SPEED;
-    next.axes.pan.momentum.model = MLN_MOMENTUM_DECAY_MODEL_CURVE;
-    next.axes.pan.momentum.min_speed = 40.0;
-    next.axes.zoom.fields = MLN_GESTURE_AXIS_OPTION_SNAPS;
-    next.axes.zoom.snaps = true;
-    let notches = [mln_gesture_notch { spacing: 90.0, offset: 0.0, kind: 3 }];
-    next.axes.bearing.fields = MLN_GESTURE_AXIS_OPTION_NOTCHES | MLN_GESTURE_AXIS_OPTION_GLIDES;
-    next.axes.bearing.notches = notches.as_ptr();
-    next.axes.bearing.notch_count = notches.len();
-    next.axes.bearing.glides = false;
+    next.axes.fields = MLN_GESTURE_AXES_ZOOM | MLN_GESTURE_AXES_BEARING;
+    next.axes.zoom = false;
+    next.axes.bearing = false;
 
     next.gestures.drag.fields = MLN_GESTURE_DRAG_OPTION_ROTATE_BEARING_PER_PX
         | MLN_GESTURE_DRAG_OPTION_ROTATE_PITCH_PER_PX
@@ -294,12 +295,7 @@ fn options_change_only_what_their_bits_set() {
         MLN_STATUS_OK
     );
     let held = held(recognizer);
-    assert_eq!(held.axes.pan.momentum, Some(MomentumDecay { min_speed: 40.0, ..MomentumDecay::ANDROID_FLING }));
-    assert_eq!(held.axes.zoom.snap, Some(MomentumSnap::ZOOM));
-    assert_eq!(held.axes.bearing.notches, [Notch { spacing: 90.0, offset: 0.0, kind: 3 }]);
-    assert_eq!(held.axes.bearing.momentum, None);
-    assert_eq!(held.axes.bearing.snap, Some(MomentumSnap::BEARING));
-    assert_eq!(held.axes.pitch, GestureOptions::default().axes.pitch);
+    assert_eq!(held.axes, GestureAxes { pan: true, zoom: false, bearing: false, pitch: true });
     assert_eq!(
         held.gestures.drag,
         DragOptions {
@@ -330,19 +326,16 @@ fn options_change_only_what_their_bits_set() {
     assert_eq!(held.metrics.touch_slop, 12.0);
     assert_eq!(held.metrics.long_press, Duration::from_millis(400));
 
-    // Settings of the other model, and settings out of range, fail and
-    // change nothing.
+    // Settings out of range fail and change nothing.
     let mut bad = options();
-    bad.axes.pan.fields = MLN_GESTURE_PAN_OPTION_MOMENTUM;
-    bad.axes.pan.momentum.fields = MLN_MOMENTUM_DECAY_HALF_LIFE_MS;
-    bad.axes.pan.momentum.half_life_ms = 100.0;
+    bad.axes.fields = 1 << 4;
     let mut out = diagnostic();
     // SAFETY: local arguments.
     assert_eq!(
         unsafe { mln_gesture_recognizer_set_options(recognizer, &raw const bad, &raw mut *out) },
         MLN_STATUS_INVALID_ARGUMENT
     );
-    assert_eq!(message(&out), "the momentum of pan sets a setting of friction on a curve");
+    assert!(message(&out).contains("axes.fields"), "{}", message(&out));
 
     let mut bad = options();
     bad.gestures.tap_drag.fields = MLN_GESTURE_TAP_DRAG_OPTION_ANCHOR;
@@ -359,12 +352,6 @@ fn options_change_only_what_their_bits_set() {
     bad.metrics.long_press_ms = 0.0;
     assert!(create_recognizer(map, Some(&bad)).unwrap_err().contains("metrics.long_press_ms"));
 
-    let mut bad = options();
-    let zero = [mln_gesture_notch { spacing: 0.0, offset: 0.0, kind: 0 }];
-    bad.axes.zoom.fields = MLN_GESTURE_AXIS_OPTION_NOTCHES;
-    bad.axes.zoom.notches = zero.as_ptr();
-    bad.axes.zoom.notch_count = 1;
-    assert!(create_recognizer(map, Some(&bad)).unwrap_err().contains("a notch of zoom"));
     // SAFETY: local arguments.
     assert_eq!(
         unsafe { mln_gesture_recognizer_set_options(recognizer, &raw const bad, NO_DIAGNOSTIC) },
@@ -372,9 +359,49 @@ fn options_change_only_what_their_bits_set() {
     );
     assert_eq!(self::held(recognizer), held);
 
-    mln_gesture_recognizer_release(recognizer);
+    crate::base::tests::dispose(recognizer);
     release_map(map);
     release(runtime);
+}
+
+/// What `options` resolve to: the settings, or the status of the failure.
+fn resolve(options: Option<&mln_gesture_options>) -> Result<mln_gesture_settings, mln_status> {
+    let mut settings = mln_gesture_settings { size: size_of::<mln_gesture_settings>() as u32, ..zeroed() };
+    let options = options.map_or(core::ptr::null(), core::ptr::from_ref);
+    // SAFETY: local arguments.
+    let status = unsafe { mln_gesture_resolve_options(options, &raw mut settings, NO_DIAGNOSTIC) };
+    if status == MLN_STATUS_OK { Ok(settings) } else { Err(status) }
+}
+
+#[test]
+fn null_options_resolve_to_the_defaults_that_the_header_lists() {
+    let defaults = resolve(None).unwrap();
+    assert!(defaults.axes.pan && defaults.axes.zoom && defaults.axes.bearing && defaults.axes.pitch);
+    assert_eq!(defaults.gestures.drag.rotate_anchor, MLN_GESTURE_ANCHOR_CAMERA_CENTER);
+    assert_eq!(defaults.gestures.pinch.zoom_anchor, MLN_GESTURE_ANCHOR_FOCAL_POINT);
+    assert_abs_diff_eq!(defaults.gestures.tap_drag.zoom_per_px, 1.0 / 128.0);
+    assert_abs_diff_eq!(defaults.gestures.two_finger_tap.zoom_levels, -1.0);
+    assert_abs_diff_eq!(defaults.gestures.box_zoom.duration_ms, 500.0);
+    assert_abs_diff_eq!(defaults.gestures.deltas.idle_ms, 200.0);
+    assert_abs_diff_eq!(defaults.metrics.touch_slop, 8.0);
+    assert_abs_diff_eq!(defaults.metrics.double_tap_interval_ms, 300.0);
+}
+
+#[test]
+fn options_resolve_over_the_defaults() {
+    let mut options = options();
+    options.axes.fields = MLN_GESTURE_AXES_ZOOM;
+    options.axes.zoom = false;
+    options.gestures.pinch.fields = MLN_GESTURE_PINCH_OPTION_ROTATE_ANCHOR;
+    options.gestures.pinch.rotate_anchor = MLN_GESTURE_ANCHOR_CAMERA_CENTER;
+    options.metrics.fields = MLN_GESTURE_METRIC_LONG_PRESS_MS;
+    options.metrics.long_press_ms = 400.0;
+
+    let settings = resolve(Some(&options)).unwrap();
+    assert!(settings.axes.pan && !settings.axes.zoom && settings.axes.bearing && settings.axes.pitch);
+    assert_eq!(settings.gestures.pinch.rotate_anchor, MLN_GESTURE_ANCHOR_CAMERA_CENTER);
+    assert_abs_diff_eq!(settings.metrics.long_press_ms, 400.0);
+    assert_abs_diff_eq!(settings.metrics.touch_slop, 8.0);
 }
 
 fn drag_decision(id: u32, drag_action: u32) -> mln_gesture_input {
@@ -409,7 +436,7 @@ fn deferred_drag_waits_for_host_decision() {
     assert_eq!((status, decided.handled, decided.pointer_gesture_active), (MLN_STATUS_OK, true, true));
     let (_, lifted) = handle(recognizer, &pointer(MLN_GESTURE_INPUT_POINTER_UP, 1, 30.0, 16.0), 1000.0);
     assert!(!lifted.pointer_gesture_active);
-    let camera = map::resolve(map).unwrap().map.camera().and_then(Completion::wait).unwrap().camera;
+    let camera = camera_of(map);
     assert!(camera.center.longitude() < 0.0, "{:?}", camera.center);
 
     // Resolving to NONE keeps the camera where it was.
@@ -421,10 +448,10 @@ fn deferred_drag_waits_for_host_decision() {
     let (_, ignored_move) = handle(recognizer, &pointer(MLN_GESTURE_INPUT_POINTER_MOVE, 2, 70.0, 16.0), 1140.0);
     assert_eq!((ignored_move.handled, ignored_move.pointer_gesture_active), (false, false));
     handle(recognizer, &pointer(MLN_GESTURE_INPUT_POINTER_UP, 2, 70.0, 16.0), 2000.0);
-    let after = map::resolve(map).unwrap().map.camera().and_then(Completion::wait).unwrap().camera.center;
+    let after = camera_of(map).center;
     assert_abs_diff_eq!(after.longitude(), before.longitude(), epsilon = 1e-9);
 
-    mln_gesture_recognizer_release(recognizer);
+    crate::base::tests::dispose(recognizer);
     release_map(map);
     release(runtime);
 }
@@ -469,7 +496,7 @@ fn pinch_waits_for_touch_slop_and_reports_pointer_gesture_active() {
     let (_, ended) = handle(recognizer, &pointer(MLN_GESTURE_INPUT_POINTER_CANCEL, 2, 240.0, 150.0), 48.0);
     assert!(!ended.pointer_gesture_active);
 
-    mln_gesture_recognizer_release(recognizer);
+    crate::base::tests::dispose(recognizer);
     release_map(map);
     release(runtime);
 }
@@ -482,9 +509,7 @@ fn confirm_tap(id: u32) -> mln_gesture_input {
 fn confirm_tap_reports_single_tap_immediately_and_blocks_double_tap() {
     let runtime = create();
     let map = create_map(runtime, &map_options(1.0));
-    let mut opts = options();
-    opts.axes.bearing.fields = MLN_GESTURE_AXIS_OPTION_NOTCHES;
-    let recognizer = create_recognizer(map, Some(&opts)).unwrap();
+    let recognizer = create_recognizer(map, None).unwrap();
 
     handle(recognizer, &down(1, 20.0, 24.0, MLN_GESTURE_DRAG_PAN, 0), 0.0);
     let (status, lifted) = handle(recognizer, &pointer(MLN_GESTURE_INPUT_POINTER_UP, 1, 20.0, 24.0), 50.0);
@@ -511,7 +536,7 @@ fn confirm_tap_reports_single_tap_immediately_and_blocks_double_tap() {
     let (status, ignored) = handle(recognizer, &confirm_tap(1), 160.0);
     assert_eq!((status, ignored.handled, ignored.event_count), (MLN_STATUS_OK, false, 0));
 
-    mln_gesture_recognizer_release(recognizer);
+    crate::base::tests::dispose(recognizer);
     release_map(map);
     release(runtime);
 }
@@ -525,7 +550,7 @@ fn invalid_inputs_fail() {
     let nan_anchor_delta = mln_gesture_delta { has_anchor: true, anchor: point(f64::NAN, 0.0), ..zeroed() };
     let nan_fling = mln_gesture_delta_end { has_fling: true, fling: mln_gesture_fling { zoom: f64::NAN, ..zeroed() } };
     for invalid in [
-        input(11, zeroed()),
+        input(99, zeroed()),
         input(MLN_GESTURE_INPUT_MODES, mln_gesture_input_data { modes: 8 }),
         input(MLN_GESTURE_INPUT_DELTA, mln_gesture_input_data { delta: nan_delta }),
         input(MLN_GESTURE_INPUT_DELTA, mln_gesture_input_data { delta: nan_anchor_delta }),
@@ -538,7 +563,7 @@ fn invalid_inputs_fail() {
     ] {
         assert_eq!(handle(recognizer, &invalid, 0.0).0, MLN_STATUS_INVALID_ARGUMENT, "input {}", invalid.type_);
     }
-    mln_gesture_recognizer_release(recognizer);
+    crate::base::tests::dispose(recognizer);
     release_map(map);
     release(runtime);
 }
@@ -558,11 +583,8 @@ fn unmasked_option_bytes_are_never_read() {
         core::ptr::write_bytes(raw.as_mut_ptr().cast::<u8>(), 0xAA, size_of::<mln_gesture_options>());
         let ptr = raw.as_mut_ptr();
         (&raw mut (*ptr).size).write(size_of::<mln_gesture_options>() as u32);
-        (&raw mut (*ptr).axes.pan.fields).write(MLN_GESTURE_PAN_OPTION_ENABLED);
-        (&raw mut (*ptr).axes.pan.enabled).write(false);
-        (&raw mut (*ptr).axes.zoom.fields).write(0);
-        (&raw mut (*ptr).axes.bearing.fields).write(0);
-        (&raw mut (*ptr).axes.pitch.fields).write(0);
+        (&raw mut (*ptr).axes.fields).write(MLN_GESTURE_AXES_PAN);
+        (&raw mut (*ptr).axes.pan).write(false);
         (&raw mut (*ptr).gestures.drag.fields).write(0);
         (&raw mut (*ptr).gestures.pinch.fields).write(0);
         (&raw mut (*ptr).gestures.tap_drag.fields).write(0);
@@ -579,20 +601,20 @@ fn unmasked_option_bytes_are_never_read() {
         unsafe { mln_gesture_recognizer_create(map, raw.as_ptr(), &raw mut recognizer, NO_DIAGNOSTIC) },
         MLN_STATUS_OK
     );
-    assert!(!held(recognizer).axes.pan.enabled);
+    assert!(!held(recognizer).axes.pan);
 
     // SAFETY: update one masked field while leaving all other bytes `0xAA`.
     unsafe {
         let ptr = raw.as_mut_ptr();
-        (&raw mut (*ptr).axes.pan.fields).write(0);
+        (&raw mut (*ptr).axes.fields).write(0);
         (&raw mut (*ptr).gestures.pinch.fields).write(MLN_GESTURE_PINCH_OPTION_ROTATE_DURING_ZOOM);
         (&raw mut (*ptr).gestures.pinch.rotate_during_zoom).write(false);
         assert_eq!(mln_gesture_recognizer_set_options(recognizer, raw.as_ptr(), NO_DIAGNOSTIC), MLN_STATUS_OK);
     }
-    assert!(!held(recognizer).axes.pan.enabled);
+    assert!(!held(recognizer).axes.pan);
     assert!(!held(recognizer).gestures.pinch.rotate_during_zoom);
 
-    mln_gesture_recognizer_release(recognizer);
+    crate::base::tests::dispose(recognizer);
     release_map(map);
     release(runtime);
 }

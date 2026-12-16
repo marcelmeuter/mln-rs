@@ -142,7 +142,7 @@ impl DataDrivenProbe {
         .to_string()
     }
 
-    fn sync_transitions(&self, cx: &ProbeCx<'_>) {
+    fn sync_transitions(&self, cx: &mut ProbeCx<'_>) {
         let transition = self.transition().to_string();
         cx.set_layer_property(ROADS, "line-color-transition", &transition);
         cx.set_layer_property(ROADS, "line-width-transition", &transition);

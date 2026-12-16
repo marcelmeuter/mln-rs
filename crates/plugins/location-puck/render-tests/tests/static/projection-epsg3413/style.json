@@ -1,0 +1,90 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 128,
+      "height": 128,
+      "description": "Away from EPSG:3413's central meridian, north points toward the pole: the puck's bearing arrow and accuracy sector point left along the meridian, and its 250 m accuracy circle fits inside the 500 m ground box."
+    }
+  },
+  "projection": {
+    "type": "EPSG:3413"
+  },
+  "center": [45.0, 75.0],
+  "zoom": 10.7,
+  "pitch": 0,
+  "bearing": 0,
+  "sources": {
+    "footprint": {
+      "type": "geojson",
+      "data": {
+        "type": "Feature",
+        "properties": {},
+        "geometry": {
+          "type": "LineString",
+          "coordinates": [
+            [44.9913132, 74.9977517],
+            [45.0086868, 74.9977517],
+            [45.0086868, 75.0022483],
+            [44.9913132, 75.0022483],
+            [44.9913132, 74.9977517]
+          ]
+        }
+      }
+    },
+    "meridian": {
+      "type": "geojson",
+      "data": {
+        "type": "Feature",
+        "properties": {},
+        "geometry": {
+          "type": "LineString",
+          "coordinates": [
+            [45.0, 74.0],
+            [45.0, 76.0]
+          ]
+        }
+      }
+    }
+  },
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "#e8eef5"
+      }
+    },
+    {
+      "id": "meridian",
+      "type": "line",
+      "source": "meridian",
+      "paint": {
+        "line-color": "#555555",
+        "line-width": 1
+      }
+    },
+    {
+      "id": "footprint",
+      "type": "line",
+      "source": "footprint",
+      "paint": {
+        "line-color": "#d62728",
+        "line-width": 2
+      }
+    },
+    {
+      "id": "puck",
+      "type": "org.maplibre.location-puck",
+      "paint": {
+        "puck-position": [45.0, 75.0],
+        "puck-bearing": 0,
+        "puck-bearing-visible": true,
+        "puck-bearing-accuracy": 25,
+        "puck-bearing-accuracy-radius": 64,
+        "puck-accuracy-radius": 250,
+        "puck-accuracy-border-width": 2
+      }
+    }
+  ]
+}

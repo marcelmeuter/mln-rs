@@ -1,0 +1,141 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 256,
+      "height": 192,
+      "description": "A roof direction, height and color that read global state the style doesn't set have no value for any feature, and draw as without them: each skillion roof slopes across its extrusion's shorter side, as high as its pitch makes it, in its own walls' color."
+    }
+  },
+  "sources": {
+    "geojson": {
+      "type": "geojson",
+      "data": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {
+              "wall": "#d9cfc0"
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -0.00020661,
+                    -4.492e-05
+                  ],
+                  [
+                    -4.492e-05,
+                    -4.492e-05
+                  ],
+                  [
+                    -4.492e-05,
+                    4.492e-05
+                  ],
+                  [
+                    -0.00020661,
+                    4.492e-05
+                  ],
+                  [
+                    -0.00020661,
+                    -4.492e-05
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "wall": "#5b7fb0"
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    6.288e-05,
+                    -8.085e-05
+                  ],
+                  [
+                    0.00015271,
+                    -8.085e-05
+                  ],
+                  [
+                    0.00015271,
+                    8.085e-05
+                  ],
+                  [
+                    6.288e-05,
+                    8.085e-05
+                  ],
+                  [
+                    6.288e-05,
+                    -8.085e-05
+                  ]
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "center": [
+    0.0,
+    5.389891743126024e-05
+  ],
+  "zoom": 18,
+  "pitch": 50,
+  "bearing": -20,
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "#e8e4dc"
+      }
+    },
+    {
+      "id": "extrusion",
+      "type": "fill-extrusion",
+      "source": "geojson",
+      "paint": {
+        "fill-extrusion-height": 12,
+        "fill-extrusion-color": [
+          "to-color",
+          [
+            "get",
+            "wall"
+          ]
+        ],
+        "fill-extrusion-roof-color": [
+          "to-color",
+          [
+            "global-state",
+            "roofColor"
+          ]
+        ],
+        "fill-extrusion-roof-height": [
+          "number",
+          [
+            "global-state",
+            "roofHeight"
+          ]
+        ]
+      },
+      "layout": {
+        "fill-extrusion-roof-shape": "skillion",
+        "fill-extrusion-roof-direction": [
+          "number",
+          [
+            "global-state",
+            "roofDirection"
+          ]
+        ]
+      }
+    }
+  ]
+}

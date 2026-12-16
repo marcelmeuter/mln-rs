@@ -1,73 +1,73 @@
-//! A render session's thread: its renderer, its frame demands, and the work
+//! A render session's worker: its renderer, its frame demands, and the work
 //! that the handle sends it.
+//!
+//! The driver services the same queue on the runtime or host thread.
 
 mod frames;
 mod init;
 mod ops;
 
-use std::cell::Cell;
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
 
-use mln_engine::exec::queue::Queue;
-use mln_engine::{RendererEvent, RendererEvents, Update, UpdateReader};
+use mln_engine::exec::queue::{PostEffect, Queue};
+use mln_engine::target::{FrameDisposition, FrameResult, LocalTarget, TargetSession};
+use mln_engine::{RendererEvent, RendererEvents, StillImageId, Update, UpdateReader};
 use mln_style::error::Error;
 
 use self::frames::{Behind, PendingDemand, StillDemand};
-use self::init::Gfx;
+pub(crate) use self::init::Init;
 #[cfg(target_family = "wasm")]
-pub(crate) use self::init::prepare;
-pub(crate) use self::init::{Init, TargetInit, build};
-use super::frame::{DemandOrigin, FrameDisposition, FrameResult};
-use super::local::LocalTarget;
+pub(crate) use self::init::{cancel_preparing, prepare};
 use super::session::{RedrawAction, RenderSessionState, SessionShared, WorkId};
-use super::target::{BorrowedRing, Driver, SurfaceOverlay};
+use super::target::{Driver, Wake, run_wake};
 use crate::completion::Resolver;
 use crate::log_target;
 use crate::map::Published as MapPublished;
 use crate::runtime::Outbox;
 
-/// The work of the thread that runs a session, which owns the session's
-/// worker once it is built.
-pub(crate) type SessionQueue = Queue<Option<Worker>>;
+/// The driver's queue. Each task runs under the graphics gate and delivers
+/// its replies and wakes after unlocking.
+#[derive(Clone, Default)]
+pub(crate) struct SessionQueue(Queue<Worker>);
 
-/// Runs `task` on the session whose thread runs `queue`, after the work sent
-/// before.
-pub(crate) fn post(queue: &SessionQueue, task: impl FnOnce(&mut Worker, &mut Outbox) + Send + 'static) {
-    queue.post(move |worker| run(worker, task));
-}
-
-/// Runs `task` on the session, then delivers what it sends to the host, with
-/// the session unlocked: a driver call, which the delivery is part of. A
-/// session that was abandoned lets go of its graphics objects first.
-fn run(worker: &mut Option<Worker>, task: impl FnOnce(&mut Worker, &mut Outbox)) {
-    let Some(worker) = worker.as_mut() else { return };
-    let shared = Arc::clone(&worker.shared);
-    let _call = shared.enter_call();
-    let mut outbox = Outbox::default();
-    {
-        let _gate = shared.gate.lock();
-        let ran = mln_engine::exec::panic::catch(|| {
-            if !worker.torn_down && shared.state.lock().lifecycle == RenderSessionState::Abandoned {
-                worker.tear_down(&mut outbox);
-            }
-            task(worker, &mut outbox);
-        });
-        if let Err(message) = ran {
-            worker.fail_after_panic(&message, &mut outbox);
-        }
+impl SessionQueue {
+    pub(crate) fn set_waker(&self, wake: Option<Wake>) {
+        self.0.set_waker(wake);
     }
-    shared.wait_for_senders();
-    outbox.deliver();
+
+    pub(crate) fn wake(&self) {
+        self.0.wake();
+    }
+
+    pub(crate) fn close(&self) {
+        self.0.close();
+    }
+
+    pub(crate) fn run_one(&self, worker: &mut Worker) {
+        self.0.run_one(worker);
+    }
+
+    pub(super) fn has_pending(&self) -> bool {
+        self.0.has_pending()
+    }
+
+    pub(crate) fn post(&self, task: impl FnOnce(&mut Worker, &mut Outbox) + Send + 'static) {
+        self.0.post(move |worker| worker.run(task));
+    }
+
+    pub(crate) fn post_deferred(&self, task: impl FnOnce(&mut Worker, &mut Outbox) + Send + 'static) -> PostEffect {
+        self.0.post_deferred(move |worker| worker.run(task))
+    }
 }
 
-/// Work for the session's thread.
-pub(crate) type Task = Box<dyn FnOnce(&mut Worker, &mut Outbox) + Send>;
+/// Work for a session's worker and the last demand serial that precedes it.
+type Task = Box<dyn FnOnce(&mut Worker, u64, &mut Outbox) + Send>;
 
-/// Tells the session's thread that a resize sent to the map has landed:
-/// [`land`](Self::land) when the resize reaches the session, or on drop
-/// when it never does.
+/// Tells the session's thread that a resize sent to the map has
+/// landed: [`land`](Self::land) when the resize reaches the session, or on
+/// drop when it never does.
 pub(crate) struct ResizeLanding(Option<SessionQueue>);
 
 impl ResizeLanding {
@@ -75,81 +75,62 @@ impl ResizeLanding {
         ResizeLanding(Some(queue))
     }
 
-    pub(crate) fn land(mut self, worker: &mut Worker, outbox: &mut Outbox) {
+    pub(crate) fn land(mut self, worker: &mut Worker, turn: &mut Outbox) {
         self.0 = None;
-        worker.resize_landed(outbox);
+        worker.resize_landed(turn);
     }
 }
 
 impl Drop for ResizeLanding {
     fn drop(&mut self) {
         if let Some(queue) = self.0.take() {
-            post(&queue, Worker::resize_landed);
+            queue.post(Worker::resize_landed);
         }
     }
 }
 
-/// A render session on its thread.
-pub(crate) struct Worker {
-    shared: Arc<SessionShared>,
-    /// `None` once the session failed to build it, or let go of it.
-    gfx: Option<Gfx>,
-    /// What the host draws over the frames presented to the next surface
-    /// that the session makes ([`DriverWork::set_overlay`](super::DriverWork::set_overlay)).
-    pub(crate) overlay: Option<SurfaceOverlay>,
-    /// The scale factor that the renderer draws at.
-    scale_factor: f64,
-    reader: Option<UpdateReader>,
-    /// The map's queue for the renderer's events.
-    map_events: Option<RendererEvents>,
-    /// The renderer's own queue, which the session reads before it passes
-    /// the events on to the map.
-    renderer_events: RendererEvents,
+/// The updates and command progress the map publishes, and where its
+/// renderer sends events back.
+struct MapChannel {
+    reader: UpdateReader,
+    map_events: RendererEvents,
     update_scheduled: Arc<AtomicBool>,
-    /// The sequence number of the map's last command that ran.
-    map_applied: u64,
-    /// The map's last frame sample.
-    map_sampled: u64,
-    /// What the map publishes, from the bind on: the last command that ran.
-    map_published: Option<Arc<MapPublished>>,
+    published: Arc<MapPublished>,
+}
+
+/// A render session's worker.
+pub(crate) struct Worker {
+    /// Replies and wakes from the last task, for delivery after the driver
+    /// unlocks and the runtime publishes the renderer's reports.
+    pub(super) outbox: Outbox,
+    shared: Arc<SessionShared>,
+    /// Single-threaded render-target session, `None` once build failed or
+    /// after teardown.
+    session: Option<TargetSession>,
+    events: RendererEvents,
+    channel: Option<MapChannel>,
+    resizes_landed: u64,
     /// The demands in the order they came, each waiting until the map ran
     /// the commands sent before it.
     queue: VecDeque<PendingDemand>,
-    /// The demands that wait for a newer update than the one they found.
+    /// Demands waiting for an update newer than the one they saw.
     waiting: Vec<(PendingDemand, u64)>,
-    /// The demands that wait for a borrowed ring to free a texture, ahead of
-    /// the queue.
+    /// Demands waiting for a ring slot, in arrival order.
     parked: VecDeque<PendingDemand>,
-    /// The origin of the host's or the pacer's demand that the session is
-    /// rendering, which a panic on the way ends with the others.
-    rendering: Option<DemandOrigin>,
-    /// The textures of a borrowed ring.
-    ring: Option<BorrowedRing>,
-    /// The update generation and session generation of the last render.
-    rendered_update: u64,
-    rendered_generation: u64,
-    /// The demand of the map's still image, while the image waits for a
-    /// frame.
+    /// Keep the guard through panic recovery until the failure is published.
+    rendering: Option<PendingDemand>,
+    /// Core tasks leave draws after a frame or barrier to another turn.
+    yielding: bool,
     still: Option<StillDemand>,
-    /// The `still_image_request_id` of the last still image that the
-    /// session rendered.
-    still_rendered: u64,
-    /// The `still_image_request_id` of the still image that a resource error
-    /// on its way to the map fails. The session draws no frame for it.
-    still_failing: Cell<u64>,
-    /// Whether the target holds a frame since it attached or resized.
-    has_frame: bool,
-    /// The sources of the last render.
-    sources: Option<Arc<mln_style::SourceList>>,
+    still_rendered: Option<StillImageId>,
+    still_failing: Option<StillImageId>,
     torn_down: bool,
     /// Whether the map refused to bind the session, which then never gets
     /// an update to render.
     unbound: bool,
-    /// Whether the session ended: its thread has no more work for it.
+    /// Whether the session ended: its worker has no more work for it.
     pub(crate) finished: bool,
-    /// Counts the resizes that landed, of those that the session sent.
-    resizes_landed: u64,
-    /// Counts the host's demands that reached the session.
+    /// Counts host, paced and still demands that reached the session.
     demands_received: u64,
     /// The work that waits for the work sent before it, in the order sent.
     behind: VecDeque<Behind>,
@@ -169,29 +150,58 @@ fn target_lost() -> Error {
 }
 
 impl Worker {
-    fn new(shared: Arc<SessionShared>, init: Init, overlay: Option<SurfaceOverlay>, outbox: &mut Outbox) -> Worker {
-        let renderer_events = RendererEvents::new();
-        let queue = shared.queue.clone();
-        renderer_events.set_waker(Some(Arc::new(move || {
-            post(&queue, |worker, _| {
-                worker.forward_events();
+    fn run(&mut self, task: impl FnOnce(&mut Worker, &mut Outbox)) {
+        let shared = Arc::clone(&self.shared);
+        let mut outbox = std::mem::take(&mut self.outbox);
+        {
+            let _gate = shared.gate.lock();
+            let ran = mln_engine::exec::panic::catch(|| {
+                if !self.torn_down && shared.state.lock().lifecycle == RenderSessionState::Abandoned {
+                    self.tear_down(&mut outbox);
+                }
+                task(self, &mut outbox);
+                if self.yielding
+                    && !self.torn_down
+                    && (!self.parked.is_empty()
+                        || !self.queue.is_empty()
+                        || !self.behind.is_empty()
+                        || !self.waiting.is_empty())
+                {
+                    self.shared.queue.post(Worker::pump);
+                }
             });
-        })));
-        // A session that a detach or abandon reached first needs no renderer.
-        let attaching = shared.state.lock().lifecycle == RenderSessionState::Attaching;
-        let scale_factor = init.scale_factor;
-        let ring = match &init.target {
-            TargetInit::Borrowed { ring, .. } => Some(ring.clone()),
-            _ => None,
-        };
-        let built = attaching.then(|| Gfx::new(init, overlay, &renderer_events));
-        let gfx = match built {
-            Some(Ok(gfx)) => {
+            if let Err(message) = ran {
+                self.fail_after_panic(&message, &mut outbox);
+            }
+        }
+        self.yielding = false;
+        self.outbox = outbox;
+    }
+
+    fn new(shared: Arc<SessionShared>, init: Init) -> Worker {
+        let mut outbox = Outbox::default();
+        let events = RendererEvents::new();
+        let queue = shared.queue.clone();
+        events.set_waker(Some(Arc::new(move || queue.post(Worker::forward_events))));
+        let needs_renderer = shared.state.lock().needs_renderer(shared.driver);
+        let built = needs_renderer.then(|| match mln_engine::exec::panic::catch(|| init.build(&events)) {
+            Ok(result) => result,
+            Err(message) => {
+                tracing::error!(
+                    target: log_target::CRASH,
+                    error = message,
+                    "The render session stopped after a panic in the library"
+                );
+                Err(Error::failed(format!("the render session stopped after a panic in the library: {message}")))
+            }
+        });
+        let session = match built {
+            Some(Ok(session)) => {
                 let mut state = shared.state.lock();
-                state.graphics_objects = Gfx::OBJECTS - 1;
-                state.abandon_keeps_graphics = gfx.target.device().abandon_keeps_graphics();
+                state.graphics_objects = TargetSession::GRAPHICS_OBJECTS - 1;
+                state.abandon_keeps_graphics = session.local().device().abandon_keeps_graphics();
                 drop(state);
-                Some(gfx)
+                Some(session)
             }
             Some(Err(error)) => {
                 let attach = {
@@ -210,33 +220,23 @@ impl Worker {
             None => None,
         };
         Worker {
+            outbox,
             shared,
-            gfx,
-            overlay: None,
-            scale_factor,
-            reader: None,
-            map_events: None,
-            renderer_events,
-            update_scheduled: Arc::new(AtomicBool::new(false)),
-            map_applied: 0,
-            map_sampled: 0,
-            map_published: None,
+            session,
+            events,
+            channel: None,
+            resizes_landed: 0,
             queue: VecDeque::new(),
             waiting: Vec::new(),
             parked: VecDeque::new(),
             rendering: None,
-            ring,
-            rendered_update: 0,
-            rendered_generation: 0,
+            yielding: false,
             still: None,
-            still_rendered: 0,
-            still_failing: Cell::new(0),
-            has_frame: false,
-            sources: None,
+            still_rendered: None,
+            still_failing: None,
             torn_down: false,
             unbound: false,
             finished: false,
-            resizes_landed: 0,
             demands_received: 0,
             behind: VecDeque::new(),
             viewed: None,
@@ -250,37 +250,36 @@ impl Worker {
 
     // MARK: - The map
 
-    /// The map bound the session in its command `sequence`: from now on the
-    /// session draws its updates and reports to it.
+    /// Connects the worker to its map and reports the attach before a
+    /// subsequent task runs the demands and operations waiting for it.
     pub(crate) fn bound(
         &mut self,
-        sequence: u64,
         reader: UpdateReader,
         events: RendererEvents,
         published: Arc<MapPublished>,
-        outbox: &mut Outbox,
+        turn: &mut Outbox,
     ) {
         if self.torn_down {
             return;
         }
-        self.map_applied = self.map_applied.max(sequence);
-        self.map_published = Some(published);
-        let scheduled = Arc::clone(&self.update_scheduled);
+        let update_scheduled = Arc::new(AtomicBool::new(false));
+        let scheduled = Arc::clone(&update_scheduled);
         let queue = self.shared.queue.clone();
         // A caller-driven session's thread runs only when the host services
         // it, which the host may do only once it knows to draw, so the map's
         // thread tells it of the update.
         let redraw = (self.shared.driver == Driver::CallerThread).then(|| Arc::downgrade(&self.shared));
         reader.set_waker(Some(Arc::new(move || {
-            if let Some(wake) = redraw.as_ref().and_then(Weak::upgrade).and_then(|shared| shared.take_redraw_wake()) {
-                wake();
+            if let Some(wake) =
+                redraw.as_ref().and_then(std::sync::Weak::upgrade).and_then(|shared| shared.take_redraw_wake())
+            {
+                run_wake(wake);
             }
             if !scheduled.swap(true, Ordering::SeqCst) {
-                post(&queue, Worker::on_update);
+                queue.post(Worker::on_update);
             }
         })));
-        self.reader = Some(reader);
-        self.map_events = Some(events);
+        self.channel = Some(MapChannel { reader, map_events: events, update_scheduled, published });
         let attach = {
             let mut state = self.shared.state.lock();
             if state.lifecycle == RenderSessionState::Attaching {
@@ -289,20 +288,20 @@ impl Worker {
             state.attach.take()
         };
         if let Some(attach) = attach {
-            outbox.resolve(attach, Ok(()));
+            turn.resolve(attach, Ok(()));
         }
         // A new session has the map's latest update to draw.
-        if self.gfx.is_some() && self.latest().is_some() {
-            self.wake_for_redraw(outbox);
+        if self.session.is_some() && self.latest().is_some() {
+            self.wake_for_redraw(turn);
         }
         // The demands that came while the session attached wait for the
         // attach to complete, which the outbox delivers once this task ends,
         // so they render in a task of their own.
-        post(&self.shared.queue, Worker::pump);
+        self.shared.queue.post(Worker::pump);
     }
 
     /// The map couldn't bind the session.
-    pub(crate) fn bind_failed(&mut self, error: Error, outbox: &mut Outbox) {
+    pub(crate) fn bind_failed(&mut self, error: Error, turn: &mut Outbox) {
         let attach = {
             let mut state = self.shared.state.lock();
             if state.lifecycle == RenderSessionState::Attaching {
@@ -312,39 +311,28 @@ impl Worker {
             state.attach.take()
         };
         self.unbound = true;
-        self.drop_gfx();
         if let Some(attach) = attach {
-            outbox.resolve(attach, Err(error));
+            turn.resolve(attach, Err(error));
         }
-        self.end_demands(FrameDisposition::Failed, outbox);
-        self.run_queued(outbox);
-    }
-
-    /// The map ran its command `sequence`, and published what it changed.
-    pub(crate) fn map_applied(&mut self, sequence: u64, outbox: &mut Outbox) {
-        self.map_applied = self.map_applied.max(sequence);
-        self.pump(outbox);
-    }
-
-    /// The map took its frame sample `sample`, and published the update.
-    pub(crate) fn map_sampled(&mut self, sample: u64, outbox: &mut Outbox) {
-        self.map_sampled = self.map_sampled.max(sample);
-        self.pump(outbox);
+        self.drop_gfx();
+        self.shared.queue.post(Worker::pump);
     }
 
     /// The map published an update.
-    fn on_update(&mut self, outbox: &mut Outbox) {
-        self.update_scheduled.store(false, Ordering::SeqCst);
-        self.pump(outbox);
+    fn on_update(&mut self, turn: &mut Outbox) {
+        if let Some(channel) = &self.channel {
+            channel.update_scheduled.store(false, Ordering::SeqCst);
+        }
+        self.pump(turn);
         // A demand that is already queued or parked answers this update once
         // its map work lands; waking for a redraw meanwhile would disarm
         // `redraw_armed` and make a frame pacer demand a duplicate frame.
-        if self.gfx.is_some()
+        if let Some(session) = self.session.as_ref()
             && self.queue.is_empty()
             && self.parked.is_empty()
-            && self.latest().is_some_and(|update| update.generation != self.rendered_update)
+            && self.latest().is_some_and(|update| update.generation != session.rendered_update())
         {
-            self.wake_for_redraw(outbox);
+            self.wake_for_redraw(turn);
         }
     }
 
@@ -352,77 +340,100 @@ impl Worker {
     /// told since its last demand, or the session has no target. When a paced
     /// session has an unspent refresh credit, runs the demand inline so work
     /// queued behind this task (such as a barrier) sees the frame.
-    fn wake_for_redraw(&mut self, outbox: &mut Outbox) {
+    fn wake_for_redraw(&mut self, turn: &mut Outbox) {
         match self.shared.take_redraw_action() {
-            Some(RedrawAction::Wake(wake)) => outbox.push(move || wake()),
-            Some(RedrawAction::Demand { mode, origin, resizes, sequence, sample, guard, follow_up }) => {
-                outbox.push(move || follow_up());
-                self.demand(mode, origin, resizes, sequence, sample, guard, outbox);
+            Some(RedrawAction::Wake(wake)) => turn.push(move || run_wake(wake)),
+            Some(RedrawAction::Demand { demand, follow_up }) => {
+                turn.push(move || run_wake(follow_up));
+                self.demand(demand, turn);
             }
             None => {}
         }
     }
 
     fn latest(&self) -> Option<Update> {
-        self.reader.as_ref()?.latest()
+        self.channel.as_ref()?.reader.latest()
     }
 
     fn latest_generation(&self) -> u64 {
-        self.reader.as_ref().map_or(0, UpdateReader::generation)
+        self.channel.as_ref().map_or(0, |channel| channel.reader.generation())
+    }
+
+    fn map_animating(&self) -> bool {
+        self.channel.as_ref().is_some_and(|channel| channel.published.animating())
     }
 
     /// Passes the renderer's events on to the map. The renderer asks for an
     /// update when something arrives for its tiles: it takes it in now, so
     /// that the work it starts runs before the next frame.
-    fn forward_events(&mut self) {
-        if let Some(renderer) = self.gfx.as_mut().and_then(|gfx| gfx.target.renderer_mut()) {
+    fn forward_events(&mut self, _: &mut Outbox) {
+        if let Some(renderer) = self.session.as_mut().and_then(|s| s.local_mut().renderer_mut()) {
             renderer.receive_tiles();
         }
-        let events = self.renderer_events.take();
-        self.forward(events);
+        self.forward(self.events.take());
     }
 
-    fn forward(&self, events: Vec<RendererEvent>) {
+    fn forward(&mut self, events: Vec<RendererEvent>) {
+        if events.is_empty() {
+            return;
+        }
         // The map fails the still image that waits when it takes a resource
         // error, so a frame for that image drawn before the map says so would
         // show a failed image.
         if events.iter().any(|event| matches!(event, RendererEvent::ResourceError(_))) {
-            self.still_failing.set(self.pending_still_image());
+            self.still_failing = self.pending_still_image();
         }
-        if let Some(map_events) = &self.map_events {
+        if let Some(channel) = &self.channel {
             for event in events {
-                map_events.push(event);
+                channel.map_events.push(event);
             }
         }
     }
 
     // MARK: - Failure and lifecycle
 
-    /// Fails the attached session when its device was lost, which it can't
-    /// render on again. Returns whether it failed.
-    fn fail_if_device_lost(&mut self, outbox: &mut Outbox) -> bool {
-        let Some(error) = self.gfx.as_ref().and_then(|gfx| gfx.target.device().lost()) else { return false };
-        tracing::error!(target: log_target::RENDER, error = %error.message, "The render session's device was lost");
-        self.fail(error, outbox);
-        true
+    /// Logs device loss and fails the attached session.
+    pub(super) fn log_and_fail_device_lost(&mut self, error: &Error, turn: &mut Outbox) {
+        if self.fail(error.clone(), turn) {
+            tracing::error!(target: log_target::RENDER, error = %error.message, "The render session's device was lost");
+        }
     }
 
     /// Fails the attached session with `error`, ending the demands on their
     /// way, and lets go of its renderer and target.
-    fn fail(&mut self, error: Error, outbox: &mut Outbox) {
-        let failed = {
+    fn fail(&mut self, error: Error, turn: &mut Outbox) -> bool {
+        let pending = {
             let mut state = self.shared.state.lock();
-            let attached = self.gfx.is_some() && state.lifecycle == RenderSessionState::Attached;
-            if attached {
-                state.lifecycle = RenderSessionState::Failed;
-                state.failure = Some(error);
+            if self.session.is_none() || state.lifecycle != RenderSessionState::Attached {
+                drop(state);
+                self.finish_rendering(FrameDisposition::TargetNotReady, turn);
+                return false;
             }
-            attached
+            state.lifecycle = RenderSessionState::Failed;
+            state.failure = Some(error.clone());
+            // Snapshot the request at the transition, before exposing Failed.
+            self.pending_still_image()
         };
-        if failed {
-            self.end_demands(FrameDisposition::Failed, outbox);
-            self.drop_gfx();
-            self.run_queued(outbox);
+        self.finish_rendering(FrameDisposition::Failed, turn);
+        let pending = self.sync_still(pending, turn);
+        if let Some(request) = pending {
+            self.begin_still(request);
+        }
+        self.end_demands(FrameDisposition::Failed, turn);
+        if let Some(request) = pending {
+            self.forward(vec![RendererEvent::StillImageFailed { request, error }]);
+        }
+        self.drop_gfx();
+        self.run_queued(turn);
+        true
+    }
+
+    // Even if detach already claimed the session, finish the demand in hand
+    // before the rest of the queue. Parking it again would prevent detach.
+    fn finish_rendering(&mut self, disposition: FrameDisposition, turn: &mut Outbox) {
+        if let Some(pending) = self.rendering.take() {
+            let result = FrameResult::unrendered(pending.demand.origin, disposition, self.latest_generation());
+            self.shared.publish(result, turn);
         }
     }
 
@@ -430,7 +441,8 @@ impl Worker {
     /// it lets go of its renderer and target, which the panic may have left
     /// half-changed, and ends the attach and the demands on their way. A
     /// detach or release still ends the session.
-    fn fail_after_panic(&mut self, message: &str, outbox: &mut Outbox) {
+    fn fail_after_panic(&mut self, message: &str, turn: &mut Outbox) {
+        self.yielding = false;
         let error = Error::failed(format!("the render session stopped after a panic in the library: {message}"));
         tracing::error!(target: log_target::CRASH, error = message, "The render session stopped after a panic in the library");
         let attach = {
@@ -442,38 +454,39 @@ impl Worker {
             state.attach.take()
         };
         if let Some(attach) = attach {
-            outbox.resolve(attach, Err(error));
+            turn.resolve(attach, Err(error));
         }
-        // These run on the state that the panic left, so they may panic too.
+        // A second panic, such as a layer panicking during teardown, must
+        // not strand a barrier or detach waiting behind the failed frame.
         let _ = mln_engine::exec::panic::catch(|| {
-            if let Some(origin) = self.rendering.take() {
-                let result = FrameResult::unrendered(origin, FrameDisposition::Failed, self.latest_generation());
-                self.publish(&result, outbox);
-            }
-            self.end_demands(FrameDisposition::Failed, outbox);
-            self.drop_gfx();
-            self.run_queued(outbox);
+            self.finish_rendering(FrameDisposition::Failed, turn);
+            self.end_demands(FrameDisposition::Failed, turn);
         });
+        let _ = mln_engine::exec::panic::catch(|| self.drop_gfx());
+        let _ = mln_engine::exec::panic::catch(|| self.run_queued(turn));
     }
 
     /// Lets go of the map's updates and the graphics objects, and ends the
     /// demands on their way.
-    pub(crate) fn tear_down(&mut self, outbox: &mut Outbox) {
-        self.end_demands(FrameDisposition::TargetNotReady, outbox);
-        self.torn_down = true;
-        if let Some(reader) = self.reader.take() {
-            reader.set_waker(None);
+    fn tear_down(&mut self, turn: &mut Outbox) {
+        // A custom layer can panic during teardown. The driver must still
+        // finish the detach or abandon and retire the session's wakes.
+        if let Err(message) = mln_engine::exec::panic::catch(|| self.tear_down_inner(turn)) {
+            self.fail_after_panic(&message, turn);
         }
-        self.renderer_events.set_waker(None);
-        self.forward_events();
-        self.drop_gfx();
-        self.map_events = None;
-        self.sources = None;
-        self.has_frame = false;
+    }
+
+    fn tear_down_inner(&mut self, turn: &mut Outbox) {
+        self.end_demands(FrameDisposition::TargetNotReady, turn);
+        self.torn_down = true;
+        self.events.set_waker(None);
+        self.forward_events(turn);
+        self.channel = None;
         let attach = self.shared.state.lock().attach.take();
         if let Some(attach) = attach {
-            outbox.resolve(attach, Err(Error::target_lost("the render session ended before it attached")));
+            turn.resolve(attach, Err(Error::target_lost("the render session ended before it attached")));
         }
+        self.drop_gfx();
     }
 
     /// Lets go of the renderer and its target: frees them, unless the
@@ -481,45 +494,48 @@ impl Worker {
     /// one of the ring's frames, the target and its backend stay until the
     /// last view ends.
     fn drop_gfx(&mut self) {
-        let Some(mut gfx) = self.gfx.take() else { return };
+        let Some(session) = self.session.take() else { return };
         let (keep, viewed, abandoned) = {
             let mut state = self.shared.state.lock();
             state.graphics_objects = 0;
-            let viewed = state.views != 0 && !state.keep_graphics;
-            state.viewed_teardown |= viewed;
-            (state.keep_graphics, viewed, state.lifecycle == RenderSessionState::Abandoned)
+            state.views_closed = true;
+            state.viewed_teardown = state.views != 0 && !state.keep_graphics;
+            (state.keep_graphics, state.viewed_teardown, state.lifecycle == RenderSessionState::Abandoned)
         };
-        // The host's graphics objects may be gone, so the layers' work after
-        // the GPU forgets what it made instead of destroying it.
-        if (keep || abandoned)
-            && let Some(renderer) = gfx.target.renderer_mut()
-        {
-            renderer.lose_context();
-        }
         if keep {
-            // The host's graphics objects behind them may be gone already.
-            std::mem::forget(gfx);
+            session.abandon(true);
         } else if viewed {
-            gfx.target.tear_down_renderer();
-            self.viewed = Some(gfx.target);
+            self.viewed = Some(session.tear_down_keeping_target(abandoned));
+        } else if abandoned {
+            session.abandon(false);
         }
     }
 
     /// The last view of the session's frames ended: lets go of the target
-    /// that a teardown kept for it, and ends a session that waited for that.
+    /// that a teardown kept for it. Once dropped, `is_done()` becomes true and
+    /// the driver drops the worker.
     pub(crate) fn release_viewed(&mut self) {
-        if self.viewed.take().is_some() && self.finished && self.shared.driver == Driver::CoreWorker {
-            self.shared.queue.stop();
-        }
+        let _ = self.viewed.take();
+        self.shared.lease.revoke();
     }
 
-    /// Whether the session's thread is done with it: the session ended, and
+    /// Shutdown can overtake the detach queued by a driver's own callback.
+    /// Retire the renderer now, keeping the target until its last view ends.
+    pub(super) fn shut_down(&mut self) -> bool {
+        if !self.finished {
+            self.run(Worker::detach);
+            self.outbox.send();
+        }
+        self.viewed.is_some()
+    }
+
+    /// Whether the session's worker is done with it: the session ended, and
     /// no view keeps its target.
     pub(crate) fn is_done(&self) -> bool {
         self.finished && self.viewed.is_none()
     }
 
-    /// Lets go of the session on its thread, which runs no more of its work.
+    /// Lets go of the session on its thread.
     pub(crate) fn close(mut self, outbox: &mut Outbox) {
         if !self.torn_down {
             self.tear_down(outbox);
@@ -530,38 +546,37 @@ impl Worker {
     /// and ends, without waiting for the map's thread, which a host's
     /// completion may hold. The map unbinds the session before it binds
     /// another.
-    pub(crate) fn detach(&mut self, outbox: &mut Outbox) {
-        // A panic in the teardown, such as a custom layer's, still detaches
-        // the session.
-        if let Err(message) = mln_engine::exec::panic::catch(|| self.tear_down(outbox)) {
-            self.fail_after_panic(&message, outbox);
-        }
+    pub(crate) fn detach(&mut self, turn: &mut Outbox) {
+        self.tear_down(turn);
         let map = self.shared.state.lock().map.clone();
         if let Some(map) = map {
-            map.unbind_session(self.shared.id);
+            map.unbind_session(self.shared.id).finish();
         }
-        self.finish(outbox);
+        self.finish(turn);
     }
 
-    /// Ends the session: it lets go of the map and wakes, completes the detach
-    /// and the releases, and stops the session's thread.
-    pub(crate) fn finish(&mut self, outbox: &mut Outbox) {
+    /// Ends the session: it lets go of the map and wakes, and completes the
+    /// detach and the releases.
+    pub(crate) fn finish(&mut self, turn: &mut Outbox) {
         let (waiters, map, wakes) = {
             let mut state = self.shared.state.lock();
-            (state.take_waiters(), state.map.take(), state.take_wakes())
+            (state.take_waiters(), state.map.take(), state.take_wakes(self.shared.driver))
         };
-        if let Some(map) = &map {
-            map.release_session_claim(self.shared.id);
-        }
         let shared = Arc::clone(&self.shared);
-        let clear_driver_waker = self.viewed.is_none().then(|| self.shared.queue.clone());
+        let revoke_lease = self.viewed.is_none();
         // Keep the session in `Detaching` until the wakes have retired so a
         // racing `release()` queues here instead of resolving before `wakes`
-        // and the caller-driven queue waker drop.
-        outbox.push(move || {
+        // and the caller-driven queue waker drop, and release the map's target
+        // claim only after wake retirement so `Map::release()` cannot resolve
+        // while wake user-data release callbacks are still running.
+        turn.push(move || {
             drop(wakes);
-            if let Some(queue) = clear_driver_waker {
-                queue.set_waker(None);
+            if revoke_lease {
+                shared.clear_driver_waker();
+                shared.lease.revoke();
+            }
+            if let Some(map) = &map {
+                map.release_target_claim(shared.id);
             }
             drop(map);
             let extra = {
@@ -575,9 +590,5 @@ impl Worker {
             extra.settle(&Ok(()), target_lost);
         });
         self.finished = true;
-        // A target that views keep stops the queue once they end.
-        if self.shared.driver == Driver::CoreWorker && self.viewed.is_none() {
-            self.shared.queue.stop();
-        }
     }
 }

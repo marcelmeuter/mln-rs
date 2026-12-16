@@ -8,19 +8,18 @@ use mln_engine::draw::ground::TerrainElevation;
 use mln_engine::placement::{CollisionGroup, Overlap};
 use mln_engine::tile::UnwrappedTileID;
 use mln_style::constants::{EXTENT, TILE_SIZE_D};
+use mln_style::geometry::Point;
 use mln_style::layers::symbol_layer_properties::SymbolLayoutProperties;
 use mln_style::property::stage::PossiblyEvaluated;
-use mln_style::types::{
-    AlignmentType, IconTextFitType, SymbolPlacementType, SymbolZOrderType, TextRotationAlignmentType,
-};
+use mln_style::types::{IconTextFitType, SymbolPlacementType, SymbolZOrderType};
 
 use super::camera_filter::CameraFilterPass;
 use super::collision::{CollisionBoundaries, PartCollision, icon_overlap, text_overlap};
+use super::state::SymbolPlacementState;
 use super::{BucketPlacementData, PlacedTile, SymbolTranslate};
-use crate::layers::symbol::bucket::{
-    SymbolBucket, ZoomEvaluatedSize, icons_pitch_with_map, symbols_by_viewport_y_into,
-};
-use crate::layers::symbol::instance::IconPart;
+use crate::layers::symbol::alignment::LabelAlignment;
+use crate::layers::symbol::bucket::{SymbolBucket, ZoomEvaluatedSize, symbols_by_viewport_y_into};
+use crate::layers::symbol::instance::{IconPart, SymbolInstance};
 use crate::layers::symbol::projection::{LabelPlaneProjector, SymbolHeights};
 
 /// A symbol layer's `*-translate` in the tile's units.
@@ -63,6 +62,7 @@ pub(crate) struct BucketOptions {
 /// What placing the symbols of one bucket reads.
 pub(crate) struct PlacementContext<'a> {
     pub(crate) bucket: &'a SymbolBucket,
+    pub(crate) state: &'a SymbolPlacementState,
     pub(crate) data: &'a BucketPlacementData,
     pub(crate) view: &'a View,
     /// The bucket's symbols skip their fade in: placement hasn't placed it
@@ -73,8 +73,7 @@ pub(crate) struct PlacementContext<'a> {
     pub(crate) pixel_ratio: f32,
     /// The scale of the placement's zoom over the tile's.
     scale: f32,
-    pub(crate) rotate_text_with_map: bool,
-    pub(crate) pitch_text_with_map: bool,
+    pub(crate) text_alignment: LabelAlignment,
     keep_text_upright: bool,
     /// The tile's projection; screen-space symbols are drawn over the view,
     /// so the planet doesn't hide them.
@@ -117,6 +116,7 @@ impl<'a> PlacementContext<'a> {
     pub(crate) fn new(
         data: &'a BucketPlacementData,
         bucket: &'a SymbolBucket,
+        state: &'a SymbolPlacementState,
         view: &'a View,
         ground: Option<&'a TerrainElevation>,
         placement_zoom: f32,
@@ -132,8 +132,7 @@ impl<'a> PlacementContext<'a> {
         let pixel_ratio = (TILE_SIZE_D * f64::from(overscaled_id.overscale_factor()) / f64::from(EXTENT)) as f32;
 
         let layout = &*bucket.layout;
-        let rotate_text_with_map = *layout.text_rotation_alignment.uniform() == TextRotationAlignmentType::Map;
-        let pitch_text_with_map = *layout.text_pitch_alignment.uniform() == AlignmentType::Map;
+        let text_alignment = LabelAlignment::text(layout);
         let keep_text_upright = *layout.text_keep_upright.uniform();
         let screen_space = *layout.symbol_screen_space.uniform();
         let text_translation = translation(&tile.id, &data.text_translate, view, screen_space);
@@ -141,8 +140,8 @@ impl<'a> PlacementContext<'a> {
         let projection = if screen_space { without_horizon(tile.projection) } else { tile.projection };
         let tile_projector = TileProjector::with_data(view, &tile.id, projection);
         let heights = SymbolHeights::new(ground, tile.id, layout);
-        let plane = |pitch, rotate, translation| {
-            LabelPlaneProjector::new(&tile_projector, heights, pitch, rotate, pixels_to_tile_units, translation)
+        let plane = |alignment, translation| {
+            LabelPlaneProjector::new(&tile_projector, heights, alignment, pixels_to_tile_units, translation)
         };
 
         let text_overlap_mode = text_overlap(layout);
@@ -152,16 +151,16 @@ impl<'a> PlacementContext<'a> {
         let has_icons = bucket.has_icon_data() || bucket.has_sdf_icon_data();
         PlacementContext {
             bucket,
+            state,
             data,
             view,
             just_reloaded,
-            bearing: view.angle() as f32,
+            bearing: -view.bearing_rad() as f32,
             pixel_ratio,
             scale,
-            rotate_text_with_map,
-            pitch_text_with_map,
+            text_alignment,
             keep_text_upright,
-            text_plane: plane(pitch_text_with_map, rotate_text_with_map, text_translation),
+            text_plane: plane(text_alignment, text_translation),
             heights,
             tile_projector,
             text_translation,
@@ -198,11 +197,7 @@ impl<'a> PlacementContext<'a> {
 
     /// How `icon` collides: its box turns and pitches as the icon draws.
     pub(crate) fn icon_collision(&self, icon: &IconPart) -> PartCollision<'_> {
-        PartCollision {
-            rotate_with_map: icon.rotate_with_map,
-            pitch_with_map: icons_pitch_with_map(self.layout(), icon.rotate_with_map),
-            ..self.fitted_icon_collision()
-        }
+        PartCollision { alignment: LabelAlignment::icon(self.layout(), icon.rotation), ..self.fitted_icon_collision() }
     }
 
     /// How an icon fitted to its text collides where it follows the text to
@@ -227,8 +222,7 @@ impl<'a> PlacementContext<'a> {
             scale: self.scale,
             pitch_factor: self.pitch_factor,
             overlap_mode,
-            pitch_with_map: self.pitch_text_with_map,
-            rotate_with_map: self.rotate_text_with_map,
+            alignment: self.text_alignment,
             keep_upright: self.keep_text_upright,
             avoid_edges: self.avoid_edges.as_ref(),
             collision_group: self.collision_group,
@@ -247,7 +241,7 @@ impl<'a> PlacementContext<'a> {
     /// [`bucket_symbols`](Self::bucket_symbols), into `order`, which it
     /// clears first.
     pub(crate) fn bucket_symbols_into(&self, order: &mut Vec<usize>) {
-        let symbols = &self.bucket.state.symbol_instances;
+        let symbols = &self.bucket.symbol_instances;
         if *self.layout().symbol_z_order.uniform() == SymbolZOrderType::ViewportY {
             symbols_by_viewport_y_into(symbols, self.bearing, order);
             order.reverse();
@@ -255,6 +249,19 @@ impl<'a> PlacementContext<'a> {
         }
         order.clear();
         order.extend(self.bucket.symbols_in(self.data.sort_key_range.as_ref(), symbols.len()));
+    }
+
+    /// How far `symbol` is from the camera, along the view, over the map
+    /// center's distance ([`EvaluationContext::distance_from_camera`]): its
+    /// anchor, where it stands, before `*-translate`.
+    ///
+    /// [`EvaluationContext::distance_from_camera`]: mln_style::expression::EvaluationContext::distance_from_camera
+    pub(crate) fn distance_from_camera(&self, symbol: &SymbolInstance) -> f64 {
+        let anchor = symbol.anchor.point;
+        let elevation = self.heights.at(anchor, symbol.height_offset);
+        let point = Point::new(f64::from(anchor.x), f64::from(anchor.y));
+        self.tile_projector.project(&point, f64::from(elevation)).signed_distance_from_camera
+            / self.view.camera_to_center_distance()
     }
 
     /// Whether the bucket places its text along lines.

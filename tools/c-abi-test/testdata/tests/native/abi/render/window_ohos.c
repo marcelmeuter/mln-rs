@@ -78,16 +78,19 @@ static mln_status start_attach(
   mln_test_render_fixture* fixture
 ) {
   const mln_render_target target = window_target(window);
-  mln_render_session_attach_options options = {
-    .size = sizeof(mln_render_session_attach_options), .driver = driver
+  mln_render_attach_options options = {
+    .size = sizeof(mln_render_attach_options), .driver = driver
   };
   options.frame_wake = mln_test_pulse_wake();
+  fixture->map = map;
   fixture->driver = driver;
-  const mln_status status = mln_map_attach(
-    map, &target, device, &options, &fixture->session, &completion->descriptor,
-    MLN_TEST_DIAGNOSTIC
+  const mln_status status = mln_map_attach_target(
+    map, &target, device, &options, &completion->descriptor, MLN_TEST_DIAGNOSTIC
   );
-  if (status != MLN_STATUS_OK) mln_test_completion_reject(completion);
+  if (status != MLN_STATUS_OK) {
+    fixture->map = MLN_HANDLE_NULL;
+    mln_test_completion_reject(completion);
+  }
   return status;
 }
 
@@ -164,7 +167,7 @@ static mln_render_result demand_frame(const mln_test_render_fixture* fixture) {
   const mln_render_frame_batch batch =
     mln_test_render_wait_for_results(fixture);
   const mln_render_frame_result result = mln_test_render_batch_result(batch, 0);
-  mln_render_frame_batch_release(batch);
+  mln_handle_dispose(batch, NULL);
   return result.disposition;
 }
 
@@ -178,17 +181,17 @@ static void set_window(
   const mln_render_target target = window_target(window);
   MLN_TEST_RENDER_AWAIT(
     MLN_STATUS_OK, fixture,
-    mln_render_session_set_target(
-      fixture->session, &target, &completion.descriptor, MLN_TEST_DIAGNOSTIC
+    mln_map_set_target(
+      fixture->map, &target, &completion.descriptor, MLN_TEST_DIAGNOSTIC
     )
   );
 }
 
 static void release_session(mln_test_render_fixture* fixture) {
-  if (fixture->session != MLN_HANDLE_NULL) {
-    (void)mln_test_render_session_release(fixture->session);
+  if (fixture->map != MLN_HANDLE_NULL) {
+    (void)mln_test_map_detach_target(fixture->map);
   }
-  fixture->session = MLN_HANDLE_NULL;
+  fixture->map = MLN_HANDLE_NULL;
 }
 
 static mln_map create_red_map(mln_runtime runtime) {
@@ -243,8 +246,8 @@ static void a_session_presents_to_each_window_that_it_gets(void) {
 
     MLN_TEST_RENDER_AWAIT(
       MLN_STATUS_OK, &fixture,
-      mln_render_session_release_target(
-        fixture.session, &completion.descriptor, MLN_TEST_DIAGNOSTIC
+      mln_map_release_target(
+        fixture.map, &completion.descriptor, MLN_TEST_DIAGNOSTIC
       )
     );
     set_window(&fixture, second.window);
@@ -284,8 +287,8 @@ static void a_session_survives_a_window_whose_consumer_went_away(void) {
     }
     MLN_TEST_RENDER_AWAIT(
       MLN_STATUS_OK, &fixture,
-      mln_render_session_release_target(
-        fixture.session, &completion.descriptor, MLN_TEST_DIAGNOSTIC
+      mln_map_release_target(
+        fixture.map, &completion.descriptor, MLN_TEST_DIAGNOSTIC
       )
     );
     consumer_create(&second);
@@ -318,7 +321,7 @@ static void an_ohos_surface_rejects_the_callers_graphics_thread(void) {
       )
     );
     mln_test_completion_destroy(&completion);
-    TEST_ASSERT_EQUAL_UINT64(MLN_HANDLE_NULL, fixture.session);
+    TEST_ASSERT_EQUAL_UINT64(MLN_HANDLE_NULL, fixture.map);
   }
   consumer_destroy(&consumer);
   destroy_map_and_runtime(map, runtime);

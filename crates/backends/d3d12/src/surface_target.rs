@@ -475,6 +475,7 @@ impl FrameTarget for SurfaceTarget {
             color: *buffers.color.get(index)?,
             depth_stencil: Some(buffers.depth_stencil),
             keeps_depth: false,
+            depth_attachable_to_any_color: true,
             targets: TargetFormats { color: Some(COLOR), depth_stencil: Some(DEPTH_STENCIL) },
         };
         self.frame = Some((index, image));

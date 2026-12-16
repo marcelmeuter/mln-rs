@@ -1,7 +1,7 @@
 //! `map.h`'s offline regions: the regions in a runtime's cache database,
 //! their downloads, and the events that a download reports.
 
-use ::mln_runtime::{EventMask, Offline};
+use ::mln_runtime::{EventMask, Offline, OfflineRegionUpdate};
 use geo_types::Geometry;
 use mln_engine::storage::chrono::Timestamp;
 use mln_engine::storage::offline::{
@@ -15,14 +15,15 @@ use crate::buffer::LentText;
 use crate::completion::{self, CompletionValue, Generations, PendingCompletion};
 use crate::error::Error;
 use crate::events::offline_status;
+use crate::generated::abi::KNOWN_OFFLINE_REGION_UPDATE_FIELDS;
 use crate::generated::types::{
     MLN_OFFLINE_REGION_DEFINITION_GEOMETRY, MLN_OFFLINE_REGION_DEFINITION_TILE_PYRAMID,
     MLN_OFFLINE_REGION_DOWNLOAD_ACTIVE, MLN_OFFLINE_REGION_DOWNLOAD_INACTIVE, MLN_OFFLINE_REGION_EXPIRY_STALE_AFTER,
-    MLN_OFFLINE_REGION_EXPIRY_USABLE_OFFLINE_UNTIL, mln_buffer_view, mln_completion, mln_diagnostic,
-    mln_lat_lng_bounds, mln_offline_geometry_region_definition, mln_offline_region_definition,
-    mln_offline_region_definition_data, mln_offline_region_download_state, mln_offline_region_expiry,
-    mln_offline_region_id, mln_offline_region_info, mln_offline_region_status,
-    mln_offline_tile_pyramid_region_definition, mln_runtime, mln_runtime_event_flags, mln_status,
+    MLN_OFFLINE_REGION_EXPIRY_USABLE_OFFLINE_UNTIL, MLN_OFFLINE_REGION_UPDATE_DOWNLOAD_STATE,
+    MLN_OFFLINE_REGION_UPDATE_METADATA, MLN_OFFLINE_REGION_UPDATE_OBSERVED_EVENTS, mln_buffer_view, mln_completion,
+    mln_diagnostic, mln_lat_lng_bounds, mln_offline_region_definition, mln_offline_region_expiry,
+    mln_offline_region_id, mln_offline_region_info, mln_offline_region_shape, mln_offline_region_status,
+    mln_offline_region_update, mln_runtime, mln_status,
 };
 use crate::{abi, buffer, geo, runtime};
 
@@ -75,40 +76,25 @@ impl LentRegion {
 
     /// The region's C view, valid while `self` is.
     fn info(&self) -> mln_offline_region_info {
-        let (kind, data) = match &self.shape {
-            Shape::TilePyramid(bounds) => (
-                MLN_OFFLINE_REGION_DEFINITION_TILE_PYRAMID,
-                mln_offline_region_definition_data {
-                    tile_pyramid: mln_offline_tile_pyramid_region_definition {
-                        style_url: self.style_url.view(),
-                        bounds: *bounds,
-                        min_zoom: self.min_zoom,
-                        max_zoom: self.max_zoom,
-                        pixel_ratio: self.pixel_ratio,
-                        include_ideographs: self.include_ideographs,
-                    },
-                },
-            ),
-            Shape::Geometry(geometry) => (
-                MLN_OFFLINE_REGION_DEFINITION_GEOMETRY,
-                mln_offline_region_definition_data {
-                    geometry: mln_offline_geometry_region_definition {
-                        style_url: self.style_url.view(),
-                        geometry: geometry.view(),
-                        min_zoom: self.min_zoom,
-                        max_zoom: self.max_zoom,
-                        pixel_ratio: self.pixel_ratio,
-                        include_ideographs: self.include_ideographs,
-                    },
-                },
-            ),
+        let (kind, shape) = match &self.shape {
+            Shape::TilePyramid(bounds) => {
+                (MLN_OFFLINE_REGION_DEFINITION_TILE_PYRAMID, mln_offline_region_shape { bounds: *bounds })
+            }
+            Shape::Geometry(geometry) => {
+                (MLN_OFFLINE_REGION_DEFINITION_GEOMETRY, mln_offline_region_shape { geometry: geometry.view() })
+            }
         };
         mln_offline_region_info {
             id: self.id,
             definition: mln_offline_region_definition {
                 size: size_of::<mln_offline_region_definition>() as u32,
+                style_url: self.style_url.view(),
+                min_zoom: self.min_zoom,
+                max_zoom: self.max_zoom,
+                pixel_ratio: self.pixel_ratio,
+                include_ideographs: self.include_ideographs,
                 type_: kind,
-                data,
+                shape,
             },
             metadata: if self.metadata.is_empty() { core::ptr::null() } else { self.metadata.as_ptr() },
             metadata_size: self.metadata.len(),
@@ -182,16 +168,16 @@ fn expiry(expiry: &OfflineRegionExpiry) -> mln_offline_region_expiry {
 unsafe fn operation<T: Send + 'static, V: CompletionValue>(
     runtime: mln_runtime,
     completion: *const mln_completion,
-    send: impl FnOnce(Offline<'_>) -> Result<::mln_runtime::Completion<T>, mln_style::error::Error>,
+    send: impl FnOnce(Offline<'_>, ::mln_runtime::Reply<T>) -> Result<(), mln_style::error::Error>,
     value: impl FnOnce(T) -> V + Send + 'static,
 ) -> Result<(), Error> {
     let object = runtime::resolve(runtime)?;
     // SAFETY: the caller's contract.
     let pending = unsafe { PendingCompletion::new(completion) }?;
-    let sent = send(object.runtime.offline())?;
-    completion::forward(sent, Some(pending.accept()), move |result| {
+    let reply = completion::reply(Some(pending), move |result| {
         (result.map(value).map_err(Error::from), Generations::default())
     });
+    send(object.runtime.offline(), reply)?;
     Ok(())
 }
 
@@ -258,36 +244,35 @@ fn geometry(json: &str) -> Result<Geometry<f64>, Error> {
 unsafe fn definition(definition: *const mln_offline_region_definition) -> Result<OfflineRegionDefinition, Error> {
     // SAFETY: the caller's contract.
     let definition = unsafe { abi::read_sized(definition) }?;
+    // SAFETY: the caller's contract.
+    let style_url = unsafe { style_url(definition.style_url) }?;
+    let mln_offline_region_definition { min_zoom, max_zoom, pixel_ratio, include_ideographs, .. } = definition;
     match definition.type_ {
         MLN_OFFLINE_REGION_DEFINITION_TILE_PYRAMID => {
             // SAFETY: the type names this member, which the caller's contract
             // initializes.
-            let pyramid = unsafe { definition.data.tile_pyramid };
+            let bounds = bounds(unsafe { definition.shape.bounds })?;
             Ok(OfflineTilePyramidRegionDefinition::new(
-                // SAFETY: the caller's contract.
-                unsafe { style_url(pyramid.style_url) }?,
-                bounds(pyramid.bounds)?,
-                pyramid.min_zoom,
-                pyramid.max_zoom,
-                pyramid.pixel_ratio,
-                pyramid.include_ideographs,
+                style_url,
+                bounds,
+                min_zoom,
+                max_zoom,
+                pixel_ratio,
+                include_ideographs,
             )?
             .into())
         }
         MLN_OFFLINE_REGION_DEFINITION_GEOMETRY => {
-            // SAFETY: as above.
-            let shaped = unsafe { definition.data.geometry };
-            // SAFETY: the caller's contract.
-            let style_url = unsafe { style_url(shaped.style_url) }?;
-            // SAFETY: the caller's contract.
-            let geometry = geometry(unsafe { buffer::text(shaped.geometry, "geometry") }?)?;
+            // SAFETY: as above, and the caller's contract makes the view
+            // valid.
+            let geometry = geometry(unsafe { buffer::text(definition.shape.geometry, "geometry") }?)?;
             Ok(OfflineGeometryRegionDefinition::new(
                 style_url,
                 geometry,
-                shaped.min_zoom,
-                shaped.max_zoom,
-                shaped.pixel_ratio,
-                shaped.include_ideographs,
+                min_zoom,
+                max_zoom,
+                pixel_ratio,
+                include_ideographs,
             )?
             .into())
         }
@@ -319,29 +304,9 @@ pub(crate) unsafe extern "C" fn mln_runtime_create_offline_region(
             operation(
                 runtime,
                 completion,
-                |offline| offline.create_region(definition, metadata),
+                |offline, reply| offline.create_region(definition, metadata, reply),
                 |region| Regions::new([&region]),
             )
-        }
-    })
-}
-
-/// `mln_runtime_get_offline_region()`.
-///
-/// # Safety
-///
-/// Each pointer is null or valid for the header's use of it.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_runtime_get_offline_region(
-    runtime: mln_runtime,
-    region_id: mln_offline_region_id,
-    completion: *const mln_completion,
-    out_diagnostic: *mut mln_diagnostic,
-) -> mln_status {
-    export!(out_diagnostic, {
-        // SAFETY: the caller's contract.
-        unsafe {
-            operation(runtime, completion, |offline| offline.region(region_id), |region| Regions::new(region.as_ref()))
         }
     })
 }
@@ -359,7 +324,9 @@ pub(crate) unsafe extern "C" fn mln_runtime_list_offline_regions(
 ) -> mln_status {
     export!(out_diagnostic, {
         // SAFETY: the caller's contract.
-        unsafe { operation(runtime, completion, |offline| offline.regions(), |regions| Regions::new(&regions)) }
+        unsafe {
+            operation(runtime, completion, |offline, reply| offline.regions(reply), |regions| Regions::new(&regions))
+        }
     })
 }
 
@@ -380,34 +347,91 @@ pub(crate) unsafe extern "C" fn mln_runtime_merge_offline_regions(
         let path = unsafe { buffer::text(side_database_path, "side_database_path") }?.to_owned();
         // SAFETY: the caller's contract.
         unsafe {
-            operation(runtime, completion, |offline| offline.merge_regions(path), |regions| Regions::new(&regions))
+            operation(
+                runtime,
+                completion,
+                |offline, reply| offline.merge_regions(path, reply),
+                |regions| Regions::new(&regions),
+            )
         }
     })
 }
 
-/// `mln_runtime_update_offline_region_metadata()`.
+/// The changes that a caller's `mln_offline_region_update` makes.
+///
+/// # Safety
+///
+/// `update` is null or points to a readable update of the size it declares,
+/// whose members that `fields` marks are initialized, and whose metadata
+/// pointer is valid when its bit is set.
+unsafe fn region_update(update: *const mln_offline_region_update) -> Result<OfflineRegionUpdate, Error> {
+    // SAFETY: the caller's contract.
+    let raw = unsafe { abi::read_sized_uninit(update) }?;
+    let update = raw.as_ptr();
+    // SAFETY: `size` and `fields` are initialized in every caller's struct,
+    // and each member below is read only when its bit marks it initialized.
+    let (metadata, download_state, observed_events) = unsafe {
+        let fields = abi::Fields::new(
+            (&raw const (*update).fields).read(),
+            KNOWN_OFFLINE_REGION_UPDATE_FIELDS,
+            "mln_offline_region_update.fields",
+        )?;
+        let metadata = fields.read(MLN_OFFLINE_REGION_UPDATE_METADATA, &raw const (*update).metadata);
+        let metadata_size = fields.read(MLN_OFFLINE_REGION_UPDATE_METADATA, &raw const (*update).metadata_size);
+        (
+            metadata.zip(metadata_size),
+            fields.read(MLN_OFFLINE_REGION_UPDATE_DOWNLOAD_STATE, &raw const (*update).download_state),
+            fields.read(MLN_OFFLINE_REGION_UPDATE_OBSERVED_EVENTS, &raw const (*update).observed_events),
+        )
+    };
+    let metadata = match metadata {
+        // SAFETY: the caller's contract.
+        Some((bytes, size)) => Some(unsafe { self::metadata(bytes, size) }?),
+        None => None,
+    };
+    let download_state = download_state
+        .map(|state| {
+            abi::enum_value(
+                state,
+                MLN_OFFLINE_REGION_DOWNLOAD_INACTIVE..=MLN_OFFLINE_REGION_DOWNLOAD_ACTIVE,
+                "offline region download state",
+            )
+        })
+        .transpose()?
+        .map(|state| match state {
+            MLN_OFFLINE_REGION_DOWNLOAD_ACTIVE => OfflineRegionDownloadState::Active,
+            _ => OfflineRegionDownloadState::Inactive,
+        });
+    let observed_events = observed_events
+        .map(|events| {
+            EventMask::from_bits(events).ok_or_else(|| Error::invalid_argument("event mask contains unknown bits"))
+        })
+        .transpose()?;
+    Ok(OfflineRegionUpdate { metadata, download_state, observed_events })
+}
+
+/// `mln_runtime_update_offline_region()`.
 ///
 /// # Safety
 ///
 /// Each pointer is null or valid for the header's use of it.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_runtime_update_offline_region_metadata(
+pub(crate) unsafe extern "C" fn mln_runtime_update_offline_region(
     runtime: mln_runtime,
     region_id: mln_offline_region_id,
-    metadata: *const u8,
-    metadata_size: usize,
+    update: *const mln_offline_region_update,
     completion: *const mln_completion,
     out_diagnostic: *mut mln_diagnostic,
 ) -> mln_status {
     export!(out_diagnostic, {
         // SAFETY: the caller's contract.
-        let metadata = unsafe { self::metadata(metadata, metadata_size) }?;
+        let update = unsafe { region_update(update) }?;
         // SAFETY: the caller's contract.
         unsafe {
             operation(
                 runtime,
                 completion,
-                |offline| offline.update_region_metadata(region_id, metadata),
+                |offline, reply| offline.update_region(region_id, update, reply),
                 |region| Regions::new([&region]),
             )
         }
@@ -432,7 +456,7 @@ pub(crate) unsafe extern "C" fn mln_runtime_get_offline_region_status(
             operation(
                 runtime,
                 completion,
-                |offline| offline.region_status(region_id),
+                |offline, reply| offline.region_status(region_id, reply),
                 |status: OfflineRegionStatus| offline_status(&status),
             )
         }
@@ -454,57 +478,12 @@ pub(crate) unsafe extern "C" fn mln_runtime_get_offline_region_expiry(
     export!(out_diagnostic, {
         // SAFETY: the caller's contract.
         unsafe {
-            operation(runtime, completion, |offline| offline.region_expiry(region_id), |expiry| self::expiry(&expiry))
-        }
-    })
-}
-
-/// `mln_runtime_set_offline_region_observed()`.
-///
-/// # Safety
-///
-/// Each pointer is null or valid for the header's use of it.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_runtime_set_offline_region_observed(
-    runtime: mln_runtime,
-    region_id: mln_offline_region_id,
-    events: mln_runtime_event_flags,
-    completion: *const mln_completion,
-    out_diagnostic: *mut mln_diagnostic,
-) -> mln_status {
-    export!(out_diagnostic, {
-        let events =
-            EventMask::from_bits(events).ok_or_else(|| Error::invalid_argument("event mask contains unknown bits"))?;
-        // SAFETY: the caller's contract.
-        unsafe { operation(runtime, completion, |offline| offline.set_region_observed(region_id, events), |()| ()) }
-    })
-}
-
-/// `mln_runtime_set_offline_region_download_state()`.
-///
-/// # Safety
-///
-/// Each pointer is null or valid for the header's use of it.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_runtime_set_offline_region_download_state(
-    runtime: mln_runtime,
-    region_id: mln_offline_region_id,
-    state: mln_offline_region_download_state,
-    completion: *const mln_completion,
-    out_diagnostic: *mut mln_diagnostic,
-) -> mln_status {
-    export!(out_diagnostic, {
-        let state = match abi::enum_value(
-            state,
-            MLN_OFFLINE_REGION_DOWNLOAD_INACTIVE..=MLN_OFFLINE_REGION_DOWNLOAD_ACTIVE,
-            "offline region download state",
-        )? {
-            MLN_OFFLINE_REGION_DOWNLOAD_ACTIVE => OfflineRegionDownloadState::Active,
-            _ => OfflineRegionDownloadState::Inactive,
-        };
-        // SAFETY: the caller's contract.
-        unsafe {
-            operation(runtime, completion, |offline| offline.set_region_download_state(region_id, state), |()| ())
+            operation(
+                runtime,
+                completion,
+                |offline, reply| offline.region_expiry(region_id, reply),
+                |expiry| self::expiry(&expiry),
+            )
         }
     })
 }
@@ -523,7 +502,7 @@ pub(crate) unsafe extern "C" fn mln_runtime_invalidate_offline_region(
 ) -> mln_status {
     export!(out_diagnostic, {
         // SAFETY: the caller's contract.
-        unsafe { operation(runtime, completion, |offline| offline.invalidate_region(region_id), |()| ()) }
+        unsafe { operation(runtime, completion, |offline, reply| offline.invalidate_region(region_id, reply), |()| ()) }
     })
 }
 
@@ -541,7 +520,7 @@ pub(crate) unsafe extern "C" fn mln_runtime_delete_offline_region(
 ) -> mln_status {
     export!(out_diagnostic, {
         // SAFETY: the caller's contract.
-        unsafe { operation(runtime, completion, |offline| offline.delete_region(region_id), |()| ()) }
+        unsafe { operation(runtime, completion, |offline, reply| offline.delete_region(region_id, reply), |()| ()) }
     })
 }
 
@@ -557,18 +536,16 @@ mod tests {
     fn pyramid() -> mln_offline_region_definition {
         mln_offline_region_definition {
             size: size_of::<mln_offline_region_definition>() as u32,
+            style_url: view("custom://style.json"),
+            min_zoom: 0.0,
+            max_zoom: f64::INFINITY,
+            pixel_ratio: 2.0,
+            include_ideographs: true,
             type_: MLN_OFFLINE_REGION_DEFINITION_TILE_PYRAMID,
-            data: mln_offline_region_definition_data {
-                tile_pyramid: mln_offline_tile_pyramid_region_definition {
-                    style_url: view("custom://style.json"),
-                    bounds: mln_lat_lng_bounds {
-                        southwest: mln_lat_lng { latitude: 1.0, longitude: 2.0 },
-                        northeast: mln_lat_lng { latitude: 3.0, longitude: 4.0 },
-                    },
-                    min_zoom: 0.0,
-                    max_zoom: f64::INFINITY,
-                    pixel_ratio: 2.0,
-                    include_ideographs: true,
+            shape: mln_offline_region_shape {
+                bounds: mln_lat_lng_bounds {
+                    southwest: mln_lat_lng { latitude: 1.0, longitude: 2.0 },
+                    northeast: mln_lat_lng { latitude: 3.0, longitude: 4.0 },
                 },
             },
         }
@@ -576,17 +553,12 @@ mod tests {
 
     fn shaped(geometry: &'static str) -> mln_offline_region_definition {
         mln_offline_region_definition {
+            min_zoom: 5.0,
+            max_zoom: 6.0,
+            pixel_ratio: 1.0,
+            include_ideographs: false,
             type_: MLN_OFFLINE_REGION_DEFINITION_GEOMETRY,
-            data: mln_offline_region_definition_data {
-                geometry: mln_offline_geometry_region_definition {
-                    style_url: view("custom://style.json"),
-                    geometry: view(geometry),
-                    min_zoom: 5.0,
-                    max_zoom: 6.0,
-                    pixel_ratio: 1.0,
-                    include_ideographs: false,
-                },
-            },
+            shape: mln_offline_region_shape { geometry: view(geometry) },
             ..pyramid()
         }
     }
@@ -630,21 +602,23 @@ mod tests {
             let lent = LentRegion::from_parts(7, &convert(&descriptor).unwrap(), &[1, 2]);
             let info = lent.info();
             assert_eq!((info.id, info.metadata_size), (7, 2));
-            assert_eq!(info.definition.type_, descriptor.type_);
+            let lent = info.definition;
+            assert_eq!(lent.type_, descriptor.type_);
+            assert_eq!(
+                (lent.min_zoom, lent.max_zoom, lent.pixel_ratio, lent.include_ideographs),
+                (descriptor.min_zoom, descriptor.max_zoom, descriptor.pixel_ratio, descriptor.include_ideographs)
+            );
             // SAFETY: the info's views point into `lent`, which is live, and
             // each union read is of the member that the type names.
             unsafe {
                 assert_eq!(*info.metadata.add(1), 2);
+                assert_eq!(buffer::text(lent.style_url, "url").unwrap(), "custom://style.json");
                 if descriptor.type_ == MLN_OFFLINE_REGION_DEFINITION_TILE_PYRAMID {
-                    let (given, lent) = (descriptor.data.tile_pyramid, info.definition.data.tile_pyramid);
-                    assert_eq!(buffer::text(lent.style_url, "url").unwrap(), "custom://style.json");
-                    assert_eq!(lent.bounds.southwest.longitude, given.bounds.southwest.longitude);
-                    assert_eq!(lent.bounds.northeast.latitude, given.bounds.northeast.latitude);
-                    assert_eq!((lent.max_zoom, lent.pixel_ratio, lent.include_ideographs), (f64::INFINITY, 2.0, true));
+                    let (given, lent) = (descriptor.shape.bounds, lent.shape.bounds);
+                    assert_eq!(lent.southwest.longitude, given.southwest.longitude);
+                    assert_eq!(lent.northeast.latitude, given.northeast.latitude);
                 } else {
-                    let lent = info.definition.data.geometry;
-                    assert!(buffer::text(lent.geometry, "geometry").unwrap().contains("LineString"));
-                    assert_eq!((lent.min_zoom, lent.max_zoom), (5.0, 6.0));
+                    assert!(buffer::text(lent.shape.geometry, "geometry").unwrap().contains("LineString"));
                 }
             }
         }
@@ -659,12 +633,12 @@ mod tests {
         let mut zooms = pyramid();
         let mut ratio = pyramid();
         let mut no_style = pyramid();
-        inverted.data.tile_pyramid.bounds.southwest.longitude = 5.0;
-        off_globe.data.tile_pyramid.bounds.northeast.latitude = 91.0;
-        zooms.data.tile_pyramid.min_zoom = 4.0;
-        zooms.data.tile_pyramid.max_zoom = 2.0;
-        ratio.data.tile_pyramid.pixel_ratio = f32::NAN;
-        no_style.data.tile_pyramid.style_url = mln_buffer_view { data: core::ptr::null(), size: 0 };
+        inverted.shape.bounds.southwest.longitude = 5.0;
+        off_globe.shape.bounds.northeast.latitude = 91.0;
+        zooms.min_zoom = 4.0;
+        zooms.max_zoom = 2.0;
+        ratio.pixel_ratio = f32::NAN;
+        no_style.style_url = mln_buffer_view { data: core::ptr::null(), size: 0 };
         assert_eq!(message(&inverted), "offline region bounds are invalid");
         assert_eq!(message(&off_globe), "offline region bounds are invalid");
         assert_eq!(message(&zooms), "offline region zoom range is invalid");
@@ -684,5 +658,30 @@ mod tests {
             "offline region geometry must contain at least one coordinate"
         );
         assert_eq!(message(&shaped("")), "geometry must not be empty");
+    }
+
+    #[test]
+    fn an_update_checks_only_the_settings_it_sets() {
+        let update = |fields| mln_offline_region_update {
+            size: size_of::<mln_offline_region_update>() as u32,
+            fields,
+            metadata: core::ptr::null(),
+            metadata_size: 3,
+            download_state: 9,
+            observed_events: u64::MAX,
+        };
+        // SAFETY: local updates, whose null metadata is read only when set.
+        unsafe {
+            assert_eq!(region_update(&update(0)).unwrap(), OfflineRegionUpdate::default());
+            for (fields, expected) in [
+                (MLN_OFFLINE_REGION_UPDATE_METADATA, "metadata"),
+                (MLN_OFFLINE_REGION_UPDATE_DOWNLOAD_STATE, "download state"),
+                (MLN_OFFLINE_REGION_UPDATE_OBSERVED_EVENTS, "unknown bits"),
+                (1 << 31, "unknown bits"),
+            ] {
+                let message = region_update(&update(fields)).unwrap_err().message().to_owned();
+                assert!(message.contains(expected), "{message}");
+            }
+        }
     }
 }

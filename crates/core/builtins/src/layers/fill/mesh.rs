@@ -1,6 +1,8 @@
 //! Fill meshes: the triangles that fill polygons, and the lines that
 //! outline them, over the same vertices.
 
+use std::borrow::Cow;
+
 use glam::DVec2;
 use mln_engine::tile::geometry_tile_data::limit_holes;
 use mln_style::constants::EXTENT;
@@ -120,17 +122,20 @@ impl FillBuffers<'_> {
             .iter()
             .map(|ring| ring.iter().map(|&i| point(rounded.vertices[i as usize].at_max())).collect())
             .collect();
-        let core_vertices: Vec<u32> = rounded.core.iter().flatten().copied().collect();
-        let mut triangles: Vec<[u32; 3]> =
-            tessellator.triangulate(&core_rings).iter().map(|t| t.map(|i| core_vertices[i as usize])).collect();
+        let mut core_vertices = Vec::with_capacity(rounded.core.iter().map(Vec::len).sum());
+        core_vertices.extend(rounded.core.iter().flatten().copied());
+        let core_triangles = tessellator.triangulate(&core_rings);
+        let mut triangles = Vec::with_capacity(core_triangles.len() + rounded.corners.len());
+        triangles.extend(core_triangles.iter().map(|t| t.map(|i| core_vertices[i as usize])));
         triangles.extend_from_slice(&rounded.corners);
 
         let mut lines = Vec::new();
-        let vertices: Vec<Moving> = if granularity < 2 {
+        let vertices: Cow<'_, [Moving]> = if granularity < 2 {
+            lines.reserve(rounded.outlines.iter().map(Vec::len).sum());
             for outline in &rounded.outlines {
                 lines.extend(closed_lines(outline));
             }
-            rounded.vertices.clone()
+            Cow::Borrowed(&rounded.vertices)
         } else {
             let (mut vertices, subdivided) = subdivide_rounded(rounded, &triangles, canonical, granularity);
             triangles = subdivided;
@@ -139,7 +144,7 @@ impl FillBuffers<'_> {
                 let inside = |i: &u32| (0.0..=f64::from(EXTENT)).contains(&vertices[*i as usize].at_max().x);
                 lines.retain(|line| line.iter().all(inside));
             }
-            vertices
+            Cow::Owned(vertices)
         };
         if triangles.is_empty() && lines.is_empty() {
             return;
@@ -150,7 +155,7 @@ impl FillBuffers<'_> {
             return;
         };
         let first = self.vertices.len();
-        for vertex in &vertices {
+        for vertex in vertices.iter() {
             let (pos, arc) = vertex.vertex();
             self.vertices.push(pos);
             arcs.vertices.push(arc);

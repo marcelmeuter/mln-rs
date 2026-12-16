@@ -142,3 +142,12 @@ impl ExpressionPlugin for RegexReplacePlugin {
         Ok(ExprValue::String(re.replace_all(text, *replacement).into_owned()))
     }
 }
+
+/// Registers [`RegexMatchPlugin`] and [`RegexReplacePlugin`] (sharing one
+/// [`RegexCache`]) on `registrar`.
+pub fn register<R: mln_plugin::PluginRegistrar>(registrar: &mut R) -> mln_plugin::Result<()> {
+    let cache = RegexCache::new();
+    registrar.add_expression_plugin(RegexMatchPlugin::with_cache(cache.clone()))?;
+    registrar.add_expression_plugin(RegexReplacePlugin::with_cache(cache))?;
+    Ok(())
+}

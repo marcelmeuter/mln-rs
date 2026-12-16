@@ -5,19 +5,27 @@ use std::any::Any;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use mln_engine::Repaint;
 use mln_engine::draw::{Draws, LendAt, Lent, Pass};
 use mln_engine::layer::dynamic::{
     DynamicBucket, DynamicBuildCx, DynamicEvaluateCx, DynamicEvaluatedLayer, DynamicFrameQuery, DynamicFrameTile,
-    DynamicLayerConfig, DynamicLayerHandler, DynamicLayerInstance, DynamicLayerType, DynamicLayerValues,
-    DynamicPrepareCx, DynamicTileCx, DynamicUpdateCx,
+    DynamicLayerHandler, DynamicLayerInstance, DynamicLayerType, DynamicLayerValues, DynamicPrepareCx, DynamicTileCx,
+    DynamicUpdateCx,
 };
 use mln_engine::layer::layer_resource::ResourceDecodeBuilder;
-use mln_engine::layer::{DynamicPlacementParams, Evaluation, Hit, OnTerrain, QueryRegion, TileOrder};
+use mln_engine::layer::{DynamicPlacementParams, Evaluation, Hit, QueryRegion};
 use mln_engine::placement::Overlap;
+use mln_engine::plugin::{ValidatedLayerDesc, validate_layer_desc};
 use mln_engine::tile::feature::Feature;
 use mln_gfx::gpu::ClipDepthRange;
+use mln_plugin::{
+    Color as SdkColor, LatLng as SdkLatLng, LayerDesc as SdkLayerDesc, LayerInput as SdkLayerInput,
+    PropertyDefault as SdkPropertyDefault, PropertyDesc as SdkPropertyDesc, PropertyScope as SdkPropertyScope,
+    ResourceUse as SdkResourceUse, TerrainMode as SdkTerrainMode, TileOrder as SdkTileOrder, Vec2 as SdkVec2,
+};
 use mln_plugin_abi::json::{
-    LayerDescJson, PropertyDefaultJson, PropertyScopeJson, ResourceUseFlagJson, TerrainModeJson, TileOrderJson,
+    LayerDescJson, LayerInputJson, PropertyDefaultJson, PropertyScopeJson, ResourceUseFlagJson, TerrainModeJson,
+    TileOrderJson,
 };
 use mln_plugin_abi::pod::{
     EvaluationResultPod, LayerBuildTileGeometryReqPod, LayerCreateInstanceReqPod, LayerCreateTileResourcesReqPod,
@@ -26,32 +34,22 @@ use mln_plugin_abi::pod::{
 };
 use mln_plugin_abi::wire::{DecodeResourceReq, LayerHitReply};
 use mln_plugin_abi::{GuestOp, decode_json, decode_wire, encode_wire, pod};
-use mln_style::color::Color;
 use mln_style::error::{Error as StyleError, ErrorKind};
 use mln_style::feature::{FeatureState, GeometryCollection, GeometryTileFeature};
-use mln_style::geo::LatLng;
-use mln_style::hash::HashSet;
-use mln_style::layer::dynamic::{
-    DynamicDefault, DynamicLayerDesc, DynamicPropertyDesc, DynamicStyleLayerType, MAX_DYNAMIC_DATA_DRIVEN_PAINT,
-    MAX_DYNAMIC_PROPERTIES, ResourceSpec, ResourceUse,
-};
-use mln_style::layer::{LayerTypeInfo, PropertyScope, SourceKind};
-use mln_style::types::Rotation;
 
 use crate::error::Error;
+use crate::generated::types::MLN_STATUS_UNSUPPORTED;
 use crate::log_target;
 use crate::plugin_host::context::{HostBuildCx, HostEvaluateCx, HostPrepareCx, HostTileCx, HostUpdateCx};
 use crate::plugin_host::query::{HostFrameQueryCx, HostHitCx};
 use crate::plugin_host::resources::HostDraws;
 use crate::plugin_host::{
     BorrowedEntry, CallScope, GuestTarget, HandleOwner, HostReply, abi_error, from_projection_variant_pod,
-    instant_to_ns, next_handle, parse_registration_target, passes_from_flags, to_layer_input, to_translate_anchor_pod,
-    validate_color, with_registration,
+    instant_to_ns, next_handle, parse_registration_target, passes_from_flags, to_translate_anchor_pod, validate_color,
+    with_registration,
 };
 
-// ---------------------------------------------------------------------------
 // Per-tile state wrapper (leak-proof Drop & reuse)
-// ---------------------------------------------------------------------------
 
 pub(crate) struct PluginTileState {
     pub(crate) handle: u64,
@@ -68,12 +66,10 @@ impl Drop for PluginTileState {
     }
 }
 
-// ---------------------------------------------------------------------------
 // DynamicLayerHandler / DynamicLayerInstance bridge
-// ---------------------------------------------------------------------------
 
 struct PluginLayerHandler {
-    name: &'static str,
+    name: Arc<str>,
     registration_id: u64,
     target: Weak<GuestTarget>,
 }
@@ -85,7 +81,7 @@ impl PluginLayerHandler {
 }
 
 struct PluginLayerInstance {
-    name: &'static str,
+    name: Arc<str>,
     instance_handle: u64,
     target: Arc<GuestTarget>,
     warned_unsupported_lend: bool,
@@ -123,7 +119,7 @@ impl DynamicLayerHandler for PluginLayerHandler {
             Err(err) => {
                 tracing::error!(
                     target: log_target::GENERAL,
-                    layer_type = self.name,
+                    layer_type = %self.name,
                     status = err.status(),
                     error = err.message(),
                     "plugin layer create_instance failed; disabling layer instance"
@@ -140,7 +136,7 @@ impl DynamicLayerHandler for PluginLayerHandler {
                 Err(err) => {
                     tracing::error!(
                         target: log_target::GENERAL,
-                        layer_type = self.name,
+                        layer_type = %self.name,
                         error = %err,
                         "plugin layer create_instance returned invalid handle; disabling layer instance"
                     );
@@ -148,7 +144,12 @@ impl DynamicLayerHandler for PluginLayerHandler {
                 }
             }
         };
-        Box::new(PluginLayerInstance { name: self.name, instance_handle, target, warned_unsupported_lend: false })
+        Box::new(PluginLayerInstance {
+            name: Arc::clone(&self.name),
+            instance_handle,
+            target,
+            warned_unsupported_lend: false,
+        })
     }
 
     fn tile_fade(&self, layer: &DynamicEvaluatedLayer) -> Duration {
@@ -183,6 +184,9 @@ impl DynamicLayerHandler for PluginLayerHandler {
         bucket.draw_resources = host_cx.take_draw_resources();
         drop(host_cx);
         if let Err(err) = outcome {
+            if err.status() == MLN_STATUS_UNSUPPORTED {
+                return Ok(None);
+            }
             return Err(StyleError::failed(format!(
                 "plugin layer '{}' build_tile_geometry failed: {}",
                 self.name,
@@ -245,7 +249,7 @@ impl DynamicLayerHandler for PluginLayerHandler {
 impl DynamicLayerInstance for PluginLayerInstance {
     fn evaluate(&mut self, cx: &mut DynamicEvaluateCx<'_>) -> Evaluation {
         let time_point = cx.time_point();
-        let host_cx = HostEvaluateCx { evaluated: cx.evaluated, parameters: cx.parameters, time_point };
+        let host_cx = HostEvaluateCx { parameters: cx.parameters };
         let scope = CallScope::enter();
         let evaluate_cx = scope.register(BorrowedEntry::EvaluateCx(core::ptr::from_ref(&host_cx).cast()));
         let evaluated = scope.register(BorrowedEntry::EvaluatedLayer(core::ptr::from_ref(cx.evaluated)));
@@ -265,7 +269,7 @@ impl DynamicLayerInstance for PluginLayerInstance {
         let Some(passes) = passes_from_flags(out.passes) else {
             tracing::error!(
                 target: log_target::GENERAL,
-                layer_type = self.name,
+                layer_type = %self.name,
                 passes = out.passes,
                 "plugin layer evaluate returned unknown render pass bits"
             );
@@ -279,7 +283,7 @@ impl DynamicLayerInstance for PluginLayerInstance {
                 Err(err) => {
                     tracing::error!(
                         target: log_target::GENERAL,
-                        layer_type = self.name,
+                        layer_type = %self.name,
                         error = err.message(),
                         "plugin layer evaluate returned invalid solid_color"
                     );
@@ -313,12 +317,14 @@ impl DynamicLayerInstance for PluginLayerInstance {
             solid,
             drapes_by_bearing: out.drapes_by_bearing,
             drapes_by_zoom: out.drapes_by_zoom,
-            needs_repaint: out.needs_repaint,
-            repaint_at,
+            draws_on_ground: false,
+            repaint: Repaint::from_plugin(out.needs_repaint, repaint_at),
             reads_collision_shapes: out.reads_collision_shapes,
             reads_backdrop: out.reads_backdrop,
             blends: out.blends,
+            casts_shadow: out.casts_shadow,
             placement,
+            ..Evaluation::NONE
         }
     }
 
@@ -414,7 +420,7 @@ impl DynamicLayerInstance for PluginLayerInstance {
             self.warn_unsupported_lend();
             return;
         }
-        let Lent { raw, frame, projection: frame_projection, layer_depth, after_gpu } = lent;
+        let Lent { raw, frame, transform, layer_depth, after_gpu } = lent;
         let mut web_objects = native::WebObjectGuard::default();
         let stage = match at {
             LendAt::BeforePasses => {
@@ -434,10 +440,10 @@ impl DynamicLayerInstance for PluginLayerInstance {
         };
         let view = frame.view().map_view(f64::from(frame.pixel_ratio()));
         let projection_matrix = [
-            frame_projection.matrix.col(0).to_array(),
-            frame_projection.matrix.col(1).to_array(),
-            frame_projection.matrix.col(2).to_array(),
-            frame_projection.matrix.col(3).to_array(),
+            transform.matrix.col(0).to_array(),
+            transform.matrix.col(1).to_array(),
+            transform.matrix.col(2).to_array(),
+            transform.matrix.col(3).to_array(),
         ];
         let lend_frame = LendFramePod {
             center_latitude: view.camera.center.latitude(),
@@ -446,13 +452,13 @@ impl DynamicLayerInstance for PluginLayerInstance {
             bearing_deg: view.camera.bearing,
             pitch_deg: view.camera.pitch,
             projection_matrix,
-            near_distance: frame_projection.near_distance,
-            far_distance: frame_projection.far_distance,
-            far_depth: frame_projection.far_depth,
+            near_distance: transform.near_distance,
+            far_distance: transform.far_distance,
+            far_depth: transform.far_depth,
             width: frame.size().width,
             height: frame.size().height,
-            clip_depth_zero_to_one: matches!(frame_projection.clip_depth_range, ClipDepthRange::ZeroToOne),
-            globe: frame_projection.globe,
+            clip_depth_zero_to_one: matches!(transform.clip_depth_range, ClipDepthRange::ZeroToOne),
+            globe: transform.globe,
         };
         let scope = CallScope::enter();
         let after_gpu_handle = scope.register(BorrowedEntry::AfterGpu(core::ptr::from_ref(after_gpu)));
@@ -506,7 +512,7 @@ impl PluginLayerInstance {
             self.warned_unsupported_lend = true;
             tracing::warn!(
                 target: log_target::GENERAL,
-                layer_type = self.name,
+                layer_type = %self.name,
                 "Draws::lend is not supported on the active render backend or standalone WebAssembly plugin; WebGPU raw handle lending awaits maplibre/mln-rs#263"
             );
         }
@@ -523,27 +529,14 @@ mod native {
     #[derive(Default)]
     pub(super) struct WebObjectGuard {
         #[cfg(all(target_family = "wasm", feature = "gl"))]
-        handles: [crate::generated::types::mln_web_object; 2],
-        #[cfg(all(target_family = "wasm", feature = "gl"))]
-        len: usize,
+        objects: [Option<crate::web::OwnedWebObject>; 2],
     }
 
     impl WebObjectGuard {
         #[cfg(all(target_family = "wasm", feature = "gl"))]
         fn insert(&mut self, value: wasm_bindgen::JsValue) -> crate::generated::types::mln_web_object {
-            let handle = crate::web::insert(value);
-            self.handles[self.len] = handle;
-            self.len += 1;
-            handle
-        }
-    }
-
-    #[cfg(all(target_family = "wasm", feature = "gl"))]
-    impl Drop for WebObjectGuard {
-        fn drop(&mut self) {
-            for &handle in &self.handles[..self.len] {
-                crate::web::release(handle);
-            }
+            let Some(slot) = self.objects.iter_mut().find(|slot| slot.is_none()) else { return 0 };
+            slot.insert(crate::web::OwnedWebObject::new(value)).handle()
         }
     }
 
@@ -693,376 +686,126 @@ mod native {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Layer descriptor validation & registration (validate everything before leaking)
-// ---------------------------------------------------------------------------
-
-enum ValidatedDefault {
-    Float(f32),
-    Bool(bool),
-    Color(Color),
-    Vec2([f32; 2]),
-    LatLng(LatLng),
-    Rotation(Rotation),
-    String(String),
-    Enum { variants: Vec<String>, default: u32 },
-}
-
-impl ValidatedDefault {
-    fn supports_paint_binder(&self) -> bool {
-        matches!(
-            self,
-            Self::Float(_) | Self::Color(_) | Self::Vec2(_) | Self::Rotation(_) | Self::Enum { .. } | Self::Bool(_)
-        )
-    }
-}
-
-struct ValidatedProperty {
-    name: String,
-    scope: PropertyScope,
-    data_driven: bool,
-    paint_lays_out: bool,
-    transitions: bool,
-    attribute: Option<String>,
-    default: ValidatedDefault,
-    resource: Option<ResourceSpec>,
-}
-
-struct ValidatedLayerType {
-    name: String,
-    source_kind: SourceKind,
-    picks_tiles: bool,
-    tile_order: TileOrder,
-    terrain: OnTerrain,
-    volume: bool,
-    reports_content_elevation: bool,
-    reads_style_images: bool,
-    participates_in_placement: bool,
-    properties: Vec<ValidatedProperty>,
-}
-
-fn validate_layer_type(desc: LayerDescJson) -> Result<ValidatedLayerType, Error> {
-    if desc.name.is_empty() {
-        return Err(Error::invalid_argument("layer.name must not be empty"));
-    }
-    let name = desc.name;
-    let (source_kind, picks_tiles) = to_layer_input(desc.input);
+fn validate_layer_type(desc: &LayerDescJson) -> Result<ValidatedLayerDesc, Error> {
+    let input = match desc.input {
+        LayerInputJson::Frame => SdkLayerInput::Frame,
+        LayerInputJson::ViewportTiles => SdkLayerInput::ViewportTiles,
+        LayerInputJson::GeometryTiles => SdkLayerInput::GeometryTiles,
+        LayerInputJson::GeometryData => SdkLayerInput::GeometryData,
+        LayerInputJson::RasterTiles => SdkLayerInput::RasterTiles,
+        LayerInputJson::RasterDemTiles => SdkLayerInput::RasterDemTiles,
+        LayerInputJson::SourceTiles => SdkLayerInput::SourceTiles,
+    };
     let tile_order = match desc.tile_order {
-        TileOrderJson::ById => TileOrder::ById,
-        TileOrderJson::ByY => TileOrder::ByY,
+        TileOrderJson::ById => SdkTileOrder::ById,
+        TileOrderJson::ByY => SdkTileOrder::ByY,
     };
-    let terrain = match desc.terrain_mode {
-        TerrainModeJson::Flat => OnTerrain::Flat,
-        TerrainModeJson::Stands => OnTerrain::Stands { hides_behind_ground: false },
-        TerrainModeJson::StandsHidingBehindGround => OnTerrain::Stands { hides_behind_ground: true },
-        TerrainModeJson::Drapes => OnTerrain::Drapes,
+    let terrain_mode = match desc.terrain_mode {
+        TerrainModeJson::Flat => SdkTerrainMode::Flat,
+        TerrainModeJson::Stands => SdkTerrainMode::Stands,
+        TerrainModeJson::StandsHidingBehindGround => SdkTerrainMode::StandsHidingBehindGround,
+        TerrainModeJson::Drapes => SdkTerrainMode::Drapes,
     };
 
-    if desc.properties.len() > MAX_DYNAMIC_PROPERTIES {
-        return Err(Error::invalid_argument(format!(
-            "layer '{name}' declares {} properties, exceeding maximum ({MAX_DYNAMIC_PROPERTIES})",
-            desc.properties.len()
-        )));
-    }
+    let enum_variants: Vec<Vec<&str>> = desc
+        .properties
+        .iter()
+        .map(|p| match &p.default {
+            PropertyDefaultJson::Enum { variants, .. } => variants.iter().map(String::as_str).collect(),
+            _ => Vec::new(),
+        })
+        .collect();
 
-    let mut properties = Vec::with_capacity(desc.properties.len());
-    let mut names = HashSet::default();
-    let mut paint_names = HashSet::default();
-    let mut attributes = HashSet::default();
-    let mut data_driven_paint = 0usize;
-
-    for p in desc.properties {
-        if p.name.is_empty() {
-            return Err(Error::invalid_argument(format!("layer '{name}' has a property with an empty name")));
-        }
-        if !names.insert(p.name.clone()) {
-            return Err(Error::invalid_argument(format!("layer '{name}' has duplicate property '{}'", p.name)));
-        }
-        let scope = match p.scope {
-            PropertyScopeJson::Paint => PropertyScope::Paint,
-            PropertyScopeJson::Layout => PropertyScope::Layout,
-        };
-        if scope == PropertyScope::Paint {
-            paint_names.insert(p.name.clone());
-            if p.data_driven {
-                data_driven_paint += 1;
-            }
-        }
-        let transitions = scope == PropertyScope::Paint && p.effective_transitions();
-
-        let mut resource = None;
-        let default = match p.default {
-            PropertyDefaultJson::Resource { default_url, usage: raw_usage, kind } => {
-                let mut usage = ResourceUse::NONE;
-                for flag in raw_usage {
-                    match flag {
-                        ResourceUseFlagJson::Draw => usage |= ResourceUse::DRAW,
-                        ResourceUseFlagJson::Layout => usage |= ResourceUse::LAYOUT,
+    let properties: Vec<SdkPropertyDesc<'_>> = desc
+        .properties
+        .iter()
+        .zip(&enum_variants)
+        .map(|(p, variants)| {
+            let scope = match p.scope {
+                PropertyScopeJson::Paint => SdkPropertyScope::Paint,
+                PropertyScopeJson::Layout => SdkPropertyScope::Layout,
+            };
+            let default = match &p.default {
+                PropertyDefaultJson::Float { value } => SdkPropertyDefault::Float(*value),
+                PropertyDefaultJson::Bool { value } => SdkPropertyDefault::Bool(*value),
+                PropertyDefaultJson::Color { r, g, b, a } => SdkPropertyDefault::Color(SdkColor::rgba(*r, *g, *b, *a)),
+                PropertyDefaultJson::Vec2 { x, y } => SdkPropertyDefault::Vec2(SdkVec2::new(*x, *y)),
+                PropertyDefaultJson::LatLng { latitude, longitude } => {
+                    SdkPropertyDefault::LatLng(SdkLatLng::new(*latitude, *longitude))
+                }
+                PropertyDefaultJson::RotationDegrees { value } => SdkPropertyDefault::RotationDegrees(*value),
+                PropertyDefaultJson::String { value } => SdkPropertyDefault::String(value),
+                PropertyDefaultJson::Enum { default_index, .. } => {
+                    SdkPropertyDefault::Enum { variants, default_index: *default_index }
+                }
+                PropertyDefaultJson::Resource { default_url, usage: raw_usage, kind } => {
+                    let mut usage = SdkResourceUse::NONE;
+                    for flag in raw_usage {
+                        match flag {
+                            ResourceUseFlagJson::Draw => usage |= SdkResourceUse::DRAW,
+                            ResourceUseFlagJson::Layout => usage |= SdkResourceUse::LAYOUT,
+                        }
                     }
+                    SdkPropertyDefault::Resource { default_url, usage, kind: *kind }
                 }
-                if usage.is_empty() {
-                    return Err(Error::invalid_argument(format!(
-                        "property '{}': resource usage must not be empty",
-                        p.name
-                    )));
-                }
-                resource = Some(ResourceSpec { usage, kind });
-                ValidatedDefault::String(default_url)
+            };
+            SdkPropertyDesc {
+                name: &p.name,
+                scope,
+                data_driven: p.data_driven,
+                paint_lays_out: p.paint_lays_out,
+                attribute_name: &p.attribute_name,
+                default,
+                transitions: scope == SdkPropertyScope::Paint && p.effective_transitions(),
             }
-            PropertyDefaultJson::Float { value } => {
-                if !value.is_finite() {
-                    return Err(Error::invalid_argument(format!("property '{}' default float must be finite", p.name)));
-                }
-                ValidatedDefault::Float(value)
-            }
-            PropertyDefaultJson::Bool { value } => ValidatedDefault::Bool(value),
-            PropertyDefaultJson::Color { r, g, b, a } => {
-                let color = validate_color(r, g, b, a, &format!("property '{}' default color", p.name))?;
-                ValidatedDefault::Color(color)
-            }
-            PropertyDefaultJson::Vec2 { x, y } => {
-                if !x.is_finite() || !y.is_finite() {
-                    return Err(Error::invalid_argument(format!("property '{}' default vec2 must be finite", p.name)));
-                }
-                ValidatedDefault::Vec2([x, y])
-            }
-            PropertyDefaultJson::LatLng { latitude, longitude } => {
-                let ll = LatLng::new(latitude, longitude).map_err(|err| {
-                    Error::invalid_argument(format!("property '{}' invalid default lat_lng: {err}", p.name))
-                })?;
-                ValidatedDefault::LatLng(ll)
-            }
-            PropertyDefaultJson::RotationDegrees { value } => {
-                if !value.is_finite() {
-                    return Err(Error::invalid_argument(format!(
-                        "property '{}' default rotation_degrees must be finite",
-                        p.name
-                    )));
-                }
-                ValidatedDefault::Rotation(Rotation::new(f64::from(value)))
-            }
-            PropertyDefaultJson::String { value } => ValidatedDefault::String(value),
-            PropertyDefaultJson::Enum { variants, default_index } => {
-                if variants.is_empty() {
-                    return Err(Error::invalid_argument(format!(
-                        "enum property '{}' must declare at least one variant",
-                        p.name
-                    )));
-                }
-                if (default_index as usize) >= variants.len() {
-                    return Err(Error::invalid_argument(format!(
-                        "enum property '{}' default index {default_index} is out of range for {} variants",
-                        p.name,
-                        variants.len()
-                    )));
-                }
-                let mut seen_variants = HashSet::default();
-                for v in &variants {
-                    if !seen_variants.insert(v.clone()) {
-                        return Err(Error::invalid_argument(format!(
-                            "enum property '{}' has duplicate variant '{v}'",
-                            p.name
-                        )));
-                    }
-                }
-                ValidatedDefault::Enum { variants, default: default_index }
-            }
-        };
+        })
+        .collect();
 
-        let attribute = if p.attribute_name.is_empty() {
-            None
-        } else {
-            if scope != PropertyScope::Paint {
-                return Err(Error::invalid_argument(format!(
-                    "property '{}': attribute_name is only supported on paint properties",
-                    p.name
-                )));
-            }
-            if !p.data_driven {
-                return Err(Error::invalid_argument(format!(
-                    "property '{}': attribute_name requires data_driven",
-                    p.name
-                )));
-            }
-            if !default.supports_paint_binder() {
-                return Err(Error::invalid_argument(format!(
-                    "property '{}': attribute_name is only supported on float, color, vec2, rotation, enum, and bool paint properties",
-                    p.name
-                )));
-            }
-            if !attributes.insert(p.attribute_name.clone()) {
-                return Err(Error::invalid_argument(format!(
-                    "layer '{name}' has duplicate attribute '{}'",
-                    p.attribute_name
-                )));
-            }
-            Some(p.attribute_name)
-        };
-
-        if let Some(spec) = resource {
-            let paint = scope == PropertyScope::Paint;
-            if paint && spec.usage != ResourceUse::DRAW {
-                return Err(Error::invalid_argument(format!(
-                    "property '{}': only drawing reads a paint resource property",
-                    p.name
-                )));
-            }
-            if paint && p.data_driven {
-                return Err(Error::invalid_argument(format!(
-                    "property '{}': paint resource properties name one file for the layer",
-                    p.name
-                )));
-            }
-            if !paint && source_kind != SourceKind::Geometry {
-                return Err(Error::invalid_argument(format!(
-                    "property '{}': layout resource properties need a geometry layer",
-                    p.name
-                )));
-            }
-            if attribute.is_some() || p.paint_lays_out {
-                return Err(Error::invalid_argument(format!(
-                    "property '{}': resource properties take no attribute and don't lay out paint",
-                    p.name
-                )));
-            }
-            if transitions {
-                return Err(Error::invalid_argument(format!(
-                    "property '{}': resource properties do not support transitions",
-                    p.name
-                )));
-            }
-        }
-
-        properties.push(ValidatedProperty {
-            name: p.name,
-            scope,
-            data_driven: p.data_driven,
-            paint_lays_out: p.paint_lays_out,
-            transitions,
-            attribute,
-            default,
-            resource,
-        });
-    }
-
-    if data_driven_paint > MAX_DYNAMIC_DATA_DRIVEN_PAINT {
-        return Err(Error::invalid_argument(format!(
-            "layer '{name}' has {data_driven_paint} data-driven paint properties, exceeding maximum ({MAX_DYNAMIC_DATA_DRIVEN_PAINT})"
-        )));
-    }
-
-    for prop in &properties {
-        if let Some(base) = prop.name.strip_suffix("-transition")
-            && paint_names.contains(base)
-        {
-            return Err(Error::invalid_argument(format!(
-                "property '{}' collides with paint transition property for '{base}'",
-                prop.name
-            )));
-        }
-    }
-
-    Ok(ValidatedLayerType {
-        name,
-        source_kind,
-        picks_tiles,
+    let sdk_desc = SdkLayerDesc {
+        name: &desc.name,
+        input,
         tile_order,
-        terrain,
-        volume: desc.is_volume,
+        terrain_mode,
+        is_volume: desc.is_volume,
         reports_content_elevation: desc.reports_content_elevation,
         reads_style_images: desc.reads_style_images,
         participates_in_placement: desc.participates_in_placement,
-        properties,
-    })
-}
-
-fn leak_str(s: String) -> &'static str {
-    Box::leak(s.into_boxed_str())
+        properties: &properties,
+    };
+    validate_layer_desc(&sdk_desc).map_err(|e| Error::invalid_argument(e.message))
 }
 
 pub(crate) struct StagedLayer {
-    validated: ValidatedLayerType,
+    validated: ValidatedLayerDesc,
     registration_id: u64,
     target: Weak<GuestTarget>,
 }
 
 impl StagedLayer {
     pub(crate) fn name(&self) -> &str {
-        &self.validated.name
+        self.validated.name()
     }
 
-    pub(crate) fn leak(self) -> Result<&'static DynamicLayerType, Error> {
-        leak_layer_type(self.validated, self.registration_id, self.target)
+    pub(crate) fn build(self) -> Result<DynamicLayerType, Error> {
+        let registration_id = self.registration_id;
+        let target = self.target;
+        self.validated
+            .build(|name| Arc::new(PluginLayerHandler { name, registration_id, target }))
+            .map_err(|e| Error::invalid_argument(e.message))
     }
-}
-
-fn leak_layer_type(
-    validated: ValidatedLayerType,
-    registration_id: u64,
-    target: Weak<GuestTarget>,
-) -> Result<&'static DynamicLayerType, Error> {
-    let name = leak_str(validated.name);
-    let properties: Vec<DynamicPropertyDesc> = validated
-        .properties
-        .into_iter()
-        .map(|p| {
-            let default = match p.default {
-                ValidatedDefault::Float(v) => DynamicDefault::Float(v),
-                ValidatedDefault::Bool(v) => DynamicDefault::Bool(v),
-                ValidatedDefault::Color(v) => DynamicDefault::Color(v),
-                ValidatedDefault::Vec2(v) => DynamicDefault::Vec2(v),
-                ValidatedDefault::LatLng(v) => DynamicDefault::LatLng(v),
-                ValidatedDefault::Rotation(v) => DynamicDefault::Rotation(v),
-                ValidatedDefault::String(v) => DynamicDefault::String(leak_str(v)),
-                ValidatedDefault::Enum { variants, default } => {
-                    let leaked_variants: Vec<&'static str> = variants.into_iter().map(leak_str).collect();
-                    DynamicDefault::Enum { variants: Box::leak(leaked_variants.into_boxed_slice()), default }
-                }
-            };
-            DynamicPropertyDesc {
-                name: leak_str(p.name),
-                scope: p.scope,
-                data_driven: p.data_driven,
-                default,
-                attribute: p.attribute.map(leak_str),
-                paint_lays_out: p.paint_lays_out,
-                resource: p.resource,
-                transitions: p.transitions,
-            }
-        })
-        .collect();
-
-    let style_type = DynamicStyleLayerType::leak(DynamicLayerDesc {
-        info: LayerTypeInfo { name, source: validated.source_kind, from_json: true },
-        properties,
-        reports_content_elevation: validated.reports_content_elevation,
-    })
-    .map_err(|e| Error::invalid_argument(e.to_string()))?;
-
-    let config = DynamicLayerConfig {
-        style: style_type,
-        tile_order: validated.tile_order,
-        terrain: validated.terrain,
-        volume: validated.volume,
-        picks_tiles: validated.picks_tiles,
-        reads_style_images: validated.reads_style_images,
-        participates_in_placement: validated.participates_in_placement,
-    };
-    let handler: Arc<dyn DynamicLayerHandler> = Arc::new(PluginLayerHandler { name, registration_id, target });
-    Ok(DynamicLayerType::leak(config, handler))
 }
 
 pub(crate) fn register_layer(owner: HandleOwner, req: &[u8], payload: &[u8]) -> Result<HostReply, Error> {
     let desc: LayerDescJson = decode_json(req).map_err(abi_error)?;
-    let validated = validate_layer_type(desc)?;
+    let validated = validate_layer_type(&desc)?;
     let registration_id = next_handle();
     let target = parse_registration_target(owner, payload, registration_id, true)?;
 
     with_registration(|builder, staged| {
-        if builder.has_layer_type(&validated.name) || staged.has_layer_type(&validated.name) {
+        if builder.has_layer_type(validated.name()) || staged.has_layer_type(validated.name()) {
             return Err(Error::new(
                 ErrorKind::AlreadyExists,
-                format!("layer type '{}' is already registered", validated.name),
+                format!("layer type '{}' is already registered", validated.name()),
             ));
         }
         Ok(())
@@ -1070,10 +813,10 @@ pub(crate) fn register_layer(owner: HandleOwner, req: &[u8], payload: &[u8]) -> 
 
     Ok(HostReply::reply(pod::encode_u64(registration_id).to_vec()).with_on_commit(move || {
         with_registration(|builder, staged| {
-            if builder.has_layer_type(&validated.name) || staged.has_layer_type(&validated.name) {
+            if builder.has_layer_type(validated.name()) || staged.has_layer_type(validated.name()) {
                 return Err(Error::new(
                     ErrorKind::AlreadyExists,
-                    format!("layer type '{}' is already registered", validated.name),
+                    format!("layer type '{}' is already registered", validated.name()),
                 ));
             }
             target.accept();

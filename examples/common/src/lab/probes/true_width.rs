@@ -10,7 +10,8 @@
 
 use mln_camera_scale::CAMERA_SCALE_EXPRESSION;
 use mln_engine::camera::{AnimationOptions, CameraOptions, CameraUpdate, CameraUpdateMode, GesturePhase};
-use mln_engine::geo::projection::Projection;
+use mln_style::constants::TILE_SIZE_D;
+use mln_style::crs::MERCATOR;
 use mln_style::geo::LatLng;
 
 use crate::lab::{Control, ControlValue, HostState, LabEffect, Probe, ProbeCx, ProbeMeta, SegmentOption};
@@ -63,14 +64,19 @@ impl Default for TrueWidthProbe {
     }
 }
 
+fn mercator_meters_per_pixel(latitude: f64, zoom: f64) -> f64 {
+    let lat_lng = LatLng::saturating(latitude, 0.0, mln_style::geo::WrapMode::Unwrapped);
+    MERCATOR.height_meters_per_world_unit(&lat_lng) / (TILE_SIZE_D * 2.0f64.powf(zoom))
+}
+
 impl TrueWidthProbe {
     fn width_expr(&self, road: &RoadClass) -> serde_json::Value {
         let meters = road.width_m * self.scale_factor;
         if self.mode == "zoom" {
             // Best-effort standard MapLibre expression without camera-scale:
             // exact at 45° N across zooms 10..20, distorted at other latitudes.
-            let px_z10 = meters / Projection::meters_per_pixel_at_latitude(CALIBRATION_LAT_DEG, 10.0);
-            let px_z20 = meters / Projection::meters_per_pixel_at_latitude(CALIBRATION_LAT_DEG, 20.0);
+            let px_z10 = meters / mercator_meters_per_pixel(CALIBRATION_LAT_DEG, 10.0);
+            let px_z20 = meters / mercator_meters_per_pixel(CALIBRATION_LAT_DEG, 20.0);
             serde_json::json!(["interpolate", ["exponential", 2], ["zoom"], 10, px_z10, 20, px_z20])
         } else {
             serde_json::json!(["/", meters, [CAMERA_SCALE_EXPRESSION]])
@@ -167,7 +173,7 @@ impl TrueWidthProbe {
         .to_string()
     }
 
-    fn sync_widths(&self, cx: &ProbeCx<'_>) {
+    fn sync_widths(&self, cx: &mut ProbeCx<'_>) {
         for road in ROAD_CLASSES {
             cx.set_layer_property(road.layer_id, "line-width", &self.width_expr(road).to_string());
         }
@@ -207,8 +213,8 @@ impl Probe for TrueWidthProbe {
     fn controls(&self, host: &HostState) -> Vec<Control> {
         let lat = host.camera.latitude;
         let zoom = host.camera.zoom;
-        let mpp = Projection::meters_per_pixel_at_latitude(lat, zoom);
-        let ref_mpp = Projection::meters_per_pixel_at_latitude(CALIBRATION_LAT_DEG, zoom);
+        let mpp = mercator_meters_per_pixel(lat, zoom);
+        let ref_mpp = mercator_meters_per_pixel(CALIBRATION_LAT_DEG, zoom);
         // Zoom-only width in ground meters divided by true width in ground meters:
         // (width_m / ref_mpp) * mpp / width_m = mpp / ref_mpp.
         let zoom_err_pct = ((mpp / ref_mpp) - 1.0) * 100.0;

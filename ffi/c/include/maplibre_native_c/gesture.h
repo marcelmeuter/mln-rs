@@ -5,8 +5,8 @@
  * The host translates each platform event on its own, with no memory: which
  * buttons and held keys map to a pointer's drag action, flags, and modes, and
  * how far a wheel, a dial, or a key moves the camera. The recognizer interprets
- * the inputs over time: drags, pinches, twists, tilts, taps, releases that
- * glide, and snaps.
+ * the inputs over time: drags, pinches, twists, tilts, taps, and release
+ * speeds.
  *
  * Each recognizer belongs to one mln_map and moves its camera directly, so
  * the host never relays camera changes.
@@ -30,221 +30,42 @@
 extern "C" {
 #endif
 
-/** How a part's glide unfolds from its release speed. */
-typedef enum mln_momentum_decay_model : uint32_t {
-  /**
-   * The speed halves every `half_life_ms`, until it drops to `stop_speed`.
-   * UIScrollView's normal deceleration is a half-life of 346 ms, and its fast
-   * deceleration 69 ms.
-   */
-  MLN_MOMENTUM_DECAY_MODEL_FRICTION = 0,
-  /**
-   * The glide lasts `duration_ms` × (speed / `reference_speed`) to the power
-   * of `duration_exponent`, and follows `easing`, starting at the release
-   * speed. Its defaults are Android's OverScroller fling, in its
-   * density-independent pixels: a reference speed of 1000, 555.182 ms, an
-   * exponent of 0.7362676, the curve (0.175, 0.5, 0.35, 1), a minimum speed
-   * of 50 and a maximum of 8000.
-   */
-  MLN_MOMENTUM_DECAY_MODEL_CURVE = 1,
-} mln_momentum_decay_model;
-
-/** The fields that mln_momentum_decay sets. */
-typedef enum MLN_BINDING("kind=bitmask") mln_momentum_decay_field : uint32_t {
-  MLN_MOMENTUM_DECAY_MODEL = 1U << 0U,
-  MLN_MOMENTUM_DECAY_HALF_LIFE_MS = 1U << 1U,
-  MLN_MOMENTUM_DECAY_STOP_SPEED = 1U << 2U,
-  MLN_MOMENTUM_DECAY_REFERENCE_SPEED = 1U << 3U,
-  MLN_MOMENTUM_DECAY_DURATION_MS = 1U << 4U,
-  MLN_MOMENTUM_DECAY_DURATION_EXPONENT = 1U << 5U,
-  MLN_MOMENTUM_DECAY_EASING = 1U << 6U,
-  MLN_MOMENTUM_DECAY_MIN_SPEED = 1U << 7U,
-  MLN_MOMENTUM_DECAY_MAX_SPEED = 1U << 8U,
-  MLN_MOMENTUM_DECAY_MAX_DISTANCE = 1U << 9U,
-} mln_momentum_decay_field;
-
-/** A set of mln_momentum_decay_field bits. */
-typedef uint32_t mln_momentum_decay_fields;
-
 /**
- * How one part of a gesture glides after release.
- *
- * Speeds and distances are in the part's unit: logical pixels for pan, zoom
- * levels for zoom, and degrees for bearing and pitch, with speeds per second.
- * A setting whose bit isn't set keeps its current value. A new `model` starts
- * from its defaults: friction from the part's, which
- * mln_gesture_recognizer_create() lists, and a curve from Android's fling.
- * Settings of the other model are an error. `min_speed` is finite
- * and not negative, `duration_exponent` finite and above -1, and every other
- * number positive; the maximums may be infinite.
+ * The point that a gesture's zoom or rotation holds in place. An
+ * mln_gesture_delta or mln_gesture_fling carries its own anchor instead.
  */
-typedef struct mln_momentum_decay {
-  mln_momentum_decay_fields fields;
-  mln_momentum_decay_model model
-    MLN_BINDING("mask=fields;bit=MLN_MOMENTUM_DECAY_MODEL");
-  /** For MLN_MOMENTUM_DECAY_MODEL_FRICTION. */
-  double half_life_ms
-    MLN_BINDING("mask=fields;bit=MLN_MOMENTUM_DECAY_HALF_LIFE_MS");
-  /** For MLN_MOMENTUM_DECAY_MODEL_FRICTION, the speed at which it ends. */
-  double stop_speed
-    MLN_BINDING("mask=fields;bit=MLN_MOMENTUM_DECAY_STOP_SPEED");
-  /** For MLN_MOMENTUM_DECAY_MODEL_CURVE, the speed that lasts `duration_ms`. */
-  double reference_speed
-    MLN_BINDING("mask=fields;bit=MLN_MOMENTUM_DECAY_REFERENCE_SPEED");
-  /** For MLN_MOMENTUM_DECAY_MODEL_CURVE. */
-  double duration_ms
-    MLN_BINDING("mask=fields;bit=MLN_MOMENTUM_DECAY_DURATION_MS");
-  /**
-   * For MLN_MOMENTUM_DECAY_MODEL_CURVE, how the duration grows with the
-   * speed.
-   */
-  double duration_exponent
-    MLN_BINDING("mask=fields;bit=MLN_MOMENTUM_DECAY_DURATION_EXPONENT");
-  /**
-   * For MLN_MOMENTUM_DECAY_MODEL_CURVE, the share of the glide covered over
-   * the share of its duration. Its control points are between 0 and 1, and
-   * `x1` and `y1` above 0, so the glide starts moving and never passes its
-   * end.
-   */
-  mln_unit_bezier easing
-    MLN_BINDING("mask=fields;bit=MLN_MOMENTUM_DECAY_EASING");
-  /** A slower release doesn't glide. */
-  double min_speed MLN_BINDING("mask=fields;bit=MLN_MOMENTUM_DECAY_MIN_SPEED");
-  /** A faster release counts as this. */
-  double max_speed MLN_BINDING("mask=fields;bit=MLN_MOMENTUM_DECAY_MAX_SPEED");
-  /**
-   * The farthest the part glides. A release that would glide farther counts
-   * as the speed that glides this far.
-   */
-  double max_distance
-    MLN_BINDING("mask=fields;bit=MLN_MOMENTUM_DECAY_MAX_DISTANCE");
-} mln_momentum_decay;
-
-/** The fields that mln_momentum_snap sets. */
-typedef enum MLN_BINDING("kind=bitmask") mln_momentum_snap_field : uint32_t {
-  MLN_MOMENTUM_SNAP_SPACING = 1U << 0U,
-  MLN_MOMENTUM_SNAP_OFFSET = 1U << 1U,
-  MLN_MOMENTUM_SNAP_TOLERANCE = 1U << 2U,
-  MLN_MOMENTUM_SNAP_DURATION_MS = 1U << 3U,
-} mln_momentum_snap_field;
-
-/** A set of mln_momentum_snap_field bits. */
-typedef uint32_t mln_momentum_snap_fields;
-
-/**
- * Where a part settles after a gesture that changed it.
- *
- * The targets are every `spacing` from `offset`, in the part's unit. Bearing
- * targets lie within one turn from `offset`, and the bearing takes the
- * shorter way around to the nearest. Once the part's glide ends, or right
- * away when it has none, the part eases to the nearest target if it is within
- * `tolerance` of it, and otherwise stays where it is. A setting whose bit
- * isn't set keeps its current value.
- */
-typedef struct mln_momentum_snap {
-  mln_momentum_snap_fields fields;
-  /** Positive. */
-  double spacing MLN_BINDING("mask=fields;bit=MLN_MOMENTUM_SNAP_SPACING");
-  /** Finite. */
-  double offset MLN_BINDING("mask=fields;bit=MLN_MOMENTUM_SNAP_OFFSET");
-  /** Not negative. */
-  double tolerance MLN_BINDING("mask=fields;bit=MLN_MOMENTUM_SNAP_TOLERANCE");
-  /** Zero settles without easing. */
-  double duration_ms
-    MLN_BINDING("mask=fields;bit=MLN_MOMENTUM_SNAP_DURATION_MS");
-} mln_momentum_snap;
-
-/**
- * Values every `spacing` from `offset`, in the part's unit, that report an
- * MLN_GESTURE_EVENT_NOTCH as a gesture moves the part to or across one, for
- * the host to play as haptic feedback. Bearing notches lie within one turn
- * from the offset.
- */
-typedef struct mln_gesture_notch {
-  /** Positive. */
-  double spacing;
-  /** Finite. */
-  double offset;
-  /** The host's name for the feedback, which the notch's events carry. */
-  uint32_t kind;
-} mln_gesture_notch;
-
-/** The point that a gesture's zoom or rotation holds in place. */
 typedef enum mln_gesture_anchor : uint32_t {
   /** The gesture's focal point: pointer position, pinch midpoint, or press. */
   MLN_GESTURE_ANCHOR_FOCAL_POINT = 0,
-  /** The camera's center, which the viewport's padding offsets. */
+  /**
+   * The camera's center, where the camera's focus places it in the visible
+   * area.
+   */
   MLN_GESTURE_ANCHOR_CAMERA_CENTER = 1,
 } mln_gesture_anchor;
 
-/** The fields that mln_gesture_pan_options sets. */
-typedef enum MLN_BINDING(
-  "kind=bitmask"
-) mln_gesture_pan_option_field : uint32_t {
-  MLN_GESTURE_PAN_OPTION_ENABLED = 1U << 0U,
-  MLN_GESTURE_PAN_OPTION_GLIDES = 1U << 1U,
-  MLN_GESTURE_PAN_OPTION_MOMENTUM = 1U << 2U,
-} mln_gesture_pan_option_field;
+/** The fields that mln_gesture_axes sets. */
+typedef enum MLN_BINDING("kind=bitmask") mln_gesture_axes_field : uint32_t {
+  MLN_GESTURE_AXES_PAN = 1U << 0U,
+  MLN_GESTURE_AXES_ZOOM = 1U << 1U,
+  MLN_GESTURE_AXES_BEARING = 1U << 2U,
+  MLN_GESTURE_AXES_PITCH = 1U << 3U,
+} mln_gesture_axes_field;
 
-/** A set of mln_gesture_pan_option_field bits. */
-typedef uint32_t mln_gesture_pan_option_fields;
+/** A set of mln_gesture_axes_field bits. */
+typedef uint32_t mln_gesture_axes_fields;
 
-/** How gestures move the map's content. */
-typedef struct mln_gesture_pan_options {
-  mln_gesture_pan_option_fields fields;
-  /** Whether gestures pan: drags, two fingers moving together, and deltas. */
-  bool enabled MLN_BINDING("mask=fields;bit=MLN_GESTURE_PAN_OPTION_ENABLED");
-  /** Whether a release glides on. */
-  bool glides MLN_BINDING("mask=fields;bit=MLN_GESTURE_PAN_OPTION_GLIDES");
-  mln_momentum_decay momentum
-    MLN_BINDING("mask=fields;bit=MLN_GESTURE_PAN_OPTION_MOMENTUM");
-} mln_gesture_pan_options;
-
-/** The fields that mln_gesture_axis_options sets. */
-typedef enum MLN_BINDING(
-  "kind=bitmask"
-) mln_gesture_axis_option_field : uint32_t {
-  MLN_GESTURE_AXIS_OPTION_ENABLED = 1U << 0U,
-  MLN_GESTURE_AXIS_OPTION_GLIDES = 1U << 1U,
-  MLN_GESTURE_AXIS_OPTION_MOMENTUM = 1U << 2U,
-  MLN_GESTURE_AXIS_OPTION_SNAPS = 1U << 3U,
-  MLN_GESTURE_AXIS_OPTION_SNAP = 1U << 4U,
-  MLN_GESTURE_AXIS_OPTION_NOTCHES = 1U << 5U,
-} mln_gesture_axis_option_field;
-
-/** A set of mln_gesture_axis_option_field bits. */
-typedef uint32_t mln_gesture_axis_option_fields;
-
-/** How gestures move the zoom, the bearing, or the pitch. */
-typedef struct mln_gesture_axis_options {
-  mln_gesture_axis_option_fields fields;
-  /** Whether gestures move the part. */
-  bool enabled MLN_BINDING("mask=fields;bit=MLN_GESTURE_AXIS_OPTION_ENABLED");
-  /** Whether a release glides on. */
-  bool glides MLN_BINDING("mask=fields;bit=MLN_GESTURE_AXIS_OPTION_GLIDES");
-  mln_momentum_decay momentum
-    MLN_BINDING("mask=fields;bit=MLN_GESTURE_AXIS_OPTION_MOMENTUM");
-  /** Whether the part settles once its glide ends. */
-  bool snaps MLN_BINDING("mask=fields;bit=MLN_GESTURE_AXIS_OPTION_SNAPS");
-  mln_momentum_snap snap
-    MLN_BINDING("mask=fields;bit=MLN_GESTURE_AXIS_OPTION_SNAP");
-  /**
-   * Where the part reports notches while gestures, their glides, and their
-   * snaps move it, replacing the ones it had. Several notches at one value
-   * report one event, with the kind of the first in the list.
-   */
-  const mln_gesture_notch* notches MLN_BINDING(
-    "length=notch_count;mask=fields;bit=MLN_GESTURE_AXIS_OPTION_NOTCHES"
-  );
-  size_t notch_count;
-} mln_gesture_axis_options;
-
-/** Camera-level rules for each part of the camera. */
+/** Which camera axes gestures may drive. */
 typedef struct mln_gesture_axes {
-  mln_gesture_pan_options pan;
-  mln_gesture_axis_options zoom;
-  mln_gesture_axis_options bearing;
-  mln_gesture_axis_options pitch;
+  mln_gesture_axes_fields fields;
+  /** Whether gestures pan: drags, two fingers moving together, and deltas. */
+  bool pan MLN_BINDING("mask=fields;bit=MLN_GESTURE_AXES_PAN");
+  /** Whether gestures zoom. */
+  bool zoom MLN_BINDING("mask=fields;bit=MLN_GESTURE_AXES_ZOOM");
+  /** Whether gestures rotate bearing. */
+  bool bearing MLN_BINDING("mask=fields;bit=MLN_GESTURE_AXES_BEARING");
+  /** Whether gestures tilt pitch. */
+  bool pitch MLN_BINDING("mask=fields;bit=MLN_GESTURE_AXES_PITCH");
 } mln_gesture_axes;
 
 /** The fields that mln_gesture_drag_options sets. */
@@ -417,7 +238,10 @@ typedef enum MLN_BINDING(
 /** A set of mln_gesture_delta_option_field bits. */
 typedef uint32_t mln_gesture_delta_option_fields;
 
-/** How discrete and continuous deltas ease and idle. */
+/**
+ * How discrete and continuous deltas ease and idle. Each delta holds the
+ * anchor it carries.
+ */
 typedef struct mln_gesture_delta_options {
   mln_gesture_delta_option_fields fields;
   /**
@@ -508,33 +332,26 @@ typedef struct mln_gesture_metrics {
 } mln_gesture_metrics;
 
 /**
- * How a gesture recognizer moves each part of the camera, interprets gestures,
- * and applies platform metrics.
+ * How a gesture recognizer maps input to camera axes, interprets gestures, and
+ * applies platform metrics.
  *
- * Settings whose bits aren't set keep their values. A new recognizer moves
- * every axis and glides each by friction with a half-life of 140 ms, a minimum
- * speed of 0, and no maximum speed or distance, with these exceptions:
+ * Settings whose bits aren't set keep their values. A new recognizer enables
+ * every axis; camera motion feel (mln_camera_momentum, mln_camera_detents, and
+ * mln_camera_notches) is configured on the map through
+ * mln_map_options.
  *
- * - Pan stops at 10 logical pixels per second, needs a release of at least
- *   200, and counts a release faster than 10000 as 10000.
- * - Zoom stops at 0.01 levels per second and glides at most 2.5 levels. Its
- *   snap, when on, settles on the nearest whole level within half a level.
- * - Bearing stops at 1 degree per second and needs a release of at least 60.
- *   It snaps to north within 7 degrees, and has a notch of kind 0 at north.
- * - Pitch stops at 1 degree per second and needs a release of at least 5. Its
- *   snap, when on, settles flat within 7 degrees.
- *
- * Snaps take 300 ms. Single-pointer drags pan, rotate at 0.5 degrees per pixel
- * right and tilt at -0.5 degrees per pixel down around the camera center, and
- * box-zoom over 500 ms. Two-finger pinches pan, zoom, rotate (including during
- * zoom), and tilt at -0.5 degrees per pixel down, anchoring zoom and rotation
- * at the midpoint. A double tap zooms in 1 level and a two-finger tap out 1
- * level around the focal point; a double-tap drag zooms in 1/128 level per
- * logical pixel down around the camera center. Discrete deltas ease over
- * 200 ms (at most 1 level per step) and idle after 200 ms. Default metrics are
- * 8 px touch slop, 3 px pointer slop, 40 px double-tap slop, 300 ms double-tap
- * interval, 500 ms long press, 0.1 level pinch zoom threshold, 25 px pinch
- * rotate threshold, and 2 px pinch pitch slop.
+ * Single-pointer drags pan, rotate at 0.5 degrees per pixel right and tilt at
+ * -0.5 degrees per pixel down around the camera center, and box-zoom over
+ * 500 ms. Two-finger pinches pan, zoom, rotate (including during zoom), and
+ * tilt at -0.5 degrees per pixel down, anchoring zoom and rotation at the
+ * midpoint. A double tap zooms in 1 level and a two-finger tap out 1 level
+ * around the focal point; a double-tap drag zooms in 1/128 level per logical
+ * pixel down around the camera center. Discrete deltas ease over 200 ms (at
+ * most 1 level per step) and idle after 200 ms. Default metrics are 8 px touch
+ * slop, 3 px pointer slop, 40 px double-tap slop, 300 ms double-tap interval,
+ * 500 ms long press, 0.1 level pinch zoom threshold, 25 px pinch rotate
+ * threshold, and 2 px pinch pitch slop.
+ * mln_gesture_resolve_options() reports every setting that options give.
  */
 typedef struct mln_gesture_options {
   uint32_t size;
@@ -542,6 +359,129 @@ typedef struct mln_gesture_options {
   mln_gesture_behavior_options gestures;
   mln_gesture_metrics metrics;
 } mln_gesture_options;
+
+/**
+ * Which camera axes gestures may drive.
+ *
+ * Its members mean the same as those of mln_gesture_axes.
+ */
+typedef struct mln_gesture_axes_settings {
+  bool pan;
+  bool zoom;
+  bool bearing;
+  bool pitch;
+} mln_gesture_axes_settings;
+
+/**
+ * All the settings of single-pointer drags.
+ *
+ * Its members mean the same as those of mln_gesture_drag_options.
+ */
+typedef struct mln_gesture_drag_settings {
+  bool pan;
+  double rotate_bearing_per_px;
+  double rotate_pitch_per_px;
+  mln_gesture_anchor rotate_anchor;
+} mln_gesture_drag_settings;
+
+/**
+ * All the settings of two-pointer gestures.
+ *
+ * Its members mean the same as those of mln_gesture_pinch_options.
+ */
+typedef struct mln_gesture_pinch_settings {
+  bool pan;
+  bool zoom;
+  bool rotate;
+  bool pitch;
+  bool rotate_during_zoom;
+  mln_gesture_anchor zoom_anchor;
+  mln_gesture_anchor rotate_anchor;
+  double pitch_per_px;
+} mln_gesture_pinch_settings;
+
+/**
+ * All the settings of a double-tap drag.
+ *
+ * Its members mean the same as those of mln_gesture_tap_drag_options.
+ */
+typedef struct mln_gesture_tap_drag_settings {
+  bool enabled;
+  double zoom_per_px;
+  mln_gesture_anchor anchor;
+} mln_gesture_tap_drag_settings;
+
+/**
+ * All the settings of a tap that zooms.
+ *
+ * Its members mean the same as those of mln_gesture_tap_zoom_options.
+ */
+typedef struct mln_gesture_tap_zoom_settings {
+  bool enabled;
+  double zoom_levels;
+  mln_gesture_anchor anchor;
+} mln_gesture_tap_zoom_settings;
+
+/**
+ * All the settings of a box-zoom drag.
+ *
+ * Its members mean the same as those of mln_gesture_box_zoom_options.
+ */
+typedef struct mln_gesture_box_zoom_settings {
+  bool enabled;
+  double duration_ms;
+} mln_gesture_box_zoom_settings;
+
+/**
+ * All the settings of deltas.
+ *
+ * Its members mean the same as those of mln_gesture_delta_options.
+ */
+typedef struct mln_gesture_delta_settings {
+  double step_duration_ms;
+  double max_step_zoom;
+  double idle_ms;
+} mln_gesture_delta_settings;
+
+/** All the settings of each gesture. */
+typedef struct mln_gesture_behavior_settings {
+  mln_gesture_drag_settings drag;
+  mln_gesture_pinch_settings pinch;
+  mln_gesture_tap_drag_settings tap_drag;
+  mln_gesture_tap_zoom_settings double_tap;
+  mln_gesture_tap_zoom_settings two_finger_tap;
+  mln_gesture_box_zoom_settings box_zoom;
+  mln_gesture_delta_settings deltas;
+} mln_gesture_behavior_settings;
+
+/**
+ * All the platform and accessibility metrics.
+ *
+ * Its members mean the same as those of mln_gesture_metrics.
+ */
+typedef struct mln_gesture_metric_settings {
+  double touch_slop;
+  double pointer_slop;
+  double double_tap_slop;
+  double double_tap_interval_ms;
+  double long_press_ms;
+  double pinch_zoom_threshold;
+  double pinch_rotate_threshold;
+  double pinch_pitch_slop;
+} mln_gesture_metric_settings;
+
+/**
+ * All the settings of a gesture recognizer, as mln_gesture_resolve_options()
+ * reports them.
+ *
+ * Its members mean the same as those of mln_gesture_options.
+ */
+typedef struct mln_gesture_settings {
+  uint32_t size;
+  mln_gesture_axes_settings axes;
+  mln_gesture_behavior_settings gestures;
+  mln_gesture_metric_settings metrics;
+} mln_gesture_settings;
 
 /** What kind of device a pointer is. */
 typedef enum mln_pointer_kind : uint32_t {
@@ -644,6 +584,13 @@ typedef enum mln_gesture_input_type : uint32_t {
    * pending.
    */
   MLN_GESTURE_INPUT_CONFIRM_TAP = 10,
+  /**
+   * Times long presses and single taps, advances discrete deltas, and ends
+   * idle deltas. Follow the last result's `next_tick` to send a tick on the
+   * next display frame or at the requested time with a frame or a timer.
+   * A tick at any other time does no harm.
+   */
+  MLN_GESTURE_INPUT_TICK = 11,
 } mln_gesture_input_type;
 
 /**
@@ -669,7 +616,7 @@ typedef struct mln_gesture_pointer {
  * Camera movement from anything but a pointer, such as a wheel, a trackpad
  * scroll, a dial, a crown, keys, buttons, or a pinch or a pan that the
  * platform recognized, which the host converts into camera units. Zooms and
- * turns hold `anchor` in place when `has_anchor` is true, or the padded camera
+ * turns hold `anchor` in place when `has_anchor` is true, or the camera's
  * center when false. A platform pinch that scales by `s` and turns its fingers
  * `r` degrees clockwise is a zoom of log2(`s`) and a bearing of -`r` around
  * its center.
@@ -685,8 +632,10 @@ typedef struct mln_gesture_pointer {
  * zoom, 15 degrees of bearing, and 10 of pitch.
  */
 typedef struct mln_gesture_delta {
-  /** Whether `anchor` holds a screen point; false anchors at the padded camera
-   * center. */
+  /**
+   * Whether `anchor` holds a screen point; false anchors at the camera's
+   * center.
+   */
   bool has_anchor;
   mln_screen_point anchor;
   bool discrete;
@@ -703,11 +652,13 @@ typedef struct mln_gesture_delta {
 /**
  * The speeds of a release that the platform measured, per second in
  * mln_gesture_delta's units. Zooms and turns hold `anchor` in place when
- * `has_anchor` is true, or the padded camera center when false.
+ * `has_anchor` is true, or the camera's center when false.
  */
 typedef struct mln_gesture_fling {
-  /** Whether `anchor` holds a screen point; false anchors at the padded camera
-   * center. */
+  /**
+   * Whether `anchor` holds a screen point; false anchors at the camera's
+   * center.
+   */
   bool has_anchor;
   mln_screen_point anchor;
   /** Logical pixels per second that the map's content moves on the screen. */
@@ -723,10 +674,10 @@ typedef struct mln_gesture_fling {
 /**
  * The platform ended the deltas under way, as when the fingers of a pinch or a
  * pan it recognized lift. They glide on at `fling`, or without one at the
- * speed their continuous deltas had over their last 100 ms, by the options'
- * momentum. With no deltas under way, a fling starts and releases a gesture of
- * its own, such as an Android Auto fling. Discrete deltas still easing finish
- * their ease. During a pointer gesture it does nothing.
+ * speed their continuous deltas had over their last 100 ms, by the map's
+ * configured momentum. With no deltas under way, a fling starts and releases a
+ * gesture of its own, such as an Android Auto fling. Discrete deltas still
+ * easing finish their ease. During a pointer gesture it does nothing.
  */
 typedef struct mln_gesture_delta_end {
   /** Whether `fling` holds the platform's speeds. */
@@ -787,8 +738,10 @@ typedef union mln_gesture_input_data {
 typedef struct mln_gesture_input {
   uint32_t size;
   mln_gesture_input_type type;
-  mln_gesture_input_data data
-    MLN_BINDING("tag=type;empty_variant=MLN_GESTURE_INPUT_DELTA_CANCEL");
+  mln_gesture_input_data data MLN_BINDING(
+    "tag=type;"
+    "empty_variant=MLN_GESTURE_INPUT_DELTA_CANCEL,MLN_GESTURE_INPUT_TICK"
+  );
 } mln_gesture_input;
 
 /** The kind of an mln_gesture_event. */
@@ -803,30 +756,23 @@ typedef enum mln_gesture_event_type : uint32_t {
   /** Two fingers tapped together. */
   MLN_GESTURE_EVENT_TWO_FINGER_TAP = 3,
   /**
-   * A gesture, its glide, or its snap moved a part to or across a notch. A
-   * gesture that starts at a notch reports it only once it leaves and comes
-   * back, a part reports at most one notch every 50 ms, and box zooms report
-   * none.
-   */
-  MLN_GESTURE_EVENT_NOTCH = 4,
-  /**
    * A pointer stayed pressed and still for the long-press timeout. Its lift
-   * makes no tap. The recognizer reports it from mln_gesture_recognizer_tick()
-   * while the pointer is down, or on its lift without a tick in time.
+   * makes no tap. The recognizer reports it on an MLN_GESTURE_INPUT_TICK while
+   * the pointer is down, or on its lift without a tick in time.
    */
-  MLN_GESTURE_EVENT_LONG_PRESS = 5,
+  MLN_GESTURE_EVENT_LONG_PRESS = 4,
   /**
    * A tap confirmed not to be the first tap of a double tap or double-tap
    * drag, once metrics.double_tap_interval_ms elapses (or immediately on lift
    * when that interval is zero, when the host sends
    * MLN_GESTURE_INPUT_CONFIRM_TAP, or when a later press cannot pair with it).
    */
-  MLN_GESTURE_EVENT_SINGLE_TAP = 6,
+  MLN_GESTURE_EVENT_SINGLE_TAP = 5,
   /**
    * A pointer pressed with MLN_GESTURE_DRAG_DEFER crossed its slop and waits
    * for MLN_GESTURE_INPUT_DRAG_DECISION, even when panning is disabled.
    */
-  MLN_GESTURE_EVENT_DRAG_PENDING = 7,
+  MLN_GESTURE_EVENT_DRAG_PENDING = 6,
 } mln_gesture_event_type;
 
 /** A tap, at `position`, by the pointer `id`. */
@@ -835,22 +781,6 @@ typedef struct mln_gesture_tap {
   uint32_t id;
   mln_screen_point position;
 } mln_gesture_tap;
-
-/** The part of the camera that a notch is on. */
-typedef enum mln_gesture_axis : uint32_t {
-  MLN_GESTURE_AXIS_ZOOM = 0,
-  MLN_GESTURE_AXIS_BEARING = 1,
-  MLN_GESTURE_AXIS_PITCH = 2,
-} mln_gesture_axis;
-
-/** A notch that a part reached. */
-typedef struct mln_gesture_notch_event {
-  mln_gesture_axis axis;
-  /** The notch's kind, from the options. */
-  uint32_t kind;
-  /** In the part's unit; a bearing from 0 up to 360 degrees. */
-  double value;
-} mln_gesture_notch_event;
 
 /**
  * A deferred drag that crossed its slop, waiting for
@@ -871,7 +801,6 @@ typedef union mln_gesture_event_data {
     MLN_BINDING("variant=MLN_GESTURE_EVENT_DOUBLE_TAP");
   mln_gesture_tap two_finger_tap
     MLN_BINDING("variant=MLN_GESTURE_EVENT_TWO_FINGER_TAP");
-  mln_gesture_notch_event notch MLN_BINDING("variant=MLN_GESTURE_EVENT_NOTCH");
   mln_gesture_tap long_press
     MLN_BINDING("variant=MLN_GESTURE_EVENT_LONG_PRESS");
   mln_gesture_tap single_tap
@@ -889,17 +818,14 @@ typedef struct mln_gesture_event {
   mln_gesture_event_data data MLN_BINDING("tag=type");
 } mln_gesture_event;
 
-/** The most events that one input or tick reports. */
+/** The most events that one input reports. */
 #define MLN_GESTURE_RESULT_EVENT_CAPACITY 4
 
-/** When a gesture recognizer next needs mln_gesture_recognizer_tick(). */
+/** When a gesture recognizer next needs an MLN_GESTURE_INPUT_TICK. */
 typedef enum mln_gesture_next_tick : uint32_t {
   /** Not until the next input. */
   MLN_GESTURE_NEXT_TICK_NONE = 0,
-  /**
-   * Every display frame, while a delta eases or a gesture, its glide, or its
-   * snap may reach a notch.
-   */
+  /** Every display frame while a discrete delta eases. */
   MLN_GESTURE_NEXT_TICK_FRAME = 1,
   /**
    * At `next_tick_ms`, on the inputs' clock: when a press becomes a long
@@ -908,7 +834,7 @@ typedef enum mln_gesture_next_tick : uint32_t {
   MLN_GESTURE_NEXT_TICK_AT = 2,
 } mln_gesture_next_tick;
 
-/** What an input or a tick did. */
+/** What an input did. */
 typedef struct mln_gesture_result {
   uint32_t size;
   /**
@@ -925,7 +851,7 @@ typedef struct mln_gesture_result {
    */
   bool box_zoom_active;
   mln_screen_box box_zoom;
-  /** The events that this input or tick reported, in order. */
+  /** The events that this input reported, in order. */
   size_t event_count;
   mln_gesture_event events[MLN_GESTURE_RESULT_EVENT_CAPACITY] MLN_BINDING(
     "length=event_count"
@@ -956,11 +882,6 @@ MLN_API mln_status mln_gesture_recognizer_create(
   mln_diagnostic* out_diagnostic
 ) MLN_NOEXCEPT;
 
-/** Releases a gesture recognizer. A glide it started keeps going. */
-MLN_API void mln_gesture_recognizer_release(
-  mln_gesture_recognizer recognizer
-) MLN_NOEXCEPT;
-
 /**
  * Changes the settings whose bits are set, from the next input on.
  *
@@ -969,6 +890,20 @@ MLN_API void mln_gesture_recognizer_release(
  */
 MLN_API mln_status mln_gesture_recognizer_set_options(
   mln_gesture_recognizer recognizer, const mln_gesture_options* options,
+  mln_diagnostic* out_diagnostic
+) MLN_NOEXCEPT;
+
+/**
+ * Reports every setting of a recognizer created with `options`, without a
+ * map: the settings that `options` sets, and the defaults for the rest.
+ * `options` may be null for every default.
+ *
+ * Returns:
+ * - MLN_STATUS_INVALID_ARGUMENT when an option is out of range.
+ */
+MLN_API mln_status mln_gesture_resolve_options(
+  const mln_gesture_options* options MLN_BINDING("nullable=true"),
+  mln_gesture_settings* out_settings MLN_BINDING("direction=out"),
   mln_diagnostic* out_diagnostic
 ) MLN_NOEXCEPT;
 
@@ -982,19 +917,6 @@ MLN_API mln_status mln_gesture_recognizer_set_options(
 MLN_API mln_status mln_gesture_recognizer_handle(
   mln_gesture_recognizer recognizer, const mln_gesture_input* input,
   double time_ms, mln_gesture_result* out_result MLN_BINDING("direction=out"),
-  mln_diagnostic* out_diagnostic
-) MLN_NOEXCEPT;
-
-/**
- * Times long presses and single-tap confirmations, steps the eases of discrete
- * deltas, ends deltas once they idle, and samples the camera for notches, at
- * `time_ms` on the inputs' clock. Call it when the last result's `next_tick`
- * says: on the next display frame, or at its time with a frame or a timer. A
- * tick at any other time does no harm.
- */
-MLN_API mln_status mln_gesture_recognizer_tick(
-  mln_gesture_recognizer recognizer, double time_ms,
-  mln_gesture_result* out_result MLN_BINDING("direction=out"),
   mln_diagnostic* out_diagnostic
 ) MLN_NOEXCEPT;
 

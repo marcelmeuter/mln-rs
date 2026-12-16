@@ -10,6 +10,7 @@ pub enum HostOp {
     RegisterProjection = 0x0003,
     RegisterMember = 0x0004,
     RegisterRouter = 0x0005,
+    RegisterFeatureTransform = 0x0006,
     ClockNowNs = 0x0010,
 
     // 0x0100: Shader programs & ground-height caches
@@ -38,12 +39,17 @@ pub enum HostOp {
     ViewMapAlignedScaleAt = 0x0308,
     ViewGlobeExtrudeScale = 0x0309,
     ViewTileUnitTranslation = 0x030A,
+    ViewTileGroundFrame = 0x030B,
+    ViewHeightMetersPerWorldUnit = 0x030C,
     FrameInfo = 0x0310,
     FrameTileProjection = 0x0311,
     FrameCameraRelativeProjection = 0x0312,
     FrameGroundHeight = 0x0313,
     FrameGroundDepthTexture = 0x0314,
     FrameCollisionShapes = 0x0315,
+    FrameShadowMapTexture = 0x0317,
+    FrameShadowCasterProjection = 0x0318,
+    FrameShadowTileReceiver = 0x0319,
 
     // 0x0400: Tile & TileGeometry
     TileInfo = 0x0401,
@@ -60,6 +66,7 @@ pub enum HostOp {
     // 0x0500: UpdateCx, PrepareCx & PaintResources
     UpdateCxInfo = 0x0501,
     UpdateCxPickTiles = 0x0502,
+    UpdateCxSetElevationBounds = 0x0503,
     PrepareCxInfo = 0x0510,
     PrepareCxTileResources = 0x0511,
     PrepareCxTakeTileChanges = 0x0512,
@@ -79,6 +86,7 @@ pub enum HostOp {
     TileBuildCxPopulateBinders = 0x0607,
     TileBuildCxIndexCurrentFeature = 0x0608,
     TileBuildCxDependOnImage = 0x0609,
+    TileBuildCxGroundFrames = 0x060A,
     TileGeomBuilderAddVertices = 0x0610,
     TileGeomBuilderAddIndexes = 0x0611,
     TileGeomBuilderAddDrawRange = 0x0612,
@@ -147,14 +155,23 @@ pub enum HostOp {
     FrameQueryCxPushFeatureJson = 0x0A13,
     FrameQueryCxPushPointFeature = 0x0A14,
 
-    // 0x0B00: Style extensions (ExprCompileCx, StyleView & Routes)
+    // 0x0B00: Style extensions (ExprCompileCx, StyleView, Routes & FeatureTransform)
     ExprCompile = 0x0B01,
     CompiledExprRelease = 0x0B02,
     StyleViewLayers = 0x0B10,
     StyleViewRootMember = 0x0B11,
     StyleViewLayerMember = 0x0B12,
+    StyleViewLayerInfos = 0x0B13,
     RoutesTarget = 0x0B20,
     RoutesRoute = 0x0B21,
+    TransformPlanAttach = 0x0B30,
+    TransformCxInfo = 0x0B40,
+    TransformCxLoadFeature = 0x0B41,
+    TransformCxFeatureRing = 0x0B42,
+    TransformCxLoadAuxFeature = 0x0B43,
+    TransformCxAuxFeatureRing = 0x0B44,
+    TransformBuilderDropFeature = 0x0B50,
+    TransformBuilderReplaceGeometry = 0x0B51,
 }
 
 impl HostOp {
@@ -171,6 +188,7 @@ impl HostOp {
             0x0003 => Some(Self::RegisterProjection),
             0x0004 => Some(Self::RegisterMember),
             0x0005 => Some(Self::RegisterRouter),
+            0x0006 => Some(Self::RegisterFeatureTransform),
             0x0010 => Some(Self::ClockNowNs),
 
             0x0101 => Some(Self::ProgramCreate),
@@ -196,12 +214,17 @@ impl HostOp {
             0x0308 => Some(Self::ViewMapAlignedScaleAt),
             0x0309 => Some(Self::ViewGlobeExtrudeScale),
             0x030A => Some(Self::ViewTileUnitTranslation),
+            0x030B => Some(Self::ViewTileGroundFrame),
+            0x030C => Some(Self::ViewHeightMetersPerWorldUnit),
             0x0310 => Some(Self::FrameInfo),
             0x0311 => Some(Self::FrameTileProjection),
             0x0312 => Some(Self::FrameCameraRelativeProjection),
             0x0313 => Some(Self::FrameGroundHeight),
             0x0314 => Some(Self::FrameGroundDepthTexture),
             0x0315 => Some(Self::FrameCollisionShapes),
+            0x0317 => Some(Self::FrameShadowMapTexture),
+            0x0318 => Some(Self::FrameShadowCasterProjection),
+            0x0319 => Some(Self::FrameShadowTileReceiver),
 
             0x0401 => Some(Self::TileInfo),
             0x0402 => Some(Self::TileGeometryVertices),
@@ -216,6 +239,7 @@ impl HostOp {
 
             0x0501 => Some(Self::UpdateCxInfo),
             0x0502 => Some(Self::UpdateCxPickTiles),
+            0x0503 => Some(Self::UpdateCxSetElevationBounds),
             0x0510 => Some(Self::PrepareCxInfo),
             0x0511 => Some(Self::PrepareCxTileResources),
             0x0512 => Some(Self::PrepareCxTakeTileChanges),
@@ -234,6 +258,7 @@ impl HostOp {
             0x0607 => Some(Self::TileBuildCxPopulateBinders),
             0x0608 => Some(Self::TileBuildCxIndexCurrentFeature),
             0x0609 => Some(Self::TileBuildCxDependOnImage),
+            0x060A => Some(Self::TileBuildCxGroundFrames),
             0x0610 => Some(Self::TileGeomBuilderAddVertices),
             0x0611 => Some(Self::TileGeomBuilderAddIndexes),
             0x0612 => Some(Self::TileGeomBuilderAddDrawRange),
@@ -303,8 +328,17 @@ impl HostOp {
             0x0B10 => Some(Self::StyleViewLayers),
             0x0B11 => Some(Self::StyleViewRootMember),
             0x0B12 => Some(Self::StyleViewLayerMember),
+            0x0B13 => Some(Self::StyleViewLayerInfos),
             0x0B20 => Some(Self::RoutesTarget),
             0x0B21 => Some(Self::RoutesRoute),
+            0x0B30 => Some(Self::TransformPlanAttach),
+            0x0B40 => Some(Self::TransformCxInfo),
+            0x0B41 => Some(Self::TransformCxLoadFeature),
+            0x0B42 => Some(Self::TransformCxFeatureRing),
+            0x0B43 => Some(Self::TransformCxLoadAuxFeature),
+            0x0B44 => Some(Self::TransformCxAuxFeatureRing),
+            0x0B50 => Some(Self::TransformBuilderDropFeature),
+            0x0B51 => Some(Self::TransformBuilderReplaceGeometry),
 
             _ => None,
         }
@@ -342,10 +376,12 @@ pub enum GuestOp {
     ProjectionForward = 0x0301,
     ProjectionInverse = 0x0302,
 
-    // 0x0400: StyleMember & TargetRouter
+    // 0x0400: StyleMember, TargetRouter & FeatureTransform
     MemberParse = 0x0401,
     MemberDestroyValue = 0x0402,
     RouterRoute = 0x0403,
+    FeatureTransformPlan = 0x0404,
+    FeatureTransformRun = 0x0405,
 }
 
 impl GuestOp {
@@ -383,6 +419,8 @@ impl GuestOp {
             0x0401 => Some(Self::MemberParse),
             0x0402 => Some(Self::MemberDestroyValue),
             0x0403 => Some(Self::RouterRoute),
+            0x0404 => Some(Self::FeatureTransformPlan),
+            0x0405 => Some(Self::FeatureTransformRun),
 
             _ => None,
         }

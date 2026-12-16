@@ -1,0 +1,137 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 256,
+      "height": 192,
+      "description": "The vertical gradient shades the walls, the gable walls with them, and not the roofs: the two layers differ only in their walls."
+    }
+  },
+  "sources": {
+    "geojson": {
+      "type": "geojson",
+      "data": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {
+              "gradient": true
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -0.00020661,
+                    -5.39e-05
+                  ],
+                  [
+                    -4.492e-05,
+                    -5.39e-05
+                  ],
+                  [
+                    -4.492e-05,
+                    5.39e-05
+                  ],
+                  [
+                    -0.00020661,
+                    5.39e-05
+                  ],
+                  [
+                    -0.00020661,
+                    -5.39e-05
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {},
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    4.492e-05,
+                    -5.39e-05
+                  ],
+                  [
+                    0.00020661,
+                    -5.39e-05
+                  ],
+                  [
+                    0.00020661,
+                    5.39e-05
+                  ],
+                  [
+                    4.492e-05,
+                    5.39e-05
+                  ],
+                  [
+                    4.492e-05,
+                    -5.39e-05
+                  ]
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "center": [
+    0.0,
+    0.00019762936391462085
+  ],
+  "zoom": 17.6,
+  "pitch": 50,
+  "bearing": -20,
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "#e8e4dc"
+      }
+    },
+    {
+      "id": "gradient",
+      "type": "fill-extrusion",
+      "source": "geojson",
+      "filter": [
+        "has",
+        "gradient"
+      ],
+      "layout": {
+        "fill-extrusion-roof-shape": "gabled"
+      },
+      "paint": {
+        "fill-extrusion-height": 30,
+        "fill-extrusion-color": "#d9cfc0",
+        "fill-extrusion-vertical-gradient": true
+      }
+    },
+    {
+      "id": "plain",
+      "type": "fill-extrusion",
+      "source": "geojson",
+      "filter": [
+        "!",
+        [
+          "has",
+          "gradient"
+        ]
+      ],
+      "layout": {
+        "fill-extrusion-roof-shape": "gabled"
+      },
+      "paint": {
+        "fill-extrusion-height": 30,
+        "fill-extrusion-color": "#d9cfc0",
+        "fill-extrusion-vertical-gradient": false
+      }
+    }
+  ]
+}

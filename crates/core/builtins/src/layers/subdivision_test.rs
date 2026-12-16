@@ -132,23 +132,19 @@ fn y_coordinates(r: &SubdividedPolygon) -> BTreeSet<i16> {
 fn granularity_halves_each_zoom_down_to_its_minimum() {
     let fill = SubdivisionGranularityExpression::new(128, 2);
     let surface = fill.with_surface_granularity(32);
-    for (expression, zoom, expected) in [
-        (&fill, 0, 128),
-        (&fill, 1, 64),
-        (&fill, 6, 2),
-        (&fill, 12, 2),
-        (&SubdivisionGranularityExpression::new(0, 0), 3, 1),
-        // Past the surface granularity, each halving takes two zooms.
-        (&surface, 2, 32),
-        (&surface, 4, 8),
-        (&surface, 5, 8),
-        (&surface, 6, 4),
-        (&surface, 7, 4),
-        (&surface, 8, 2),
-        (&surface, u8::MAX, 2),
-    ] {
-        assert_eq!(expression.granularity_for_zoom_level(zoom), expected, "zoom {zoom}");
-    }
+    assert_eq!(fill.granularity_for_zoom_level(0), 128);
+    assert_eq!(fill.granularity_for_zoom_level(1), 64);
+    assert_eq!(fill.granularity_for_zoom_level(6), 2);
+    assert_eq!(fill.granularity_for_zoom_level(12), 2);
+    assert_eq!(SubdivisionGranularityExpression::new(0, 0).granularity_for_zoom_level(3), 1);
+    // Past the surface granularity, each halving takes two zooms.
+    assert_eq!(surface.granularity_for_zoom_level(2), 32);
+    assert_eq!(surface.granularity_for_zoom_level(4), 8);
+    assert_eq!(surface.granularity_for_zoom_level(5), 8);
+    assert_eq!(surface.granularity_for_zoom_level(6), 4);
+    assert_eq!(surface.granularity_for_zoom_level(7), 4);
+    assert_eq!(surface.granularity_for_zoom_level(8), 2);
+    assert_eq!(surface.granularity_for_zoom_level(u8::MAX), 2);
 }
 
 #[test]
@@ -267,13 +263,12 @@ fn a_world_polygon_with_a_buffer_subdivides_watertight() {
 #[test]
 fn a_vertex_line_gets_a_vertex_on_each_cell_boundary_it_crosses() {
     let (half, quarter) = (E / 2, E / 4);
-    for (line, granularity, is_ring, expected) in [
-        (vec![p(0, 0), p(E, 0)], 1, false, vec![p(0, 0), p(E, 0)]),
-        (vec![p(0, 0), p(E, 0)], 4, false, vec![p(0, 0), p(quarter, 0), p(half, 0), p(half + quarter, 0), p(E, 0)]),
-        (vec![p(0, 0), p(E, E)], 2, false, vec![p(0, 0), p(half, half), p(E, E)]),
-        // A ring closes back at its start.
-        (vec![p(0, 0), p(E, 0), p(E, E)], 1, true, vec![p(0, 0), p(E, 0), p(E, E), p(0, 0)]),
-    ] {
-        assert_eq!(subdivide_vertex_line(&line, granularity, is_ring), expected, "{line:?} at {granularity}");
-    }
+    assert_eq!(subdivide_vertex_line(&[p(0, 0), p(E, 0)], 1, false), vec![p(0, 0), p(E, 0)]);
+    assert_eq!(
+        subdivide_vertex_line(&[p(0, 0), p(E, 0)], 4, false),
+        vec![p(0, 0), p(quarter, 0), p(half, 0), p(half + quarter, 0), p(E, 0)]
+    );
+    assert_eq!(subdivide_vertex_line(&[p(0, 0), p(E, E)], 2, false), vec![p(0, 0), p(half, half), p(E, E)]);
+    // A ring closes back at its start.
+    assert_eq!(subdivide_vertex_line(&[p(0, 0), p(E, 0), p(E, E)], 1, true), vec![p(0, 0), p(E, 0), p(E, E), p(0, 0)]);
 }

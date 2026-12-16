@@ -1,14 +1,17 @@
 use approx::{assert_abs_diff_eq, assert_relative_eq};
 use glam::{DQuat, DVec2, DVec3, DVec4, Vec4Swizzles};
 use mln_style::constants::LATITUDE_MAX;
-use mln_style::geo::LatLng;
+use mln_style::crs::MERCATOR;
+use mln_style::geo::{LatLng, UnwrappedLatLng};
 use mln_style::size::Size;
-use mln_style::types::ProjectionDefinition;
+use rstest::rstest;
 
-use super::TransformState;
+use super::{AxisRegimes, ProjectionResolver, TransformState};
 use crate::camera::constants::DEFAULT_FOV;
-use crate::camera::{Camera, CameraLimits, LogicalExtent, MapView, ProjectionMode, Viewport};
-use crate::geo::projection::Projection;
+use crate::camera::transform::CameraFields;
+use crate::camera::view::NorthOrientation;
+use crate::camera::{Camera, CameraLimits, CameraProjection, LogicalExtent, MapView, ViewProjection, Viewport};
+use crate::geo::{EdgeInsets, Focus, world_size};
 
 /// A 512 by 512 view at `pitch` degrees, looking north.
 fn pitched(pitch: f64) -> TransformState {
@@ -21,9 +24,8 @@ fn pitched(pitch: f64) -> TransformState {
             ..Camera::default()
         },
         extent: LogicalExtent::new(Size::new(512, 512), 1.0),
-        projection_mode: ProjectionMode::default(),
         viewport: Viewport::default(),
-        projection: ProjectionDefinition::default().into(),
+        projection: ViewProjection::mercator(),
     }
     .to_state()
     .unwrap()
@@ -38,7 +40,7 @@ fn meridian(state: &TransformState) -> Vec<(f64, f64)> {
     (0..8500)
         .map(|step| {
             let lat_lng = LatLng::new(f64::from(step) / 100.0, -60.0).unwrap();
-            let point = Projection::project(&lat_lng, state.view().scale());
+            let point = MERCATOR.project(&lat_lng, state.view().scale());
             let clip = proj_matrix * DVec4::new(point.x, point.y, 0.0, 1.0);
             ((1.0 - clip.y / clip.w) / 2.0 * height, clip.z / clip.w)
         })
@@ -61,18 +63,12 @@ fn the_map_ends_at_the_horizon() {
     assert!(past.iter().all(|(row, depth)| *row > 0.0 && *depth > 1.0));
 }
 
-/// At high pitch the far plane ends the map at the sky's horizon, which the
-/// sky draws from the middle of the view, so the padding moves it up the
-/// view from the padded center or down: the ground drawn below that row is
-/// nearer than the far plane, and the ground above it is past it. The map
-/// never reaches past 89.25 degrees from straight down, which here stops
-/// top padding short of the sky's horizon, and always reaches its center,
-/// though bottom padding moves the sky's horizon below it. With terrain,
-/// the far plane ends sea-level ground there too.
+/// Padding moves the focal point relative to the centered horizon. The far
+/// plane reaches that horizon within two limits: ground always reaches the
+/// focal point and never extends past 89.25 degrees from straight down.
+/// The same limits apply to sea-level terrain.
 #[test]
 fn padding_moves_the_map_s_end_with_the_sky_s_horizon() {
-    use crate::geo::EdgeInsets;
-
     for (top, bottom) in [(0.0, 40.0), (0.0, 80.0), (0.0, 160.0), (40.0, 0.0)] {
         let mut state = pitched(85.0);
         state.set_padding(&EdgeInsets::new(top, 0.0, bottom, 0.0));
@@ -105,6 +101,42 @@ fn the_map_fills_the_view_at_lower_pitch() {
     assert!(ground.iter().any(|(row, _)| *row < 0.0));
 }
 
+/// A negative pitch leans the camera toward the bottom of the view, as the
+/// positive pitch does with the map turned and the view rolled half a turn:
+/// the two show each point in the same place, end the map at the same
+/// horizon and far plane.
+#[rstest]
+fn a_negative_pitch_draws_as_the_same_camera_upright(#[values(3.0, 12.0, 85.0)] pitch: f64) {
+    use mln_style::geo::WrapMode;
+
+    let leaning = pitched(-pitch);
+    let mut turned = leaning.view().map_view(1.0);
+    turned.camera.pitch = pitch;
+    turned.camera.bearing = 180.0;
+    turned.camera.roll = 180.0;
+    let turned = turned.to_state().unwrap();
+    let (leaning, turned) = (leaning.view(), turned.view());
+
+    assert_relative_eq!(leaning.far_z(), turned.far_z(), max_relative = 1e-12);
+    assert_relative_eq!(leaning.mercator_horizon(), turned.mercator_horizon(), max_relative = 1e-12);
+    assert_eq!(leaning.shows_horizon(), turned.shows_horizon());
+    for row in 0..=8 {
+        for column in 0..=8 {
+            let pixel = crate::geo::ScreenCoordinate::new(64.0 * f64::from(column), 64.0 * f64::from(row));
+            // The sky shows no ground.
+            let Ok(lat_lng) = turned.screen_coordinate_to_lat_lng(&pixel, WrapMode::Unwrapped) else {
+                continue;
+            };
+            let on_ground = turned.lat_lng_to_screen_coordinate(&lat_lng);
+            if (on_ground.x - pixel.x).hypot(on_ground.y - pixel.y) > 1e-6 {
+                continue;
+            }
+            let at = leaning.lat_lng_to_screen_coordinate(&lat_lng);
+            assert!((at.x - pixel.x).hypot(at.y - pixel.y) < 1e-6, "{pixel:?} drawn at {at:?}");
+        }
+    }
+}
+
 /// The globe's `asinh(tan(φ))` and the Mercator branch's
 /// `0.5 * ln((1 + sin φ) / (1 - sin φ))` give the same y inside the
 /// Mercator range, so the center doesn't jump when the projection
@@ -128,10 +160,31 @@ fn a_center_too_far_to_place_leaves_the_camera_unchanged() {
     let center = state.view().center(WrapMode::Unwrapped);
     let zoom = state.view().zoom();
     let projection = state.view().projection_matrix();
-    state.set_lat_lng_zoom(&LatLng::with_mode(0.0, f64::MAX, WrapMode::Unwrapped).unwrap(), 22.0);
+    state.set_lat_lng_zoom(&UnwrappedLatLng::new(0.0, f64::MAX).unwrap(), 22.0);
     assert_eq!(center, state.view().center(WrapMode::Unwrapped));
     assert_eq!(zoom, state.view().zoom());
     assert_eq!(projection, state.view().projection_matrix());
+}
+
+/// A center read back wrapped from inside bounds across the antimeridian
+/// goes back where it was.
+#[test]
+fn a_wrapped_center_read_back_inside_bounds_across_the_antimeridian_stays() {
+    use mln_style::geo::{LatLngBounds, WrapMode};
+
+    let _: fn(&mut TransformState, &UnwrappedLatLng, f64) = TransformState::set_lat_lng_zoom;
+    let bounds = LatLngBounds::hull(LatLng::new(-40.0, 170.0).unwrap(), LatLng::new(40.0, 210.0).unwrap());
+    let mut state = TransformState::default();
+    state.set_size(Size::new(512, 512));
+    state.set_limits(CameraLimits { bounds: Some(bounds), ..*state.limits() }).unwrap();
+    state.set_lat_lng_zoom(&UnwrappedLatLng::new(0.0, 195.0).unwrap(), 4.0);
+
+    let read_back = state.view().center(WrapMode::Wrapped);
+    state.set_lat_lng_zoom(&bounds.nearest_copy(&read_back), 5.0);
+
+    assert_abs_diff_eq!(-165.0, read_back.longitude(), epsilon = 1e-9);
+    assert_abs_diff_eq!(195.0, state.view().center_unwrapped().longitude(), epsilon = 1e-9);
+    assert_abs_diff_eq!(5.0, state.view().zoom(), epsilon = 1e-9);
 }
 
 /// Every setter that takes a number, given NaN, infinities and extreme
@@ -140,27 +193,28 @@ fn a_center_too_far_to_place_leaves_the_camera_unchanged() {
 #[test]
 fn numbers_out_of_range_do_not_panic() {
     use mln_style::geo::WrapMode;
-    use mln_style::types::ProjectionType;
 
     use crate::camera::FreeCameraOptions;
-    use crate::geo::{EdgeInsets, ScreenCoordinate};
+    use crate::geo::ScreenCoordinate;
 
     type Setter = (&'static str, fn(&mut TransformState, f64));
     let values =
         [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX, -f64::MAX, f64::MIN_POSITIVE, 0.0, 1e300, -1e300];
     let setters: &[Setter] = &[
-        ("constrained scale", |s, v| s.constrain_position(v)),
-        ("bearing", |s, v| s.set_angle(v)),
+        ("constrained scale", |s, v| {
+            let mut pose = s.view().params().pose;
+            pose.scale = v;
+            s.commit_pose(pose, CameraFields::ZOOM, AxisRegimes::RESTING, None);
+        }),
+        ("bearing", |s, v| s.set_bearing_rad(v)),
         ("field of view", |s, v| s.set_fov(v)),
         ("roll", |s, v| s.set_roll(v)),
         ("pitch", |s, v| s.set_pitch(v)),
-        ("x skew", |s, v| {
-            s.set_axonometric(true);
-            s.set_x_skew(v);
+        ("oblique x", |s, v| {
+            s.set_camera_projection(CameraProjection::Oblique { height_offset: DVec2::new(v, -1.0) });
         }),
-        ("y skew", |s, v| {
-            s.set_axonometric(true);
-            s.set_y_skew(v);
+        ("oblique y", |s, v| {
+            s.set_camera_projection(CameraProjection::Oblique { height_offset: DVec2::new(0.0, v) });
         }),
         ("min zoom", |s, v| {
             let _ = s.set_limits(CameraLimits { min_zoom: v, ..*s.limits() });
@@ -172,12 +226,12 @@ fn numbers_out_of_range_do_not_panic() {
             let _ = s.set_limits(CameraLimits { min_pitch: v, ..*s.limits() });
         }),
         ("max pitch", |s, v| {
-            let _ = s.set_limits(CameraLimits { max_pitch: v, ..*s.limits() });
+            let _ = s.set_limits(CameraLimits { max_pitch: crate::camera::PitchLimit::Fixed(v), ..*s.limits() });
         }),
         ("center altitude", |s, v| s.set_center_altitude(v)),
-        ("zoom", |s, v| s.set_lat_lng_zoom(&LatLng::new(10.0, 10.0).unwrap(), v)),
+        ("zoom", |s, v| s.set_lat_lng_zoom(&UnwrappedLatLng::new(10.0, 10.0).unwrap(), v)),
         ("longitude", |s, v| {
-            if let Ok(lat_lng) = LatLng::with_mode(0.0, v, WrapMode::Unwrapped) {
+            if let Ok(lat_lng) = UnwrappedLatLng::new(0.0, v) {
                 s.set_lat_lng_zoom(&lat_lng, 22.0);
             }
         }),
@@ -209,14 +263,14 @@ fn numbers_out_of_range_do_not_panic() {
             for &value in &values {
                 let mut state = pitched(30.0);
                 if globe {
-                    state.set_projection(ProjectionDefinition::new(ProjectionType::Globe).into());
+                    state.set_projection(ViewProjection::vertical_perspective());
                 }
                 let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                     set(&mut state, value);
                     let view = state.view();
                     let center = view.center(WrapMode::Unwrapped);
                     let _ = view.lat_lng_near_center(&LatLng::new(1.0, 1.0).unwrap());
-                    let _ = state.constrained_center(&center, view.zoom());
+                    let _ = state.resolve_pose(view.params().pose, CameraFields::CENTER, AxisRegimes::RESTING, None);
                     let _ = view.center_altitude();
                     let _ = view.projection_matrix();
                     let _ = view.free_camera_options();
@@ -245,10 +299,76 @@ fn limits_apply_as_a_whole() {
     assert!(state.set_limits(crossed_past_the_range).is_err());
     assert_eq!(raised, *state.limits());
     // Out of the range any map allows, they are clamped to it.
-    let wide = CameraLimits { min_zoom: -3.0, max_pitch: 4.0, ..*state.limits() };
+    let wide = CameraLimits { min_zoom: -3.0, max_pitch: crate::camera::PitchLimit::Fixed(200.0), ..*state.limits() };
     state.set_limits(wide).unwrap();
     assert_eq!(0.0, state.limits().min_zoom);
-    assert_eq!(crate::camera::constants::PITCH_MAX, state.limits().max_pitch);
+    assert_eq!(crate::camera::PitchLimit::Fixed(180.0), state.limits().max_pitch);
+}
+
+#[test]
+fn moving_the_center_keeps_the_planets_size_unless_zoom_is_explicit() {
+    let mut pan = pitched(0.0);
+    pan.set_projection(ViewProjection::vertical_perspective());
+    let mut explicit = pan.clone();
+    let radius = pan.view().globe_radius();
+    let pose = pan.pose_at_center(LatLng::new(60.0, -60.0).unwrap());
+
+    pan.commit_pose(pose, CameraFields::CENTER, AxisRegimes::RESTING, None);
+    explicit.commit_pose(pose, CameraFields::CENTER | CameraFields::ZOOM, AxisRegimes::RESTING, None);
+
+    assert_abs_diff_eq!(pan.view().center_unwrapped().latitude(), 60.0, epsilon = 1e-9);
+    assert_abs_diff_eq!(pan.view().globe_radius(), radius, epsilon = 1e-9);
+    assert_abs_diff_eq!(explicit.view().globe_radius(), 2.0 * radius, epsilon = 1e-9);
+}
+
+#[test]
+fn a_clamped_zoom_uses_the_projection_and_center_allowed_at_the_landed_zoom() {
+    let mut state = TransformState::default();
+    state.set_size(Size::new(512, 512));
+    state
+        .set_limits(CameraLimits {
+            max_zoom: 2.0,
+            bearing: crate::camera::BearingLimit::LockedBelow { min_zoom: 3.0, bearing: 0.0 },
+            ..CameraLimits::default()
+        })
+        .unwrap();
+    state.set_projection_resolver(
+        ProjectionResolver::ByZoom(std::sync::Arc::new(|zoom| {
+            if zoom < 3.0 { ViewProjection::vertical_perspective() } else { ViewProjection::mercator() }
+        })),
+        AxisRegimes::RESTING,
+    );
+    state.set_lat_lng_zoom(&UnwrappedLatLng::new(0.0, 0.0).unwrap(), 2.0);
+
+    // The target would be flat, where a full viewport cannot center this far north.
+    state.set_bearing_rad(0.5);
+    state.set_pitch(0.01);
+    state.set_lat_lng_zoom(&UnwrappedLatLng::new(85.0, 0.0).unwrap(), 4.0);
+    // At the landed latitude the globe's apparent zoom permits both
+    // angles. The initial flat projection at zoom two would clear them.
+    assert_eq!(state.view().bearing_rad(), 0.5);
+    assert_eq!(state.view().pitch(), 0.01);
+    assert_eq!(state.view().zoom(), 2.0);
+    assert!(state.view().is_globe());
+    assert_abs_diff_eq!(state.view().center_unwrapped().latitude(), 85.0, epsilon = 1e-9);
+}
+
+#[test]
+fn a_higher_flat_floor_can_cross_another_projection_boundary() {
+    let mut state = TransformState::default();
+    state.set_size(Size::new(512, 512));
+    state.set_projection_resolver(
+        ProjectionResolver::ByZoom(std::sync::Arc::new(|zoom| {
+            if (2.5..3.5).contains(&zoom) { ViewProjection::mercator() } else { ViewProjection::vertical_perspective() }
+        })),
+        AxisRegimes::RESTING,
+    );
+    state.set_limits(CameraLimits { min_zoom: 4.0, ..CameraLimits::default() }).unwrap();
+    // The globe at 60° reaches the apparent floor at public zoom 3.
+    // The flat projection there raises it to 4, which is spherical again.
+    state.set_lat_lng_zoom(&UnwrappedLatLng::new(60.0, 0.0).unwrap(), 1.0);
+    assert_eq!(state.view().zoom(), 4.0);
+    assert!(state.view().is_globe());
 }
 
 #[test]
@@ -256,7 +376,8 @@ fn a_maximum_zoom_below_the_least_zoom_the_view_allows_changes_nothing() {
     // The world fills a 768 pixel high view at zoom log2(768 / 512).
     let mut state = pitched(0.0);
     state.set_size(Size::new(512, 768));
-    let limits = *state.limits();
+    let limits = CameraLimits { constrain_mode: crate::camera::ConstrainMode::HeightOnly, ..*state.limits() };
+    state.set_limits(limits).unwrap();
     assert!(state.set_limits(CameraLimits { max_zoom: 0.0, ..limits }).is_err());
     assert_eq!(limits, *state.limits());
     let least_zoom = 1.5f64.log2();
@@ -271,20 +392,25 @@ fn equal_zoom_limits_just_below_the_least_zoom_the_view_allows_apply() {
     let mut state = pitched(0.0);
     state.set_size(Size::new(512, 1024));
     let zoom = 0.999_999_999_9;
-    state.set_limits(CameraLimits { min_zoom: zoom, max_zoom: zoom, ..*state.limits() }).unwrap();
+    state
+        .set_limits(CameraLimits {
+            constrain_mode: crate::camera::ConstrainMode::HeightOnly,
+            min_zoom: zoom,
+            max_zoom: zoom,
+            ..*state.limits()
+        })
+        .unwrap();
 }
 
 /// A 301 by 200 view of the Alps, level or with pitch, roll, padding and a
 /// center below sea level.
 fn alpine(pitched: bool) -> TransformState {
-    use crate::geo::EdgeInsets;
-
     let (center_altitude, pitch, roll, top) = if pitched { (-800.0, 72.5, 9.0, 60.0) } else { (0.0, 0.0, 0.0, 0.0) };
     MapView {
         camera: Camera {
             center: LatLng::new(46.5, 7.9).unwrap(),
             center_altitude,
-            padding: EdgeInsets::new(top, 0.0, 10.0, 25.0),
+            focus: Focus::default(),
             zoom: 12.25,
             bearing: 20.0,
             pitch,
@@ -292,9 +418,8 @@ fn alpine(pitched: bool) -> TransformState {
             fov: 37.0,
         },
         extent: LogicalExtent::new(Size::new(301, 200), 1.0),
-        projection_mode: ProjectionMode::default(),
-        viewport: Viewport::default(),
-        projection: ProjectionDefinition::default().into(),
+        viewport: Viewport { padding: EdgeInsets::new(top, 0.0, 10.0, 25.0), ..Viewport::default() },
+        projection: ViewProjection::mercator(),
     }
     .to_state()
     .unwrap()
@@ -375,32 +500,50 @@ fn matrices_without_terrain_are_unchanged() {
 }
 
 /// Meters scale as at the center, as the center's altitude does, so a point
-/// at the center's altitude draws at the center of the view, even where the
-/// camera is far from the center, over another latitude.
+/// at the center's altitude draws at the focal point of the view, even where
+/// the camera is far from the center, over another latitude, or asymmetrically
+/// padded.
 #[test]
 fn the_center_at_its_altitude_draws_at_the_center() {
-    for (zoom, center_altitude) in [(0.0, 9000.0), (3.0, -4000.0), (14.0, 1200.0)] {
-        let state = MapView {
-            camera: Camera {
-                center: LatLng::new(20.0, 10.0).unwrap(),
-                center_altitude,
-                zoom,
-                pitch: 60.0,
-                bearing: 45.0,
-                fov: mln_style::math::rad2deg(DEFAULT_FOV),
-                ..Camera::default()
-            },
-            extent: LogicalExtent::new(Size::new(512, 512), 1.0),
-            projection_mode: ProjectionMode::default(),
-            viewport: Viewport::default(),
-            projection: ProjectionDefinition::default().into(),
+    for camera_projection in [CameraProjection::Perspective, CameraProjection::oblique(0.4, -0.75)] {
+        for padding in [EdgeInsets::default(), EdgeInsets::new(40.0, 100.0, 0.0, 0.0)] {
+            for (zoom, center_altitude) in [(0.0, 9000.0), (3.0, -4000.0), (14.0, 1200.0)] {
+                let state = MapView {
+                    camera: Camera {
+                        center: LatLng::new(20.0, 10.0).unwrap(),
+                        center_altitude,
+                        zoom,
+                        pitch: 60.0,
+                        bearing: 45.0,
+                        fov: mln_style::math::rad2deg(DEFAULT_FOV),
+                        ..Camera::default()
+                    },
+                    extent: LogicalExtent::new(Size::new(512, 512), 1.0),
+                    viewport: Viewport { padding, camera_projection, ..Viewport::default() },
+                    projection: ViewProjection::mercator(),
+                }
+                .to_state()
+                .unwrap();
+                let view = state.view();
+                let center = MERCATOR.project(&view.center(mln_style::geo::WrapMode::Unwrapped), view.scale());
+                let offset = view.center_offset();
+                let expected_ndc = DVec2::new(offset.x / 256.0, -offset.y / 256.0);
+                let clip = view.projection_matrix() * DVec4::new(center.x, center.y, center_altitude, 1.0);
+                assert_abs_diff_eq!(clip.xy() / clip.w, expected_ndc, epsilon = 1e-9);
+                if let CameraProjection::Oblique { height_offset } = camera_projection {
+                    // One logical pixel of height above the center altitude shifts
+                    // by `height_offset` screen pixels (x right, y down) from the
+                    // focal point.
+                    let dh_meters = view.meters_per_pixel();
+                    let raised =
+                        view.projection_matrix() * DVec4::new(center.x, center.y, center_altitude + dh_meters, 1.0);
+                    let ndc_delta = raised.xy() / raised.w - expected_ndc;
+                    let screen_delta = DVec2::new(ndc_delta.x * 256.0, -ndc_delta.y * 256.0);
+                    assert_abs_diff_eq!(screen_delta.x, height_offset.x, epsilon = 1e-9);
+                    assert_abs_diff_eq!(screen_delta.y, height_offset.y, epsilon = 1e-9);
+                }
+            }
         }
-        .to_state()
-        .unwrap();
-        let view = state.view();
-        let center = Projection::project(&view.center(mln_style::geo::WrapMode::Unwrapped), view.scale());
-        let clip = view.projection_matrix() * DVec4::new(center.x, center.y, center_altitude, 1.0);
-        assert_abs_diff_eq!(clip.xy() / clip.w, DVec2::ZERO, epsilon = 1e-9);
     }
 }
 
@@ -418,17 +561,17 @@ fn the_center_altitude_holds_in_meters_through_zoom_and_center_changes() {
     state.set_center_altitude(1200.0);
     let draws_at_center = |state: &TransformState| {
         let view = state.view();
-        let center = Projection::project(&view.center(WrapMode::Unwrapped), view.scale());
+        let center = MERCATOR.project(&view.center(WrapMode::Unwrapped), view.scale());
         let clip = view.projection_matrix() * DVec4::new(center.x, center.y, 1200.0, 1.0);
         assert_abs_diff_eq!(clip.xy() / clip.w, DVec2::ZERO, epsilon = 1e-9);
     };
     draws_at_center(&state);
 
-    state.set_lat_lng_zoom(&LatLng::new(0.0, -60.0).unwrap(), 12.5);
+    state.set_lat_lng_zoom(&UnwrappedLatLng::new(0.0, -60.0).unwrap(), 12.5);
     assert_eq!(state.view().center_altitude(), 1200.0);
     draws_at_center(&state);
 
-    state.set_lat_lng_zoom(&LatLng::new(61.0, 25.0).unwrap(), 12.5);
+    state.set_lat_lng_zoom(&UnwrappedLatLng::new(61.0, 25.0).unwrap(), 12.5);
     assert_eq!(state.view().center_altitude(), 1200.0);
     draws_at_center(&state);
 
@@ -438,20 +581,20 @@ fn the_center_altitude_holds_in_meters_through_zoom_and_center_changes() {
     assert_eq!(state.view().center_altitude(), 1200.0);
     draws_at_center(&state);
 
-    state.set_lat_lng_zoom(&state.view().center(WrapMode::Unwrapped), 4.0);
+    state.set_lat_lng_zoom(&state.view().center_unwrapped(), 4.0);
     assert_eq!(state.view().center_altitude(), 1200.0);
     draws_at_center(&state);
 }
 
 /// Where `view`'s projection matrix draws `lat_lng`, `height` meters above
-/// sea level, measured from the bottom edge (y up).
+/// sea level, measured from the top edge (y down).
 fn drawn_at(view: &crate::camera::View, lat_lng: &LatLng, height: f64) -> crate::geo::ScreenCoordinate {
-    let point = Projection::project(lat_lng, view.scale());
+    let point = MERCATOR.project(lat_lng, view.scale());
     let clip = view.projection_matrix() * DVec4::new(point.x, point.y, height, 1.0);
     let size = view.size();
     crate::geo::ScreenCoordinate::new(
         f64::midpoint(clip.x / clip.w, 1.0) * f64::from(size.width),
-        f64::midpoint(clip.y / clip.w, 1.0) * f64::from(size.height),
+        f64::midpoint(-clip.y / clip.w, 1.0) * f64::from(size.height),
     )
 }
 
@@ -465,7 +608,7 @@ fn a_point_reads_the_location_its_line_of_sight_meets_on_a_plane() {
     use crate::geo::ScreenCoordinate;
 
     let mut state = pitched(55.0);
-    state.set_lat_lng_zoom(&LatLng::new(30.0, 20.0).unwrap(), 12.0);
+    state.set_lat_lng_zoom(&UnwrappedLatLng::new(30.0, 20.0).unwrap(), 12.0);
     state.set_center_altitude(400.0);
     let view = state.view();
     let point = ScreenCoordinate::new(140.0, 120.0);
@@ -490,9 +633,9 @@ fn moving_a_location_on_a_plane_puts_it_at_the_point() {
     use crate::geo::ScreenCoordinate;
 
     let mut state = pitched(55.0);
-    state.set_lat_lng_zoom(&LatLng::new(30.0, 20.0).unwrap(), 12.0);
+    state.set_lat_lng_zoom(&UnwrappedLatLng::new(30.0, 20.0).unwrap(), 12.0);
     state.set_center_altitude(400.0);
-    let (from, to) = (ScreenCoordinate::new(140.0, 120.0), ScreenCoordinate::new(380.0, 200.0));
+    let (from, to) = (ScreenCoordinate::new(140.0, 392.0), ScreenCoordinate::new(380.0, 312.0));
     for height in [0.0, 400.0, 1500.0] {
         let mut moved = state.clone();
         let location = moved.view().screen_coordinate_to_lat_lng_at(&from, height, WrapMode::Unwrapped).unwrap();
@@ -503,8 +646,8 @@ fn moving_a_location_on_a_plane_puts_it_at_the_point() {
         assert!((landed.x - to.x).hypot(landed.y - to.y) < 1e-2, "{height} m: {landed:?}");
         let (before, after) = (state.view(), moved.view());
         assert_eq!(
-            (before.zoom(), before.angle(), before.pitch(), before.center_altitude()),
-            (after.zoom(), after.angle(), after.pitch(), after.center_altitude())
+            (before.zoom(), before.bearing_rad(), before.pitch(), before.center_altitude()),
+            (after.zoom(), after.bearing_rad(), after.pitch(), after.center_altitude())
         );
         if height == 0.0 {
             let mut flat = state.clone();
@@ -528,115 +671,128 @@ fn the_line_of_sight_runs_from_the_near_plane_to_the_far_plane() {
     let view = state.view();
     let (near, far) = view.line_of_sight(&ScreenCoordinate::new(256.0, 256.0)).unwrap();
     assert!(far.z < near.z && far.z < 700.0 && 700.0 < near.z, "{near} {far}");
-    let center = Projection::project(&view.center(WrapMode::Unwrapped), 1.0 / mln_style::constants::TILE_SIZE_D);
+    let center = MERCATOR.world_from_lat_lng(&view.center(WrapMode::Unwrapped));
     let along = (700.0 - near.z) / (far.z - near.z);
     let at = near + (far - near) * along;
     assert_abs_diff_eq!(at.truncate(), DVec2::new(center.x, center.y), epsilon = 1e-12);
 
     let steep = pitched(85.0);
-    let (near, far) = steep.view().line_of_sight(&ScreenCoordinate::new(256.0, 500.0)).unwrap();
+    let (near, far) = steep.view().line_of_sight(&ScreenCoordinate::new(256.0, 12.0)).unwrap();
     assert!(far.z >= near.z, "{near} {far}");
 }
 
 /// With terrain, the near plane stays close to the camera and the far plane
 /// reaches the lowest ground the view can show, with heights scaled on the
 /// WGS84 radius: over ground above sea level and below it.
-#[test]
-fn terrain_near_and_far_planes_reach_the_lowest_ground() {
-    struct Case {
-        size: Size,
-        center: (f64, f64),
-        center_altitude: f64,
-        zoom: f64,
-        pitch: f64,
-        min_elevation: f64,
-        near_z: f64,
-        far_z: f64,
-    }
-    let cases = [
-        // Ground above sea level, the center on it.
-        Case {
-            size: Size::new(500, 400),
-            center: (46.5, 7.9),
-            center_altitude: 1200.0,
-            zoom: 12.25,
+#[rstest]
+#[case::above_sea_level(Size::new(500, 400), (46.5, 7.9), 1200.0, 12.25, 900.0, 8.0, 1_952.317_066_220_289_5)]
+#[case::below_sea_level(Size::new(500, 500), (0.0, 0.0), 0.0, 11.46, -455.5, 10.0, 1_870.617_879_146_915_8)]
+fn terrain_near_and_far_planes_reach_the_lowest_ground(
+    #[case] size: Size,
+    #[case] center: (f64, f64),
+    #[case] center_altitude: f64,
+    #[case] zoom: f64,
+    #[case] min_elevation: f64,
+    #[case] near_z: f64,
+    #[case] expected_far_z: f64,
+) {
+    let mut state = MapView {
+        camera: Camera {
+            center: LatLng::new(center.0, center.1).unwrap(),
+            center_altitude,
+            zoom,
+            bearing: 20.0,
             pitch: 60.0,
-            min_elevation: 900.0,
-            near_z: 8.0,
-            far_z: 1_952.317_066_220_289_5,
+            fov: mln_style::math::rad2deg(DEFAULT_FOV),
+            ..Camera::default()
         },
-        // Ground below sea level.
-        Case {
-            size: Size::new(500, 500),
-            center: (0.0, 0.0),
-            center_altitude: 0.0,
-            zoom: 11.46,
-            pitch: 60.0,
-            min_elevation: -455.5,
-            near_z: 10.0,
-            far_z: 1_870.617_879_146_915_8,
-        },
-    ];
-    for case in cases {
-        let mut state = MapView {
-            camera: Camera {
-                center: LatLng::new(case.center.0, case.center.1).unwrap(),
-                center_altitude: case.center_altitude,
-                zoom: case.zoom,
-                bearing: 20.0,
-                pitch: case.pitch,
-                fov: mln_style::math::rad2deg(DEFAULT_FOV),
-                ..Camera::default()
-            },
-            extent: LogicalExtent::new(case.size, 1.0),
-            projection_mode: ProjectionMode::default(),
-            viewport: Viewport::default(),
-            projection: ProjectionDefinition::default().into(),
-        }
-        .to_state()
-        .unwrap();
-        state.set_terrain_min_elevation(Some(case.min_elevation));
-        let view = state.view();
-        assert_eq!(case.near_z, view.near_z());
-        let far_z = view.far_z();
-        assert_relative_eq!(far_z, case.far_z, max_relative = 1e-12);
-        assert_eq!(view.projection_matrix_with(view.near_z(), false), view.projection_matrix());
+        extent: LogicalExtent::new(size, 1.0),
+        viewport: Viewport::default(),
+        projection: ViewProjection::mercator(),
     }
+    .to_state()
+    .unwrap();
+    state.set_terrain_min_elevation(Some(min_elevation));
+    let view = state.view();
+    assert_eq!(near_z, view.near_z());
+    let far_z = view.far_z();
+    assert_relative_eq!(far_z, expected_far_z, max_relative = 1e-12);
+    assert_eq!(view.projection_matrix_with(view.near_z(), false), view.projection_matrix());
 }
 
 /// Without terrain the far plane reaches the ground at sea level: from a
 /// camera less than 100 m up it reaches the plane 100 m below the camera,
 /// and from higher up, sea level, with heights scaled on the WGS84 radius.
+#[rstest]
+#[case::street_at_high_pitch(Size::new(400, 600), 40.7265, 18.5, 85.0, 48_092.474_873_440_81)]
+#[case::fill_extrusion(Size::new(512, 256), 0.0, 18.0, 60.0, 1_600.688_938_664_939_8)]
+#[case::above_the_hundred_meter_floor(Size::new(512, 512), 46.5, 15.0, 60.0, 1_835.278_585_207_511_7)]
+fn a_flat_maps_far_plane_reaches_sea_level(
+    #[case] size: Size,
+    #[case] latitude: f64,
+    #[case] zoom: f64,
+    #[case] pitch: f64,
+    #[case] expected: f64,
+) {
+    let state = MapView {
+        camera: Camera {
+            center: LatLng::new(latitude, -73.99).unwrap(),
+            zoom,
+            bearing: 20.0,
+            pitch,
+            fov: mln_style::math::rad2deg(DEFAULT_FOV),
+            ..Camera::default()
+        },
+        extent: LogicalExtent::new(size, 1.0),
+        viewport: Viewport::default(),
+        projection: ViewProjection::mercator(),
+    }
+    .to_state()
+    .unwrap();
+    let far_z = state.view().far_z();
+    assert_relative_eq!(far_z, expected, max_relative = 1e-12);
+}
+
+/// A registered projection's far plane is Mercator's for a view of the same
+/// share of the world, however many meters its world is: centered on its
+/// world, it is Mercator's at the equator at the same zoom and pitch, for a
+/// camera above and below Mercator's 100 m.
 #[test]
-fn a_flat_maps_far_plane_reaches_sea_level() {
-    // Each view's size, latitude, zoom and pitch, and its far plane.
-    let cases = [
-        // A street at pitch 85, the camera 12.6 m up.
-        (Size::new(400, 600), 40.7265, 18.5, 85.0, 48_092.474_873_440_81),
-        // The fill extrusion render tests' view, the camera 57 m up.
-        (Size::new(512, 256), 0.0, 18.0, 60.0, 1_600.688_938_664_939_8),
-        // A camera 631 m up, over sea level.
-        (Size::new(512, 512), 46.5, 15.0, 60.0, 1_835.278_585_207_511_7),
-    ];
-    for (size, latitude, zoom, pitch, expected) in cases {
-        let state = MapView {
+fn a_registered_projections_far_plane_is_mercators_for_the_same_share_of_the_world() {
+    use crate::camera::ViewProjection;
+    use crate::tests::crs;
+
+    let floor_plan = crs::mapping(crs::crs(
+        "test:floor-plan",
+        |[lng, lat]| [lng * 100.0 / 180.0, lat * 100.0 / 180.0],
+        |[x, y]| [x * 180.0 / 100.0, y * 180.0 / 100.0],
+        [-50.0, 50.0],
+        100.0,
+    ));
+    let state = |projection: ViewProjection, zoom: f64, pitch: f64| {
+        MapView {
             camera: Camera {
-                center: LatLng::new(latitude, -73.99).unwrap(),
+                center: LatLng::new(0.0, 0.0).unwrap(),
                 zoom,
-                bearing: 20.0,
                 pitch,
                 fov: mln_style::math::rad2deg(DEFAULT_FOV),
                 ..Camera::default()
             },
-            extent: LogicalExtent::new(size, 1.0),
-            projection_mode: ProjectionMode::default(),
+            extent: LogicalExtent::new(Size::new(512, 512), 1.0),
             viewport: Viewport::default(),
-            projection: ProjectionDefinition::default().into(),
+            projection,
         }
         .to_state()
-        .unwrap();
-        let far_z = state.view().far_z();
-        assert_relative_eq!(far_z, expected, max_relative = 1e-12);
+        .unwrap()
+    };
+    for world in [crs::identity(), floor_plan] {
+        // Mercator's camera is hundreds of meters up at zoom 14, and a few at
+        // zoom 21.
+        for (zoom, pitch) in [(14.0, 60.0), (14.0, 77.0), (21.0, 85.0)] {
+            let mercator = state(ViewProjection::mercator(), zoom, pitch).view().far_z();
+            let registered = state(ViewProjection::planar(world.clone()), zoom, pitch).view().far_z();
+            assert_relative_eq!(mercator, registered, max_relative = 1e-9);
+        }
     }
 }
 
@@ -652,7 +808,7 @@ fn the_camera_to_sea_level_distance_follows_the_line_of_sight() {
         512.0 * 2f64.powf(zoom) / (2.0 * std::f64::consts::PI * 6_378_137.0 * mln_style::math::deg2rad(latitude).cos());
     for (pitch, altitude) in [(60.0, 1200.0), (60.0, 0.0), (60.0, -400.0), (60.0, -30_000.0), (89.9, 1200.0)] {
         let mut state = pitched(pitch);
-        state.set_lat_lng_zoom(&LatLng::new(latitude, 7.9).unwrap(), zoom);
+        state.set_lat_lng_zoom(&UnwrappedLatLng::new(latitude, 7.9).unwrap(), zoom);
         state.set_center_altitude(altitude);
         let view = state.view();
         let camera_to_center = view.camera_to_center_distance();
@@ -675,14 +831,14 @@ fn the_camera_to_sea_level_distance_follows_the_line_of_sight() {
 #[test]
 fn the_far_plane_reaches_sunken_ground() {
     let mut state = pitched(60.0);
-    state.set_lat_lng_zoom(&LatLng::new(0.0, -60.0).unwrap(), 13.0);
+    state.set_lat_lng_zoom(&UnwrappedLatLng::new(0.0, -60.0).unwrap(), 13.0);
     // The depths of the sunken ground north of the center that shows.
     let depths = |state: &TransformState| -> Vec<f64> {
         let proj_matrix = state.view().projection_matrix();
         (0..8500)
             .filter_map(|step| {
                 let lat_lng = LatLng::new(f64::from(step) / 10_000.0, -60.0).unwrap();
-                let point = Projection::project(&lat_lng, state.view().scale());
+                let point = MERCATOR.project(&lat_lng, state.view().scale());
                 let clip = proj_matrix * DVec4::new(point.x, point.y, -2000.0, 1.0);
                 (clip.w > 0.0 && clip.y / clip.w <= 1.0).then_some(clip.z / clip.w)
             })
@@ -710,9 +866,8 @@ fn the_terrain_far_plane_reaches_a_rolled_views_sides() {
             ..Camera::default()
         },
         extent: LogicalExtent::new(Size::new(250, 500), 1.0),
-        projection_mode: ProjectionMode::default(),
         viewport: Viewport::default(),
-        projection: ProjectionDefinition::default().into(),
+        projection: ViewProjection::mercator(),
     }
     .to_state()
     .unwrap();
@@ -723,7 +878,7 @@ fn the_terrain_far_plane_reaches_a_rolled_views_sides() {
     for row in -150..=150 {
         for column in -150..=150 {
             let lat_lng = LatLng::new(f64::from(row) / 1000.0, f64::from(column) / 1000.0).unwrap();
-            let point = Projection::project(&lat_lng, view.scale());
+            let point = MERCATOR.project(&lat_lng, view.scale());
             let clip = proj_matrix * DVec4::new(point.x, point.y, 0.0, 1.0);
             if clip.w > 0.0 && (clip.x / clip.w).abs() <= 1.0 && (clip.y / clip.w).abs() <= 1.0 {
                 seen += 1;
@@ -737,7 +892,7 @@ fn the_terrain_far_plane_reaches_a_rolled_views_sides() {
 /// A 512 by 512 view of latitude 52.5, longitude 13.4 at `zoom`, pitched
 /// 60 degrees and turned 20, its center `center_altitude` meters up, under
 /// `projection`.
-fn raised(projection: ProjectionDefinition, zoom: f64, center_altitude: f64) -> TransformState {
+fn raised(projection: ViewProjection, zoom: f64, center_altitude: f64) -> TransformState {
     MapView {
         camera: Camera {
             center: LatLng::new(52.5, 13.4).unwrap(),
@@ -749,9 +904,8 @@ fn raised(projection: ProjectionDefinition, zoom: f64, center_altitude: f64) -> 
             ..Camera::default()
         },
         extent: LogicalExtent::new(Size::new(512, 512), 1.0),
-        projection_mode: ProjectionMode::default(),
         viewport: Viewport::default(),
-        projection: projection.into(),
+        projection,
     }
     .to_state()
     .unwrap()
@@ -763,23 +917,19 @@ fn raised(projection: ProjectionDefinition, zoom: f64, center_altitude: f64) -> 
 #[test]
 fn the_globe_draws_the_center_at_its_altitude_at_the_center() {
     use mln_style::geo::WrapMode;
-    use mln_style::types::ProjectionType;
 
     use crate::camera::VerticalPerspectiveProjection;
 
     const GLOBE_RADIUS: f64 = 6_371_008.8;
-    let globe = ProjectionDefinition::new(ProjectionType::VerticalPerspective);
+    let globe = ViewProjection::vertical_perspective();
     for (zoom, center_altitude) in [(3.0, 9000.0), (8.0, -400.0), (14.0, 3000.0)] {
-        let state = raised(globe, zoom, center_altitude);
+        let state = raised(globe.clone(), zoom, center_altitude);
         let view = state.view();
         let center = VerticalPerspectiveProjection::surface_vector(&view.center(WrapMode::Unwrapped))
             * (1.0 + center_altitude / GLOBE_RADIUS);
         let clip = view.globe_view_projection_matrix() * center.extend(1.0);
         assert_abs_diff_eq!(clip.xy() / clip.w, DVec2::ZERO, epsilon = 1e-9);
-        let radius = VerticalPerspectiveProjection::globe_radius_pixels(
-            Projection::world_size(view.scale()),
-            view.center(WrapMode::Unwrapped).latitude(),
-        );
+        let radius = view.globe_radius();
         let distance = (view.globe_camera_position() - center).length() * radius;
         assert_abs_diff_eq!(distance, view.camera_to_center_distance(), epsilon = 1e-6);
     }
@@ -792,11 +942,10 @@ fn the_globe_draws_the_center_at_its_altitude_at_the_center() {
 #[test]
 fn globe_conversions_at_a_height_undo_each_other() {
     use mln_style::geo::WrapMode;
-    use mln_style::types::ProjectionType;
 
     use crate::geo::ScreenCoordinate;
 
-    let state = raised(ProjectionDefinition::new(ProjectionType::VerticalPerspective), 14.0, 1000.0);
+    let state = raised(ViewProjection::vertical_perspective(), 14.0, 1000.0);
     let view = state.view();
     for row in 0..=8 {
         for column in 0..=8 {
@@ -825,13 +974,12 @@ fn globe_conversions_at_a_height_undo_each_other() {
 #[test]
 fn moving_a_location_on_a_sphere_puts_it_at_the_point() {
     use mln_style::geo::WrapMode;
-    use mln_style::types::ProjectionType;
 
     use crate::camera::VerticalPerspectiveProjection;
     use crate::geo::ScreenCoordinate;
 
-    let state = raised(ProjectionDefinition::new(ProjectionType::VerticalPerspective), 14.0, 400.0);
-    let (from, to) = (ScreenCoordinate::new(140.0, 120.0), ScreenCoordinate::new(380.0, 200.0));
+    let state = raised(ViewProjection::vertical_perspective(), 14.0, 400.0);
+    let (from, to) = (ScreenCoordinate::new(140.0, 392.0), ScreenCoordinate::new(380.0, 312.0));
     for height in [0.0, 400.0, 1500.0] {
         let mut moved = state.clone();
         let location = moved.view().screen_coordinate_to_lat_lng_at(&from, height, WrapMode::Unwrapped).unwrap();
@@ -840,12 +988,12 @@ fn moving_a_location_on_a_sphere_puts_it_at_the_point() {
         let raised = VerticalPerspectiveProjection::surface_vector(&location)
             * (1.0 + height / VerticalPerspectiveProjection::GLOBE_RADIUS_METERS);
         let clip = moved.view().globe_view_projection_matrix() * raised.extend(1.0);
-        let landed = ((clip.x / clip.w + 1.0) * 256.0, (clip.y / clip.w + 1.0) * 256.0);
+        let landed = ((clip.x / clip.w + 1.0) * 256.0, (1.0 - clip.y / clip.w) * 256.0);
         assert!((landed.0 - to.x).hypot(landed.1 - to.y) < 1e-2, "{height} m: {landed:?}");
         let (before, after) = (state.view(), moved.view());
         assert_eq!(
-            (before.angle(), before.pitch(), before.center_altitude()),
-            (after.angle(), after.pitch(), after.center_altitude())
+            (before.bearing_rad(), before.pitch(), before.center_altitude()),
+            (after.bearing_rad(), after.pitch(), after.center_altitude())
         );
     }
 }
@@ -856,20 +1004,18 @@ fn moving_a_location_on_a_sphere_puts_it_at_the_point() {
 /// center's altitude.
 #[test]
 fn the_globe_hands_over_to_mercator_with_the_center_raised() {
-    use mln_style::types::ProjectionType;
-
     use crate::geo::ScreenCoordinate;
 
-    let globe = ProjectionDefinition::new(ProjectionType::VerticalPerspective);
+    let globe = ViewProjection::vertical_perspective();
     let farthest_apart = |center_altitude: f64| {
-        let mercator = raised(ProjectionDefinition::default(), 12.0, center_altitude);
-        let globe = raised(globe, 12.0, center_altitude);
+        let mercator = raised(ViewProjection::mercator(), 12.0, center_altitude);
+        let globe = raised(globe.clone(), 12.0, center_altitude);
         let mut farthest: f64 = 0.0;
         for row in 0..=8 {
             for column in 0..=8 {
                 // The ground that Mercator draws across the lower half of the
                 // view, below its horizon.
-                let pixel = ScreenCoordinate::new(64.0 * f64::from(column), 32.0 * f64::from(row));
+                let pixel = ScreenCoordinate::new(64.0 * f64::from(column), 256.0 + 32.0 * f64::from(row));
                 let location =
                     mercator.view().screen_coordinate_to_lat_lng(&pixel, mln_style::geo::WrapMode::Unwrapped).unwrap();
                 let drawn = globe.view().lat_lng_to_screen_coordinate(&location);
@@ -896,14 +1042,14 @@ fn raising_the_eye_keeps_its_place_and_the_center() {
     use mln_style::geo::WrapMode;
 
     let mut state = pitched(70.0);
-    state.set_limits(CameraLimits { max_pitch: crate::camera::constants::PITCH_MAX, ..*state.limits() }).unwrap();
-    state.set_angle(0.5);
+    state.set_limits(CameraLimits { max_pitch: crate::camera::PitchLimit::Fixed(180.0), ..*state.limits() }).unwrap();
+    state.set_bearing_rad(-0.5);
     state.set_roll(0.1);
     state.set_center_altitude(1000.0);
     state.set_terrain_min_elevation(Some(800.0));
     let view = state.view().clone();
     let meters_per_pixel = view.meters_per_pixel();
-    let world_size = Projection::world_size(view.scale());
+    let world_size = world_size(view.scale());
     let eye = view.eye_position();
     let rise = mln_style::math::deg2rad(70.0).cos() * view.camera_to_center_distance() * meters_per_pixel;
     assert_abs_diff_eq!(eye.z, 1000.0 + rise, epsilon = 1e-6);
@@ -922,7 +1068,7 @@ fn raising_the_eye_keeps_its_place_and_the_center() {
     let center = |view: &crate::camera::View| view.center(WrapMode::Unwrapped);
     assert_abs_diff_eq!(center(raised).latitude(), center(&view).latitude(), epsilon = 1e-9);
     assert_abs_diff_eq!(center(raised).longitude(), center(&view).longitude(), epsilon = 1e-9);
-    assert_eq!((1000.0, 0.5, 0.1), (raised.center_altitude(), raised.angle(), raised.roll()));
+    assert_eq!((1000.0, -0.5, 0.1), (raised.center_altitude(), raised.bearing_rad(), raised.roll()));
     assert!(raised.pitch() < view.pitch() && raised.zoom() < view.zoom());
     let raised_eye = raised.eye_position();
     assert!((raised_eye.truncate() - eye.truncate()).length() * world_size < 1e-6, "{raised_eye} {eye}");
@@ -935,7 +1081,7 @@ fn raising_the_eye_keeps_its_place_and_the_center() {
 #[test]
 fn an_eye_raised_level_with_the_center_looks_level() {
     let mut state = pitched(95.0);
-    state.set_limits(CameraLimits { max_pitch: crate::camera::constants::PITCH_MAX, ..*state.limits() }).unwrap();
+    state.set_limits(CameraLimits { max_pitch: crate::camera::PitchLimit::Fixed(180.0), ..*state.limits() }).unwrap();
     state.set_pitch(mln_style::math::deg2rad(95.0));
     let eye = state.view().eye_position();
     assert!(eye.z < 0.0, "{eye}");
@@ -952,8 +1098,8 @@ fn looking_at_a_rise() -> (TransformState, crate::camera::GroundHit) {
     use mln_style::geo::WrapMode;
 
     let mut state = pitched(60.0);
-    state.set_angle(0.5);
-    state.set_lat_lng_zoom(&LatLng::new(45.0, 10.0).unwrap(), 14.0);
+    state.set_bearing_rad(-0.5);
+    state.set_lat_lng_zoom(&UnwrappedLatLng::new(45.0, 10.0).unwrap(), 14.0);
     let view = state.view();
     let center = view.lat_lng_to_screen_coordinate(&view.center(WrapMode::Unwrapped));
     let (near, far) = view.line_of_sight(&center).unwrap();
@@ -963,7 +1109,7 @@ fn looking_at_a_rise() -> (TransformState, crate::camera::GroundHit) {
 
 /// Meters along the ground at latitude 45 in a unit of Web Mercator at zoom 0.
 fn meters_at_45() -> f64 {
-    Projection::meters_per_pixel_at_latitude(45.0, 0.0) * mln_style::constants::TILE_SIZE_D
+    MERCATOR.height_meters_per_world_unit(&LatLng::new(45.0, 0.0).unwrap())
 }
 
 /// Moving the center along the view onto a point of its line of sight keeps
@@ -978,12 +1124,12 @@ fn recentering_keeps_the_eye_and_moves_the_center_along_the_view() {
     let before = state.view().clone();
     assert!(state.recenter_on(&hit));
     let view = state.view();
-    assert_eq!((before.pitch(), before.angle()), (view.pitch(), view.angle()));
+    assert_eq!((before.pitch(), before.bearing_rad()), (view.pitch(), view.bearing_rad()));
     let moved = view.eye_position() - before.eye_position();
     let moved = DVec3::new(moved.x * meters_at_45(), moved.y * meters_at_45(), moved.z);
     assert!(moved.length() < 1e-5, "the eye moved {moved} m");
     assert!(view.zoom() > before.zoom() + 0.1, "{}", view.zoom());
-    let center = Projection::project(&view.center(WrapMode::Unwrapped), 1.0 / mln_style::constants::TILE_SIZE_D);
+    let center = MERCATOR.world_from_lat_lng(&view.center(WrapMode::Unwrapped));
     let off = DVec3::new(
         (center.x - hit.world.x) * meters_at_45(),
         (center.y - hit.world.y) * meters_at_45(),
@@ -1044,32 +1190,21 @@ fn on_globe(pitch: f64, bearing: f64, center_altitude: f64) -> TransformState {
             ..Camera::default()
         },
         extent: LogicalExtent::new(Size::new(512, 512), 1.0),
-        projection_mode: ProjectionMode::default(),
         viewport: Viewport::default(),
-        projection: ProjectionDefinition::new(mln_style::types::ProjectionType::VerticalPerspective).into(),
+        projection: ViewProjection::vertical_perspective(),
     }
     .to_state()
     .unwrap();
-    state.set_limits(CameraLimits { max_pitch: crate::camera::constants::PITCH_MAX, ..*state.limits() }).unwrap();
+    state.set_limits(CameraLimits { max_pitch: crate::camera::PitchLimit::Fixed(180.0), ..*state.limits() }).unwrap();
     assert!(state.view().is_globe());
     state
-}
-
-/// The globe's radius in pixels at the view's zoom and center.
-fn globe_radius_px(view: &crate::camera::View) -> f64 {
-    crate::camera::VerticalPerspectiveProjection::globe_radius_pixels(
-        Projection::world_size(view.scale()),
-        view.center(mln_style::geo::WrapMode::Unwrapped).latitude(),
-    )
 }
 
 /// The unit-sphere point of a point of [`crate::camera::View::eye_position`]'s
 /// units: a Web Mercator point at zoom 0 and a height.
 fn on_sphere(point: DVec3) -> DVec3 {
     let world = mln_style::geometry::Point::new(point.x, point.y);
-    let location =
-        Projection::unproject(&world, 1.0 / mln_style::constants::TILE_SIZE_D, mln_style::geo::WrapMode::Unwrapped)
-            .unwrap();
+    let location = MERCATOR.lat_lng_from_world(&world).unwrap();
     crate::camera::VerticalPerspectiveProjection::surface_vector(&location) * (1.0 + point.z / GLOBE_RADIUS)
 }
 
@@ -1083,14 +1218,14 @@ fn the_globe_eye_and_near_plane_are_the_cameras() {
     let mut state = on_globe(70.0, 0.0, 1500.0);
     state.set_terrain_min_elevation(Some(1000.0));
     let view = state.view();
-    let radius = globe_radius_px(view);
+    let radius = view.globe_radius();
     let distance = view.camera_to_center_distance() / radius;
     let pitch = mln_style::math::deg2rad(70.0);
     // Looking north, the eye is south of the center, on its meridian.
     let (south, up) = (pitch.sin() * distance, 1.0 + 1500.0 / GLOBE_RADIUS + pitch.cos() * distance);
     let center = view.center(mln_style::geo::WrapMode::Unwrapped);
     let under = LatLng::new(center.latitude() - mln_style::math::rad2deg(south.atan2(up)), center.longitude()).unwrap();
-    let expected = Projection::project(&under, 1.0 / mln_style::constants::TILE_SIZE_D);
+    let expected = MERCATOR.world_from_lat_lng(&under);
     let eye = view.eye_position();
     assert_abs_diff_eq!(eye.truncate(), DVec2::new(expected.x, expected.y), epsilon = 1e-12);
     let height = (south.hypot(up) - 1.0) * GLOBE_RADIUS;
@@ -1130,10 +1265,51 @@ fn raising_the_eye_on_the_globe_clears_a_ridge() {
     let center = |view: &crate::camera::View| view.center(WrapMode::Unwrapped);
     assert_abs_diff_eq!(center(raised).latitude(), center(&before).latitude(), epsilon = 1e-9);
     assert_abs_diff_eq!(center(raised).longitude(), center(&before).longitude(), epsilon = 1e-9);
-    assert_eq!((1000.0, before.angle()), (raised.center_altitude(), raised.angle()));
+    assert_eq!((1000.0, before.bearing_rad()), (raised.center_altitude(), raised.bearing_rad()));
     let under = |eye: DVec3| on_sphere(DVec3::new(eye.x, eye.y, 0.0));
     let moved = (under(raised_eye) - under(eye)).length() * GLOBE_RADIUS;
     assert!(moved < 0.5, "the ground under the eye moved {moved} m");
+}
+
+#[test]
+fn recentering_can_leave_the_globe_across_the_antimeridian() {
+    let mut state = pitched(0.0);
+    state.set_lat_lng_zoom(&UnwrappedLatLng::new(0.0, 210.0).unwrap(), 14.0);
+    state.set_projection_resolver(
+        ProjectionResolver::ByZoom(std::sync::Arc::new(|zoom| {
+            if zoom < 14.1 { ViewProjection::vertical_perspective() } else { ViewProjection::mercator() }
+        })),
+        AxisRegimes::RESTING,
+    );
+    assert!(state.view().is_globe());
+    assert_abs_diff_eq!(state.view().center_unwrapped().longitude(), 210.0, epsilon = 1e-9);
+    let world = MERCATOR.world_from_lat_lng(&LatLng::new(0.0, -150.0).unwrap());
+    let hit = crate::camera::GroundHit { world: DVec2::new(world.x, world.y), height: 1000.0 };
+    assert!(state.recenter_on(&hit));
+    assert!(!state.view().is_globe());
+    assert_abs_diff_eq!(state.view().center_unwrapped().longitude(), 210.0, epsilon = 1e-9);
+}
+
+#[test]
+fn recentering_refuses_a_projection_change_that_would_lock_the_bearing() {
+    let mut state = on_globe(0.0, 30.0, 0.0);
+    state
+        .set_limits(CameraLimits {
+            bearing: crate::camera::BearingLimit::LockedBelow { min_zoom: 14.5, bearing: 0.0 },
+            ..*state.limits()
+        })
+        .unwrap();
+    state.set_projection_resolver(
+        ProjectionResolver::ByZoom(std::sync::Arc::new(|zoom| {
+            if zoom < 14.1 { ViewProjection::vertical_perspective() } else { ViewProjection::mercator() }
+        })),
+        AxisRegimes::RESTING,
+    );
+    let before = state.clone();
+    let world = MERCATOR.world_from_lat_lng(&state.view().center_unwrapped().unwrapped());
+    let hit = crate::camera::GroundHit { world: DVec2::new(world.x, world.y), height: 300.0 };
+    assert!(!state.recenter_on(&hit));
+    assert_eq!(state, before);
 }
 
 /// On the globe at zoom 14, moving the center along the view onto a point
@@ -1154,12 +1330,12 @@ fn recentering_on_the_globe_keeps_the_eye() {
     let t = -b - (b * b - eye.length_squared() + radius * radius).sqrt();
     let point = eye + forward * t;
     let location = crate::camera::VerticalPerspectiveProjection::surface_vector_to_lat_lng(point.normalize()).unwrap();
-    let world = Projection::project(&location, 1.0 / mln_style::constants::TILE_SIZE_D);
+    let world = MERCATOR.world_from_lat_lng(&location);
     let hit = crate::camera::GroundHit { world: DVec2::new(world.x, world.y), height: 1000.0 };
 
     assert!(state.recenter_on(&hit));
     let view = state.view();
-    assert_eq!((before.pitch(), before.angle()), (view.pitch(), view.angle()));
+    assert_eq!((before.pitch(), before.bearing_rad()), (view.pitch(), view.bearing_rad()));
     let moved = (view.globe_camera_position() - eye).length() * GLOBE_RADIUS;
     assert!(moved < 1.0, "the eye moved {moved} m");
     assert_abs_diff_eq!(view.center_altitude(), 1000.0, epsilon = 0.01);
@@ -1174,11 +1350,10 @@ fn recentering_on_the_globe_keeps_the_eye() {
 /// A `width` by `height` view of the equator at zoom 12, `pitch` and `roll`
 /// degrees, with a field of view of 60 degrees, `padding`, and terrain down
 /// to sea level.
-fn rolled(width: u32, height: u32, pitch: f64, roll: f64, padding: crate::geo::EdgeInsets) -> TransformState {
+fn rolled(width: u32, height: u32, pitch: f64, roll: f64, padding: EdgeInsets) -> TransformState {
     let mut state = MapView {
         camera: Camera {
             center: LatLng::new(0.0, 0.0).unwrap(),
-            padding,
             zoom: 12.0,
             pitch,
             roll,
@@ -1186,9 +1361,8 @@ fn rolled(width: u32, height: u32, pitch: f64, roll: f64, padding: crate::geo::E
             ..Camera::default()
         },
         extent: LogicalExtent::new(Size::new(width, height), 1.0),
-        projection_mode: ProjectionMode::default(),
-        viewport: Viewport::default(),
-        projection: ProjectionDefinition::default().into(),
+        viewport: Viewport { padding, ..Viewport::default() },
+        projection: ViewProjection::mercator(),
     }
     .to_state()
     .unwrap();
@@ -1212,7 +1386,7 @@ fn visible_sea_level(state: &TransformState) -> Vec<(f64, f64)> {
     for row in -250..=250 {
         for column in -250..=250 {
             let lat_lng = LatLng::new(f64::from(row) / 250.0, f64::from(column) / 250.0).unwrap();
-            let point = Projection::project(&lat_lng, view.scale());
+            let point = MERCATOR.project(&lat_lng, view.scale());
             let clip = proj_matrix * DVec4::new(point.x, point.y, 0.0, 1.0);
             let in_view = clip.w > 0.0 && (clip.x / clip.w).abs() <= 1.0 && (clip.y / clip.w).abs() <= 1.0;
             if in_view && clip.w < horizon_depth * 0.999 {
@@ -1223,53 +1397,62 @@ fn visible_sea_level(state: &TransformState) -> Vec<(f64, f64)> {
     ground
 }
 
-/// The far plane reaches the corner of a turned view that is farthest up
-/// the map, with or without terrain: a roll and the north orientation turn
-/// the view, and padding moves its center off the middle on either axis.
-#[test]
-fn the_far_plane_reaches_a_turned_views_farthest_corner() {
-    use crate::camera::view::NorthOrientation;
-    use crate::geo::EdgeInsets;
-
-    let bottom = EdgeInsets::new(0.0, 0.0, 50.0, 0.0);
-    let left = EdgeInsets::new(0.0, 200.0, 0.0, 0.0);
-    let right = EdgeInsets::new(0.0, 0.0, 0.0, 200.0);
-    let cases = [
-        (90.0, bottom, NorthOrientation::Upwards),
-        (90.0, left, NorthOrientation::Upwards),
-        (-90.0, right, NorthOrientation::Upwards),
-        (180.0, bottom, NorthOrientation::Upwards),
-        (0.0, bottom, NorthOrientation::Upwards),
-        (0.0, bottom, NorthOrientation::Rightwards),
-        (0.0, left, NorthOrientation::Leftwards),
-        (30.0, right, NorthOrientation::Downwards),
-    ];
-    for (roll, padding, orientation) in cases {
-        let mut state = rolled(1000, 500, 30.0, roll, padding);
-        state.set_north_orientation(orientation);
-        for min_elevation in [Some(0.0), None] {
-            state.set_terrain_min_elevation(min_elevation);
-            let ground = visible_sea_level(&state);
-            assert!(ground.len() > 1000, "{} points in view", ground.len());
-            let (depth, z) = ground.iter().copied().fold((0.0, 0.0), |a, b| if b.0 > a.0 { b } else { a });
-            let case = format!("roll {roll}, {padding:?}, {orientation:?}, {min_elevation:?}");
-            assert!(z < 1.0, "{case}: ground {depth} px away is past the far plane at {}", state.view().far_z());
-        }
-    }
-}
-
-/// Padding that moves the sky's horizon far up the map keeps the far plane
-/// past the ground the view shows: a 2000 by 500 view rolled 90 degrees
-/// with 1000 px of left padding, with or without terrain.
-#[test]
-fn padding_far_up_the_map_keeps_the_far_plane() {
-    let mut state = rolled(2000, 500, 30.0, 90.0, crate::geo::EdgeInsets::new(0.0, 1000.0, 0.0, 0.0));
-    for min_elevation in [None, Some(0.0)] {
+fn assert_ground_within_far_plane(mut state: TransformState, elevations: [Option<f64>; 2]) {
+    for min_elevation in elevations {
         state.set_terrain_min_elevation(min_elevation);
         let ground = visible_sea_level(&state);
         assert!(ground.len() > 1000, "{} points in view", ground.len());
         let (depth, z) = ground.iter().copied().fold((0.0, 0.0), |a, b| if b.0 > a.0 { b } else { a });
         let far = state.view().far_z();
         assert!(z < 1.0, "{min_elevation:?}: ground {depth} px away is past the far plane at {far}");
+    }
+}
+
+const BOTTOM_PADDING: EdgeInsets = EdgeInsets::new(0.0, 0.0, 50.0, 0.0);
+const LEFT_PADDING: EdgeInsets = EdgeInsets::new(0.0, 200.0, 0.0, 0.0);
+const RIGHT_PADDING: EdgeInsets = EdgeInsets::new(0.0, 0.0, 0.0, 200.0);
+
+/// Roll and north orientation turn the view, and padding moves its center off either axis.
+#[rstest]
+#[case::quarter_turn_bottom_padding(90.0, BOTTOM_PADDING, NorthOrientation::Upwards)]
+#[case::quarter_turn_left_padding(90.0, LEFT_PADDING, NorthOrientation::Upwards)]
+#[case::negative_quarter_turn(-90.0, RIGHT_PADDING, NorthOrientation::Upwards)]
+#[case::half_turn(180.0, BOTTOM_PADDING, NorthOrientation::Upwards)]
+#[case::north_up(0.0, BOTTOM_PADDING, NorthOrientation::Upwards)]
+#[case::north_right(0.0, BOTTOM_PADDING, NorthOrientation::Rightwards)]
+#[case::north_left(0.0, LEFT_PADDING, NorthOrientation::Leftwards)]
+#[case::north_down_with_roll(30.0, RIGHT_PADDING, NorthOrientation::Downwards)]
+fn the_far_plane_reaches_a_turned_views_farthest_corner(
+    #[case] roll: f64,
+    #[case] padding: EdgeInsets,
+    #[case] orientation: NorthOrientation,
+) {
+    let mut state = rolled(1000, 500, 30.0, roll, padding);
+    state.set_north_orientation(orientation);
+    assert_ground_within_far_plane(state, [Some(0.0), None]);
+}
+
+#[test]
+fn padding_far_up_the_map_keeps_the_far_plane() {
+    let state = rolled(2000, 500, 30.0, 90.0, EdgeInsets::new(0.0, 1000.0, 0.0, 0.0));
+    assert_ground_within_far_plane(state, [None, Some(0.0)]);
+}
+
+#[test]
+fn far_plane_extends_for_negative_content_elevation_preserving_near_and_terrain_fog() {
+    for pitch in [0.0, 60.0] {
+        let state = MapView {
+            camera: Camera { zoom: 16.0, pitch, fov: mln_style::math::rad2deg(DEFAULT_FOV), ..Camera::default() },
+            extent: LogicalExtent::new(Size::new(512, 512), 1.0),
+            viewport: Viewport::default(),
+            projection: ViewProjection::mercator(),
+        }
+        .to_state()
+        .unwrap();
+        let base = state.view();
+        let extended = base.with_min_content_elevation(-30.0);
+        assert_eq!(extended.near_z(), base.near_z());
+        assert_eq!(extended.terrain_far_z(), base.far_z());
+        assert!(extended.far_z() > base.far_z(), "pitch {pitch}: far_z should grow for -30 m");
     }
 }

@@ -18,9 +18,19 @@ impl Interpolate for f64 {
     }
 }
 
-/// In `f64`, rounded to `f32` once.
+/// The default of a number property that has no value until a style gives it
+/// one, where something else stands in for it, as its shape's pitch does for
+/// a roof's height: below every number a style gives. An expression that
+/// gives a feature no value gives it this.
+pub const NO_NUMBER: f32 = f32::MIN;
+
+/// In `f64`, rounded to `f32` once. Nothing blends with [`NO_NUMBER`]: the
+/// result is `to`.
 impl Interpolate for f32 {
     fn interpolate(&self, to: &Self, t: f64) -> Self {
+        if *self <= NO_NUMBER || *to <= NO_NUMBER {
+            return *to;
+        }
         (f64::from(*self) * (1.0 - t) + f64::from(*to) * t) as f32
     }
 }
@@ -39,9 +49,13 @@ impl<T: Interpolate, const N: usize> Interpolate for [T; N] {
     }
 }
 
-/// Interpolates in RGB: the straight channels blend.
+/// Interpolates in RGB: the straight channels blend. Nothing blends with
+/// [`Color::NONE`]: the result is `to`.
 impl Interpolate for Color {
     fn interpolate(&self, to: &Self, t: f64) -> Self {
+        if *self == Color::NONE || *to == Color::NONE {
+            return *to;
+        }
         Color::interpolate(self, to, t, ColorSpace::Rgb)
     }
 }

@@ -55,29 +55,40 @@ fn collect_bench_modules(workspace: &Path, dir: &Path, modules: &mut Vec<PathBuf
 }
 
 /// Sets `mln_bench_vulkan`, `mln_bench_gl`, `mln_bench_d3d12` and
-/// `mln_bench_mtl` where the native backends'
-/// `bench` modules, which time the GPU's work (`meter::gpu_time`), are
-/// built: where the runtime's `bench` feature turns on theirs. A base of
+/// `mln_bench_mtl` where the native backends' `bench` modules, which time
+/// the GPU's work (`meter::gpu_time`), are built: where the engine's (or, on
+/// older commits, the runtime's) `bench` feature turns on theirs. A base of
 /// `mln-bench compare` from before they had them builds without them, and
 /// reports no GPU time on those backends.
 fn backend_timers(workspace: &Path) {
-    let manifest = ["ffi/runtime/Cargo.toml", "crates/mln_runtime/Cargo.toml"]
-        .into_iter()
-        .map(|rel| workspace.join(rel))
-        .find(|path| path.is_file())
-        .expect("the runtime's manifest");
-    println!("cargo::rerun-if-changed={}", manifest.display());
     println!("cargo::rustc-check-cfg=cfg(mln_bench_vulkan, mln_bench_gl, mln_bench_d3d12, mln_bench_mtl)");
-    let manifest = std::fs::read_to_string(&manifest).expect("the runtime's manifest");
-    for (library, cfg) in [
+    let manifests: Vec<PathBuf> =
+        ["crates/core/engine/Cargo.toml", "ffi/runtime/Cargo.toml", "crates/mln_runtime/Cargo.toml"]
+            .into_iter()
+            .map(|rel| workspace.join(rel))
+            .filter(|path| path.is_file())
+            .collect();
+    assert!(!manifests.is_empty(), "neither the engine's nor the runtime's manifest exists");
+    for path in &manifests {
+        println!("cargo::rerun-if-changed={}", path.display());
+    }
+    let libraries = [
         ("mln_vulkan", "mln_bench_vulkan"),
         ("mln_gl", "mln_bench_gl"),
         ("mln_d3d12", "mln_bench_d3d12"),
         ("mln_mtl", "mln_bench_mtl"),
-    ] {
-        // Only the runtime's `bench` feature names a library's.
-        if manifest.contains(&format!("\"{library}?/bench\"")) {
-            println!("cargo::rustc-cfg={cfg}");
+    ];
+    for path in &manifests {
+        let manifest = std::fs::read_to_string(path).expect("the engine's or runtime's manifest");
+        let mut found = false;
+        for (library, cfg) in libraries {
+            if manifest.contains(&format!("\"{library}?/bench\"")) {
+                println!("cargo::rustc-cfg={cfg}");
+                found = true;
+            }
+        }
+        if found {
+            break;
         }
     }
 }

@@ -64,7 +64,7 @@ fn custom_decodes_with_its_factors() {
 /// A DEM whose texels are a plane in pixel coordinates, `100·x + 10·y` at
 /// pixel (x, y), so that bilinear interpolation reads the plane exactly.
 fn plane(x: u32, y: u32) -> f32 {
-    100.0 * (x as f32 - 1.0) + 10.0 * (y as f32 - 1.0)
+    100.0 * (x as f32 - 2.0) + 10.0 * (y as f32 - 2.0)
 }
 
 /// Samples interpolate between cell centres: at uv 0 the sample is half a
@@ -94,18 +94,18 @@ fn samples_pixel_centres_exactly() {
     for i in 0..dim {
         for j in 0..dim {
             let uv = [(i as f32 + 0.5) / dim as f32, (j as f32 + 0.5) / dim as f32];
-            assert_eq!(sample(dim, DemCoords::OWN, uv, texel), texel(i + 1, j + 1), "pixel {i} {j}");
+            assert_eq!(sample(dim, DemCoords::OWN, uv, texel), texel(i + 2, j + 2), "pixel {i} {j}");
         }
     }
 }
 
-/// At the tile's edges the sample is halfway to the border texel, which
+/// At the tile's edges the sample is halfway to the inner border texel, which
 /// the neighbour's edge fills.
 #[test]
 fn edges_read_the_border() {
     let dim = 4;
     // Every texel is 0 but the border's, which are 8.
-    let texel = |x: u32, y: u32| if x == 0 || y == 0 || x == dim + 1 || y == dim + 1 { 8.0 } else { 0.0 };
+    let texel = |x: u32, y: u32| if x < 2 || y < 2 || x >= dim + 2 || y >= dim + 2 { 8.0 } else { 0.0 };
     let at = |uv| sample(dim, DemCoords::OWN, uv, texel);
     assert_eq!(at([0.0, 0.5]), 4.0);
     assert_eq!(at([1.0, 0.5]), 4.0);
@@ -127,7 +127,7 @@ fn taps_clamp_to_the_border() {
     for uv in [[-1.0, -1.0], [2.0, 2.0], [1.0, 1.0], [0.0, 0.0]] {
         sample(4, DemCoords::OWN, uv, texel);
     }
-    assert!(seen.borrow().iter().all(|&(x, y)| x <= 5 && y <= 5), "{:?}", seen.borrow());
+    assert!(seen.borrow().iter().all(|&(x, y)| x <= 7 && y <= 7), "{:?}", seen.borrow());
 }
 
 #[test]

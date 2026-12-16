@@ -5,9 +5,10 @@ mod draws;
 mod query;
 mod style;
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use mln_gfx::gpu::{Gpu, ShaderKey};
 use mln_style::collections::VecSet;
 use mln_style::diff::{StyleDiff, sources_by_id};
 use mln_style::expression::GlobalStateMap;
@@ -17,23 +18,29 @@ use mln_style::property::evaluation::ZoomHistory;
 use mln_style::time::Instant;
 use mln_style::{Source, Style};
 
-pub(crate) use self::draws::step_opaque_cutoff;
+pub(crate) use self::draws::{MapPasses, PassCutoffs, step_opaque_cutoff};
 use crate::camera::View;
+use crate::draw::context::Context;
 use crate::draw::draws::SingleDraw;
 use crate::draw::projection::TileProjections;
+use crate::draw::resources::Resources;
+use crate::draw::store::TextureKey;
 use crate::exec::pool::{Pool, TaskGroup};
 use crate::image::image_store::ImageStore;
+use crate::layer::feature_transform::TransformPlanning;
 use crate::layer::layer_drawing::ChangedBuckets;
 use crate::layer::layer_type::ErasedEvaluatedLayer;
 use crate::layer::render_layer::{FrameSourceTiles, RenderLayer};
 use crate::placement::Placements;
-use crate::render::events::RendererEvent;
+use crate::render::events::{RendererEvent, Repaint};
 use crate::render::frame::Frame;
 use crate::render::globe::depth_pass::GlobeDepthPass;
+use crate::render::paint_parameters::DrawFrameEpochs;
+use crate::render::shadow::{GroundShadowPass, ShadowPass};
 use crate::render::shared_targets::{Routing, SharedTargets};
-use crate::render::terrain::{DrapeStacks, RenderTerrain};
+use crate::render::terrain::{DrapeStacks, RenderTerrain, TerrainElevation};
 use crate::render::tile::{FoundTile, TileContent};
-use crate::render::update_parameters::{HostExpressionEpochs, UpdateParameters};
+use crate::render::update_parameters::{HostExpressionEpochs, StillImageId, UpdateParameters};
 use crate::source::render_source::RenderSource;
 use crate::text::GlyphCache;
 use crate::text::glyph_store::GlyphStore;
@@ -41,6 +48,7 @@ use crate::text::local_fonts::LocalGlyphs;
 use crate::tile_store::inbox::Waker;
 use crate::tile_store::source_tiles::SourceTiles;
 use crate::tile_store::store::{StoreEvent, TileStore};
+use crate::worker::job::SourceKey;
 use crate::worker::tile_workers::PoolWorkers;
 use crate::worker::worker_codec::RemoteWorkers;
 use crate::{Registry, log_target};
@@ -52,6 +60,19 @@ const JOBS_PER_THREAD: usize = 2;
 /// between its own work.
 const JOBS_WITHOUT_THREADS: usize = 8;
 
+/// Snapshot of the previous frame's draw-wide inputs, used to advance
+/// [`DrawFrameEpochs`] once per frame rather than per layer.
+pub(super) struct DrawFrameState {
+    pub(super) view: View,
+    pub(super) pixel_ratio_bits: u32,
+    pub(super) renderable_size: mln_gfx::Size,
+    pub(super) camera_moving: bool,
+    pub(super) terrain: bool,
+    pub(super) composites_with_frame_depth: bool,
+    pub(super) ground: Option<(Weak<TerrainElevation>, Option<TextureKey>)>,
+    pub(super) shadow_epoch: u64,
+}
+
 pub(crate) struct RenderOrchestrator {
     registry: Arc<Registry>,
     /// What the orchestrator and its stores reported since the renderer
@@ -62,7 +83,7 @@ pub(crate) struct RenderOrchestrator {
     /// How long the last update cross-fades for.
     cross_fade_duration: Duration,
     /// The still image request the last update was for.
-    still_image_request_id: u64,
+    still_image: Option<StillImageId>,
     view: View,
 
     /// The sources' tiles, with the glyph and image stores their layouts
@@ -78,13 +99,16 @@ pub(crate) struct RenderOrchestrator {
     /// The style's sources in id order, the order of the per-source pass.
     sources_by_id: Vec<Source>,
 
-    render_sources: HashMap<String, Box<dyn RenderSource>>,
+    render_sources: HashMap<String, RenderSource>,
     /// The render layers, in the style's order: a layer's index is its
     /// place in the drawing order. A layer whose type has no render layer
     /// has none.
     layers: Vec<Box<dyn RenderLayer>>,
-    /// The index in `layers` of each render layer, by layer id.
-    layer_indexes: HashMap<String, usize>,
+    /// Index mapping between `layers` and `style.layer_list()`. Both stay
+    /// empty while `layers` is 1-to-1 with `style.layer_list()` (the normal
+    /// case where every style layer has a render layer).
+    render_to_style: Vec<usize>,
+    style_to_render: Vec<Option<usize>>,
     render_light: crate::render::light::RenderLight,
     render_sky: Option<crate::render::sky::RenderSky>,
 
@@ -95,9 +119,6 @@ pub(crate) struct RenderOrchestrator {
     longitude: f32,
     tile_cache_enabled: bool,
 
-    /// Whether the next update makes the render layers again, for new
-    /// shaders.
-    remake_render_layers: bool,
     filtered_layers_for_source: Vec<Arc<dyn ErasedEvaluatedLayer>>,
     /// The indexes in `layers` of each source's layers, by the source's
     /// place in `sources_by_id`, as the last update sorted them out.
@@ -115,6 +136,8 @@ pub(crate) struct RenderOrchestrator {
 
     globe_depth_pass: GlobeDepthPass,
     sky_pass: crate::render::sky_pass::SkyPass,
+    shadow_pass: ShadowPass,
+    ground_shadow_pass: GroundShadowPass,
     terrain: RenderTerrain,
     /// The frame's stacks of draped layers, whose surfaces the translucent
     /// pass draws among the layers; none without terrain.
@@ -122,11 +145,17 @@ pub(crate) struct RenderOrchestrator {
     /// The registry's routes of the version of the style the last update
     /// drew.
     routing: Routing,
+    /// The registry's feature transform attachments for the current style.
+    transform_plan: TransformPlanning,
     /// The shared targets, and the frame's routes and reads of them.
     shared: SharedTargets,
     /// The storage of the last drawn frame's tile projections, which the
     /// next frame's transform takes.
     tile_projections: TileProjections,
+    /// Frame-wide epochs and previous frame snapshot for retaining unchanged
+    /// layer draws across frames.
+    draw_epochs: DrawFrameEpochs,
+    draw_frame_state: Option<DrawFrameState>,
 
     /// Last, so that they drop after the fields above: the render sources'
     /// tiles free their data on the thread pool (`drop_on_workers`).
@@ -141,11 +170,20 @@ impl RenderOrchestrator {
         self.tile_projections = frame.transform.tile_projections.recycle();
     }
 
+    /// Forces every layer to rebuild its draws on the next frame, e.g. after a
+    /// failed frame submission.
+    pub(crate) fn invalidate_layer_draws(&mut self) {
+        self.draw_epochs.base = self.draw_epochs.base.wrapping_add(1);
+        self.draw_frame_state = None;
+    }
+
     /// An orchestrator whose background work runs in a group of its own on
     /// `pool`, which its drop waits for, and whose tiles and glyphs call
     /// `waker` for an update (see `Renderer::with_glyph_cache`).
+    #[expect(clippy::too_many_arguments, reason = "the renderer supplies the device limit and the shared services")]
     pub(crate) fn new(
         background_layer_as_color: bool,
+        max_texture_size: u32,
         local_glyphs: LocalGlyphs,
         glyph_cache: Arc<GlyphCache>,
         font_face_engine: Arc<dyn crate::text::font_face_engine::FontFaceEngine>,
@@ -166,6 +204,7 @@ impl RenderOrchestrator {
             Box::new(pool_workers),
             glyph_store,
             ImageStore::default(),
+            max_texture_size,
             Arc::clone(&registry),
             drops.clone(),
             waker,
@@ -176,7 +215,7 @@ impl RenderOrchestrator {
             events: Vec::new(),
             zoom_history: ZoomHistory::default(),
             cross_fade_duration: Duration::ZERO,
-            still_image_request_id: 0,
+            still_image: None,
             view: View::default(),
             tile_store,
             placements,
@@ -185,16 +224,18 @@ impl RenderOrchestrator {
             sources_by_id: Vec::new(),
             render_sources: HashMap::default(),
             layers: Vec::new(),
-            layer_indexes: HashMap::default(),
+            render_to_style: Vec::new(),
+            style_to_render: Vec::new(),
             render_light: crate::render::light::RenderLight::new(Arc::default()),
             render_sky: None,
             background_layer_as_color,
             longitude: 0.0,
             tile_cache_enabled: true,
-            remake_render_layers: false,
             filtered_layers_for_source: Vec::new(),
             layers_by_source: Vec::new(),
             tile_projections: TileProjections::default(),
+            draw_epochs: DrawFrameEpochs::default(),
+            draw_frame_state: None,
             _wait_for_thread_pool: WaitOnDrop(thread_pool.clone()),
             _wait_for_drops: WaitOnDrop(drops.clone()),
             thread_pool,
@@ -204,9 +245,12 @@ impl RenderOrchestrator {
             host_expression_epochs: Arc::default(),
             globe_depth_pass: GlobeDepthPass::default(),
             sky_pass: crate::render::sky_pass::SkyPass::default(),
+            shadow_pass: ShadowPass::default(),
+            ground_shadow_pass: GroundShadowPass::default(),
             terrain: RenderTerrain::default(),
             stacks: DrapeStacks::default(),
             routing: Routing::default(),
+            transform_plan: TransformPlanning::default(),
             shared: SharedTargets::default(),
         }
     }
@@ -278,12 +322,13 @@ impl RenderOrchestrator {
         // The drapes' keys don't tell what the style's images draw.
         if !(image_diff.added.is_empty() && image_diff.removed.is_empty() && image_diff.changed.is_empty()) {
             self.terrain.redraw_drapes();
+            self.draw_epochs.images = self.draw_epochs.images.wrapping_add(1);
         }
 
-        let render_layers_remade = self.apply_layer_changes(&layer_changes, &layers, &clock);
+        self.apply_layer_changes(&layer_changes, &layers, &clock);
         let routers = self.registry.routers();
-        if !routers.is_empty() && (style_changed || render_layers_remade) {
-            self.routing = Routing::of(routers, style, &self.layer_indexes);
+        if !routers.is_empty() && style_changed {
+            self.routing = Routing::of(routers, style, |style_index| self.render_index_of(style_index));
             // The frame's draws route only while the routing has routes.
             if self.routing.is_empty() {
                 for layer in &mut self.layers {
@@ -291,23 +336,43 @@ impl RenderOrchestrator {
                 }
             }
         }
-        self.evaluate_layers(&layer_changes, render_layers_remade, &mut clock);
+        let feature_transforms = self.registry.feature_transforms();
+        if !feature_transforms.is_empty() && style_changed {
+            self.transform_plan = TransformPlanning::of(feature_transforms, style);
+        }
+        self.evaluate_layers(&layer_changes, &mut clock);
         self.apply_source_diff(&source_diff, update_parameters);
 
         // A still image fails at the first resource error, and nothing
         // requests a failed resource again on its own: each new still image
         // retries them instead of waiting on them or rendering without them.
         let new_still = !clock.continuous
-            && update_parameters.still_image_request
-            && update_parameters.still_image_request_id != self.still_image_request_id;
-        self.tile_store.set_still_mode(!clock.continuous && update_parameters.still_image_request, new_still);
+            && update_parameters.still_image.is_some()
+            && update_parameters.still_image != self.still_image;
+        self.tile_store.set_still_mode(!clock.continuous && update_parameters.still_image.is_some(), new_still);
         if new_still {
-            self.still_image_request_id = update_parameters.still_image_request_id;
+            self.still_image = update_parameters.still_image;
             // A tile laid out without the glyphs of a failed range lays out
             // again, which requests the range again.
             self.tile_store.retry_failed();
         }
         self.view = update_parameters.view.clone();
+
+        // When the view's center crosses the antimeridian, shift wrap-keyed
+        // state across the tile store, terrain drapes, placements, and layers
+        // before sources update their covers so fade timers and cached draws
+        // carry across the jump.
+        let longitude = update_parameters.view.world_copy_longitude() as f32;
+        let wrap_delta = ((longitude - self.longitude) / 360.0).round() as i16;
+        self.longitude = longitude;
+        if wrap_delta != 0 {
+            self.tile_store.shift_rendered_wraps(wrap_delta);
+            self.terrain.handle_wrap_jump();
+            self.placements.handle_wrap_jump(wrap_delta);
+            for layer in &mut self.layers {
+                layer.handle_wrap_jump(wrap_delta);
+            }
+        }
 
         // The terrain's cover is made of its DEM's, which the DEM's origin
         // makes of its source as the style has it now.
@@ -340,21 +405,9 @@ impl RenderOrchestrator {
             self.events.push(RendererEvent::Invalidate);
         }
 
-        // The sources' tiles are in other world copies once the center has
-        // crossed the antimeridian (`SourceTiles::handle_wrap_jump`), and
-        // the layers' draws go with them.
-        let longitude = update_parameters.view.world_copy_longitude() as f32;
-        let wrap_delta = ((longitude - self.longitude) / 360.0).round() as i16;
-        self.longitude = longitude;
-        if wrap_delta != 0 {
-            self.terrain.handle_wrap_jump();
-        }
         let tile_store = &mut self.tile_store;
         let mut paint_resources_settled = true;
         for (layer, will_render) in self.layers.iter_mut().zip(will_render) {
-            if wrap_delta != 0 {
-                layer.handle_wrap_jump(wrap_delta);
-            }
             if layer.is_renderable() != will_render {
                 layer.set_renderable(will_render);
             }
@@ -376,13 +429,13 @@ impl RenderOrchestrator {
         // The buckets whose vertex data the frame's feature state and symbol
         // placement change, which the draws that copied it copy again.
         let mut changed_buckets = ChangedBuckets::default();
-        self.update_render_tiles(&frame, &mut changed_buckets);
+        self.update_render_tiles(&mut frame, &mut changed_buckets);
         self.update_layer_tiles(update_parameters, &frame);
 
         frame.symbols_started = Instant::now();
         let placed = self.place(update_parameters, &mut frame);
 
-        if !frame.needs_repaint && frame.loaded {
+        if frame.repaint != Repaint::Now && frame.loaded {
             // Ask the app to remove the unused images it added once the map
             // is fully loaded and there are no ongoing transitions.
             if self.tile_store.images().exceeds_cache_size_limit() {
@@ -398,7 +451,7 @@ impl RenderOrchestrator {
             &frame.transform.view,
             update_parameters.mode,
             placed,
-            &mut self.tile_store,
+            &self.tile_store,
             &mut changed_buckets,
         );
         if !changed_buckets.is_empty() {
@@ -418,35 +471,70 @@ impl RenderOrchestrator {
         self.style = None;
         self.sources_by_id.clear();
         self.routing = Routing::default();
+        self.transform_plan = TransformPlanning::default();
 
         self.render_sources.clear();
         self.tile_store.clear();
         self.leave_layers();
-        self.layer_indexes.clear();
 
         self.placements.forget_buckets();
 
         self.tile_store.images_mut().clear();
         self.tile_store.glyphs().evict(&VecSet::new());
+        self.shadow_pass.clear();
+        self.ground_shadow_pass.clear();
         self.terrain.clear_data(&mut self.events);
     }
 
-    /// Drops what holds the renderer's shaders: the sky and globe depth
-    /// passes and the terrain's draws now, and the render layers in the next
-    /// update, which makes them again. The draws made after that use the
-    /// shaders the renderer has then. The sources keep their tiles, and the
-    /// tiles their layout.
-    pub(crate) fn release_shaders(&mut self) {
-        self.remake_render_layers = true;
-        self.sky_pass = crate::render::sky_pass::SkyPass::default();
-        self.globe_depth_pass = GlobeDepthPass::default();
-        self.terrain.release_shaders();
+    /// Adds to `keys` the keys of the shaders the render layers that the
+    /// last update draws are likely to draw with in frames on the globe if
+    /// `globe`, over terrain if `terrain`, of those that haven't added them
+    /// ([`RenderLayer::add_shaders`]). A layer outside its zoom range,
+    /// hidden, or that the frame clears to rather than draws, adds them
+    /// once an update draws it.
+    pub(crate) fn add_shaders(
+        &mut self,
+        gpu: &mut dyn Gpu,
+        context: &mut Context,
+        globe: bool,
+        terrain: bool,
+        keys: &mut Vec<ShaderKey>,
+    ) {
+        for layer in self.layers.iter_mut().filter(|layer| layer.is_renderable()) {
+            layer.add_shaders(Resources::new(&mut *gpu, &mut *context), globe, terrain, keys);
+        }
     }
 
     /// Drops every render layer, and the shared targets.
     pub(crate) fn leave_layers(&mut self) {
         self.layers.clear();
+        self.render_to_style.clear();
+        self.style_to_render.clear();
         self.shared.lose();
+    }
+
+    /// The index in `style.layer_list()` for `self.layers[render_index]`.
+    #[inline]
+    pub(super) fn style_index_of(&self, render_index: usize) -> usize {
+        if self.style_to_render.is_empty() { render_index } else { self.render_to_style[render_index] }
+    }
+
+    /// The index in `self.layers` for `style.layer_list()[style_index]`, if it
+    /// has a render layer.
+    #[inline]
+    pub(super) fn render_index_of(&self, style_index: usize) -> Option<usize> {
+        if self.style_to_render.is_empty() {
+            (style_index < self.layers.len()).then_some(style_index)
+        } else {
+            self.style_to_render.get(style_index).copied().flatten()
+        }
+    }
+
+    /// Drops the attached tile workers without scheduling replacement work, for
+    /// browser context loss / abandonment paths where teardown is non-blocking.
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn release_tile_workers(&mut self) {
+        self.tile_store.release_workers();
     }
 
     /// Takes in what arrived for the tiles, and starts the jobs that it
@@ -617,11 +705,11 @@ struct SourceContents<'a> {
 
 impl<'a> SourceContents<'a> {
     /// What the render tiles of `source`, an id and its render source,
-    /// show, from `store`; none for no source.
+    /// show, from `sources`; none for no source.
     fn of(
         &mut self,
-        source: Option<(&'a str, &'a dyn RenderSource)>,
-        store: &'a TileStore,
+        source: Option<(&'a str, &'a RenderSource)>,
+        sources: &'a HashMap<SourceKey, SourceTiles>,
     ) -> &[Option<TileContent<'a>>] {
         let Some((id, source)) = source else {
             return &[];
@@ -629,7 +717,7 @@ impl<'a> SourceContents<'a> {
         if self.source != Some(id) {
             self.source = Some(id);
             self.contents.clear();
-            source.tile_contents(store, &mut self.contents);
+            source.tile_contents(sources, &mut self.contents);
         }
         &self.contents
     }
@@ -647,14 +735,19 @@ fn layer_source_id(layer: &dyn RenderLayer) -> Option<&str> {
 /// update found.
 fn layer_source<'a, 'c>(
     layer: &dyn RenderLayer,
-    render_sources: &'a HashMap<String, Box<dyn RenderSource>>,
+    render_sources: &'a HashMap<String, RenderSource>,
     tile_store: &'a TileStore,
     found: &'a [FoundTile],
     contents: &'c mut SourceContents<'a>,
 ) -> Option<FrameSourceTiles<'c>> {
-    let source = layer_source_id(layer).and_then(|id| render_sources.get_key_value(id));
-    let (id, source) = source.map(|(id, source)| (id.as_str(), &**source))?;
-    Some(FrameSourceTiles::new(source.render_tiles(), contents.of(Some((id, source)), tile_store), found))
+    let (id, source) = layer_source_id(layer).and_then(|id| render_sources.get_key_value(id))?;
+    let sources = tile_store.source_map();
+    Some(FrameSourceTiles::new(
+        source.render_tiles(),
+        contents.of(Some((id.as_str(), source)), sources),
+        found,
+        source.clip_occluders(sources),
+    ))
 }
 
 /// Drops `value` on `thread_pool`, the orchestrator's workers, instead of

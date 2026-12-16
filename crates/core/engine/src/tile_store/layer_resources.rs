@@ -22,15 +22,14 @@ use std::sync::{Arc, Weak};
 use mln_style::collections::{VecMap, VecSet};
 use mln_style::error::Error;
 use mln_style::hash::HashMap;
+use mln_style::layer::dynamic::UrlOrigin;
 
 use crate::layer::dynamic::DynamicLayerType;
 use crate::layer::layer_resource::{
     DrawResourceRef, HeldResources, LayerResource, LayoutResource, LayoutResourceKey, ResourceState, reads_local_files,
 };
-use crate::layer::layer_type::ErasedLayerType;
 use crate::render::events::RendererEvent;
-use crate::storage::response::Reason;
-use crate::storage::{FileSource, Request, Resource, Response};
+use crate::storage::{FileSource, Request, Resource, Response, ResponseBody};
 use crate::tile_store::inbox::{InboxSender, TileEvent};
 use crate::worker::job::{Job, JobId, JobResult, Run};
 use crate::worker::tile_workers::{Jobs, Lane};
@@ -168,7 +167,7 @@ impl LayerResourceStore {
         let mut resolved = ResolvedLayerResources { resources: VecMap::new(), failed: VecSet::new() };
         let mut held = VecMap::new();
         for key in wants {
-            let Some(layer_type) = registry.layer_type(&key.layer_type).and_then(ErasedLayerType::dynamic) else {
+            let Some(layer_type) = registry.layer_type(&key.layer_type).and_then(|ty| ty.dynamic().cloned()) else {
                 resolved.resources.insert(key.clone(), None);
                 resolved.failed.insert(key.clone());
                 continue;
@@ -180,8 +179,8 @@ impl LayerResourceStore {
                 }
                 Arc::clone(existing)
             } else {
-                let entry = DrawResourceRef { kind: key.kind, url: key.url.clone(), from_tile_data: refused };
-                self.resource(layer_type, &entry, since, cx)
+                let entry = key.draw_resource_ref();
+                self.resource(&layer_type, &entry, since, cx)
             };
             match resource.state() {
                 ResourceState::Loading => {}
@@ -212,7 +211,7 @@ impl LayerResourceStore {
     /// same indexes. Loads those not loaded yet.
     pub(crate) fn hold(
         &mut self,
-        layer_type: &'static DynamicLayerType,
+        layer_type: &DynamicLayerType,
         refs: &[DrawResourceRef],
         cx: &LoadCx<'_>,
     ) -> HeldResources {
@@ -251,17 +250,17 @@ impl LayerResourceStore {
     /// failed before revision `since` and a retry may work.
     fn resource(
         &mut self,
-        layer_type: &'static DynamicLayerType,
+        layer_type: &DynamicLayerType,
         entry: &DrawResourceRef,
         since: u64,
         cx: &LoadCx<'_>,
     ) -> Arc<LayerResource> {
-        if entry.from_tile_data && reads_local_files(&entry.url) {
-            let resource = Arc::new(LayerResource::new(layer_type, entry.kind, entry.url.clone()));
+        if entry.origin == UrlOrigin::TileData && reads_local_files(&entry.url) {
+            let resource = Arc::new(LayerResource::new(layer_type.clone(), entry.kind, entry.url.clone()));
             self.fail(&resource, &Error::failed("a URL from tile data can't name a local file"), false);
             return resource;
         }
-        let key = (std::ptr::from_ref(layer_type).addr(), entry.kind, entry.url.clone());
+        let key = (layer_type.identity(), entry.kind, entry.url.clone());
         if let Some(resource) = self.resources.get(&key).and_then(Weak::upgrade) {
             match resource.state() {
                 ResourceState::Failed { retry: true, .. } if resource.revision() < since => {
@@ -274,7 +273,7 @@ impl LayerResourceStore {
             }
             return resource;
         }
-        let resource = Arc::new(LayerResource::new(layer_type, entry.kind, entry.url.clone()));
+        let resource = Arc::new(LayerResource::new(layer_type.clone(), entry.kind, entry.url.clone()));
         self.resources.insert(key, Arc::downgrade(&resource));
         self.load_primary(&resource, cx);
         resource
@@ -310,7 +309,7 @@ impl LayerResourceStore {
         // an answer.
         let mut answered = false;
         let (request, responder) = Request::new(move |response: Response| {
-            if response.not_modified || std::mem::replace(&mut answered, true) {
+            if response.is_not_modified() || std::mem::replace(&mut answered, true) {
                 return;
             }
             inbox.send(TileEvent::LayerResource { url: callback_url.clone(), id, result: load_result(response) });
@@ -386,7 +385,7 @@ impl LayerResourceStore {
             let run = Run {
                 id: JobId::Resource(job_id),
                 job: Job::Resource {
-                    layer_type: resource.layer_type(),
+                    layer_type: resource.layer_type().clone(),
                     kind: resource.kind(),
                     url: resource.url().to_owned(),
                     bytes,
@@ -419,11 +418,8 @@ impl LayerResourceStore {
         self.decodes.remove(&addr);
         match result {
             JobResult::Resource(mut decoded) => {
-                let key = (
-                    resource.layer_type().style_type().info().name.to_owned(),
-                    resource.kind(),
-                    resource.url().to_owned(),
-                );
+                let key =
+                    (resource.layer_type().style_type().name().to_owned(), resource.kind(), resource.url().to_owned());
                 if self.failed_layouts.remove(&key).is_some_and(|weak| weak.strong_count() > 0) {
                     self.recovered.insert(key);
                 }
@@ -523,7 +519,7 @@ impl LayerResourceStore {
     fn fail(&mut self, resource: &LayerResource, error: &Error, retry: bool) {
         tracing::error!(
             target: log_target::STYLE,
-            layer_type = resource.layer_type().style_type().info().name,
+            layer_type = resource.layer_type().style_type().name(),
             url = resource.url(),
             error = %error,
             "Failed to load a layer resource"
@@ -542,15 +538,15 @@ impl LayerResourceStore {
 }
 
 fn load_result(response: Response) -> LoadResult {
-    match response.error {
-        Some(error) => {
-            let retry = matches!(error.reason, Reason::Connection | Reason::Server | Reason::RateLimit);
+    match response.body {
+        ResponseBody::Error(error) => {
+            let retry = error.reason.retries();
             Err(LoadFailure { error: Error::failed(error.message), retry })
         }
-        None if response.no_content => {
+        ResponseBody::Data(data) => Ok(data),
+        ResponseBody::NoContent | ResponseBody::AbsentTile | ResponseBody::NotModified => {
             Err(LoadFailure { error: Error::failed("the response has no content"), retry: false })
         }
-        None => Ok(response.data.unwrap_or_default()),
     }
 }
 

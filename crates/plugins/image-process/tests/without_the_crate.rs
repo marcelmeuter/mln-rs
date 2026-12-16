@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::sync::Once;
 
 use mln_engine::map::MapMode;
-use mln_runtime::{AttachOptions, MapOptions, RenderTarget, Runtime, RuntimeOptions};
+use mln_engine::{Context, ContextOptions, MapOptions, MapTarget, RegistryBuilder};
 use mln_style::bitmap::PremultipliedImage;
 use mln_style::size::Size;
 use parking_lot::Mutex;
@@ -58,19 +58,14 @@ fn warnings() -> Vec<String> {
 /// The image of `style`, drawn with the built-in types alone.
 fn render(style: &str) -> PremultipliedImage {
     let size = Size::new(96, 64);
-    let runtime = Runtime::new(&RuntimeOptions::default()).unwrap();
-    let options = MapOptions {
-        map: mln_engine::map::MapOptions { map_mode: MapMode::Static, size, pixel_ratio: 1.0, ..Default::default() },
-        ..Default::default()
-    };
-    let (map, created) = runtime.create_map(options).unwrap();
-    created.wait().unwrap();
-    let target = RenderTarget::Offscreen { size, device: Some(render_test::harness_device().unwrap()) };
-    let (session, attached) = map.attach(target, AttachOptions::default()).unwrap();
-    attached.wait().unwrap();
-    map.set_style_json(style).unwrap().wait().unwrap();
-    map.request_still_image().unwrap().wait().expect("a still image");
-    session.read_texture().unwrap().wait().expect("the still image's pixels")
+    let mut builder = RegistryBuilder::new();
+    mln_builtins::register_builtins(&mut builder).unwrap();
+    let context = Context::with_registry(&ContextOptions::default(), builder.build()).unwrap();
+    let options = MapOptions { map_mode: MapMode::Static, size, scale_factor: 1.0, ..Default::default() };
+    let mut map = context.create_map(options).unwrap();
+    map.set_target(MapTarget::Offscreen { size, device: Some(render_test::harness_device().unwrap()) }).unwrap();
+    map.set_style_json(style).unwrap();
+    map.render_still().expect("a still image")
 }
 
 const SHAPES: &str = r#""shapes":{"type":"geojson","data":{"type":"FeatureCollection","features":[

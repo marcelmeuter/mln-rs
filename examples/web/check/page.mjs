@@ -21,6 +21,8 @@ export function pageUrl({ server, workers, backend }, view) {
     backend,
     // The native runner downloads every glyph, as GL JS's render tests do.
     localIdeographFontFamily: "false",
+    // Match render-test's unconstrained camera limits (e.g. terrain/draped at z12, pitch 75°).
+    fixedLimits: "true",
   });
   return `${server.origin}/index.html?${params}`;
 }
@@ -349,6 +351,78 @@ export async function checkCompare(context, view) {
         return null;
       })()`,
     );
+  } catch (error) {
+    return firstLines(error.message);
+  } finally {
+    await session.close();
+  }
+}
+
+/** A single named feature with empty space around it for pointer inspection. */
+export const inspectionView = {
+  style: {
+    version: 8,
+    center: [0, 0],
+    zoom: 4,
+    sources: {
+      places: {
+        type: "geojson",
+        data: {
+          type: "Feature",
+          properties: { name: "Market" },
+          geometry: { type: "Point", coordinates: [0, 0] },
+        },
+      },
+    },
+    layers: [
+      {
+        id: "places",
+        type: "circle",
+        source: "places",
+        paint: { "circle-radius": 24 },
+      },
+    ],
+  },
+};
+
+/** Hover follows the pointer, while a tap pins details until dismissal. */
+export async function checkInspector({ browser, server, backend, workers }) {
+  const params = new URLSearchParams({
+    style: server.styleUrl(inspectionView),
+    lat: "0",
+    lon: "0",
+    zoom: "4",
+    inspect: "true",
+    backend,
+    workers: String(workers),
+  });
+  const session = await browser.open(`${server.origin}/index.html?${params}`);
+  const { page } = session;
+  try {
+    await page.waitForFunction(() => window.mln !== undefined);
+    await page.evaluate(() => window.mln.idle());
+    const { x, y, width, height } = await page.locator("#map").boundingBox();
+    const center = [x + width / 2, y + height / 2];
+    const empty = [center[0] - 100, center[1]];
+    const preview = page.getByRole("tooltip", { name: "Market" });
+    const pinned = page.getByRole("dialog", { name: "Market" });
+    await page.mouse.move(...center);
+    await preview.waitFor();
+    await page.mouse.move(...empty);
+    await preview.waitFor({ state: "hidden" });
+    await page.mouse.click(...center);
+    await pinned.waitFor();
+    await page.mouse.move(...empty);
+    await page.evaluate(() => window.mln.nextFrame());
+    if (!(await pinned.isVisible()))
+      return "pointer movement dismissed the pinned feature";
+    await page.keyboard.press("Escape");
+    await pinned.waitFor({ state: "hidden" });
+    await page.mouse.move(...center);
+    await preview.waitFor();
+    await page.mouse.move(20, 20);
+    await preview.waitFor({ state: "hidden" });
+    return session.errors[0] ?? null;
   } catch (error) {
     return firstLines(error.message);
   } finally {

@@ -61,11 +61,12 @@ impl Reply {
 type Route = Box<dyn Fn(&Resource) -> Reply + Send + Sync>;
 
 /// Answers each transfer as its route says, at once, and keeps the
-/// resource of each it was asked for.
+/// resource and the host's headers of each it was asked for.
 pub(crate) struct Server {
     route: Route,
     held: Mutex<Vec<Transfer>>,
     requested: Mutex<Vec<Resource>>,
+    requested_headers: Mutex<Vec<Vec<(String, String)>>>,
 }
 
 impl Server {
@@ -84,11 +85,18 @@ impl Server {
     pub(crate) fn requested_resources(&self) -> Vec<Resource> {
         std::mem::take(&mut self.requested.lock())
     }
+
+    /// Takes the host's headers of the transfers started since the last
+    /// call, in the order they started.
+    pub(crate) fn requested_headers(&self) -> Vec<Vec<(String, String)>> {
+        std::mem::take(&mut self.requested_headers.lock())
+    }
 }
 
 impl Transport for Server {
     fn start(&self, transfer: Transfer) {
         self.requested.lock().push(transfer.resource().clone());
+        self.requested_headers.lock().push(transfer.headers().to_vec());
         if let Some(held) = (self.route)(transfer.resource()).answer(transfer) {
             self.held.lock().push(held);
         }
@@ -134,7 +142,12 @@ pub(crate) struct Network {
 impl Network {
     /// A network whose server answers by `route`.
     pub(crate) fn serving(route: impl Fn(&Resource) -> Reply + Send + Sync + 'static) -> Network {
-        let server = Arc::new(Server { route: Box::new(route), held: Mutex::default(), requested: Mutex::default() });
+        let server = Arc::new(Server {
+            route: Box::new(route),
+            held: Mutex::default(),
+            requested: Mutex::default(),
+            requested_headers: Mutex::default(),
+        });
         let clock = TestClock { base: crate::tests::start_time(), elapsed: Arc::default() };
         let time = clock.clone();
         let time: Clock = Arc::new(move || time.now());

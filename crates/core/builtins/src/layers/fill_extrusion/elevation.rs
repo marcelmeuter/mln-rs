@@ -15,10 +15,9 @@ use std::rc::Rc;
 
 use mln_engine::draw::{Resources, Texture};
 use mln_engine::layer::binders::{
-    InterleavedVertexBuffer, InterleavedVertexData, PaintPropertyBinder, PaintPropertyBinderBase, PatternDependency,
+    InterleavedVertexBuffer, InterleavedVertexData, PaintPropertyBinder, PaintPropertyBinderBase,
 };
 use mln_engine::layer::{BuildCx, EvaluatedLayer};
-use mln_engine::text::atlas::ImagePositions;
 use mln_engine::tile::TileLayer;
 use mln_gfx::AttributeDataType;
 use mln_gfx::texture2d::SamplerState;
@@ -26,8 +25,7 @@ use mln_gfx::types::{TextureFilterType, TextureWrapType};
 use mln_style::bitmap::PremultipliedImage;
 use mln_style::collections::VecMap;
 use mln_style::color::Color;
-use mln_style::crs::WorldMapping;
-use mln_style::expression::{Dependency, EvaluationContext, Value, feature_property_keys};
+use mln_style::expression::{Dependency, EvaluationContext, feature_property_keys};
 use mln_style::feature::GeometryTileFeature;
 use mln_style::layers::FillExtrusion;
 use mln_style::property::evaluated::Evaluated;
@@ -35,7 +33,6 @@ use mln_style::property::expression::PropertyExpression;
 use mln_style::property::value::PropertyValue;
 use mln_style::range::Range as ZoomRange;
 use mln_style::size::Size;
-use mln_style::tile_id::CanonicalTileID;
 
 /// The define of the programs' variants that color extrusions by elevation.
 pub(crate) const ELEVATION_COLOR_DEFINE: &str = "ELEVATION_COLOR";
@@ -293,6 +290,12 @@ pub(crate) enum FillExtrusionColorBinder {
     Elevation(ElevationColors),
 }
 
+/// Whether the color `value` reads the elevation of the point it colors,
+/// which the draws read by elevation ([`ELEVATION_COLOR_DEFINE`]).
+pub(crate) fn reads_elevation(value: &Evaluated<Color>) -> bool {
+    value.expression().is_some_and(|expression| expression.expression().has(Dependency::ELEVATION))
+}
+
 impl FillExtrusionColorBinder {
     /// The binder of `value`, of a tile at `zoom`. Colors by elevation
     /// don't transition: they take the value a transition goes to.
@@ -377,30 +380,9 @@ impl PaintPropertyBinderBase for FillExtrusionColorBinder {
 
     /// Writes a plain binder's values. The colors by elevation are written
     /// once the extrusion's height is known ([`add_elevation_colors`]).
-    fn populate(
-        &mut self,
-        buffer: &mut InterleavedVertexBuffer,
-        feature: &dyn GeometryTileFeature,
-        length: usize,
-        index: usize,
-        pattern_positions: &ImagePositions,
-        pattern_dependencies: Option<&PatternDependency>,
-        canonical: &CanonicalTileID,
-        world: &WorldMapping,
-        formatted_section: &Value,
-    ) {
+    fn populate(&mut self, buffer: &mut InterleavedVertexBuffer, cx: &mln_engine::layer::binders::PopulateContext<'_>) {
         if let FillExtrusionColorBinder::Plain(binder) = self {
-            binder.populate(
-                buffer,
-                feature,
-                length,
-                index,
-                pattern_positions,
-                pattern_dependencies,
-                canonical,
-                world,
-                formatted_section,
-            );
+            binder.populate(buffer, cx);
         }
     }
 
@@ -437,16 +419,11 @@ impl PaintPropertyBinderBase for FillExtrusionColorBinder {
     fn populate_prior(
         &mut self,
         prior: &mut InterleavedVertexBuffer,
-        feature: &dyn GeometryTileFeature,
-        length: usize,
-        index: usize,
-        canonical: &CanonicalTileID,
-        world: &WorldMapping,
-        formatted_section: &Value,
+        cx: &mln_engine::layer::binders::PopulateContext<'_>,
         earlier: bool,
     ) {
         if let FillExtrusionColorBinder::Plain(binder) = self {
-            binder.populate_prior(prior, feature, length, index, canonical, world, formatted_section, earlier);
+            binder.populate_prior(prior, cx, earlier);
         }
     }
 

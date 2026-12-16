@@ -4,16 +4,19 @@ use std::cell::Cell;
 
 use mln_style::geometry::Point;
 
+use crate::layers::fill_extrusion::roof::RoofScratch;
 use crate::layers::line::mesh::LineScratch;
 
-/// Triangulates polygons with earcut and holds the line mesher's scratch,
-/// keeping their buffers from one feature to the next.
+/// Triangulates polygons with earcut and holds the line mesher's scratch and
+/// the roofs', keeping their buffers from one feature to the next.
 #[derive(Default)]
 pub(crate) struct Tessellator {
     earcut: earcut::Earcut<f64>,
     holes: Vec<u32>,
     indices: Vec<u32>,
     pub(crate) line: LineScratch,
+    /// The scratch of the fill extrusions' roofs.
+    pub(crate) roof: RoofScratch,
 }
 
 thread_local! {

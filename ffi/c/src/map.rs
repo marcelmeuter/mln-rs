@@ -1,32 +1,38 @@
-//! `map.h`: maps' lifecycle, snapshots, size, command groups, styles by URL
-//! or JSON, event masks and feature state.
+//! `map.h`: maps' lifecycle, snapshots, settings, size, styles by URL or
+//! JSON, and feature state.
 
 use std::sync::Arc;
 
 use ::mln_engine::map::{MapMode, MapSnapshot, TerrainOptions, TerrainSkirtLength};
-use ::mln_runtime::{Applied, EventMask, FeatureState, FeatureStateSelector, MapOptions};
+use ::mln_runtime::{Applied, EventMask, FeatureState, FeatureStateSelector, MapOptions, MapSettings};
+use mln_style::constants::DEFAULT_STYLE_TRANSITION_EASE;
 use mln_style::feature::{Identifier, Value};
 use mln_style::geo::LatLngBounds;
 use mln_style::size::Size;
+use parking_lot::Mutex;
 
 use crate::buffer::LentText;
 use crate::completion::{self, CompletionValue, Generations, PendingCompletion};
 use crate::error::Error;
-use crate::generated::abi::{KNOWN_FEATURE_STATE_SELECTOR_FIELDS, KNOWN_MAP_OPTION_FIELDS};
+use crate::generated::abi::{
+    KNOWN_FEATURE_STATE_SELECTOR_FIELDS, KNOWN_MAP_CREATE_OPTION_FIELDS, KNOWN_MAP_OPTION_FIELDS,
+};
 use crate::generated::types::{
     MLN_FEATURE_ID_TYPE_DOUBLE, MLN_FEATURE_ID_TYPE_INT, MLN_FEATURE_ID_TYPE_STRING, MLN_FEATURE_ID_TYPE_UINT,
-    MLN_FEATURE_STATE_SELECTOR_FEATURE_ID, MLN_MAP_MODE_CONTINUOUS, MLN_MAP_MODE_STATIC, MLN_MAP_MODE_TILE,
-    MLN_MAP_OPTION_EVENT_MASK, MLN_MAP_OPTION_LOCAL_IDEOGRAPHS_ENABLED, MLN_MAP_OPTION_SYSTEM_FONTS_ENABLED,
-    MLN_MAP_OPTION_TERRAIN_DRAPE_MEMORY_LIMIT, MLN_MAP_OPTION_TERRAIN_SKIRT_LENGTH, MLN_MAP_OPTION_TILE_CACHE_ENABLED,
-    MLN_TERRAIN_SKIRT_LENGTH_AUTO, MLN_TERRAIN_SKIRT_LENGTH_NONE, MLN_TILE_LOD_MODE_DEFAULT,
-    MLN_TILE_LOD_MODE_DISTANCE, mln_buffer_view, mln_camera_bounds, mln_completion, mln_diagnostic,
-    mln_feature_state_selector, mln_free_camera, mln_lat_lng_bounds, mln_logical_extent, mln_map, mln_map_options,
-    mln_map_snapshot, mln_map_tile_settings, mln_quaternion, mln_runtime, mln_runtime_event_flags, mln_status,
-    mln_vec3,
+    MLN_FEATURE_STATE_SELECTOR_FEATURE_ID, MLN_JSON_DOCUMENT_KIND_TEXT, MLN_JSON_DOCUMENT_KIND_URL,
+    MLN_MAP_CREATE_OPTION_EVENT_MASK, MLN_MAP_CREATE_OPTION_LOCAL_IDEOGRAPHS_ENABLED,
+    MLN_MAP_CREATE_OPTION_SYSTEM_FONTS_ENABLED, MLN_MAP_CREATE_OPTION_TERRAIN_DRAPE_MEMORY_LIMIT,
+    MLN_MAP_CREATE_OPTION_TERRAIN_SKIRT_LENGTH, MLN_MAP_CREATE_OPTION_TILE_CACHE_ENABLED, MLN_MAP_MODE_CONTINUOUS,
+    MLN_MAP_MODE_STATIC, MLN_MAP_MODE_TILE, MLN_MAP_OPTION_ENABLE_PLACEMENT_TRANSITIONS, MLN_MAP_OPTION_EVENT_MASK,
+    MLN_MAP_OPTION_TRANSITION_EASING, MLN_TERRAIN_SKIRT_LENGTH_AUTO, MLN_TERRAIN_SKIRT_LENGTH_NONE, mln_buffer_view,
+    mln_camera_settings, mln_completion, mln_diagnostic, mln_feature_state_selector, mln_free_camera,
+    mln_json_document, mln_lat_lng_bounds, mln_logical_extent, mln_map, mln_map_create_options, mln_map_options,
+    mln_map_snapshot, mln_map_tile_settings, mln_map_transition_settings, mln_quaternion, mln_runtime,
+    mln_runtime_event_flags, mln_status, mln_unit_bezier, mln_vec3,
 };
 use crate::handles::{self, HandleKind, HandleTable};
 use crate::runtime::{self, MapHandles};
-use crate::{abi, buffer, geo, parse_thread, projection};
+use crate::{abi, buffer, camera, geo, parse_thread, view};
 
 pub(crate) struct MapObject {
     pub(crate) map: ::mln_runtime::Map,
@@ -36,16 +42,26 @@ pub(crate) struct MapObject {
     /// Keeps the runtime's registry callback registrations alive while this map
     /// lives.
     pub(crate) keep_alive: crate::registry::KeepAlive,
-    /// The scale factor as the caller created the map with, which the map's
-    /// views report rather than its single-precision pixel ratio.
-    pub(crate) scale_factor: f64,
+    /// The queued wakes of the map's current or most recent attached render
+    /// target, if any.
+    pub(crate) wakes: Mutex<Option<crate::render_session::TargetWakes>>,
 }
 
-/// The scale factor that the caller gave for one that the runtime reports:
-/// the map's first, `initial`, which the runtime keeps at single precision,
-/// or one that a session's resize gave the runtime as it is.
-pub(crate) fn exact_scale_factor(initial: f64, reported: f64) -> f64 {
-    if reported == f64::from(initial as f32) { initial } else { reported }
+impl MapObject {
+    pub(crate) fn command_reply(&self, pending: Option<PendingCompletion>) -> ::mln_runtime::Reply<Applied> {
+        let Some(pending) = pending else { return completion::discard_reply() };
+        let map = self.map.clone();
+        completion::reply(Some(pending), move |result| {
+            let generations = generations(&map, result.as_ref().ok());
+            (result.map(drop).map_err(Error::from), generations)
+        })
+    }
+
+    /// Returns the queued wakes of the attached render target, or
+    /// `InvalidState` when none has been attached yet.
+    pub(crate) fn wakes(&self) -> Result<crate::render_session::TargetWakes, Error> {
+        self.wakes.lock().clone().ok_or_else(|| Error::invalid_state("the map has no attached render target"))
+    }
 }
 
 static MAPS: HandleTable<MapObject> = HandleTable::new(HandleKind::Map);
@@ -53,6 +69,11 @@ static MAPS: HandleTable<MapObject> = HandleTable::new(HandleKind::Map);
 /// The map that `map` names.
 pub(crate) fn resolve(map: mln_map) -> Result<Arc<MapObject>, Error> {
     MAPS.get(map)
+}
+
+/// The map that `map` names, or `None` when it was retired.
+pub(crate) fn find(map: mln_map) -> Result<Option<Arc<MapObject>>, Error> {
+    MAPS.find(map)
 }
 
 /// The generations of the map's latest snapshot, which a query or a failed
@@ -66,11 +87,11 @@ pub(crate) fn snapshot_generations(map: &::mln_runtime::Map) -> Generations {
 
 /// The generations that a command's completion reports: those it applied
 /// at, or for a failure, those of the map's latest snapshot.
-pub(crate) fn generations(map: &::mln_runtime::Map, result: &Result<Applied, mln_style::error::Error>) -> Generations {
-    match result {
-        Ok(applied) => Generations { snapshot: applied.generation, render_update: applied.render_update_generation },
-        Err(_) => snapshot_generations(map),
-    }
+pub(crate) fn generations(map: &::mln_runtime::Map, applied: Option<&Applied>) -> Generations {
+    applied.map_or_else(
+        || snapshot_generations(map),
+        |applied| Generations { snapshot: applied.generation, render_update: applied.render_update_generation },
+    )
 }
 
 /// Sends a map command, which takes an optional completion.
@@ -81,25 +102,17 @@ pub(crate) fn generations(map: &::mln_runtime::Map, result: &Result<Applied, mln
 pub(crate) unsafe fn command(
     map: mln_map,
     completion: *const mln_completion,
-    send: impl FnOnce(&::mln_runtime::Map) -> Result<::mln_runtime::Completion<Applied>, mln_style::error::Error>,
+    send: impl FnOnce(&::mln_runtime::Map, ::mln_runtime::Reply<Applied>) -> Result<(), mln_style::error::Error>,
 ) -> Result<(), Error> {
     let object = resolve(map)?;
     // SAFETY: the caller's contract.
     let pending = unsafe { PendingCompletion::optional(completion) }?;
-    let Some(pending) = pending else {
-        let _discarded = send(&object.map.discarding_results(|error| completion::log_discarded(&error.into())))?;
-        return Ok(());
-    };
-    let sent = send(&object.map)?;
-    let map = object.map.clone();
-    completion::forward(sent, Some(pending.accept()), move |result| {
-        let generations = generations(&map, &result);
-        (result.map(drop).map_err(Error::from), generations)
-    });
+    send(&object.map, object.command_reply(pending))?;
     Ok(())
 }
 
-/// Sends a map query, which needs a completion for its result.
+/// Sends a map query or render operation. The completion reports the
+/// snapshot generations at the time the result is delivered.
 ///
 /// # Safety
 ///
@@ -107,36 +120,35 @@ pub(crate) unsafe fn command(
 pub(crate) unsafe fn query<T: Send + 'static, V: CompletionValue>(
     map: mln_map,
     completion: *const mln_completion,
-    send: impl FnOnce(&::mln_runtime::Map) -> Result<::mln_runtime::Completion<T>, mln_style::error::Error>,
+    send: impl FnOnce(&::mln_runtime::Map, ::mln_runtime::Reply<T>) -> Result<(), mln_style::error::Error>,
     value: impl FnOnce(T) -> V + Send + 'static,
 ) -> Result<(), Error> {
     let object = resolve(map)?;
     // SAFETY: the caller's contract.
     let pending = unsafe { PendingCompletion::new(completion) }?;
-    let sent = send(&object.map)?;
     let map = object.map.clone();
-    completion::forward(sent, Some(pending.accept()), move |result| {
+    let reply = completion::reply(Some(pending), move |result| {
         let generations = snapshot_generations(&map);
         (result.map(value).map_err(Error::from), generations)
     });
+    send(&object.map, reply)?;
     Ok(())
 }
 
-/// The runtime layer's options for a caller's `mln_map_options`, and the
-/// scale factor they give.
+/// The runtime layer's options for a caller's `mln_map_create_options`.
 ///
 /// # Safety
 ///
-/// `options` is null or points to a readable `mln_map_options` of the size it
+/// `options` is null or points to a readable `mln_map_create_options` of the size it
 /// declares, whose views are valid.
-unsafe fn map_options(options: *const mln_map_options) -> Result<(MapOptions, f64), Error> {
+unsafe fn map_options(options: *const mln_map_create_options) -> Result<MapOptions, Error> {
     // SAFETY: the caller's contract.
     let options = unsafe { abi::read_sized(options) }?;
-    let fields = abi::Fields::new(options.fields, KNOWN_MAP_OPTION_FIELDS, "mln_map_options.fields")?;
-    let event_mask = match fields.get(MLN_MAP_OPTION_EVENT_MASK, options.event_mask) {
+    let fields = abi::Fields::new(options.fields, KNOWN_MAP_CREATE_OPTION_FIELDS, "mln_map_create_options.fields")?;
+    let event_mask = match fields.get(MLN_MAP_CREATE_OPTION_EVENT_MASK, options.event_mask) {
         None => EventMask::ALL,
         Some(bits) => EventMask::from_bits(bits)
-            .ok_or_else(|| Error::invalid_argument("mln_map_options.event_mask contains unknown bits"))?,
+            .ok_or_else(|| Error::invalid_argument("mln_map_create_options.event_mask contains unknown bits"))?,
     };
     let extent = options.initial_extent;
     if extent.width == 0 || extent.height == 0 || !extent.scale_factor.is_finite() || extent.scale_factor <= 0.0 {
@@ -148,7 +160,7 @@ unsafe fn map_options(options: *const mln_map_options) -> Result<(MapOptions, f6
         _ => MapMode::Continuous,
     };
     let mut terrain = TerrainOptions::default();
-    if let Some(length) = fields.get(MLN_MAP_OPTION_TERRAIN_SKIRT_LENGTH, options.terrain_skirt_length) {
+    if let Some(length) = fields.get(MLN_MAP_CREATE_OPTION_TERRAIN_SKIRT_LENGTH, options.terrain_skirt_length) {
         let range = MLN_TERRAIN_SKIRT_LENGTH_AUTO..=MLN_TERRAIN_SKIRT_LENGTH_NONE;
         terrain.skirt_length = match abi::enum_value(length, range, "terrain_skirt_length")? {
             MLN_TERRAIN_SKIRT_LENGTH_NONE => TerrainSkirtLength::None,
@@ -156,9 +168,9 @@ unsafe fn map_options(options: *const mln_map_options) -> Result<(MapOptions, f6
         };
     }
     terrain.drape_memory_limit =
-        fields.get(MLN_MAP_OPTION_TERRAIN_DRAPE_MEMORY_LIMIT, options.terrain_drape_memory_limit);
+        fields.get(MLN_MAP_CREATE_OPTION_TERRAIN_DRAPE_MEMORY_LIMIT, options.terrain_drape_memory_limit);
     // SAFETY: the caller's contract.
-    let faces = unsafe { buffer::text(options.fallback_font_faces, "mln_map_options.fallback_font_faces") }?;
+    let faces = unsafe { buffer::text(options.fallback_font_faces, "mln_map_create_options.fallback_font_faces") }?;
     let fallback_font_faces = if faces.is_empty() {
         None
     } else {
@@ -167,35 +179,39 @@ unsafe fn map_options(options: *const mln_map_options) -> Result<(MapOptions, f6
         let json = faces.to_owned();
         let parsed = parse_thread::run(move || mln_style::parse_fallback_font_faces(&json).map(drop))?;
         parsed.map_err(|error| {
-            Error::invalid_argument(format!("mln_map_options.fallback_font_faces is invalid: {}", error.message))
+            Error::invalid_argument(format!("mln_map_create_options.fallback_font_faces is invalid: {}", error.message))
         })?;
         Some(faces.to_owned())
     };
     // SAFETY: the caller's contract.
-    let language = unsafe { buffer::text(options.text_language, "mln_map_options.text_language") }?;
+    let language = unsafe { buffer::text(options.text_language, "mln_map_create_options.text_language") }?;
     if !language.is_empty() && !is_language_tag(language) {
         return Err(Error::invalid_argument(format!(
-            "mln_map_options.text_language {language:?} isn't a BCP 47 language tag"
+            "mln_map_create_options.text_language {language:?} isn't a BCP 47 language tag"
         )));
     }
     let options = MapOptions {
         map: ::mln_engine::map::MapOptions {
             map_mode: mode,
             size: Size::new(extent.width, extent.height),
-            pixel_ratio: extent.scale_factor as f32,
+            scale_factor: extent.scale_factor,
             terrain,
+            fallback_font_faces,
+            system_fonts: fields
+                .get(MLN_MAP_CREATE_OPTION_SYSTEM_FONTS_ENABLED, options.system_fonts_enabled)
+                .unwrap_or(true),
+            local_ideographs: fields
+                .get(MLN_MAP_CREATE_OPTION_LOCAL_IDEOGRAPHS_ENABLED, options.local_ideographs_enabled)
+                .unwrap_or(true),
+            text_language: (!language.is_empty()).then(|| language.to_owned()),
+            tile_cache_enabled: fields
+                .get(MLN_MAP_CREATE_OPTION_TILE_CACHE_ENABLED, options.tile_cache_enabled)
+                .unwrap_or(true),
             ..Default::default()
         },
         event_mask,
-        fallback_font_faces,
-        system_fonts: fields.get(MLN_MAP_OPTION_SYSTEM_FONTS_ENABLED, options.system_fonts_enabled).unwrap_or(true),
-        local_ideographs: fields
-            .get(MLN_MAP_OPTION_LOCAL_IDEOGRAPHS_ENABLED, options.local_ideographs_enabled)
-            .unwrap_or(true),
-        text_language: (!language.is_empty()).then(|| language.to_owned()),
-        tile_cache_enabled: fields.get(MLN_MAP_OPTION_TILE_CACHE_ENABLED, options.tile_cache_enabled).unwrap_or(true),
     };
-    Ok((options, extent.scale_factor))
+    Ok(options)
 }
 
 /// Whether `tag` is spelled as a BCP 47 language tag: subtags of one to
@@ -213,38 +229,20 @@ fn is_language_tag(tag: &str) -> bool {
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn mln_runtime_create_map(
     runtime: mln_runtime,
-    options: *const mln_map_options,
+    options: *const mln_map_create_options,
     out_map: *mut mln_map,
     completion: *const mln_completion,
     out_diagnostic: *mut mln_diagnostic,
 ) -> mln_status {
     export!(out_diagnostic, {
         // SAFETY: the caller's contract.
-        let (options, scale_factor) = unsafe { map_options(options) }?;
+        let options = unsafe { map_options(options) }?;
         // SAFETY: the caller's contract.
         let out_map = unsafe { handles::out_handle(out_map, "out_map") }?;
         let runtime = runtime::resolve(runtime)?;
         // SAFETY: the caller's contract.
         let pending = unsafe { PendingCompletion::new(completion) }?;
-        let (handle, created) = {
-            // The runtime's events find the map's handle once this lock goes,
-            // including the events of its creation.
-            let mut handles = runtime.maps.lock();
-            let (map, created) = runtime.runtime.create_map(options)?;
-            let id = map.id();
-            let handle = MAPS.insert(Arc::new(MapObject {
-                map,
-                handles: Arc::clone(&runtime.maps),
-                keep_alive: Arc::clone(&runtime.keep_alive),
-                scale_factor,
-            }))?;
-            handles.insert(id, handle);
-            (handle, created)
-        };
-        // The completion may run before this call returns, and the caller may
-        // read the handle there.
-        *out_map = handle;
-        completion::forward(created, Some(pending.accept()), |result| {
+        let reply = completion::reply(Some(pending), |result: Result<Applied, mln_style::error::Error>| {
             let generations = match &result {
                 Ok(applied) => {
                     Generations { snapshot: applied.generation, render_update: applied.render_update_generation }
@@ -253,31 +251,22 @@ pub(crate) unsafe extern "C" fn mln_runtime_create_map(
             };
             (result.map(drop).map_err(Error::from), generations)
         });
+        runtime.runtime.create_map_with(options, reply, |map| {
+            let id = map.id();
+            let handle = MAPS.insert(Arc::new(MapObject {
+                map,
+                handles: Arc::clone(&runtime.maps),
+                keep_alive: Arc::clone(&runtime.keep_alive),
+                wakes: Mutex::new(None),
+            }))?;
+            // Publish the handle before creation posts so creation events and
+            // the completion callback both see it.
+            runtime.maps.lock().insert(id, handle);
+            *out_map = handle;
+            Ok::<_, Error>(())
+        })?;
         Ok(())
     })
-}
-
-/// Lets go of a released map's handle: it leaves the table now, and the
-/// runtime's table once the map's last events are out, when `completion`
-/// runs too.
-fn retire(
-    map: mln_map,
-    object: &MapObject,
-    released: ::mln_runtime::Completion<()>,
-    completion: Option<completion::Completion>,
-) {
-    // A caller that released the map at the same time lost to this one.
-    let _ = MAPS.remove(map);
-    let id = object.map.id();
-    let handles = Arc::clone(&object.handles);
-    let keep_alive = Arc::clone(&object.keep_alive);
-    released.on_complete(move |result| {
-        handles.lock().remove(&id);
-        drop(keep_alive);
-        if let Some(completion) = completion {
-            completion.complete(result.map_err(Error::from), Generations::default());
-        }
-    });
 }
 
 /// `mln_map_release()`.
@@ -295,38 +284,76 @@ pub(crate) unsafe extern "C" fn mln_map_release(
         // SAFETY: the caller's contract.
         let pending = unsafe { PendingCompletion::new(completion) }?;
         let object = resolve(map)?;
-        // A map that can't be released keeps its handle, and the caller its
-        // completion.
-        let released = object.map.release()?;
-        retire(map, &object, released, Some(pending.accept()));
+        let id = object.map.id();
+        let handles = Arc::clone(&object.handles);
+        let keep_alive = Arc::clone(&object.keep_alive);
+        let retiring_id = Arc::new(Mutex::new(None));
+        let retiring_cb = Arc::clone(&retiring_id);
+        let reply = ::mln_runtime::Reply::callback(move |result| {
+            let target_id = retiring_cb.lock().take();
+            if let Some(target_id) = target_id {
+                crate::render_session::clear_retiring(map, target_id);
+            }
+            handles.lock().remove(&id);
+            drop(keep_alive);
+            pending.accept().complete(result.map_err(Error::from), Generations::default());
+        });
+        object.map.release_with(
+            |target_id| {
+                if let Some(target_id) = target_id {
+                    *retiring_id.lock() = Some(target_id);
+                    crate::render_session::mark_retiring(map, target_id);
+                } else if let Some(wakes) = object.wakes.lock().as_ref() {
+                    crate::render_session::mark_retiring_if_servicing(map, wakes.id);
+                }
+                let _ = MAPS.remove(map);
+            },
+            reply,
+        )?;
         Ok(())
     })
 }
 
-/// `mln_map_dispose()`.
-///
-/// # Safety
-///
-/// `out_diagnostic` is null or valid for the header's use of it.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_map_dispose(map: mln_map, out_diagnostic: *mut mln_diagnostic) -> mln_status {
-    export!(out_diagnostic, { dispose(map) })
-}
-
 /// Releases `map` whatever its state, without waiting, as
-/// `mln_map_dispose()` does. A map that was released or disposed already
-/// leaves nothing to do.
-pub(crate) fn dispose(map: mln_map) -> Result<(), Error> {
-    let Some(object) = MAPS.find(map)? else { return Ok(()) };
-    let disposed = object.map.dispose()?;
-    retire(map, &object, disposed, None);
+/// `mln_handle_dispose()` does. A map that was released or disposed already
+/// leaves nothing to do. With `keep_graphics`, any attached target keeps its
+/// graphics objects until process exit, for host GC finalizers.
+pub(crate) fn dispose(map: mln_map, keep_graphics: bool) -> Result<(), Error> {
+    let Some(object) = MAPS.retire(map)? else { return Ok(()) };
+    let id = object.map.id();
+    let handles = Arc::clone(&object.handles);
+    let keep_alive = Arc::clone(&object.keep_alive);
+    let retiring_id = Arc::new(Mutex::new(None));
+    let retiring_cb = Arc::clone(&retiring_id);
+    let reply = ::mln_runtime::Reply::callback(move |_| {
+        let target_id = retiring_cb.lock().take();
+        if let Some(target_id) = target_id {
+            crate::render_session::clear_retiring(map, target_id);
+        }
+        handles.lock().remove(&id);
+        drop(keep_alive);
+    });
+    object.map.dispose_with(
+        keep_graphics,
+        |target_id| {
+            let previous = object.wakes.lock().take();
+            if let Some(target_id) = target_id {
+                *retiring_id.lock() = Some(target_id);
+                crate::render_session::mark_retiring(map, target_id);
+            } else if let Some(wakes) = previous {
+                crate::render_session::mark_retiring_if_servicing(map, wakes.id);
+            }
+            let _ = MAPS.remove(map);
+        },
+        reply,
+    )?;
     Ok(())
 }
 
 fn from_snapshot(snapshot: &MapSnapshot, event_mask: mln_runtime_event_flags) -> mln_map_snapshot {
     let tile = &snapshot.tile;
-    let bounds = &snapshot.bounds;
-    let area = bounds.bounds.unwrap_or_else(LatLngBounds::world);
+    let camera_settings = &snapshot.camera_settings;
+    let area = camera_settings.bounds.unwrap_or_else(LatLngBounds::world);
     let [x, y, z] = snapshot.free_camera.position.to_array();
     let [qx, qy, qz, qw] = snapshot.free_camera.orientation.to_array();
     mln_map_snapshot {
@@ -339,32 +366,42 @@ fn from_snapshot(snapshot: &MapSnapshot, event_mask: mln_runtime_event_flags) ->
         latest_render_update_generation: snapshot.update_generation,
         tile: mln_map_tile_settings {
             prefetch_zoom_delta: u32::from(tile.prefetch_zoom_delta),
-            lod_min_radius: tile.lod_min_radius,
-            lod_scale: tile.lod_scale,
-            lod_pitch_threshold: tile.lod_pitch_threshold,
+            lod_zoom_tolerance: tile.lod_zoom_tolerance,
             lod_zoom_shift: tile.lod_zoom_shift,
-            lod_mode: match tile.lod_mode {
-                ::mln_engine::tile_store::TileLodMode::Default => MLN_TILE_LOD_MODE_DEFAULT,
-                ::mln_engine::tile_store::TileLodMode::Distance => MLN_TILE_LOD_MODE_DISTANCE,
-            },
         },
-        bounds: mln_camera_bounds {
+        camera_settings: mln_camera_settings {
             bounds: mln_lat_lng_bounds {
                 southwest: geo::from_lat_lng(area.southwest()),
                 northeast: geo::from_lat_lng(area.northeast()),
             },
-            unbounded: bounds.bounds.is_none(),
-            min_zoom: bounds.min_zoom,
-            max_zoom: bounds.max_zoom,
-            min_pitch: bounds.min_pitch,
-            max_pitch: bounds.max_pitch,
+            unbounded: camera_settings.bounds.is_none(),
+            constrain_mode: camera::from_constrain_mode(camera_settings.constrain_mode),
+            min_zoom: camera_settings.min_zoom,
+            max_zoom: camera_settings.max_zoom,
+            min_pitch: camera_settings.min_pitch,
+            max_pitch: camera::from_pitch_limit(camera_settings.max_pitch),
+            bearing: camera::from_bearing_limit(camera_settings.bearing),
+            globe_pan_mode: camera::from_globe_pan_mode(camera_settings.globe_pan_mode),
+            elasticity: camera::from_camera_elasticity(camera_settings.elasticity),
+            detents: camera::from_camera_detents(camera_settings.detents),
+            notches: camera::from_camera_notches(&camera_settings.notches),
+            momentum: camera::from_camera_momentum(&camera_settings.momentum),
         },
         free_camera: mln_free_camera {
             position: mln_vec3 { x, y, z },
             orientation: mln_quaternion { x: qx, y: qy, z: qz, w: qw },
         },
-        view: projection::from_map_view(&snapshot.view),
+        view: view::from_map_view(&snapshot.view),
         globe_rendering: snapshot.globe_rendering,
+        transitions: mln_map_transition_settings {
+            easing: {
+                let [x1, y1, x2, y2] =
+                    snapshot.host_transition.easing.map_or(DEFAULT_STYLE_TRANSITION_EASE, Into::into);
+                mln_unit_bezier { x1, y1, x2, y2 }
+            },
+            enable_placement_transitions: snapshot.host_transition.placement_transitions,
+        },
+        north_direction: view::from_north_direction(snapshot.north_direction),
     }
 }
 
@@ -381,9 +418,8 @@ pub(crate) unsafe extern "C" fn mln_map_get_snapshot(
 ) -> mln_status {
     export!(out_diagnostic, non_null(out_snapshot), {
         let object = resolve(map)?;
-        let snapshot = object.map.snapshot()?;
-        let mut snapshot = from_snapshot(&snapshot, object.map.event_mask().bits());
-        snapshot.view.extent.scale_factor = exact_scale_factor(object.scale_factor, object.map.scale_factor());
+        let (snapshot, event_mask) = object.map.snapshot_and_event_mask()?;
+        let snapshot = from_snapshot(&snapshot, event_mask.bits());
         // SAFETY: the caller's contract.
         unsafe { abi::write_sized(out_snapshot, &snapshot) }
     })
@@ -402,9 +438,12 @@ pub(crate) unsafe extern "C" fn mln_map_resize(
     out_diagnostic: *mut mln_diagnostic,
 ) -> mln_status {
     export!(out_diagnostic, {
-        let extent = ::mln_runtime::LogicalExtent::new(Size::new(extent.width, extent.height), extent.scale_factor);
+        let object = resolve(map)?;
+        let logical = ::mln_runtime::LogicalExtent::new(Size::new(extent.width, extent.height), extent.scale_factor);
         // SAFETY: the caller's contract.
-        unsafe { command(map, completion, |map| map.resize(extent)) }
+        let pending = unsafe { PendingCompletion::optional(completion) }?;
+        object.map.resize(logical, object.command_reply(pending))?;
+        Ok(())
     })
 }
 
@@ -459,63 +498,132 @@ pub(crate) unsafe extern "C" fn mln_map_end_command_group(
     })
 }
 
-/// `mln_map_set_event_mask()`.
+/// The settings that a caller's map options change.
+///
+/// # Safety
+///
+/// `options` is null or points to a readable struct of the size it declares,
+/// whose members that `fields` marks are initialized.
+unsafe fn map_settings(options: *const mln_map_options) -> Result<MapSettings, Error> {
+    // SAFETY: the caller's contract.
+    let raw = unsafe { abi::read_sized_uninit(options) }?;
+    let options = raw.as_ptr();
+    // SAFETY: `size` and `fields` are initialized in every caller's struct,
+    // and each member below is read only when its bit marks it initialized.
+    unsafe {
+        let fields =
+            abi::Fields::new((&raw const (*options).fields).read(), KNOWN_MAP_OPTION_FIELDS, "mln_map_options.fields")?;
+        let event_mask = fields
+            .read(MLN_MAP_OPTION_EVENT_MASK, &raw const (*options).event_mask)
+            .map(|mask| {
+                EventMask::from_bits(mask).ok_or_else(|| Error::invalid_argument("event mask contains unknown bits"))
+            })
+            .transpose()?;
+        let transition_easing = fields
+            .read(MLN_MAP_OPTION_TRANSITION_EASING, &raw const (*options).transition_easing)
+            .map(|easing| abi::unit_bezier(easing, "transition_easing"))
+            .transpose()?;
+        Ok(MapSettings {
+            map: ::mln_engine::map::MapSettings {
+                viewport: camera::viewport_options(fields, options)?,
+                tiles: camera::tile_options(fields, options)?,
+                camera: camera::camera_settings_options(fields, options)?,
+                transition_easing,
+                placement_transitions: fields.read(
+                    MLN_MAP_OPTION_ENABLE_PLACEMENT_TRANSITIONS,
+                    &raw const (*options).enable_placement_transitions,
+                ),
+            },
+            event_mask,
+        })
+    }
+}
+
+/// `mln_map_set_options()`.
 ///
 /// # Safety
 ///
 /// Each pointer is null or valid for the header's use of it.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_map_set_event_mask(
+pub(crate) unsafe extern "C" fn mln_map_set_options(
     map: mln_map,
-    mask: mln_runtime_event_flags,
+    options: *const mln_map_options,
     completion: *const mln_completion,
     out_diagnostic: *mut mln_diagnostic,
 ) -> mln_status {
     export!(out_diagnostic, {
-        let mask =
-            EventMask::from_bits(mask).ok_or_else(|| Error::invalid_argument("event mask contains unknown bits"))?;
         // SAFETY: the caller's contract.
-        unsafe { command(map, completion, |map| map.set_event_mask(mask)) }
+        let settings = unsafe { map_settings(options) }?;
+        // SAFETY: the caller's contract.
+        unsafe { command(map, completion, |map, reply| map.set_settings(&settings, reply)) }
     })
 }
 
-/// `mln_map_set_style_url()`.
-///
-/// # Safety
-///
-/// Each pointer is null or valid for the header's use of it.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_map_set_style_url(
-    map: mln_map,
-    url: mln_buffer_view,
-    completion: *const mln_completion,
-    out_diagnostic: *mut mln_diagnostic,
-) -> mln_status {
-    export!(out_diagnostic, {
-        // SAFETY: the caller's contract.
-        let url = unsafe { buffer::text(url, "style URL") }?;
-        // SAFETY: the caller's contract.
-        unsafe { command(map, completion, |map| map.set_style_url(url)) }
-    })
+/// A caller's JSON document, as `mln_json_document` gives it.
+pub(crate) enum JsonDocument {
+    /// A URL that holds at least one byte.
+    Url(String),
+    /// The caller's view of JSON text of at least one byte, which the caller
+    /// of [`json_document`] decodes as its function's header says.
+    Text(mln_buffer_view),
 }
 
-/// `mln_map_set_style_json()`.
+/// The document at `document`, which `name` names.
+///
+/// # Safety
+///
+/// `document` is null or points to a readable struct of the size it
+/// declares, whose views are valid for [`buffer::text`].
+pub(crate) unsafe fn json_document(document: *const mln_json_document, name: &str) -> Result<JsonDocument, Error> {
+    if document.is_null() {
+        return Err(Error::invalid_argument(format!("{name} must not be null")));
+    }
+    // SAFETY: the caller's contract.
+    let document = unsafe { abi::read_sized(document) }?;
+    // SAFETY: each arm reads the member that `kind` names.
+    let (view, url) = unsafe {
+        match document.kind {
+            MLN_JSON_DOCUMENT_KIND_URL => (document.data.url, true),
+            MLN_JSON_DOCUMENT_KIND_TEXT => (document.data.text, false),
+            _ => return Err(Error::invalid_argument(format!("{name} kind is invalid"))),
+        }
+    };
+    if view.size == 0 {
+        let what = if url { "URL" } else { "text" };
+        return Err(Error::invalid_argument(format!("{name} {what} must not be empty")));
+    }
+    if !url {
+        return Ok(JsonDocument::Text(view));
+    }
+    // SAFETY: the caller's contract.
+    unsafe { buffer::text(view, name) }.map(|url| JsonDocument::Url(url.to_owned()))
+}
+
+/// `mln_map_set_style()`.
 ///
 /// # Safety
 ///
 /// Each pointer is null or valid for the header's use of it.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_map_set_style_json(
+pub(crate) unsafe extern "C" fn mln_map_set_style(
     map: mln_map,
-    json: mln_buffer_view,
+    style: *const mln_json_document,
     completion: *const mln_completion,
     out_diagnostic: *mut mln_diagnostic,
 ) -> mln_status {
     export!(out_diagnostic, {
         // SAFETY: the caller's contract.
-        let json = unsafe { buffer::text(json, "style JSON") }?;
-        // SAFETY: the caller's contract.
-        unsafe { command(map, completion, |map| map.set_style_json(json)) }
+        match unsafe { json_document(style, "style") }? {
+            // SAFETY: the caller's contract.
+            JsonDocument::Url(url) => unsafe { command(map, completion, |map, reply| map.set_style_url(url, reply)) },
+            JsonDocument::Text(text) => {
+                // SAFETY: the caller's contract, for the view and the completion.
+                unsafe {
+                    let json = buffer::text(text, "style")?;
+                    command(map, completion, |map, reply| map.set_style_json(json, reply))
+                }
+            }
+        }
     })
 }
 
@@ -673,7 +781,7 @@ pub(crate) unsafe extern "C" fn mln_map_set_feature_state(
         // SAFETY: the caller's contract.
         let state = feature_state(unsafe { buffer::text(state, "feature state") }?)?;
         // SAFETY: the caller's contract.
-        unsafe { command(map, completion, |map| map.set_feature_state(&selector, state)) }
+        unsafe { command(map, completion, |map, reply| map.set_feature_state(&selector, state, reply)) }
     })
 }
 
@@ -697,7 +805,7 @@ pub(crate) unsafe extern "C" fn mln_map_get_feature_state(
             query(
                 map,
                 completion,
-                |map| map.feature_state(&selector),
+                |map, reply| map.feature_state(&selector, reply),
                 |state| {
                     let json = mln_style::conversion::value_to_json(&Value::Object(state));
                     LentText::new(&json.to_string())
@@ -723,7 +831,7 @@ pub(crate) unsafe extern "C" fn mln_map_remove_feature_state(
         // SAFETY: the caller's contract.
         let selector = unsafe { self::selector(selector) }?;
         // SAFETY: the caller's contract.
-        unsafe { command(map, completion, |map| map.remove_feature_state(&selector)) }
+        unsafe { command(map, completion, |map, reply| map.remove_feature_state(&selector, reply)) }
     })
 }
 
@@ -760,27 +868,37 @@ pub(crate) unsafe extern "C" fn mln_map_invalidate_expression_functions(
             names
         };
         // SAFETY: the caller's contract.
-        unsafe { command(map, completion, move |map| map.invalidate_expression_functions(names)) }
+        unsafe { command(map, completion, move |map, reply| map.invalidate_expression_functions(names, reply)) }
     })
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use mln_engine::camera::PaddingKeep;
+    use mln_engine::geo::EdgeInsets;
+
     use super::*;
-    use crate::generated::types::{MLN_STATUS_INVALID_ARGUMENT, MLN_STATUS_OK};
+    use crate::generated::types::{
+        MLN_CAMERA_PROJECTION_KIND_OBLIQUE, MLN_MAP_OPTION_CAMERA_PROJECTION, MLN_MAP_OPTION_DETENTS,
+        MLN_MAP_OPTION_MOMENTUM, MLN_MAP_OPTION_NORTH_ORIENTATION, MLN_MAP_OPTION_NOTCHES, MLN_MAP_OPTION_PADDING,
+        MLN_MAP_OPTION_PADDING_KEEP, MLN_MAP_OPTION_PREFETCH_ZOOM_DELTA, MLN_MOMENTUM_MODEL_FRICTION,
+        MLN_MOMENTUM_MODEL_NONE, MLN_PADDING_KEEP_PICTURE, MLN_STATUS_INVALID_ARGUMENT, MLN_STATUS_OK,
+        mln_camera_projection, mln_camera_projection_data, mln_edge_insets, mln_json_document_data,
+        mln_momentum_friction, mln_oblique_projection, mln_screen_point,
+    };
     use crate::runtime::tests::Waiter;
 
     const NO_DIAGNOSTIC: *mut mln_diagnostic = core::ptr::null_mut();
 
-    pub(crate) fn options(scale_factor: f64) -> mln_map_options {
+    pub(crate) fn options(scale_factor: f64) -> mln_map_create_options {
         // SAFETY: zeros are valid options, which the fields below complete.
-        let mut options: mln_map_options = unsafe { core::mem::zeroed() };
-        options.size = size_of::<mln_map_options>() as u32;
+        let mut options: mln_map_create_options = unsafe { core::mem::zeroed() };
+        options.size = size_of::<mln_map_create_options>() as u32;
         options.initial_extent = mln_logical_extent { width: 64, height: 32, scale_factor };
         options
     }
 
-    pub(crate) fn create_map(runtime: mln_runtime, options: &mln_map_options) -> mln_map {
+    pub(crate) fn create_map(runtime: mln_runtime, options: &mln_map_create_options) -> mln_map {
         let waiter = Waiter::new();
         let mut map = 0;
         // SAFETY: local arguments.
@@ -803,19 +921,28 @@ pub(crate) mod tests {
         mln_buffer_view { data: text.as_ptr().cast(), size: text.len() }
     }
 
+    /// A style document of `json`, for `mln_map_set_style()`.
+    pub(crate) fn style_text(json: &str) -> mln_json_document {
+        mln_json_document {
+            size: size_of::<mln_json_document>() as u32,
+            kind: MLN_JSON_DOCUMENT_KIND_TEXT,
+            data: mln_json_document_data { text: view(json) },
+        }
+    }
+
     /// Each terrain option is read only with its bit, and otherwise takes
     /// the map's default.
     #[test]
     fn terrain_options_take_the_defaults_without_their_bits() {
-        let read = |options: mln_map_options| {
+        let read = |options: mln_map_create_options| {
             // SAFETY: local options without views.
-            let (options, _) = unsafe { map_options(&raw const options) }.unwrap();
+            let options = unsafe { map_options(&raw const options) }.unwrap();
             options.map.terrain
         };
-        let garbage = mln_map_options { terrain_skirt_length: 9, terrain_drape_memory_limit: 1, ..options(1.0) };
+        let garbage = mln_map_create_options { terrain_skirt_length: 9, terrain_drape_memory_limit: 1, ..options(1.0) };
         assert_eq!(read(garbage), TerrainOptions::default());
-        let set = mln_map_options {
-            fields: MLN_MAP_OPTION_TERRAIN_SKIRT_LENGTH | MLN_MAP_OPTION_TERRAIN_DRAPE_MEMORY_LIMIT,
+        let set = mln_map_create_options {
+            fields: MLN_MAP_CREATE_OPTION_TERRAIN_SKIRT_LENGTH | MLN_MAP_CREATE_OPTION_TERRAIN_DRAPE_MEMORY_LIMIT,
             terrain_skirt_length: MLN_TERRAIN_SKIRT_LENGTH_NONE,
             terrain_drape_memory_limit: 1 << 20,
             ..options(1.0)
@@ -828,9 +955,9 @@ pub(crate) mod tests {
     #[test]
     fn the_text_language_is_a_language_tag() {
         let read = |language: &str| {
-            let options = mln_map_options { text_language: view(language), ..options(1.0) };
+            let options = mln_map_create_options { text_language: view(language), ..options(1.0) };
             // SAFETY: `language` outlives the call.
-            unsafe { map_options(&raw const options) }.map(|(options, _)| options.text_language)
+            unsafe { map_options(&raw const options) }.map(|options| options.map.text_language)
         };
         for (language, expected) in
             [("", Some(None)), ("sr", Some(Some("sr"))), ("zh-Hant-TW", Some(Some("zh-Hant-TW")))]
@@ -847,30 +974,153 @@ pub(crate) mod tests {
     /// with the setting off.
     #[test]
     fn font_settings_are_on_unless_the_options_turn_them_off() {
-        type Setting = (u32, fn(&mut mln_map_options), fn(&MapOptions) -> bool);
+        type Setting = (u32, fn(&mut mln_map_create_options), fn(&MapOptions) -> bool);
         let settings: [Setting; 2] = [
             (
-                MLN_MAP_OPTION_SYSTEM_FONTS_ENABLED,
+                MLN_MAP_CREATE_OPTION_SYSTEM_FONTS_ENABLED,
                 |options| options.system_fonts_enabled = true,
-                |options| options.system_fonts,
+                |options| options.map.system_fonts,
             ),
             (
-                MLN_MAP_OPTION_LOCAL_IDEOGRAPHS_ENABLED,
+                MLN_MAP_CREATE_OPTION_LOCAL_IDEOGRAPHS_ENABLED,
                 |options| options.local_ideographs_enabled = true,
-                |options| options.local_ideographs,
+                |options| options.map.local_ideographs,
             ),
         ];
-        let read = |options: mln_map_options, setting: fn(&MapOptions) -> bool| {
+        let read = |options: mln_map_create_options, setting: fn(&MapOptions) -> bool| {
             // SAFETY: local options without views.
-            let (options, _) = unsafe { map_options(&raw const options) }.unwrap();
+            let options = unsafe { map_options(&raw const options) }.unwrap();
             setting(&options)
         };
         for (bit, enable, setting) in settings {
             assert!(read(options(1.0), setting), "{bit:#x}");
-            let mut off = mln_map_options { fields: bit, ..options(1.0) };
+            let mut off = mln_map_create_options { fields: bit, ..options(1.0) };
             assert!(!read(off, setting), "{bit:#x}");
             enable(&mut off);
             assert!(read(off, setting), "{bit:#x}");
         }
+    }
+
+    fn settings_options(fields: u32) -> mln_map_options {
+        // SAFETY: zeros are valid map options.
+        mln_map_options { size: size_of::<mln_map_options>() as u32, fields, ..unsafe { core::mem::zeroed() } }
+    }
+
+    #[test]
+    fn map_options_check_only_the_settings_they_set() {
+        let mut unread = settings_options(0);
+        unread.event_mask = u64::MAX;
+        unread.notches.zoom.notch_count = usize::MAX;
+        unread.detents.pitch.width = -1.0;
+        unread.detents.pitch.strength = 1.0;
+        unread.detents.bearing.snap_tolerance = -1.0;
+        unread.momentum.pan.model = 99;
+        unread.transition_easing.x1 = 2.0;
+        unread.padding.top = -1.0;
+        unread.padding_keep = 99;
+        unread.camera_projection = mln_camera_projection {
+            kind: MLN_CAMERA_PROJECTION_KIND_OBLIQUE,
+            data: mln_camera_projection_data {
+                oblique: mln_oblique_projection { height_offset: mln_screen_point { x: f64::NAN, y: 0.0 } },
+            },
+        };
+        // SAFETY: a local struct whose members are all initialized.
+        assert_eq!(unsafe { map_settings(&raw const unread) }.unwrap(), MapSettings::default());
+
+        let cases: [(_, fn(&mut mln_map_options), _); 14] = [
+            (MLN_MAP_OPTION_PADDING, |o| o.padding.left = f64::NAN, "padding values must be finite"),
+            (MLN_MAP_OPTION_PADDING_KEEP, |o| o.padding_keep = 9, "padding_keep is invalid"),
+            (MLN_MAP_OPTION_NOTCHES, |o| o.notches.zoom.notch_count = usize::MAX, "too many notches"),
+            (MLN_MAP_OPTION_NOTCHES, |o| o.notches.bearing.notch_count = 1, "positive spacing"),
+            (
+                MLN_MAP_OPTION_DETENTS,
+                |o| {
+                    o.detents.pitch.spacing = 90.0;
+                    o.detents.pitch.width = 10.0;
+                    o.detents.pitch.strength = 1.1;
+                },
+                "strength",
+            ),
+            (MLN_MAP_OPTION_MOMENTUM, |o| o.momentum.pan.model = 99, "invalid model"),
+            (
+                MLN_MAP_OPTION_MOMENTUM,
+                |o| {
+                    o.momentum.pan.model = MLN_MOMENTUM_MODEL_FRICTION;
+                    o.momentum.pan.data.friction = mln_momentum_friction { half_life_ms: -1.0, stop_speed: 10.0 };
+                    o.momentum.pan.max_speed = 1000.0;
+                    o.momentum.pan.max_distance = f64::INFINITY;
+                },
+                "half_life_ms",
+            ),
+            (
+                MLN_MAP_OPTION_DETENTS,
+                |o| {
+                    o.detents.bearing.spacing = 360.0;
+                    o.detents.bearing.snap_tolerance = -1.0;
+                },
+                "snap tolerance",
+            ),
+            (MLN_MAP_OPTION_EVENT_MASK, |o| o.event_mask = 1 << 31, "event mask contains unknown bits"),
+            (MLN_MAP_OPTION_TRANSITION_EASING, |o| o.transition_easing.x2 = 1.5, "transition_easing"),
+            (
+                MLN_MAP_OPTION_CAMERA_PROJECTION,
+                |o| {
+                    o.camera_projection = mln_camera_projection {
+                        kind: MLN_CAMERA_PROJECTION_KIND_OBLIQUE,
+                        data: mln_camera_projection_data {
+                            oblique: mln_oblique_projection { height_offset: mln_screen_point { x: f64::NAN, y: 0.0 } },
+                        },
+                    };
+                },
+                "height_offset must be finite",
+            ),
+            (MLN_MAP_OPTION_PREFETCH_ZOOM_DELTA, |o| o.prefetch_zoom_delta = 256, "at most 255"),
+            (MLN_MAP_OPTION_NORTH_ORIENTATION, |o| o.north_orientation = 9, "is invalid"),
+            (1 << 31, |_| {}, "unknown bits"),
+        ];
+        for (fields, edit, expected) in cases {
+            let mut options = settings_options(fields);
+            edit(&mut options);
+            // SAFETY: a local struct whose members are all initialized.
+            let message = unsafe { map_settings(&raw const options) }.unwrap_err().message().to_owned();
+            assert!(message.contains(expected), "{message}");
+        }
+
+        let mut transitions =
+            settings_options(MLN_MAP_OPTION_TRANSITION_EASING | MLN_MAP_OPTION_ENABLE_PLACEMENT_TRANSITIONS);
+        transitions.transition_easing = mln_unit_bezier { x1: 0.0, y1: 0.0, x2: 0.25, y2: 1.0 };
+        // SAFETY: a local struct whose members are all initialized.
+        let settings = unsafe { map_settings(&raw const transitions) }.unwrap();
+        assert_eq!(settings.map.transition_easing.map(<[f64; 4]>::from), Some([0.0, 0.0, 0.25, 1.0]));
+        assert_eq!(settings.map.placement_transitions, Some(false));
+
+        let mut padding = settings_options(MLN_MAP_OPTION_PADDING | MLN_MAP_OPTION_PADDING_KEEP);
+        padding.padding = mln_edge_insets { top: 0.0, left: 0.0, bottom: 300.0, right: 0.0 };
+        padding.padding_keep = MLN_PADDING_KEEP_PICTURE;
+        // SAFETY: a local struct whose members are all initialized.
+        let viewport = unsafe { map_settings(&raw const padding) }.unwrap().map.viewport;
+        assert_eq!(viewport.padding, Some(EdgeInsets::new(0.0, 0.0, 300.0, 0.0)));
+        assert_eq!(viewport.padding_keep, PaddingKeep::Picture);
+    }
+
+    /// `MLN_MOMENTUM_MODEL_NONE` ignores `data`, `min_speed`, `max_speed`, and
+    /// `max_distance`, even when the caller leaves them uninitialized.
+    #[test]
+    fn disabled_axis_momentum_does_not_read_inactive_fields() {
+        let mut raw = core::mem::MaybeUninit::<mln_map_options>::uninit();
+        let ptr = raw.as_mut_ptr();
+        // SAFETY: leave `data`, `min_speed`, `max_speed`, and `max_distance`
+        // uninitialized so any whole-struct read is caught under Miri.
+        unsafe {
+            (&raw mut (*ptr).size).write(size_of::<mln_map_options>() as u32);
+            (&raw mut (*ptr).fields).write(MLN_MAP_OPTION_MOMENTUM);
+            (&raw mut (*ptr).momentum.pan.model).write(MLN_MOMENTUM_MODEL_NONE);
+            (&raw mut (*ptr).momentum.zoom.model).write(MLN_MOMENTUM_MODEL_NONE);
+            (&raw mut (*ptr).momentum.bearing.model).write(MLN_MOMENTUM_MODEL_NONE);
+            (&raw mut (*ptr).momentum.pitch.model).write(MLN_MOMENTUM_MODEL_NONE);
+        }
+        // SAFETY: `size`, `fields`, and the active momentum tags are initialized.
+        let settings = unsafe { map_settings(ptr.cast_const()) }.unwrap();
+        assert_eq!(settings.map.camera.momentum, Some(::mln_engine::camera::CameraMomentum::NONE));
     }
 }

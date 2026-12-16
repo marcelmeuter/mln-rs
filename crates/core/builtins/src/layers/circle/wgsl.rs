@@ -32,8 +32,6 @@ macro_rules! vertex {
         concat!(
             ground_visibility!(),
             r#"
-// The key's DEVICE_PIXEL_RATIO, which the pipeline sets.
-override DEVICE_PIXEL_RATIO: f32 = 1.0;
 
 // Where a stroke starts in a circle without one: farther out than any
 // fragment, so none is in it.
@@ -189,7 +187,7 @@ fn main(in: VertexInput) -> VertexOutput {
     }
 
     // A blur of about a pixel at least, which antialiases the circle's edge.
-    let antialiasblur = 1.0 / max(DEVICE_PIXEL_RATIO * radius_with_stroke, 1e-6);
+    let antialiasblur = 1.0 / max(paintParams.pixel_ratio * radius_with_stroke, 1e-6);
 
     out.position = select(
         position,

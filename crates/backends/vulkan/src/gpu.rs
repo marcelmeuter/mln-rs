@@ -1,38 +1,42 @@
 //! The [`Gpu`] interface on Vulkan.
 
+mod helpers;
+mod pipeline;
+
 use std::any::Any;
 use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
-use std::fmt::Write as _;
 use std::mem::ManuallyDrop;
 
 use ash::vk;
 use gpu_allocator::MemoryLocation;
 use gpu_allocator::vulkan::Allocator;
 use mln_gfx::Size;
-use mln_gfx::color_mode::BlendFunction;
-use mln_gfx::gfx_types::DrawModeType;
 use mln_gfx::gpu::validation::{
-    self, BindingsTags, BufferInfo, GeometryTags, LayoutTags, Lookup, PipelineTags, ShaderBinding, TextureInfo as Info,
-    no_pass, open_pass,
+    self, BindingsTags, BufferInfo, GeometryTags, LayoutTags, Lookup, PipelineTags, SamplerInfo, ShaderBinding,
+    TextureInfo as Info, no_pass, open_pass,
 };
 use mln_gfx::gpu::{
     BindingsDesc, BindingsId, BufferDesc, BufferId, BufferRange, BufferUsage, BufferWindows, Caps, ClipDepthRange,
-    Draw, GeometryDesc, GeometryId, Gpu, GpuError, LoadOp, PassDesc, PassState, PipelineDesc, PipelineId, ReadbackId,
-    ResourceId, SamplerId, ShaderId, ShaderKey, SlotMap, StagingPages, StencilClearMethod, StoreOp, TargetFormats,
-    TextureDesc, TextureFormat, TextureId, TextureRegion, TextureUsage, VertexStep, WindowRing,
+    CompileJob, Draw, FramebufferOrigin, GeometryDesc, GeometryId, Gpu, GpuError, LoadOp, PassDesc, PassState,
+    PipelineDesc, PipelineId, PipelineKey, ReadbackId, ResourceId, SamplerId, ShaderId, ShaderKey, SlotMap,
+    StagingPages, StencilClearMethod, TextureDesc, TextureFormat, TextureId, TextureRegion, TextureUsage, VertexStep,
+    WindowRing,
 };
+use mln_gfx::prepared::Prepared;
 use mln_gfx::shaders::bindings::TextureSlot;
 use mln_gfx::shaders::program::Program;
 use mln_gfx::texture2d::SamplerState;
-use mln_gfx::types::{CompareFunction, TextureFilterType, TextureWrapType};
+use mln_gfx::types::{TextureFilterType, TextureWrapType};
 use mln_gfx::util_hash::HashMap;
+use mln_glsl::Stage;
 use mln_glsl::layout::{
     self, DescriptorSetType, IMAGE_TEXTURE_COUNT, UBO_INDEX_PUSH_CONSTANT_SIZE, image_sampler_binding,
     image_texture_binding,
 };
-use mln_glsl::{ResourceUse, Stage};
 
+use self::helpers::{aspect, levels, memory_barrier, ownership_barrier, resting_layout, texture_info, vk_error};
+use self::pipeline::{build_pipeline, defines};
 use crate::allocation::{BufferAllocation, ImageAllocation, transition_image};
 use crate::custom_layer::{CustomLayerEncoder, CustomLayerPass};
 use crate::descriptor_set::{
@@ -40,7 +44,7 @@ use crate::descriptor_set::{
     build_pipeline_layout,
 };
 use crate::device::Device;
-use crate::{shaders, vk_state};
+use crate::shaders;
 
 /// The sets each descriptor pool starts with room for.
 const DESCRIPTOR_POOL_SIZE: u32 = 256;
@@ -329,9 +333,15 @@ pub struct VulkanGpu {
     /// The device's shared pipeline cache (`device::Shared::pipeline_cache`),
     /// seeded once per device from the process or disk cache.
     pipeline_cache: vk::PipelineCache,
+    /// The pipeline of each key that `prepare_pipeline`'s job builds, until
+    /// `create_pipeline` takes it or its shader goes.
+    prepared_pipelines: HashMap<PipelineKey, Prepared<Result<vk::Pipeline, GpuError>>>,
     descriptor_pools: [DescriptorPoolGrowable; DescriptorSetType::COUNT],
     /// The format of `Depth24PlusStencil8` textures.
     depth24_stencil8: vk::Format,
+    /// Whether `VK_FORMAT_D16_UNORM` supports `SAMPLED_IMAGE_FILTER_LINEAR_BIT`
+    /// in optimal tiling (optional in Vulkan 1.0–1.3).
+    depth16_linear_filtering: bool,
     /// The widths that lines may be drawn at, where the device draws wide
     /// lines.
     line_widths: Option<(f32, f32)>,
@@ -351,7 +361,7 @@ pub struct VulkanGpu {
     staging: StagingPages<BufferAllocation>,
     buffers: SlotMap<BufferId, Buffer>,
     textures: SlotMap<TextureId, Texture>,
-    samplers: SlotMap<SamplerId, vk::Sampler>,
+    samplers: SlotMap<SamplerId, (vk::Sampler, bool)>,
     shaders: SlotMap<ShaderId, Shader>,
     layout_tags: LayoutTags,
     pipelines: SlotMap<PipelineId, Pipeline>,
@@ -397,46 +407,6 @@ pub struct VulkanGpu {
     timer: Option<crate::bench::Timer>,
 }
 
-fn vk_error(what: &str) -> impl FnOnce(vk::Result) -> GpuError + '_ {
-    move |error| GpuError::Invalid(format!("{what}: {error}"))
-}
-
-fn has_depth(format: TextureFormat) -> bool {
-    format.bytes_per_texel().is_none()
-}
-
-fn aspect(format: TextureFormat) -> vk::ImageAspectFlags {
-    if format.has_stencil() {
-        vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
-    } else if has_depth(format) {
-        vk::ImageAspectFlags::DEPTH
-    } else {
-        vk::ImageAspectFlags::COLOR
-    }
-}
-
-/// The layout a texture of `usage` stays in between commands.
-fn resting_layout(format: TextureFormat, usage: TextureUsage) -> vk::ImageLayout {
-    if usage.sampled {
-        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-    } else if usage.render_target && has_depth(format) {
-        vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-    } else if usage.render_target {
-        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
-    } else {
-        vk::ImageLayout::TRANSFER_SRC_OPTIMAL
-    }
-}
-
-/// Of `aspect`, `level_count` mip levels from `base_mip_level`.
-fn levels(aspect: vk::ImageAspectFlags, base_mip_level: u32, level_count: u32) -> vk::ImageSubresourceRange {
-    vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level, level_count, base_array_layer: 0, layer_count: 1 }
-}
-
-fn clear_color(color: mln_gfx::Rgba) -> vk::ClearValue {
-    vk::ClearValue { color: vk::ClearColorValue { float32: [color.r, color.g, color.b, color.a] } }
-}
-
 impl VulkanGpu {
     /// A backend on `device`. Fails if the device can't make its pipeline
     /// layout or the placeholders it binds.
@@ -478,19 +448,13 @@ impl VulkanGpu {
             placeholder_buffer.destroy(raw, &mut allocator);
             return Err(GpuError::Invalid("Vulkan couldn't make the placeholder image".to_owned()));
         };
-        if !placeholder_image.create_view(
-            raw,
-            vk::Format::R8G8B8A8_UNORM,
-            vk::ComponentMapping::default(),
-            vk::ImageAspectFlags::COLOR,
-            1,
-        ) {
+        if !placeholder_image.create_view(raw, vk::Format::R8G8B8A8_UNORM, vk::ImageAspectFlags::COLOR, 1) {
             placeholder_image.destroy(raw, &mut allocator);
             placeholder_buffer.destroy(raw, &mut allocator);
             return Err(GpuError::Invalid("Vulkan couldn't make the placeholder image's view".to_owned()));
         }
 
-        // SAFETY: a plain query of the GPU.
+        // SAFETY: plain queries of the GPU.
         let d24s8 = unsafe {
             shared
                 .instance()
@@ -502,6 +466,11 @@ impl VulkanGpu {
             } else {
                 vk::Format::D32_SFLOAT_S8_UINT
             };
+        let d16 = unsafe {
+            shared.instance().get_physical_device_format_properties(shared.physical_device(), vk::Format::D16_UNORM)
+        };
+        let depth16_linear_filtering =
+            d16.optimal_tiling_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR);
 
         let properties = shared.properties();
         let limits = &properties.limits;
@@ -513,7 +482,7 @@ impl VulkanGpu {
             max_texture_size: limits.max_image_dimension2_d,
             half_float_render_targets: true,
             clip_depth: ClipDepthRange::ZeroToOne,
-            render_target_depth: None,
+            framebuffer_origin: FramebufferOrigin::TopLeft,
             stencil_clear: StencilClearMethod::Command,
             cpu_rasterizer: properties.device_type == vk::PhysicalDeviceType::CPU,
             max_line_width: line_widths.map_or(1.0, |(_, max)| max),
@@ -545,6 +514,7 @@ impl VulkanGpu {
             set_layouts: [vk::DescriptorSetLayout::null(); DescriptorSetType::COUNT],
             pipeline_layout: vk::PipelineLayout::null(),
             pipeline_cache: vk::PipelineCache::null(),
+            prepared_pipelines: HashMap::default(),
             descriptor_pools: [
                 pool(DescriptorSetType::Global, 0),
                 pool(DescriptorSetType::Layer, 0),
@@ -552,6 +522,7 @@ impl VulkanGpu {
                 pool(DescriptorSetType::DrawableImage, IMAGE_TEXTURE_COUNT),
             ],
             depth24_stencil8,
+            depth16_linear_filtering,
             line_widths,
             placeholder_buffer: ManuallyDrop::new(placeholder_buffer),
             placeholder_image: ManuallyDrop::new(placeholder_image),
@@ -709,7 +680,7 @@ impl VulkanGpu {
     /// an overlay's.
     #[must_use]
     pub fn raw_sampler(&self, sampler: SamplerId) -> Option<vk::Sampler> {
-        self.samplers.get(sampler).copied()
+        self.samplers.get(sampler).map(|&(sampler, _)| sampler)
     }
 
     /// Runs `destroy` with the device once the submits so far, and the
@@ -742,12 +713,17 @@ impl VulkanGpu {
         Ok(())
     }
 
-    /// Has the batch being built wait for what `textures` wait for.
-    fn take_waits(&mut self, textures: impl IntoIterator<Item = TextureId>) {
+    /// Has the batch being built wait for what `textures` wait for. When
+    /// `after_acquire` is true, an explicit queue-family ownership acquire
+    /// barrier was recorded for the pass, so waits are widened to
+    /// `ALL_COMMANDS` (without `VK_KHR_maintenance8`, the acquire barrier's
+    /// source stage mask is ignored).
+    fn take_waits(&mut self, textures: impl IntoIterator<Item = TextureId>, after_acquire: bool) {
         for id in textures {
             let Some(texture) = self.textures.get_mut(id) else { continue };
             for (semaphore, value, stages) in std::mem::take(&mut texture.waits) {
                 self.timeline |= value.is_some();
+                let stages = if after_acquire { vk::PipelineStageFlags::ALL_COMMANDS } else { stages };
                 self.waits.push((semaphore, value.unwrap_or(0), stages));
             }
         }
@@ -763,9 +739,14 @@ impl VulkanGpu {
     }
 
     /// Acquires each texture of `uses` whose contents are read, the `bool`,
-    /// back from the queue family that a submit released it to. A use that
-    /// reads nothing of it needs it in no queue family's hands.
-    fn acquire(&mut self, command_buffer: vk::CommandBuffer, uses: impl IntoIterator<Item = (TextureId, bool)>) {
+    /// back from the queue family that a submit released it to. Returns
+    /// whether any explicit queue-family acquire barrier was recorded. A use
+    /// that reads nothing of it needs it in no queue family's hands.
+    fn acquire(
+        &mut self,
+        command_buffer: vk::CommandBuffer,
+        uses: impl IntoIterator<Item = (TextureId, bool)>,
+    ) -> bool {
         let queue = self.device.shared.queue_family_index();
         let mut barriers = Vec::new();
         for (id, load) in uses {
@@ -775,7 +756,7 @@ impl VulkanGpu {
                 continue;
             };
             texture.released = false;
-            let access = if has_depth(texture.format) {
+            let access = if texture.format.is_depth() {
                 vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
             } else {
                 vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
@@ -783,7 +764,7 @@ impl VulkanGpu {
             barriers.push(ownership_barrier(texture, (from, queue), (vk::AccessFlags::empty(), access)));
         }
         if barriers.is_empty() {
-            return;
+            return false;
         }
         // SAFETY: the command buffer is recording outside a render pass, and
         // the images are in their resting layouts.
@@ -800,6 +781,7 @@ impl VulkanGpu {
                 &barriers,
             );
         }
+        true
     }
 
     /// Releases the textures that the passes since the last flush drew into
@@ -811,7 +793,7 @@ impl VulkanGpu {
             let Some(texture) = self.textures.get_mut(id) else { continue };
             let Some(to) = texture.release_to.filter(|_| !texture.released) else { continue };
             texture.released = true;
-            let access = if has_depth(texture.format) {
+            let access = if texture.format.is_depth() {
                 vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
             } else {
                 vk::AccessFlags::COLOR_ATTACHMENT_WRITE
@@ -838,7 +820,7 @@ impl VulkanGpu {
 
     fn vk_format(&self, format: TextureFormat) -> vk::Format {
         match format {
-            TextureFormat::R8Unorm | TextureFormat::A8Unorm => vk::Format::R8_UNORM,
+            TextureFormat::R8Unorm => vk::Format::R8_UNORM,
             TextureFormat::R16Float => vk::Format::R16_SFLOAT,
             TextureFormat::R32Float => vk::Format::R32_SFLOAT,
             TextureFormat::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
@@ -848,6 +830,7 @@ impl VulkanGpu {
             TextureFormat::Rgb10a2Unorm => vk::Format::A2B10G10R10_UNORM_PACK32,
             TextureFormat::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
             TextureFormat::Rgba32Float => vk::Format::R32G32B32A32_SFLOAT,
+            TextureFormat::Depth16Unorm => vk::Format::D16_UNORM,
             TextureFormat::Depth32Float => vk::Format::D32_SFLOAT,
             TextureFormat::Depth24PlusStencil8 => self.depth24_stencil8,
             TextureFormat::Depth32FloatStencil8 => vk::Format::D32_SFLOAT_S8_UINT,
@@ -988,321 +971,6 @@ impl VulkanGpu {
         }
     }
 
-    /// Compiles the program of `key`.
-    fn compile(&self, key: &ShaderKey) -> Result<Shader, GpuError> {
-        let name = key.program().name;
-        let source = key.program().sources.glsl.ok_or_else(|| GpuError::Unsupported(format!("{name} has no GLSL")))?;
-        let mut defines = String::new();
-        for (name, value) in key.define_values() {
-            let _ = writeln!(defines, "#define {name} {value}");
-        }
-
-        let mut bindings: [Vec<(u32, layout::Resource)>; DescriptorSetType::COUNT] = Default::default();
-        let mut reads: Vec<ShaderBinding> = Vec::new();
-        let mut modules = Vec::with_capacity(2);
-        let destroy = |modules: &[vk::ShaderModule]| {
-            // SAFETY: no pipeline is made from them yet.
-            unsafe {
-                for &module in modules {
-                    self.vk().destroy_shader_module(module, None);
-                }
-            }
-        };
-        for stage in [Stage::Vertex, Stage::Fragment] {
-            let result = mln_glsl::compose(source, key.program(), stage, &defines)
-                .and_then(|composed| shaders::compile_program(stage, &composed))
-                .map_err(|error| GpuError::Invalid(format!("{name}: {error}")))
-                .and_then(|compiled| {
-                    for &ResourceUse { set, binding, size } in &compiled.resources {
-                        let (kind, resource) = layout::resource_for(key.program(), set, binding)?;
-                        let set_bindings = &mut bindings[kind as usize];
-                        if !set_bindings.contains(&(binding, resource)) {
-                            set_bindings.push((binding, resource));
-                        }
-                        let shader_binding = match resource {
-                            layout::Resource::Buffer(id) => ShaderBinding::Buffer { id, min_size: size },
-                            layout::Resource::Texture(slot) | layout::Resource::Sampler(slot) => {
-                                ShaderBinding::Texture { slot }
-                            }
-                        };
-                        ShaderBinding::merge(&mut reads, shader_binding);
-                    }
-                    let create_info = vk::ShaderModuleCreateInfo::default().code(&compiled.spirv);
-                    // SAFETY: the code is the SPIR-V module naga wrote.
-                    unsafe { self.vk().create_shader_module(&create_info, None) }.map_err(vk_error(name))
-                });
-            match result {
-                Ok(module) => modules.push(module),
-                Err(error) => {
-                    destroy(&modules);
-                    return Err(error);
-                }
-            }
-        }
-        for set_bindings in &mut bindings {
-            set_bindings.sort_unstable_by_key(|&(binding, _)| binding);
-        }
-        self.device.set_debug_name(modules[0], &format!("{name}.vert"));
-        self.device.set_debug_name(modules[1], &format!("{name}.frag"));
-        Ok(Shader { program: key.program(), vertex: modules[0], fragment: modules[1], bindings, reads })
-    }
-
-    /// The render pass of `key`, made on first use.
-    fn render_pass(&mut self, key: RenderPassKey) -> Result<vk::RenderPass, GpuError> {
-        if let Some(&render_pass) = self.render_passes.get(&key) {
-            return Ok(render_pass);
-        }
-        let load_op = |load| if load { vk::AttachmentLoadOp::LOAD } else { vk::AttachmentLoadOp::CLEAR };
-        let store_op = |store| if store { vk::AttachmentStoreOp::STORE } else { vk::AttachmentStoreOp::DONT_CARE };
-        let mut attachments = Vec::with_capacity(2);
-        let mut color_ref = Vec::with_capacity(1);
-        let mut depth_ref = None;
-        if let Some(color) = key.color {
-            color_ref.push(
-                vk::AttachmentReference::default()
-                    .attachment(attachments.len() as u32)
-                    .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
-            );
-            attachments.push(
-                vk::AttachmentDescription::default()
-                    .format(color.format)
-                    .samples(vk::SampleCountFlags::TYPE_1)
-                    .load_op(load_op(color.load))
-                    .store_op(store_op(color.store))
-                    .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
-                    .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-                    .initial_layout(if color.load { color.layout } else { vk::ImageLayout::UNDEFINED })
-                    .final_layout(color.layout),
-            );
-        }
-        if let Some(depth) = key.depth_stencil {
-            depth_ref = Some(
-                vk::AttachmentReference::default()
-                    .attachment(attachments.len() as u32)
-                    .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
-            );
-            let loads = depth.load || depth.stencil_load;
-            attachments.push(
-                vk::AttachmentDescription::default()
-                    .format(depth.format)
-                    .samples(vk::SampleCountFlags::TYPE_1)
-                    .load_op(load_op(depth.load))
-                    .store_op(store_op(depth.store))
-                    .stencil_load_op(load_op(depth.stencil_load))
-                    .stencil_store_op(store_op(depth.stencil_store))
-                    .initial_layout(if loads { depth.layout } else { vk::ImageLayout::UNDEFINED })
-                    .final_layout(depth.layout),
-            );
-        }
-        let mut subpass = vk::SubpassDescription::default()
-            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-            .color_attachments(&color_ref);
-        if let Some(depth_ref) = &depth_ref {
-            subpass = subpass.depth_stencil_attachment(depth_ref);
-        }
-        // Each pass waits for what the commands before it wrote, and the
-        // commands after it for what it wrote, as a pass may sample or load
-        // what an earlier one drew, or draw over what an earlier one
-        // sampled. Render passes are compatible, so that a pipeline fits each
-        // of a format's, only where their dependencies are the same.
-        let attachment_stages = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-            | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
-            | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
-        let attachment_writes =
-            vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
-        let attachment_access =
-            attachment_writes | vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ;
-        let shader_stages = vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER;
-        let dependencies = [
-            vk::SubpassDependency::default()
-                .src_subpass(vk::SUBPASS_EXTERNAL)
-                .dst_subpass(0)
-                .src_stage_mask(attachment_stages | shader_stages | vk::PipelineStageFlags::TRANSFER)
-                .dst_stage_mask(attachment_stages | shader_stages)
-                .src_access_mask(attachment_writes | vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(attachment_access | vk::AccessFlags::SHADER_READ),
-            vk::SubpassDependency::default()
-                .src_subpass(0)
-                .dst_subpass(vk::SUBPASS_EXTERNAL)
-                .src_stage_mask(attachment_stages)
-                .dst_stage_mask(attachment_stages | shader_stages | vk::PipelineStageFlags::TRANSFER)
-                .src_access_mask(attachment_writes)
-                .dst_access_mask(attachment_access | vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ),
-        ];
-        let subpasses = [subpass];
-        let create_info = vk::RenderPassCreateInfo::default()
-            .attachments(&attachments)
-            .subpasses(&subpasses)
-            .dependencies(&dependencies);
-        // SAFETY: the create info points at live state.
-        let render_pass =
-            unsafe { self.vk().create_render_pass(&create_info, None) }.map_err(vk_error("creating a render pass"))?;
-        self.render_passes.insert(key, render_pass);
-        Ok(render_pass)
-    }
-
-    /// A render pass that pipelines drawing into `targets` are made for:
-    /// any pass with attachments of these formats can use them.
-    fn compatible_render_pass(&mut self, targets: TargetFormats) -> Result<vk::RenderPass, GpuError> {
-        let color = targets.color.map(|format| AttachmentKey {
-            format: self.vk_format(format),
-            layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            load: false,
-            stencil_load: false,
-            store: true,
-            stencil_store: false,
-        });
-        let depth_stencil = targets.depth_stencil.map(|format| AttachmentKey {
-            format: self.vk_format(format),
-            layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-            load: false,
-            stencil_load: false,
-            store: true,
-            stencil_store: true,
-        });
-        self.render_pass(RenderPassKey { color, depth_stencil })
-    }
-
-    fn create_vk_pipeline(&mut self, desc: &PipelineDesc<'_>) -> Result<vk::Pipeline, GpuError> {
-        let shader = self.shaders.get(desc.shader).ok_or(GpuError::UnknownId("shader"))?;
-        let state = &desc.state;
-        let mut input_bindings = Vec::with_capacity(desc.vertex_buffers.len());
-        let mut input_attributes = Vec::new();
-        for (slot, layout) in desc.vertex_buffers.iter().enumerate() {
-            input_bindings.push(
-                vk::VertexInputBindingDescription::default().binding(slot as u32).stride(layout.stride).input_rate(
-                    match layout.step {
-                        VertexStep::Vertex => vk::VertexInputRate::VERTEX,
-                        VertexStep::Instance => vk::VertexInputRate::INSTANCE,
-                    },
-                ),
-            );
-            for attribute in &layout.attributes {
-                input_attributes.push(
-                    vk::VertexInputAttributeDescription::default()
-                        .location(shader.location(layout.step, attribute.location)?)
-                        .binding(slot as u32)
-                        .format(vk_state::format(attribute.format))
-                        .offset(attribute.offset),
-                );
-            }
-        }
-        let vertex_input_state = vk::PipelineVertexInputStateCreateInfo::default()
-            .vertex_binding_descriptions(&input_bindings)
-            .vertex_attribute_descriptions(&input_attributes);
-        // Vulkan has no line loops; a strip would leave the loop open.
-        if state.primitive == DrawModeType::LineLoop {
-            return Err(GpuError::Unsupported(format!("{:?} primitives", state.primitive)));
-        }
-        let input_assembly_state =
-            vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk_state::primitive_topology(state.primitive));
-        let viewport_state = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
-
-        let raster_state = vk::PipelineRasterizationStateCreateInfo::default()
-            .cull_mode(if state.cull.enabled { vk_state::cull_mode(state.cull.side) } else { vk::CullModeFlags::NONE })
-            .front_face(vk_state::front_face(state.cull.winding))
-            .polygon_mode(vk::PolygonMode::FILL)
-            .line_width(1.0);
-        let multisample_state =
-            vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
-
-        let has_depth_stencil = desc.targets.depth_stencil.is_some();
-        let stencil = &state.stencil;
-        let stencil_op = vk::StencilOpState::default()
-            .compare_op(vk_state::compare_op(stencil.test.func()))
-            .compare_mask(stencil.test.masked().unwrap_or(0xFF))
-            .write_mask(stencil.write_mask)
-            .pass_op(vk_state::stencil_op(stencil.pass))
-            .fail_op(vk_state::stencil_op(stencil.fail))
-            .depth_fail_op(vk_state::stencil_op(stencil.depth_fail));
-        let depth = &state.depth;
-        // Vulkan writes depth only where it tests it.
-        let depth_test = has_depth_stencil && (depth.write || depth.compare != CompareFunction::Always);
-        let depth_stencil_state = vk::PipelineDepthStencilStateCreateInfo::default()
-            .depth_test_enable(depth_test)
-            .depth_write_enable(has_depth_stencil && depth.write)
-            .depth_compare_op(vk_state::compare_op(depth.compare))
-            .stencil_test_enable(has_depth_stencil && !stencil.is_disabled())
-            .front(stencil_op)
-            .back(stencil_op)
-            .min_depth_bounds(0.0)
-            .max_depth_bounds(1.0);
-
-        let blend = state.blend;
-        let mask = state.color_mask;
-        let mut color_mask = vk::ColorComponentFlags::empty();
-        for (enabled, bit) in [
-            (mask.r, vk::ColorComponentFlags::R),
-            (mask.g, vk::ColorComponentFlags::G),
-            (mask.b, vk::ColorComponentFlags::B),
-            (mask.a, vk::ColorComponentFlags::A),
-        ] {
-            if enabled {
-                color_mask |= bit;
-            }
-        }
-        let blend_op = vk_state::blend_op(blend.equation());
-        let src_factor = vk_state::blend_factor(blend.src_factor());
-        let dst_factor = vk_state::blend_factor(blend.dst_factor());
-        let color_blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(!matches!(blend, BlendFunction::Replace))
-            .color_blend_op(blend_op)
-            .src_color_blend_factor(src_factor)
-            .dst_color_blend_factor(dst_factor)
-            .alpha_blend_op(blend_op)
-            .src_alpha_blend_factor(src_factor)
-            .dst_alpha_blend_factor(dst_factor)
-            .color_write_mask(color_mask)];
-        // A pipeline without a color target blends into no attachment.
-        let color_blend_attachments = if desc.targets.color.is_some() { &color_blend_attachments[..] } else { &[] };
-        let color_blend_state = vk::PipelineColorBlendStateCreateInfo::default().attachments(color_blend_attachments);
-
-        // The state that commands set is dynamic in every pipeline, so
-        // binding one keeps what was set.
-        let mut dynamic_states = vec![
-            vk::DynamicState::VIEWPORT,
-            vk::DynamicState::SCISSOR,
-            vk::DynamicState::STENCIL_REFERENCE,
-            vk::DynamicState::BLEND_CONSTANTS,
-        ];
-        if self.line_widths.is_some() {
-            dynamic_states.push(vk::DynamicState::LINE_WIDTH);
-        }
-        let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
-
-        let (name, vertex, fragment) = (shader.program.name, shader.vertex, shader.fragment);
-        let shader_stages = [
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::VERTEX)
-                .module(vertex)
-                .name(c"main"),
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::FRAGMENT)
-                .module(fragment)
-                .name(c"main"),
-        ];
-        let render_pass = self.compatible_render_pass(desc.targets)?;
-        let create_info = vk::GraphicsPipelineCreateInfo::default()
-            .stages(&shader_stages)
-            .vertex_input_state(&vertex_input_state)
-            .input_assembly_state(&input_assembly_state)
-            .viewport_state(&viewport_state)
-            .rasterization_state(&raster_state)
-            .multisample_state(&multisample_state)
-            .depth_stencil_state(&depth_stencil_state)
-            .color_blend_state(&color_blend_state)
-            .dynamic_state(&dynamic_state)
-            .layout(self.pipeline_layout)
-            .render_pass(render_pass);
-        // SAFETY: the create info points at live state, and the modules,
-        // the layout and the render pass are this backend's.
-        let pipeline = unsafe { self.vk().create_graphics_pipelines(self.pipeline_cache, &[create_info], None) }
-            .map_err(|(_, error)| GpuError::Invalid(format!("{name} pipeline: {error}")))?[0];
-        self.device.shared.mark_pipeline_cache_dirty();
-        self.device.set_debug_name(pipeline, &format!("{name}_pipeline"));
-        Ok(pipeline)
-    }
-
     /// Takes a share of the descriptor set of `key`, which live bindings
     /// share, made on first use. [`release_sets`](Self::release_sets) gives
     /// it back.
@@ -1335,7 +1003,7 @@ impl VulkanGpu {
                                 .image_layout(texture.layout)
                         }
                         Some(Resource::Sampler(id)) => {
-                            let sampler = *self.samplers.get(id).ok_or(GpuError::UnknownId("sampler"))?;
+                            let (sampler, _) = *self.samplers.get(id).ok_or(GpuError::UnknownId("sampler"))?;
                             vk::DescriptorImageInfo::default().sampler(sampler)
                         }
                         _ if descriptor_type == vk::DescriptorType::SAMPLER => {
@@ -1439,112 +1107,6 @@ impl VulkanGpu {
         }
     }
 
-    /// The framebuffer of `render_pass` over the attachments, made on first
-    /// use.
-    fn framebuffer(
-        &mut self,
-        render_pass: vk::RenderPass,
-        color: Option<TextureId>,
-        depth_stencil: Option<TextureId>,
-        size: Size,
-    ) -> Result<vk::Framebuffer, GpuError> {
-        let key = FramebufferKey { render_pass, color, depth_stencil };
-        if let Some(&framebuffer) = self.framebuffers.get(&key) {
-            return Ok(framebuffer);
-        }
-        let views: Vec<vk::ImageView> = [color, depth_stencil]
-            .into_iter()
-            .flatten()
-            .map(|id| self.textures.get(id).map(|texture| texture.image.level_view()))
-            .collect::<Option<_>>()
-            .ok_or(GpuError::UnknownId("texture"))?;
-        let create_info = vk::FramebufferCreateInfo::default()
-            .render_pass(render_pass)
-            .attachments(&views)
-            .width(size.width)
-            .height(size.height)
-            .layers(1);
-        // SAFETY: the views are of live images of the pass's formats and of
-        // at least `size`.
-        let framebuffer =
-            unsafe { self.vk().create_framebuffer(&create_info, None) }.map_err(vk_error("creating a framebuffer"))?;
-        self.framebuffers.insert(key, framebuffer);
-        Ok(framebuffer)
-    }
-
-    /// Begins the render pass of `pass`, which the shared validation
-    /// passed, in `command_buffer`, and returns it and its attachments'
-    /// extent.
-    fn begin_render_pass(
-        &mut self,
-        command_buffer: vk::CommandBuffer,
-        pass: &PassDesc<'_>,
-    ) -> Result<(vk::RenderPass, vk::Extent2D), GpuError> {
-        let lookup = |id| self.textures.get(id).ok_or(GpuError::UnknownId("texture"));
-        let mut size = None;
-        let mut key = RenderPassKey { color: None, depth_stencil: None };
-        let mut clear_values = Vec::with_capacity(2);
-        if let Some(attachment) = pass.color {
-            let texture = lookup(attachment.texture)?;
-            size = Some(texture.size);
-            key.color = Some(AttachmentKey {
-                format: texture.vk_format,
-                layout: texture.layout,
-                load: attachment.load == LoadOp::Load,
-                stencil_load: false,
-                store: true,
-                stencil_store: false,
-            });
-            clear_values.push(match attachment.load {
-                LoadOp::Clear(color) => clear_color(color),
-                LoadOp::Load => vk::ClearValue::default(),
-            });
-        }
-        if let Some(attachment) = pass.depth_stencil {
-            let texture = lookup(attachment.texture)?;
-            size = Some(texture.size);
-            key.depth_stencil = Some(AttachmentKey {
-                format: texture.vk_format,
-                layout: texture.layout,
-                load: attachment.depth == LoadOp::Load,
-                stencil_load: texture.format.has_stencil() && attachment.stencil == LoadOp::Load,
-                store: attachment.depth_store == StoreOp::Store,
-                stencil_store: texture.format.has_stencil() && attachment.stencil_store == StoreOp::Store,
-            });
-            let depth = match attachment.depth {
-                LoadOp::Clear(depth) => depth,
-                LoadOp::Load => 0.0,
-            };
-            let stencil = match attachment.stencil {
-                LoadOp::Clear(stencil) => stencil,
-                LoadOp::Load => 0,
-            };
-            clear_values.push(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth, stencil } });
-        }
-        let size = size.ok_or_else(|| GpuError::Invalid(format!("{}: a pass without attachments", pass.label)))?;
-        let render_pass = self.render_pass(key)?;
-        let framebuffer = self.framebuffer(
-            render_pass,
-            pass.color.map(|attachment| attachment.texture),
-            pass.depth_stencil.map(|attachment| attachment.texture),
-            size,
-        )?;
-
-        let extent = vk::Extent2D { width: size.width, height: size.height };
-        let full = vk::Rect2D { offset: vk::Offset2D::default(), extent };
-        let begin_info = vk::RenderPassBeginInfo::default()
-            .render_pass(render_pass)
-            .framebuffer(framebuffer)
-            .render_area(full)
-            .clear_values(&clear_values);
-        let device = self.device.shared.device();
-        self.device.begin_debug_label(command_buffer, pass.label, [0.0, 0.0, 0.0, 0.0]);
-        // SAFETY: the command buffer is recording outside a render pass, and
-        // the framebuffer is of the render pass.
-        unsafe { device.cmd_begin_render_pass(command_buffer, &begin_info, vk::SubpassContents::INLINE) };
-        Ok((render_pass, extent))
-    }
-
     /// The format a texture of `format` has, `None` for a format no
     /// texture has.
     pub(crate) fn texture_format(&self, format: vk::Format) -> Option<TextureFormat> {
@@ -1571,11 +1133,16 @@ impl VulkanGpu {
         self.submit_batch(Some(command_buffer))
     }
 
-    /// Drops `command_buffer`, recording, unsubmitted.
+    /// Discards an unsubmitted command buffer, whether or not recording ended.
     pub(crate) fn abandon_recording(&mut self, command_buffer: vk::CommandBuffer) {
-        // SAFETY: the command buffer is recording, not pending.
-        let _ = unsafe { self.vk().reset_command_buffer(command_buffer, vk::CommandBufferResetFlags::empty()) };
-        self.free_command_buffers.push(command_buffer);
+        // SAFETY: the buffer belongs to this pool and was never submitted.
+        unsafe {
+            if self.vk().reset_command_buffer(command_buffer, vk::CommandBufferResetFlags::empty()).is_ok() {
+                self.free_command_buffers.push(command_buffer);
+            } else {
+                self.vk().free_command_buffers(self.command_pool, &[command_buffer]);
+            }
+        }
     }
 
     /// The render pass that draws over `texture`, a color render target,
@@ -1616,7 +1183,7 @@ impl VulkanGpu {
     /// ([`wait_before_using`](Self::wait_before_using)), as when nothing of
     /// a frame used it.
     pub(crate) fn take_waits_into_next_submit(&mut self, texture: TextureId) {
-        self.take_waits([texture]);
+        self.take_waits([texture], false);
     }
 
     /// Has the commands submitted from now on wait for every command
@@ -1669,6 +1236,37 @@ impl VulkanGpu {
             }
         }
         command_buffers.extend(recorded);
+        let submitted = self.submit_commands(&command_buffers);
+        // The batch consumes its semaphores even on failure. The surface
+        // can destroy them before the next submit.
+        self.waits.clear();
+        self.signals.clear();
+        self.timeline = false;
+        let fence = match submitted {
+            Ok(fence) => fence,
+            Err(error) => {
+                // A fence failure can leave buffers recording. A lost device
+                // can still have the submission pending, so leave those
+                // buffers with their pool until teardown.
+                if self.device.lost().is_none() {
+                    for buffer in command_buffers {
+                        self.abandon_recording(buffer);
+                    }
+                }
+                return Err(error);
+            }
+        };
+        let serial = self.next_serial;
+        self.in_flight.push_back(Submission { serial, fence, command_buffers });
+        self.next_serial = serial + 1;
+        // Saved off this thread once no new pipeline has come for a while,
+        // even if nothing is drawn after.
+        self.device.shared.schedule_pipeline_cache_save();
+        Ok(())
+    }
+
+    /// Ends and submits the batch, returning the fence that tracks it.
+    fn submit_commands(&mut self, command_buffers: &[vk::CommandBuffer]) -> Result<vk::Fence, GpuError> {
         let fence = match self.free_fences.pop() {
             // SAFETY: the fence's submission has finished.
             Some(fence) => unsafe { self.vk().reset_fences(&[fence]) }.map(|()| fence),
@@ -1690,7 +1288,7 @@ impl VulkanGpu {
             .wait_semaphore_values(&wait_values)
             .signal_semaphore_values(&signal_values);
         let mut submit_info = vk::SubmitInfo::default()
-            .command_buffers(&command_buffers)
+            .command_buffers(command_buffers)
             .wait_semaphores(&wait_semaphores)
             .wait_dst_stage_mask(&wait_stages)
             .signal_semaphores(&signal_semaphores);
@@ -1705,19 +1303,9 @@ impl VulkanGpu {
         });
         if let Err(error) = submitted {
             self.free_fences.push(fence);
-            self.free_command_buffers.extend(command_buffers);
             return Err(vk_error("submitting")(error));
         }
-        self.waits.clear();
-        self.signals.clear();
-        self.timeline = false;
-        let serial = self.next_serial;
-        self.in_flight.push_back(Submission { serial, fence, command_buffers });
-        self.next_serial = serial + 1;
-        // Saved off this thread once no new pipeline has come for a while,
-        // even if nothing is drawn after.
-        self.device.shared.schedule_pipeline_cache_save();
-        Ok(())
+        Ok(fence)
     }
 
     /// Blocks until the submit of `serial` has finished.
@@ -1732,7 +1320,8 @@ impl VulkanGpu {
             .ok_or_else(|| GpuError::Invalid(format!("submit {serial} was never made")))?
             .fence;
         // SAFETY: the fence is this backend's, and its submission was made.
-        unsafe { self.vk().wait_for_fences(&[fence], true, u64::MAX) }.map_err(vk_error("waiting for a submit"))?;
+        let waited = unsafe { self.vk().wait_for_fences(&[fence], true, u64::MAX) };
+        self.device.note_loss("waiting for a submit", waited).map_err(vk_error("waiting for a submit"))?;
         self.collect_garbage();
         Ok(())
     }
@@ -1742,14 +1331,14 @@ impl VulkanGpu {
     /// that a flush released them to.
     fn acquire_attachments(&mut self, command_buffer: vk::CommandBuffer, pass: &PassDesc<'_>) {
         let attachments = [pass.color.map(|color| color.texture), pass.depth_stencil.map(|depth| depth.texture)];
-        self.take_waits(attachments.into_iter().flatten());
         let loads = [
             pass.color.map(|attachment| (attachment.texture, attachment.load == LoadOp::Load)),
             pass.depth_stencil.map(|attachment| {
                 (attachment.texture, attachment.depth == LoadOp::Load || attachment.stencil == LoadOp::Load)
             }),
         ];
-        self.acquire(command_buffer, loads.into_iter().flatten());
+        let acquired = self.acquire(command_buffer, loads.into_iter().flatten());
+        self.take_waits(attachments.into_iter().flatten(), acquired);
         for id in attachments.into_iter().flatten() {
             if self.textures.get(id).is_some_and(|texture| texture.release_to.is_some()) && !self.drawn.contains(&id) {
                 self.drawn.push(id);
@@ -1817,50 +1406,6 @@ impl VulkanGpu {
 }
 
 /// What the checks read of `texture`.
-fn texture_info(texture: &Texture) -> Info {
-    Info { format: Some(texture.format), size: texture.size, usage: texture.usage }
-}
-
-/// A barrier that moves `texture` between queue families, in its resting
-/// layout.
-fn ownership_barrier(
-    texture: &Texture,
-    (from, to): (u32, u32),
-    (src_access, dst_access): (vk::AccessFlags, vk::AccessFlags),
-) -> vk::ImageMemoryBarrier<'static> {
-    vk::ImageMemoryBarrier::default()
-        .src_access_mask(src_access)
-        .dst_access_mask(dst_access)
-        .old_layout(texture.layout)
-        .new_layout(texture.layout)
-        .src_queue_family_index(from)
-        .dst_queue_family_index(to)
-        .image(texture.image.image())
-        .subresource_range(levels(texture.aspect, 0, texture.mip_levels))
-}
-
-/// Records a barrier between all memory accesses of `stages`.
-fn memory_barrier(
-    device: &ash::Device,
-    command_buffer: vk::CommandBuffer,
-    (src_stage, dst_stage): (vk::PipelineStageFlags, vk::PipelineStageFlags),
-    (src_access, dst_access): (vk::AccessFlags, vk::AccessFlags),
-) {
-    let barrier = vk::MemoryBarrier::default().src_access_mask(src_access).dst_access_mask(dst_access);
-    // SAFETY: the command buffer is recording outside a render pass.
-    unsafe {
-        device.cmd_pipeline_barrier(
-            command_buffer,
-            src_stage,
-            dst_stage,
-            vk::DependencyFlags::empty(),
-            &[barrier],
-            &[],
-            &[],
-        );
-    }
-}
-
 impl Gpu for VulkanGpu {
     fn caps(&self) -> &Caps {
         &self.caps
@@ -1970,11 +1515,14 @@ impl Gpu for VulkanGpu {
         let mut vk_usage = vk::ImageUsageFlags::empty();
         let mut features = vk::FormatFeatureFlags::empty();
         if usage.sampled {
-            vk_usage |= vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+            vk_usage |= vk::ImageUsageFlags::SAMPLED;
+            if !format.is_depth() {
+                vk_usage |= vk::ImageUsageFlags::TRANSFER_DST;
+            }
             features |= vk::FormatFeatureFlags::SAMPLED_IMAGE;
         }
         if usage.render_target {
-            if has_depth(format) {
+            if format.is_depth() {
                 vk_usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
                 features |= vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT;
             } else {
@@ -2028,19 +1576,7 @@ impl Gpu for VulkanGpu {
             desc.label,
         )
         .ok_or_else(|| GpuError::Invalid(format!("{}: Vulkan couldn't make the texture", desc.label)))?;
-        // Alpha-only formats aren't core Vulkan: an `A8Unorm` texture is a
-        // red one whose view reads red as alpha.
-        let components = if format == TextureFormat::A8Unorm {
-            vk::ComponentMapping {
-                r: vk::ComponentSwizzle::ZERO,
-                g: vk::ComponentSwizzle::ZERO,
-                b: vk::ComponentSwizzle::ZERO,
-                a: vk::ComponentSwizzle::R,
-            }
-        } else {
-            vk::ComponentMapping::default()
-        };
-        if !image.create_view(self.vk(), vk_format, components, aspect, mip_levels) {
+        if !image.create_view(self.vk(), vk_format, aspect, mip_levels) {
             image.destroy(self.device.shared.device(), &mut self.allocator);
             return Err(GpuError::Invalid(format!("{}: Vulkan couldn't make the texture's view", desc.label)));
         }
@@ -2249,36 +1785,72 @@ impl Gpu for VulkanGpu {
 
     fn create_sampler(&mut self, state: SamplerState) -> Result<SamplerId, GpuError> {
         let filter = match state.filter {
-            TextureFilterType::Linear => vk::Filter::LINEAR,
-            TextureFilterType::Nearest => vk::Filter::NEAREST,
+            TextureFilterType::Linear if state.compare.is_none() || self.depth16_linear_filtering => vk::Filter::LINEAR,
+            TextureFilterType::Linear | TextureFilterType::Nearest => vk::Filter::NEAREST,
         };
         let address_mode = |wrap| match wrap {
             TextureWrapType::Repeat => vk::SamplerAddressMode::REPEAT,
             TextureWrapType::Clamp => vk::SamplerAddressMode::CLAMP_TO_EDGE,
         };
+        let mipmapped = state.uses_mipmaps();
         let mut create_info = vk::SamplerCreateInfo::default()
             .mag_filter(filter)
             .min_filter(filter)
-            .mipmap_mode(if state.mipmapped { vk::SamplerMipmapMode::LINEAR } else { vk::SamplerMipmapMode::NEAREST })
+            .mipmap_mode(if mipmapped { vk::SamplerMipmapMode::LINEAR } else { vk::SamplerMipmapMode::NEAREST })
             .address_mode_u(address_mode(state.wrap_u))
             .address_mode_v(address_mode(state.wrap_v))
             .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
             .min_lod(0.0)
             // Without mips, level 0 only.
-            .max_lod(if state.mipmapped { vk::LOD_CLAMP_NONE } else { 0.0 });
+            .max_lod(if mipmapped { vk::LOD_CLAMP_NONE } else { 0.0 });
         let anisotropy = state.anisotropy();
         if anisotropy > 1 && self.device.shared.enabled_features().sampler_anisotropy == vk::TRUE {
             let max = self.device.shared.properties().limits.max_sampler_anisotropy;
             create_info = create_info.anisotropy_enable(true).max_anisotropy(max.min(f32::from(anisotropy)));
         }
+        if let Some(compare) = state.compare {
+            create_info = create_info.compare_enable(true).compare_op(crate::vk_state::compare_op(compare));
+        }
         // SAFETY: the create info is valid for the device.
         let sampler = unsafe { self.vk().create_sampler(&create_info, None) }.map_err(vk_error("sampler"))?;
-        Ok(self.samplers.insert(sampler))
+        Ok(self.samplers.insert((sampler, state.compare.is_some())))
     }
 
     fn create_shader(&mut self, key: &ShaderKey) -> Result<ShaderId, GpuError> {
         let shader = self.compile(key)?;
         Ok(self.shaders.insert(shader))
+    }
+
+    fn prepares_shaders(&self) -> bool {
+        true
+    }
+
+    /// Compiles the stages to SPIR-V on the job's thread, into the
+    /// process's stages (`shaders::compile_program`), which the shader's
+    /// modules are made of.
+    fn prepare_shader(&mut self, key: &ShaderKey) -> Option<CompileJob> {
+        let program = key.program();
+        let source = program.sources.glsl?;
+        let defines = defines(key);
+        Some(Box::new(move || {
+            // A stage that fails or panics here fails as the shader's
+            // compile again, on the thread that makes it.
+            if std::panic::catch_unwind(|| {
+                for stage in [Stage::Vertex, Stage::Fragment] {
+                    if let Ok(composed) = shaders::compose(source, program, stage, &defines) {
+                        let _ = shaders::compile_program(stage, &composed);
+                    }
+                }
+            })
+            .is_err()
+            {
+                tracing::error!(
+                    target: crate::log_target::RENDER,
+                    program = program.name,
+                    "A prepared Vulkan shader compile panicked; create_shader compiles it"
+                );
+            }
+        }))
     }
 
     fn create_pipeline(&mut self, desc: &PipelineDesc<'_>) -> Result<PipelineId, GpuError> {
@@ -2288,11 +1860,27 @@ impl Gpu for VulkanGpu {
         Ok(self.dependents.insert_pipeline(&mut self.pipelines, desc.shader, Pipeline { pipeline, tags }))
     }
 
+    fn prepares_pipelines(&self) -> bool {
+        true
+    }
+
+    /// Builds the pipeline on the job's thread, which the `create_pipeline`
+    /// of an equal `desc` takes.
+    fn prepare_pipeline(&mut self, desc: &PipelineDesc<'_>) -> Option<CompileJob> {
+        let inputs = self.pipeline_inputs(desc).ok()?;
+        let (device, cache, layout) = (self.vk().clone(), self.pipeline_cache, self.pipeline_layout);
+        let (prepared, job) = Prepared::new(move || build_pipeline(&device, cache, layout, &inputs));
+        if let Some(Ok(pipeline)) = self.prepared_pipelines.insert(desc.to_key(), prepared).and_then(Prepared::take) {
+            self.discard(Garbage::Pipeline(pipeline));
+        }
+        Some(job)
+    }
+
     fn create_bindings(&mut self, desc: &BindingsDesc<'_>) -> Result<BindingsId, GpuError> {
         let shader = self.shaders.require(desc.shader)?;
         let elements = {
             let (buffer, texture) = self.lookup();
-            let sampler = |id| self.samplers.contains_key(id);
+            let sampler = |id| self.samplers.get(id).map(|&(_, compare)| SamplerInfo { compare });
             let lookup = Lookup { buffer: &buffer, texture: &texture, sampler: &sampler };
             validation::check_bindings(
                 desc,
@@ -2358,11 +1946,18 @@ impl Gpu for VulkanGpu {
                 }
             }
             ResourceId::Sampler(id) => {
-                if let Some(sampler) = self.samplers.remove(id) {
+                if let Some((sampler, _)) = self.samplers.remove(id) {
                     self.discard(Garbage::Sampler(sampler));
                 }
             }
             ResourceId::Shader(id) => {
+                let unused: Vec<_> =
+                    self.prepared_pipelines.extract_if(|key, _| key.shader == id).map(|(_, p)| p).collect();
+                for prepared in unused {
+                    if let Some(Ok(pipeline)) = prepared.take() {
+                        self.discard(Garbage::Pipeline(pipeline));
+                    }
+                }
                 if let Some(shader) = self.shaders.remove(id) {
                     // SAFETY: the pipelines made of the modules don't need
                     // them, and nothing else does.
@@ -2620,8 +2215,8 @@ impl Gpu for VulkanGpu {
         }
         let readback = validation::check_readback(self.textures.get(texture).map(texture_info), region)?;
         let frame = self.frame()?;
-        self.acquire(frame, [(texture, true)]);
-        self.take_waits([texture]);
+        let acquired = self.acquire(frame, [(texture, true)]);
+        self.take_waits([texture], acquired);
         let entry = self.textures.get(texture).ok_or(GpuError::UnknownId("texture"))?;
         let (image, layout) = (entry.image.image(), entry.layout);
         let staging = BufferAllocation::create(
@@ -2714,6 +2309,11 @@ impl Gpu for VulkanGpu {
 impl Drop for VulkanGpu {
     fn drop(&mut self) {
         self.device.wait_idle("dropping a VulkanGpu");
+        for (_, prepared) in std::mem::take(&mut self.prepared_pipelines) {
+            if let Some(Ok(pipeline)) = prepared.take() {
+                self.discard(Garbage::Pipeline(pipeline));
+            }
+        }
         self.collect_garbage();
         let (device, allocator) = (self.device.shared.device(), &mut self.allocator);
         for (_, buffer) in self.buffers.drain() {
@@ -2760,7 +2360,7 @@ impl Drop for VulkanGpu {
                 device.destroy_shader_module(shader.vertex, None);
                 device.destroy_shader_module(shader.fragment, None);
             }
-            for (_, sampler) in self.samplers.drain() {
+            for (_, (sampler, _)) in self.samplers.drain() {
                 device.destroy_sampler(sampler, None);
             }
             device.destroy_sampler(self.placeholder_sampler, None);

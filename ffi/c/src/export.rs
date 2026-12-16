@@ -5,9 +5,9 @@
 use core::cell::Cell;
 use core::marker::PhantomData;
 
+use crate::diagnostic;
 use crate::error::Error;
 use crate::generated::types::{MLN_STATUS_OK, mln_diagnostic, mln_status};
-use crate::{diagnostic, log_target};
 
 /// The body of a C entry point that returns `mln_status`:
 ///
@@ -62,12 +62,11 @@ pub(crate) fn panicked(message: &str) -> Error {
 }
 
 /// Runs the `body` of an entry point that returns nothing, such as a
-/// release, and logs a panic in it instead of unwinding into the caller.
+/// release, and survives a panic in it, which the panic hook reports, instead
+/// of unwinding into the caller.
 pub(crate) fn catch_and_log(body: impl FnOnce()) {
     crate::logging::install_logger();
-    if let Err(message) = mln_engine::exec::panic::catch(body) {
-        tracing::error!(target: log_target::CRASH, error = panicked(&message).message(), "A panic in the library was caught");
-    }
+    let _ = mln_engine::exec::panic::catch(body);
 }
 
 /// Writes `result`'s diagnostic, an empty one on success, and returns its

@@ -340,7 +340,7 @@ fn the_sky_and_the_projection_change_and_reset() {
     assert_eq!(root_property(&style, "projection").as_deref(), Some(r#"{"type":"globe"}"#));
     assert_eq!(
         style.projection().evaluate(0.0),
-        crate::types::ProjectionDefinition::new(crate::types::ProjectionType::VerticalPerspective)
+        crate::types::ProjectionDefinition::new(crate::types::ProjectionName::VERTICAL_PERSPECTIVE)
     );
 
     assert_fails(
@@ -362,22 +362,34 @@ fn the_sky_and_the_projection_change_and_reset() {
 }
 
 #[test]
+fn a_sky_without_properties_reads_as_an_empty_object() {
+    let mut style = loaded_style();
+    assert_eq!(root_property(&style, "sky"), None);
+    style.load_json(r#"{"version":8,"sources":{},"layers":[],"sky":{}}"#);
+    assert_eq!(root_property(&style, "sky").as_deref(), Some("{}"));
+    style.set_root_property_json("sky", "null").unwrap();
+    assert_eq!(root_property(&style, "sky"), None);
+    style.set_root_property_json("sky", "{}").unwrap();
+    assert_eq!(root_property(&style, "sky").as_deref(), Some("{}"));
+}
+
+#[test]
 fn a_registered_projection_reads_back_by_its_name() {
     let mut style = loaded_style();
     style.set_root_property_json("projection", r#"{"type":"EPSG:3413"}"#).unwrap();
     assert_eq!(root_property(&style, "projection").as_deref(), Some(r#"{"type":"EPSG:3413"}"#));
-    assert_eq!(style.projection().registered_name(), Some("EPSG:3413"));
+    assert_eq!(style.projection().plain_name(), Some("EPSG:3413"));
 
     style.set_root_property_json("projection", r#"{"type":"mercator"}"#).unwrap();
     assert_eq!(root_property(&style, "projection").as_deref(), Some(r#"{"type":"mercator"}"#));
-    assert_eq!(style.projection().registered_name(), None);
+    assert_eq!(style.projection().plain_name(), Some("mercator"));
 }
 
 #[test]
 fn the_projection_reads_the_global_state() {
-    use crate::types::{ProjectionDefinition, ProjectionType};
-    let globe = ProjectionDefinition::new(ProjectionType::VerticalPerspective);
-    let mercator = ProjectionDefinition::new(ProjectionType::Mercator);
+    use crate::types::{ProjectionDefinition, ProjectionName};
+    let globe = ProjectionDefinition::new(ProjectionName::VERTICAL_PERSPECTIVE);
+    let mercator = ProjectionDefinition::new(ProjectionName::MERCATOR);
     let mut style = Style::new(StyleRegistry::with_builtins());
     style.load_json(
         r#"{"version":8,"sources":{},"layers":[],
@@ -493,12 +505,14 @@ fn add_layer_json_accepts_any_source_kind_on_every_source_type() {
     use crate::source::style_source_entry;
     use crate::sources::{GeoJsonSourceType, RasterDemSourceType};
 
-    let any_type: &'static dyn ErasedStyleLayerType = DynamicStyleLayerType::leak(DynamicLayerDesc {
-        info: LayerTypeInfo { name: "test:any-source", source: SourceKind::Any, from_json: true },
-        properties: Vec::new(),
-        reports_content_elevation: false,
-    })
-    .unwrap();
+    let any_type: Arc<dyn ErasedStyleLayerType> = Arc::new(
+        DynamicStyleLayerType::new(DynamicLayerDesc {
+            info: LayerTypeInfo::borrowed("test:any-source", SourceKind::Any, true),
+            properties: Vec::new(),
+            reports_content_elevation: false,
+        })
+        .unwrap(),
+    );
     let registry = Arc::new(StyleRegistry::new(
         Functions::with_builtins(),
         [any_type],

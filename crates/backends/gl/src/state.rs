@@ -230,19 +230,23 @@ impl State {
             unsafe { gl.depth_func(enums::compare_function(depth.func)) };
         }
         self.set_depth_mask(gl, depth.mask == DepthMaskType::ReadWrite);
-        if changed(&mut self.depth_range, depth.range) {
-            // `glDepthRange` on desktop OpenGL, which has `glDepthRangef`
-            // only from 4.1, and `glDepthRangef` on OpenGL ES.
-            let (near, far) = depth.range;
-            // SAFETY: GL clamps the range.
-            unsafe { gl.depth_range(f64::from(near), f64::from(far)) };
-        }
+        self.set_depth_range(gl, depth.range);
     }
 
     fn set_depth_mask(&mut self, gl: &Gl, write: bool) {
         if changed(&mut self.depth_mask, write) {
             // SAFETY: no preconditions.
             unsafe { gl.depth_mask(write) };
+        }
+    }
+
+    fn set_depth_range(&mut self, gl: &Gl, range: (f32, f32)) {
+        if changed(&mut self.depth_range, range) {
+            // `glDepthRange` on desktop OpenGL, which has `glDepthRangef`
+            // only from 4.1, and `glDepthRangef` on OpenGL ES.
+            let (near, far) = range;
+            // SAFETY: GL clamps the range.
+            unsafe { gl.depth_range(f64::from(near), f64::from(far)) };
         }
     }
 
@@ -395,6 +399,9 @@ impl State {
                 unsafe { gl.clear_depth(f64::from(depth)) };
             }
             self.set_depth_mask(gl, true);
+            // Reset to the full depth range: some Mali drivers (T720/T760)
+            // apply the active depth range to `glClear(GL_DEPTH_BUFFER_BIT)`.
+            self.set_depth_range(gl, (0.0, 1.0));
         }
         if let Some(stencil) = stencil {
             mask |= glow::STENCIL_BUFFER_BIT;

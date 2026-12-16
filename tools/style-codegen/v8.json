@@ -243,7 +243,7 @@
       },
       "sdk-support": {
         "basic functionality": {
-          "js": "https://github.com/maplibre/maplibre-gl-js/issues/6637",
+          "js": "6.7.0",
           "android": "11.13.0",
           "ios": "6.18.0"
         }
@@ -302,7 +302,19 @@
     },
     "url": {
       "type": "string",
-      "doc": "A URL to a TileJSON resource. Supported protocols are `http:` and `https:`."
+      "doc": "A URL to a TileJSON resource. Supported protocols are `http:` and `https:`. A key in the source definition overrides the same key in the TileJSON.",
+      "sdk-support": {
+        "basic functionality": {
+          "js": "supported",
+          "android": "supported",
+          "ios": "supported"
+        },
+        "source keys override TileJSON": {
+          "js": "supported",
+          "android": "https://github.com/maplibre/maplibre-native/issues/4885",
+          "ios": "https://github.com/maplibre/maplibre-native/issues/4885"
+        }
+      }
     },
     "tiles": {
       "type": "array",
@@ -349,10 +361,10 @@
     "sparse": {
       "type": "boolean",
       "default": false,
-      "doc": "Experimental. Whether the tileset is sparse. When `true`, an empty tile response (HTTP 204, or no tile data from an archive such as PMTiles) means the tileset has no tile there at that zoom level, and a renderer may use a tile from a lower zoom level in its place. When `false`, an empty tile response means the tile is in the tileset and has nothing at that place.",
+      "doc": "Experimental. Whether the tileset is sparse (leaves tiles out). When `true`, a tile the server answers with a 404 (Not Found) is drawn from the nearest ancestor tile that exists, up to 10 zoom levels up and no lower than `minzoom`, sliced. When no ancestor in reach exists, the tile is empty. When `false`, a tile the server answers with a 404 is empty. Either way, a response without content, such as a 204 (No Content), is a tile that exists and has nothing in it.",
       "sdk-support": {
         "basic functionality": {
-          "js": "https://github.com/maplibre/maplibre-gl-js/issues/3990",
+          "js": "6.17.0",
           "android": "https://github.com/maplibre/maplibre-native/issues/4767",
           "ios": "https://github.com/maplibre/maplibre-native/issues/4767"
         }
@@ -431,7 +443,19 @@
     },
     "url": {
       "type": "string",
-      "doc": "A URL to a TileJSON resource. Supported protocols are `http:` and `https:`."
+      "doc": "A URL to a TileJSON resource. Supported protocols are `http:` and `https:`. A key in the source definition overrides the same key in the TileJSON.",
+      "sdk-support": {
+        "basic functionality": {
+          "js": "supported",
+          "android": "supported",
+          "ios": "supported"
+        },
+        "source keys override TileJSON": {
+          "js": "supported",
+          "android": "https://github.com/maplibre/maplibre-native/issues/4885",
+          "ios": "https://github.com/maplibre/maplibre-native/issues/4885"
+        }
+      }
     },
     "tiles": {
       "type": "array",
@@ -525,7 +549,19 @@
     },
     "url": {
       "type": "string",
-      "doc": "A URL to a TileJSON resource. Supported protocols are `http:` and `https:`."
+      "doc": "A URL to a TileJSON resource. Supported protocols are `http:` and `https:`. A key in the source definition overrides the same key in the TileJSON.",
+      "sdk-support": {
+        "basic functionality": {
+          "js": "supported",
+          "android": "supported",
+          "ios": "supported"
+        },
+        "source keys override TileJSON": {
+          "js": "supported",
+          "android": "https://github.com/maplibre/maplibre-native/issues/4885",
+          "ios": "https://github.com/maplibre/maplibre-native/issues/4885"
+        }
+      }
     },
     "tiles": {
       "type": "array",
@@ -635,7 +671,7 @@
       "sdk-support": {
         "basic functionality": {
           "js": "3.4.0",
-          "ios": "https://github.com/maplibre/maplibre-native/issues/2358",
+          "ios": "https://github.com/maplibre/maplibre-native/issues/2783",
           "android": "https://github.com/maplibre/maplibre-native/issues/2783"
         }
       }
@@ -953,7 +989,7 @@
     },
     "filter": {
       "type": "filter",
-      "doc": "A expression specifying conditions on source features. Only features that match the filter are displayed. Zoom expressions in filters are only evaluated at integer zoom levels. The [`feature-state`](expressions/#feature-state) expression is not supported in filter expressions. The [`pitch`](expressions/#pitch) and [`bearing`](expressions/#bearing) expressions are supported only in the filters of `symbol` layers."
+      "doc": "A expression specifying conditions on source features. Only features that match the filter are displayed. Zoom expressions in filters are only evaluated at integer zoom levels. The [`feature-state`](expressions/#feature-state) expression is not supported in filter expressions. The [`pitch`](expressions/#pitch), [`bearing`](expressions/#bearing) and [`distance-from-camera`](expressions/#distance-from-camera) expressions are supported only in the filters of `symbol` layers."
     },
     "layout": {
       "type": "layout",
@@ -1208,7 +1244,7 @@
       "default": 0,
       "minimum": 0,
       "units": "meters",
-      "doc": "The distance from each fill extrusion corner, measured along the adjacent edges, that is replaced by a rounded corner. A value of `0` disables rounded corners.",
+      "doc": "The distance from each fill extrusion corner, measured along the adjacent edges, that is replaced by a rounded corner. A value of `0` disables rounded corners. Applies only when [`fill-extrusion-roof-shape`](layers/#fill-extrusion-roof-shape) is `flat`.",
       "sdk-support": {
         "basic functionality": {
           "js": "6.2.0",
@@ -1217,6 +1253,93 @@
         }
       },
       "property-type": "constant"
+    },
+    "fill-extrusion-roof-shape": {
+      "type": "enum",
+      "values": {
+        "flat": {
+          "doc": "A flat roof matching the top of a simple extrusion."
+        },
+        "skillion": {
+          "doc": "A single-pitch shed roof."
+        },
+        "gabled": {
+          "doc": "A two-sided gabled roof with vertical gable walls."
+        },
+        "hipped": {
+          "doc": "A roof that slopes down to the eaves on all sides."
+        },
+        "half_hipped": {
+          "doc": "A gabled roof with hips on the short ends."
+        },
+        "pyramidal": {
+          "doc": "A roof that rises to a single apex."
+        },
+        "mansard": {
+          "doc": "A roof with a shallow upper slope and a steep lower slope on each side."
+        },
+        "gambrel": {
+          "doc": "A two-sided roof with a shallow upper slope and a steep lower slope."
+        },
+        "saltbox": {
+          "doc": "An asymmetrical two-sided roof with one long and one short slope."
+        },
+        "round": {
+          "doc": "A vaulted roof approximated by a sequence of planes."
+        },
+        "dome": {
+          "doc": "A dome profile extruded radially over the footprint."
+        }
+      },
+      "default": "flat",
+      "doc": "The LOD2 roof shape used when extruding the fill. Values are a subset of Overture Maps `roof_shape`. Unknown values fall back to `flat`.\n![fill-extrusion-roof-shape values](assets/fill-extrusion-roof-shape.png)",
+      "sdk-support": {
+        "basic functionality": {
+          "js": "https://github.com/maplibre/maplibre-gl-js/issues/9203",
+          "android": "https://github.com/maplibre/maplibre-native/issues/5195",
+          "ios": "https://github.com/maplibre/maplibre-native/issues/5195"
+        },
+        "data-driven styling": {
+          "js": "https://github.com/maplibre/maplibre-gl-js/issues/9203",
+          "android": "https://github.com/maplibre/maplibre-native/issues/5195",
+          "ios": "https://github.com/maplibre/maplibre-native/issues/5195"
+        }
+      },
+      "expression": {
+        "interpolated": false,
+        "parameters": [
+          "zoom",
+          "feature"
+        ]
+      },
+      "property-type": "data-driven"
+    },
+    "fill-extrusion-roof-direction": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 360,
+      "units": "degrees",
+      "doc": "The direction in which the main roof slope descends, measured in degrees clockwise from north, matching OSM `roof:direction`. For example, `90` means the slope faces east. If omitted, the roof orientation is inferred from the building footprint, typically aligning the ridge with its longest axis.",
+      "sdk-support": {
+        "basic functionality": {
+          "js": "https://github.com/maplibre/maplibre-gl-js/issues/9203",
+          "android": "https://github.com/maplibre/maplibre-native/issues/5195",
+          "ios": "https://github.com/maplibre/maplibre-native/issues/5195"
+        },
+        "data-driven styling": {
+          "js": "https://github.com/maplibre/maplibre-gl-js/issues/9203",
+          "android": "https://github.com/maplibre/maplibre-native/issues/5195",
+          "ios": "https://github.com/maplibre/maplibre-native/issues/5195"
+        }
+      },
+      "expression": {
+        "interpolated": false,
+        "parameters": [
+          "zoom",
+          "feature"
+        ]
+      },
+      "property-type": "data-driven"
     }
   },
   "layout_line": {
@@ -2311,7 +2434,7 @@
           "ios": "4.0.0"
         },
         "local fonts": {
-          "js": "https://github.com/maplibre/maplibre-gl-js/issues/3302",
+          "js": "5.11.0",
           "android": "https://github.com/maplibre/maplibre-native/issues/165",
           "ios": "https://github.com/maplibre/maplibre-native/issues/165"
         },
@@ -2629,8 +2752,8 @@
         },
         "data-driven styling": {
           "js": "3.3.0",
-          "ios": "https://github.com/maplibre/maplibre-native/issues/2358",
-          "android": "https://github.com/maplibre/maplibre-native/issues/2358"
+          "ios": "6.8.0",
+          "android": "11.6.0"
         },
         "[`global-state`](expressions/#global-state) expression": {
           "js": "5.7.0",
@@ -3145,7 +3268,7 @@
       ],
       "sdk-support": {
         "basic functionality": {
-          "js": "https://github.com/maplibre/maplibre-gl-js/issues/644",
+          "js": "6.6.0",
           "android": "https://github.com/maplibre/maplibre-native/issues/1929",
           "ios": "https://github.com/maplibre/maplibre-native/issues/1929"
         }
@@ -3302,7 +3425,8 @@
         "zoom",
         "feature",
         "pitch",
-        "bearing"
+        "bearing",
+        "distance-from-camera"
       ]
     },
     "property-type": "data-driven"
@@ -3575,8 +3699,8 @@
         "sdk-support": {
           "basic functionality": {
             "js": "6.6.0",
-            "android": "https://github.com/maplibre/maplibre-native/issues/4401",
-            "ios": "https://github.com/maplibre/maplibre-native/issues/4401"
+            "android": "13.7.1",
+            "ios": "6.31.0"
           }
         }
       },
@@ -3657,7 +3781,7 @@
         }
       },
       "in": {
-        "doc": "Determines whether an item exists in an array or a substring exists in a string.\n\n - [Measure distances](https://maplibre.org/maplibre-gl-js/docs/examples/measure-distances/)",
+        "doc": "Determines whether an item exists in an array or a substring exists in a string.\n\n - [Select features with boxZoomEnd callback](https://maplibre.org/maplibre-gl-js/docs/examples/select-features-with-boxzoomend-callback/)",
         "syntax": {
           "overloads": [
             {
@@ -4020,8 +4144,8 @@
         "sdk-support": {
           "basic functionality": {
             "js": "0.49.0",
-            "ios": "https://github.com/maplibre/maplibre-native/issues/2784",
-            "android": "https://github.com/maplibre/maplibre-native/issues/2784"
+            "ios": "7.0.0",
+            "android": "13.7.1"
           }
         }
       },
@@ -4059,8 +4183,8 @@
         "sdk-support": {
           "basic functionality": {
             "js": "0.49.0",
-            "ios": "https://github.com/maplibre/maplibre-native/issues/2784",
-            "android": "https://github.com/maplibre/maplibre-native/issues/2784"
+            "ios": "7.0.0",
+            "android": "13.7.1"
           }
         }
       },
@@ -4097,7 +4221,7 @@
         "group": "Ramps, scales, curves",
         "sdk-support": {
           "basic functionality": {
-            "js": "https://github.com/maplibre/maplibre-gl-js/issues/9011",
+            "js": "6.19.0",
             "android": "https://github.com/maplibre/maplibre-native/issues/4970",
             "ios": "https://github.com/maplibre/maplibre-native/issues/4970"
           }
@@ -4136,7 +4260,7 @@
         "group": "Ramps, scales, curves",
         "sdk-support": {
           "basic functionality": {
-            "js": "https://github.com/maplibre/maplibre-gl-js/issues/9051",
+            "js": "6.19.0",
             "android": "https://github.com/maplibre/maplibre-native/issues/5000",
             "ios": "https://github.com/maplibre/maplibre-native/issues/5000"
           }
@@ -4998,7 +5122,7 @@
         "group": "Camera",
         "sdk-support": {
           "basic functionality": {
-            "js": "https://github.com/maplibre/maplibre-gl-js/issues/8671",
+            "js": "6.21.0",
             "android": "https://github.com/maplibre/maplibre-native/issues/4077",
             "ios": "https://github.com/maplibre/maplibre-native/issues/4077"
           }
@@ -5027,7 +5151,33 @@
         "group": "Camera",
         "sdk-support": {
           "basic functionality": {
-            "js": "https://github.com/maplibre/maplibre-gl-js/issues/8671",
+            "js": "6.21.0",
+            "android": "https://github.com/maplibre/maplibre-native/issues/4077",
+            "ios": "https://github.com/maplibre/maplibre-native/issues/4077"
+          }
+        }
+      },
+      "distance-from-camera": {
+        "doc": "Returns how far the symbol is from the camera, measured along the camera's view and relative to the center of the map: `1` at the center and everywhere on a map without pitch, `2` twice as far as the center and `0.5` half as far. Use it to hide symbols that are too far from the camera, such as those near the horizon of a pitched map, or too close to it. It can be used only in the filter of a symbol layer, where it is evaluated each time symbols are placed.\n\n![Side view of a camera pitched 60° and the matching screen: the map center is at 1, the bottom of the screen at 0.63 and the top at 2.37](assets/distance-from-camera.svg)",
+        "syntax": {
+          "overloads": [
+            {
+              "parameters": [],
+              "output-type": "number"
+            }
+          ]
+        },
+        "example": [
+          "<",
+          [
+            "distance-from-camera"
+          ],
+          3
+        ],
+        "group": "Camera",
+        "sdk-support": {
+          "basic functionality": {
+            "js": "https://github.com/maplibre/maplibre-gl-js/issues/9321",
             "android": "https://github.com/maplibre/maplibre-native/issues/4077",
             "ios": "https://github.com/maplibre/maplibre-native/issues/4077"
           }
@@ -6427,6 +6577,29 @@
           "ios": "7.0.0"
         }
       }
+    },
+    "shadow-intensity": {
+      "type": "number",
+      "property-type": "data-constant",
+      "default": 0,
+      "minimum": 0,
+      "maximum": 1,
+      "expression": {
+        "interpolated": true,
+        "parameters": [
+          "zoom"
+        ]
+      },
+      "transition": true,
+      "doc": "Intensity of shadows cast by the light (on a scale from 0 to 1). Higher numbers produce darker shadows; `0` disables shadows. **Note:** this property is experimental and not yet implemented in any SDK.",
+      "example": 0.5,
+      "sdk-support": {
+        "basic functionality": {
+          "js": "https://github.com/maplibre/maplibre-gl-js/issues/8830",
+          "android": "https://github.com/maplibre/maplibre-native/issues/4802",
+          "ios": "https://github.com/maplibre/maplibre-native/issues/4802"
+        }
+      }
     }
   },
   "sky": {
@@ -6814,7 +6987,7 @@
       "doc": "Controls how the layer is composited with the content already rendered beneath it. Unlike per-feature opacity properties such as `fill-opacity`, this property affects the final composited layer output and determines how it interacts with the existing map contents.\n\n![fill-layer-blend examples](assets/fill-layer-blend.svg)",
       "sdk-support": {
         "basic functionality": {
-          "js": "https://github.com/maplibre/maplibre-gl-js/issues/48",
+          "js": "6.20.0",
           "android": "https://github.com/maplibre/maplibre-native/issues/2963",
           "ios": "https://github.com/maplibre/maplibre-native/issues/2963"
         }
@@ -6839,9 +7012,9 @@
           "ios": "3.5.0"
         },
         "SDF fill pattern colorization": {
-          "js": "https://github.com/maplibre/maplibre-gl-js/issues/8342",
-          "android": "https://github.com/maplibre/maplibre-native/issues/4526",
-          "ios": "https://github.com/maplibre/maplibre-native/issues/4526"
+          "js": "6.8.0",
+          "android": "13.7.1",
+          "ios": "7.0.0"
         },
         "[`global-state`](expressions/#global-state) expression": {
           "js": "5.6.0",
@@ -7002,9 +7175,9 @@
       "doc": "The distance from each fill corner, measured along the adjacent edges, that is replaced by a rounded corner. A value of `0` disables rounded corners.",
       "sdk-support": {
         "basic functionality": {
-          "js": "https://github.com/maplibre/maplibre-gl-js/issues/9122",
-          "android": "https://github.com/maplibre/maplibre-native/issues/4670",
-          "ios": "https://github.com/maplibre/maplibre-native/issues/4670"
+          "js": "6.21.0",
+          "android": "13.8.0",
+          "ios": "7.1.0"
         }
       },
       "expression": {
@@ -7036,7 +7209,7 @@
           "ios": "7.0.0"
         },
         "data-driven styling": {
-          "js": "https://github.com/maplibre/maplibre-gl-js/issues/4492",
+          "js": "6.20.0",
           "android": "https://github.com/maplibre/maplibre-native/issues/5047",
           "ios": "https://github.com/maplibre/maplibre-native/issues/5047"
         }
@@ -7090,6 +7263,65 @@
           "feature",
           "feature-state",
           "elevation"
+        ]
+      },
+      "property-type": "data-driven"
+    },
+    "fill-extrusion-roof-color": {
+      "type": "color",
+      "doc": "The color of roof surfaces. Defaults to [`fill-extrusion-color`](layers/#fill-extrusion-color). Wall surfaces, including gable ends, keep their original color. The alpha component of the roof color is ignored. Use [`fill-extrusion-opacity`](layers/#fill-extrusion-opacity) to set the opacity of both the roof and the walls.",
+      "transition": true,
+      "requires": [
+        {
+          "!": "fill-extrusion-pattern"
+        }
+      ],
+      "sdk-support": {
+        "basic functionality": {
+          "js": "https://github.com/maplibre/maplibre-gl-js/issues/9203",
+          "android": "https://github.com/maplibre/maplibre-native/issues/5195",
+          "ios": "https://github.com/maplibre/maplibre-native/issues/5195"
+        },
+        "data-driven styling": {
+          "js": "https://github.com/maplibre/maplibre-gl-js/issues/9203",
+          "android": "https://github.com/maplibre/maplibre-native/issues/5195",
+          "ios": "https://github.com/maplibre/maplibre-native/issues/5195"
+        }
+      },
+      "expression": {
+        "interpolated": true,
+        "parameters": [
+          "zoom",
+          "feature",
+          "feature-state"
+        ]
+      },
+      "property-type": "data-driven"
+    },
+    "fill-extrusion-roof-height": {
+      "type": "number",
+      "minimum": 0,
+      "units": "meters",
+      "doc": "The vertical distance in meters from the eaves to the highest point of the roof. Increasing this value lowers the eaves without changing [`fill-extrusion-height`](layers/#fill-extrusion-height). The eaves cannot fall below [`fill-extrusion-base`](layers/#fill-extrusion-base). When omitted, the roof height is derived from the building footprint and roof shape. The exact calculation is implementation-defined. A value of `0` produces a flat roof. This property has no effect when [`fill-extrusion-roof-shape`](layers/#fill-extrusion-roof-shape) is `flat`.",
+      "transition": true,
+      "sdk-support": {
+        "basic functionality": {
+          "js": "https://github.com/maplibre/maplibre-gl-js/issues/9203",
+          "android": "https://github.com/maplibre/maplibre-native/issues/5195",
+          "ios": "https://github.com/maplibre/maplibre-native/issues/5195"
+        },
+        "data-driven styling": {
+          "js": "https://github.com/maplibre/maplibre-gl-js/issues/9203",
+          "android": "https://github.com/maplibre/maplibre-native/issues/5195",
+          "ios": "https://github.com/maplibre/maplibre-native/issues/5195"
+        }
+      },
+      "expression": {
+        "interpolated": true,
+        "parameters": [
+          "zoom",
+          "feature",
+          "feature-state"
         ]
       },
       "property-type": "data-driven"
@@ -7163,7 +7395,7 @@
     "fill-extrusion-pattern": {
       "type": "resolvedImage",
       "transition": true,
-      "doc": "Name of image in sprite to use for drawing images on extruded fills. For seamless patterns, image width and height must be a factor of two (2, 4, 8, ..., 512). Note that zoom-dependent expressions will be evaluated only at integer zoom levels.",
+      "doc": "Name of image in sprite to use for drawing images on extruded fills. Projected from above onto roof surfaces. For seamless patterns, image width and height must be a factor of two (2, 4, 8, ..., 512). Note that zoom-dependent expressions will be evaluated only at integer zoom levels.",
       "sdk-support": {
         "basic functionality": {
           "js": "0.27.0",
@@ -7194,7 +7426,7 @@
       "type": "number",
       "default": 0,
       "units": "meters",
-      "doc": "The height with which to extrude this layer. Negative values extrude below ground level, so a floor that is entirely underground can be expressed.",
+      "doc": "The height of the top of the extrusion, including the roof. For example, with a height of `12` meters and a [`fill-extrusion-roof-height`](layers/#fill-extrusion-roof-height) of `3` meters, a gabled roof has eaves at `9` meters and a ridge at `12` meters. Negative values extrude below ground level, so a floor that is entirely underground can be expressed.",
       "transition": true,
       "sdk-support": {
         "basic functionality": {
@@ -7272,7 +7504,7 @@
     "fill-extrusion-vertical-gradient": {
       "type": "boolean",
       "default": true,
-      "doc": "Whether to apply a vertical gradient to the sides of a fill-extrusion layer. If true, sides will be shaded slightly darker farther down.",
+      "doc": "Whether to apply a vertical gradient to the sides of a fill-extrusion layer. If true, wall sides will be shaded slightly darker farther down; roof surfaces are not affected.",
       "transition": false,
       "sdk-support": {
         "basic functionality": {
@@ -7288,6 +7520,94 @@
       },
       "expression": {
         "interpolated": false,
+        "parameters": [
+          "zoom"
+        ]
+      },
+      "property-type": "data-constant"
+    },
+    "fill-extrusion-ambient-occlusion-wall-intensity": {
+      "type": "number",
+      "default": 0,
+      "minimum": 0,
+      "maximum": 1,
+      "doc": "Intensity of the ambient occlusion darkening applied to the walls of extruded geometries, where `0` disables the effect and `1` is the strongest darkening. **Note:** this property is experimental and may change or be removed in a future minor release without notice. It is not yet implemented in any SDK.",
+      "transition": true,
+      "sdk-support": {
+        "basic functionality": {
+          "js": "https://github.com/maplibre/maplibre-gl-js/issues/6482",
+          "android": "https://github.com/maplibre/maplibre-native/issues/4856",
+          "ios": "https://github.com/maplibre/maplibre-native/issues/4856"
+        }
+      },
+      "expression": {
+        "interpolated": true,
+        "parameters": [
+          "zoom"
+        ]
+      },
+      "property-type": "data-constant"
+    },
+    "fill-extrusion-ambient-occlusion-wall-radius": {
+      "type": "number",
+      "default": 3,
+      "minimum": 0,
+      "units": "meters",
+      "doc": "Radius of the ambient occlusion effect applied to the walls of extruded geometries, i.e. the distance over which the darkening fades out. Has no visible effect when `fill-extrusion-ambient-occlusion-wall-intensity` is `0`. **Note:** this property is experimental and may change or be removed in a future minor release without notice. It is not yet implemented in any SDK.",
+      "transition": true,
+      "sdk-support": {
+        "basic functionality": {
+          "js": "https://github.com/maplibre/maplibre-gl-js/issues/6482",
+          "android": "https://github.com/maplibre/maplibre-native/issues/4856",
+          "ios": "https://github.com/maplibre/maplibre-native/issues/4856"
+        }
+      },
+      "expression": {
+        "interpolated": true,
+        "parameters": [
+          "zoom"
+        ]
+      },
+      "property-type": "data-constant"
+    },
+    "fill-extrusion-ambient-occlusion-ground-intensity": {
+      "type": "number",
+      "default": 0,
+      "minimum": 0,
+      "maximum": 1,
+      "doc": "Intensity of the ambient occlusion darkening applied to the ground around the base of extruded geometries, where `0` disables the effect and `1` is the strongest darkening. **Note:** this property is experimental and may change or be removed in a future minor release without notice. It is not yet implemented in any SDK.",
+      "transition": true,
+      "sdk-support": {
+        "basic functionality": {
+          "js": "https://github.com/maplibre/maplibre-gl-js/issues/6482",
+          "android": "https://github.com/maplibre/maplibre-native/issues/4856",
+          "ios": "https://github.com/maplibre/maplibre-native/issues/4856"
+        }
+      },
+      "expression": {
+        "interpolated": true,
+        "parameters": [
+          "zoom"
+        ]
+      },
+      "property-type": "data-constant"
+    },
+    "fill-extrusion-ambient-occlusion-ground-radius": {
+      "type": "number",
+      "default": 3,
+      "minimum": 0,
+      "units": "meters",
+      "doc": "Radius of the ambient occlusion effect applied to the ground around the base of extruded geometries, i.e. the distance over which the darkening fades out. Has no visible effect when `fill-extrusion-ambient-occlusion-ground-intensity` is `0`. **Note:** this property is experimental and may change or be removed in a future minor release without notice. It is not yet implemented in any SDK.",
+      "transition": true,
+      "sdk-support": {
+        "basic functionality": {
+          "js": "https://github.com/maplibre/maplibre-gl-js/issues/6482",
+          "android": "https://github.com/maplibre/maplibre-native/issues/4856",
+          "ios": "https://github.com/maplibre/maplibre-native/issues/4856"
+        }
+      },
+      "expression": {
+        "interpolated": true,
         "parameters": [
           "zoom"
         ]
@@ -7417,7 +7737,7 @@
       "doc": "Controls how the layer is composited with the content already rendered beneath it. Unlike per-feature opacity properties such as [`line-opacity`](#line-opacity), this property affects the final composited layer output and determines how it interacts with the existing map contents.\n\n![line-layer-blend examples](assets/line-layer-blend.svg)",
       "sdk-support": {
         "basic functionality": {
-          "js": "https://github.com/maplibre/maplibre-gl-js/issues/48",
+          "js": "6.20.0",
           "android": "https://github.com/maplibre/maplibre-native/issues/2963",
           "ios": "https://github.com/maplibre/maplibre-native/issues/2963"
         }
@@ -8895,7 +9215,7 @@
       "doc": "Controls how the layer is composited with the content already rendered beneath it. Unlike [`raster-opacity`](#raster-opacity), which only fades the layer, this property determines how its colors interact with the existing map contents.",
       "sdk-support": {
         "basic functionality": {
-          "js": "https://github.com/maplibre/maplibre-gl-js/issues/48",
+          "js": "6.20.0",
           "android": "https://github.com/maplibre/maplibre-native/issues/2963",
           "ios": "https://github.com/maplibre/maplibre-native/issues/2963"
         }
@@ -9135,7 +9455,7 @@
       "type": "numberArray",
       "default": 335,
       "minimum": 0,
-      "maximum": 359,
+      "maximum": 360,
       "doc": "The direction of the light source(s) used to generate the hillshading with 0 as the top of the viewport if [`hillshade-illumination-anchor`](layers/#hillshade-illumination-anchor) is set to `viewport` and due north if `hillshade-illumination-anchor` is set to `map`. Only when [`hillshade-method`](layers/#hillshade-method) is set to `multidirectional` can you specify multiple light sources.",
       "transition": false,
       "sdk-support": {
@@ -9668,21 +9988,21 @@
           },
           "interpolate-hcl": {
             "js": "0.49.0",
-            "ios": "https://github.com/maplibre/maplibre-native/issues/2784",
-            "android": "https://github.com/maplibre/maplibre-native/issues/2784"
+            "ios": "7.0.0",
+            "android": "13.7.1"
           },
           "interpolate-lab":{
             "js": "0.49.0",
-            "ios": "https://github.com/maplibre/maplibre-native/issues/2784",
-            "android": "https://github.com/maplibre/maplibre-native/issues/2784"
+            "ios": "7.0.0",
+            "android": "13.7.1"
           },
           "interpolate-oklch": {
-            "js": "https://github.com/maplibre/maplibre-gl-js/issues/9011",
+            "js": "6.19.0",
             "android": "https://github.com/maplibre/maplibre-native/issues/4970",
             "ios": "https://github.com/maplibre/maplibre-native/issues/4970"
           },
           "interpolate-oklab": {
-            "js": "https://github.com/maplibre/maplibre-gl-js/issues/9051",
+            "js": "6.19.0",
             "android": "https://github.com/maplibre/maplibre-native/issues/5000",
             "ios": "https://github.com/maplibre/maplibre-native/issues/5000"
           }
@@ -9719,21 +10039,21 @@
           },
           "interpolate-hcl": {
             "js": "0.49.0",
-            "ios": "https://github.com/maplibre/maplibre-native/issues/2784",
-            "android": "https://github.com/maplibre/maplibre-native/issues/2784"
+            "ios": "7.0.0",
+            "android": "13.7.1"
           },
           "interpolate-lab":{
             "js": "0.49.0",
-            "ios": "https://github.com/maplibre/maplibre-native/issues/2784",
-            "android": "https://github.com/maplibre/maplibre-native/issues/2784"
+            "ios": "7.0.0",
+            "android": "13.7.1"
           },
           "interpolate-oklch": {
-            "js": "https://github.com/maplibre/maplibre-gl-js/issues/9011",
+            "js": "6.19.0",
             "android": "https://github.com/maplibre/maplibre-native/issues/4970",
             "ios": "https://github.com/maplibre/maplibre-native/issues/4970"
           },
           "interpolate-oklab": {
-            "js": "https://github.com/maplibre/maplibre-gl-js/issues/9051",
+            "js": "6.19.0",
             "android": "https://github.com/maplibre/maplibre-native/issues/5000",
             "ios": "https://github.com/maplibre/maplibre-native/issues/5000"
           }
@@ -9791,21 +10111,21 @@
           },
           "interpolate-hcl": {
             "js": "0.49.0",
-            "ios": "https://github.com/maplibre/maplibre-native/issues/2784",
-            "android": "https://github.com/maplibre/maplibre-native/issues/2784"
+            "ios": "7.0.0",
+            "android": "13.7.1"
           },
           "interpolate-lab":{
             "js": "0.49.0",
-            "ios": "https://github.com/maplibre/maplibre-native/issues/2784",
-            "android": "https://github.com/maplibre/maplibre-native/issues/2784"
+            "ios": "7.0.0",
+            "android": "13.7.1"
           },
           "interpolate-oklch": {
-            "js": "https://github.com/maplibre/maplibre-gl-js/issues/9011",
+            "js": "6.19.0",
             "android": "https://github.com/maplibre/maplibre-native/issues/4970",
             "ios": "https://github.com/maplibre/maplibre-native/issues/4970"
           },
           "interpolate-oklab": {
-            "js": "https://github.com/maplibre/maplibre-gl-js/issues/9051",
+            "js": "6.19.0",
             "android": "https://github.com/maplibre/maplibre-native/issues/5000",
             "ios": "https://github.com/maplibre/maplibre-native/issues/5000"
           }

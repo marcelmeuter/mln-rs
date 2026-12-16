@@ -21,7 +21,7 @@ static void a_creating_map_runs_accepted_work_once_it_is_ready(void) {
   mln_map parking = park_worker(runtime, &gate);
 
   mln_test_completion created = mln_test_completion_default(0);
-  const mln_map_options map_options = mln_test_map_options();
+  const mln_map_create_options map_options = mln_test_map_options();
   mln_map map = MLN_HANDLE_NULL;
   MLN_TEST_OK(mln_runtime_create_map(
     runtime, &map_options, &map, &created.descriptor, NULL
@@ -34,11 +34,11 @@ static void a_creating_map_runs_accepted_work_once_it_is_ready(void) {
 
   // Ordered work, and an attach, queue behind creation.
   mln_test_completion style = mln_test_completion_default(0);
-  MLN_TEST_OK(mln_map_set_style_json(
-    map, mln_test_empty_style_json, &style.descriptor, NULL
+  MLN_TEST_OK(mln_map_set_style(
+    map, MLN_TEST_JSON_TEXT(mln_test_empty_style_json), &style.descriptor, NULL
   ));
-  mln_render_session_attach_options options = {
-    .size = sizeof(mln_render_session_attach_options)
+  mln_render_attach_options options = {
+    .size = sizeof(mln_render_attach_options)
   };
   options.frame_wake = mln_test_pulse_wake();
   options.driver_work_wake = mln_test_pulse_wake();
@@ -61,7 +61,7 @@ static void a_creating_map_runs_accepted_work_once_it_is_ready(void) {
   const mln_render_frame_batch batch =
     mln_test_render_wait_for_results(&fixture);
   const mln_render_frame_result result = mln_test_render_batch_result(batch, 0);
-  mln_render_frame_batch_release(batch);
+  mln_handle_dispose(batch, NULL);
   TEST_ASSERT_EQUAL_UINT32(MLN_RENDER_RESULT_RENDERED, result.disposition);
 
   mln_test_render_fixture_destroy(&fixture);
@@ -76,7 +76,7 @@ static void a_map_released_while_creating_reports_creation_first(void) {
   mln_map parking = park_worker(runtime, &gate);
 
   mln_test_completion created = mln_test_completion_default(0);
-  const mln_map_options map_options = mln_test_map_options();
+  const mln_map_create_options map_options = mln_test_map_options();
   mln_map map = MLN_HANDLE_NULL;
   MLN_TEST_OK(mln_runtime_create_map(
     runtime, &map_options, &map, &created.descriptor, NULL

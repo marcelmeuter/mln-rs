@@ -203,8 +203,7 @@ static void render_between_layers(
 ) {
   mln_registry_builder builder = MLN_HANDLE_NULL;
   mln_registry registry = MLN_HANDLE_NULL;
-  MLN_TEST_OK(mln_registry_builder_create(&builder, NULL));
-  MLN_TEST_OK(mln_registry_builder_register_builtins(builder, NULL));
+  MLN_TEST_OK(mln_registry_builder_create(true, &builder, NULL));
   const mln_plugin_module module = {
     .size = sizeof(mln_plugin_module),
     .kind = MLN_PLUGIN_MODULE_KIND_ENTRY_POINT,
@@ -218,14 +217,14 @@ static void render_between_layers(
     mln_test_last_error()
   );
   MLN_TEST_OK(mln_registry_builder_build(builder, &registry, NULL));
-  mln_registry_builder_release(builder);
+  mln_handle_dispose(builder, NULL);
 
   mln_runtime runtime =
     mln_test_create_runtime_with_options((mln_runtime_options){
       .size = sizeof(mln_runtime_options),
       .registry = registry,
     });
-  mln_registry_release(registry);
+  mln_handle_dispose(registry, NULL);
   mln_map map = mln_test_create_styled_map(runtime);
   add_layer_json(
     map,
@@ -263,7 +262,7 @@ static void render_between_layers(
   TEST_ASSERT_EQUAL_UINT32(side, info.height);
 
   mln_test_render_fixture_destroy(&fixture);
-  mln_gpu_device_release(device);
+  mln_handle_dispose(device, NULL);
   mln_test_destroy_map(map);
   mln_test_destroy_runtime(runtime);
 }

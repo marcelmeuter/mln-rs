@@ -1,13 +1,15 @@
 //! Layer types as values.
 //!
-//! A layer type is a marker type that implements [`StyleLayerType`]. Each
-//! layer of the type holds a [`LayerStyle<T>`], shared as an
+//! A layer type is a marker type that implements [`StyleLayerType`], or a
+//! runtime-named [`DynamicStyleLayerType`](crate::layer::dynamic::DynamicStyleLayerType).
+//! Each layer of the type holds a [`LayerStyle<T>`], shared as an
 //! `Arc<dyn ErasedLayerStyle>`, and a [`StyleRegistry`](crate::StyleRegistry)
-//! holds the types as `&'static dyn ErasedStyleLayerType`, by name. An erased
+//! holds the types as `Arc<dyn ErasedStyleLayerType>`, by name. An erased
 //! value gets back to its type only through [`LayerStyle::recover`] and
 //! [`LayerStyle::recover_ref`].
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -21,9 +23,7 @@ use crate::filter::Filter;
 use crate::layer::{FontStack, PropertyScope};
 use crate::member::Members;
 use crate::property::evaluation::PropertyEvaluationParameters;
-use crate::property::table::{
-    self, OwnerSlot, Properties, PropertyTable, PropertyVisitor, SetPropertyError, SetTable, StyleProperty,
-};
+use crate::property::table::{self, OwnerSlot, Properties, PropertyVisitor, SetPropertyError, SetTable, StyleProperty};
 use crate::property::transition::TransitionParameters;
 use crate::property::value::PropertyValue;
 use crate::types::{LayerBlendType, VisibilityType};
@@ -46,13 +46,26 @@ pub enum SourceKind {
 /// What the engine needs to know about a layer type besides its properties.
 /// The name identifies the type: two registries that agree on a name agree
 /// on the type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayerTypeInfo {
     /// The layer type as style JSON names it.
-    pub name: &'static str,
+    pub name: Cow<'static, str>,
     pub source: SourceKind,
     /// Whether style JSON can create a layer of the type.
     pub from_json: bool,
+}
+
+impl LayerTypeInfo {
+    /// Creates a `LayerTypeInfo` with a static name (usable in `const`).
+    #[must_use]
+    pub const fn borrowed(name: &'static str, source: SourceKind, from_json: bool) -> Self {
+        LayerTypeInfo { name: Cow::Borrowed(name), source, from_json }
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
 }
 
 /// A set of layout properties as the style sets them, or [`NoProperties`].
@@ -62,10 +75,7 @@ pub trait LayoutSet: Clone + Default + PartialEq + std::fmt::Debug + Wire + Send
 
     /// Calls `visitor` with the field of the property in `slot` of
     /// [`TABLE`](Self::TABLE).
-    fn visit<L: StyleLayerType<LayoutProperties = Self>, V: PropertyVisitor<LayerStyle<L>>>(
-        slot: usize,
-        visitor: V,
-    ) -> Option<V::Output>;
+    fn visit<V: PropertyVisitor<Self>>(slot: usize, visitor: V) -> Option<V::Output>;
 
     /// The combined dependencies of the expressions.
     fn dependencies(&self) -> Dependency;
@@ -82,10 +92,7 @@ pub trait PaintSet: Clone + Default + PartialEq + std::fmt::Debug + Wire + Send 
 
     /// Calls `visitor` with the field of the property in `slot` of
     /// [`TABLE`](Self::TABLE).
-    fn visit<L: StyleLayerType<PaintProperties = Self>, V: PropertyVisitor<LayerStyle<L>>>(
-        slot: usize,
-        visitor: V,
-    ) -> Option<V::Output>;
+    fn visit<V: PropertyVisitor<Self>>(slot: usize, visitor: V) -> Option<V::Output>;
 
     /// The set evaluated for a frame: a value per property, which for a
     /// data-driven one can still differ by feature.
@@ -147,10 +154,7 @@ impl Wire for NoProperties {
 impl LayoutSet for NoProperties {
     const TABLE: SetTable = SetTable::EMPTY;
 
-    fn visit<L: StyleLayerType<LayoutProperties = Self>, V: PropertyVisitor<LayerStyle<L>>>(
-        _slot: usize,
-        _visitor: V,
-    ) -> Option<V::Output> {
+    fn visit<V: PropertyVisitor<Self>>(_slot: usize, _visitor: V) -> Option<V::Output> {
         None
     }
 
@@ -166,10 +170,7 @@ impl LayoutSet for NoProperties {
 impl PaintSet for NoProperties {
     const TABLE: SetTable = SetTable::EMPTY;
 
-    fn visit<L: StyleLayerType<PaintProperties = Self>, V: PropertyVisitor<LayerStyle<L>>>(
-        _slot: usize,
-        _visitor: V,
-    ) -> Option<V::Output> {
+    fn visit<V: PropertyVisitor<Self>>(_slot: usize, _visitor: V) -> Option<V::Output> {
         None
     }
 
@@ -258,8 +259,9 @@ pub trait StyleLayerType: Sized + Send + Sync + 'static {
         None
     }
 
-    /// The layout property that raises the layer's content above the
-    /// ground, if the type has one.
+    /// The property that raises the layer's content above the ground, in
+    /// meters, if the type has one, such as the height of extrusions. Tile
+    /// covers keep the tiles whose raised content stands in view.
     fn content_elevation(_style: &LayerStyle<Self>) -> Option<&PropertyValue<f32>> {
         None
     }
@@ -414,16 +416,23 @@ impl<T: StyleLayerType> std::ops::DerefMut for LayerStyle<T> {
 }
 
 impl<T: StyleLayerType> Properties for LayerStyle<T> {
-    const TABLE: &'static PropertyTable =
-        &PropertyTable::joined(&<T::PaintProperties as PaintSet>::TABLE, &<T::LayoutProperties as LayoutSet>::TABLE);
+    type Paint = T::PaintProperties;
+    type Layout = T::LayoutProperties;
 
-    fn visit<V: PropertyVisitor<Self>>(slot: usize, visitor: V) -> Option<V::Output> {
-        let paint = <T::PaintProperties as PaintSet>::TABLE.len();
-        if slot < paint {
-            <T::PaintProperties as PaintSet>::visit::<T, V>(slot, visitor)
-        } else {
-            <T::LayoutProperties as LayoutSet>::visit::<T, V>(slot - paint, visitor)
-        }
+    fn paint(&self) -> &Self::Paint {
+        &self.paint
+    }
+
+    fn paint_mut(&mut self) -> &mut Self::Paint {
+        &mut self.paint
+    }
+
+    fn layout(&self) -> Option<&Self::Layout> {
+        Some(&self.layout)
+    }
+
+    fn layout_mut(&mut self) -> Option<&mut Self::Layout> {
+        Some(&mut self.layout)
     }
 }
 
@@ -432,6 +441,9 @@ pub trait ErasedLayerStyle: Any + Send + Sync {
     fn base(&self) -> &LayerBase;
 
     fn info(&self) -> LayerTypeInfo;
+
+    /// The layer type's style JSON name.
+    fn type_name(&self) -> &str;
 
     /// Whether going from `self` to `other` changes what the layer's tiles
     /// lay out. True when `other` is another type's.
@@ -475,7 +487,7 @@ pub trait ErasedLayerStyle: Any + Send + Sync {
         false
     }
 
-    fn layer_type(&self) -> &'static dyn ErasedStyleLayerType;
+    fn layer_type(&self) -> Arc<dyn ErasedStyleLayerType>;
 
     /// The property `name` (or a paint property's `<name>-transition`),
     /// undefined for a name the type lacks.
@@ -499,6 +511,10 @@ impl<T: StyleLayerType> ErasedLayerStyle for LayerStyle<T> {
 
     fn info(&self) -> LayerTypeInfo {
         T::INFO
+    }
+
+    fn type_name(&self) -> &str {
+        layer_type_name::<T>()
     }
 
     fn layout_difference(&self, other: &dyn ErasedLayerStyle) -> bool {
@@ -548,7 +564,7 @@ impl<T: StyleLayerType> ErasedLayerStyle for LayerStyle<T> {
         T::content_elevation(self)
     }
 
-    fn layer_type(&self) -> &'static dyn ErasedStyleLayerType {
+    fn layer_type(&self) -> Arc<dyn ErasedStyleLayerType> {
         style_entry::<T>()
     }
 
@@ -581,12 +597,19 @@ fn layout_difference<T: StyleLayerType>(a: &LayerStyle<T>, b: &LayerStyle<T>) ->
 /// besides the property table's values: the filter, the visibility, or the
 /// type's paint properties that it lays out.
 fn other_than_properties_differ<T: StyleLayerType>(a: &LayerStyle<T>, b: &LayerStyle<T>) -> bool {
-    a.base.filter != b.base.filter || a.base.visibility != b.base.visibility || T::paint_lays_out(a, b)
+    a.base.source != b.base.source
+        || a.base.source_layer != b.base.source_layer
+        || a.base.filter != b.base.filter
+        || a.base.visibility != b.base.visibility
+        || T::paint_lays_out(a, b)
 }
 
 /// A layer type, whichever it is.
 pub trait ErasedStyleLayerType: Send + Sync + 'static {
     fn info(&self) -> LayerTypeInfo;
+
+    /// The layer type's style JSON name.
+    fn name(&self) -> &str;
 
     /// [`StyleLayerType::FILTER_READS_CAMERA`] of the type.
     fn filter_reads_camera(&self) -> bool {
@@ -632,9 +655,34 @@ impl<T: 'static> LayerTypeEntry<T> {
     pub const INSTANCE: &'static Self = &LayerTypeEntry(PhantomData);
 }
 
+/// The static name from `T::INFO`, usable in `const` contexts.
+#[must_use]
+pub const fn layer_type_name<T: StyleLayerType>() -> &'static str {
+    let info = T::INFO;
+    let name = match &info.name {
+        Cow::Borrowed(name) => *name,
+        Cow::Owned(_) => "",
+    };
+    std::mem::forget(info);
+    name
+}
+
+/// The source kind from `T::INFO`, usable in `const` contexts.
+#[must_use]
+pub const fn layer_type_source<T: StyleLayerType>() -> SourceKind {
+    let info = T::INFO;
+    let source = info.source;
+    std::mem::forget(info);
+    source
+}
+
 impl<T: StyleLayerType> ErasedStyleLayerType for LayerTypeEntry<T> {
     fn info(&self) -> LayerTypeInfo {
         T::INFO
+    }
+
+    fn name(&self) -> &str {
+        layer_type_name::<T>()
     }
 
     fn filter_reads_camera(&self) -> bool {
@@ -692,10 +740,10 @@ impl<T: StyleLayerType> OwnerSlot<LayerStyle<T>> for ErasedSlot<'_, T> {
     }
 }
 
-/// The layer type `T` as a value.
+/// The layer type `T` as an `Arc<dyn ErasedStyleLayerType>`.
 #[must_use]
-pub const fn style_entry<T: StyleLayerType>() -> &'static dyn ErasedStyleLayerType {
-    LayerTypeEntry::<T>::INSTANCE
+pub fn style_entry<T: StyleLayerType>() -> Arc<dyn ErasedStyleLayerType> {
+    Arc::new(LayerTypeEntry::<T>(PhantomData))
 }
 
 // Debug is not a supertrait of this trait, nor of the other layer and source
@@ -706,7 +754,7 @@ impl std::fmt::Debug for dyn ErasedLayerStyle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LayerStyle")
             .field("id", &self.base().id)
-            .field("type", &self.info().name)
+            .field("type", &self.type_name())
             .finish_non_exhaustive()
     }
 }

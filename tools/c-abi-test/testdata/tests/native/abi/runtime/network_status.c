@@ -22,16 +22,18 @@ static void restoring_network_mode(void (*body)(void)) {
   static void name(void) { restoring_network_mode(name##_body); } \
   static void name##_body(void)
 
+static mln_network_state current_network_state(void) {
+  mln_network_state state = {.size = sizeof(state)};
+  MLN_TEST_OK(mln_network_get_state(&state, NULL));
+  return state;
+}
+
 static uint32_t current_network_status(void) {
-  uint32_t status = 0;
-  MLN_TEST_OK(mln_network_get_status(&status, NULL));
-  return status;
+  return current_network_state().status;
 }
 
 static uint32_t current_network_mode(void) {
-  uint32_t mode = 0;
-  MLN_TEST_OK(mln_network_get_mode(&mode, NULL));
-  return mode;
+  return current_network_state().mode;
 }
 
 NETWORK_STATUS_CASE(the_network_mode_rejects_a_value_that_names_no_mode) {
@@ -44,11 +46,8 @@ NETWORK_STATUS_CASE(the_network_mode_rejects_a_value_that_names_no_mode) {
     MLN_NETWORK_STATUS_OFFLINE, current_network_status()
   );
 
-  MLN_TEST_INVALID(mln_network_get_mode(NULL, &diagnostic));
-  TEST_ASSERT_NOT_NULL(strstr(diagnostic.message, "out_mode"));
-
-  MLN_TEST_INVALID(mln_network_get_status(NULL, &diagnostic));
-  TEST_ASSERT_NOT_NULL(strstr(diagnostic.message, "out_status"));
+  MLN_TEST_INVALID(mln_network_get_state(NULL, &diagnostic));
+  TEST_ASSERT_NOT_NULL(strstr(diagnostic.message, "out_state"));
 }
 
 NETWORK_STATUS_CASE(automatic_mode_starts_and_stops_with_a_runtime) {

@@ -1,0 +1,120 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 256,
+      "height": 192,
+      "description": "Gabled roofs in a light from the east. Each roof's east slope is lit, as the east wall under it is, and its west slope is in shade."
+    }
+  },
+  "sources": {
+    "geojson": {
+      "type": "geojson",
+      "data": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {},
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -0.0002156,
+                    -5.39e-05
+                  ],
+                  [
+                    -3.593e-05,
+                    -5.39e-05
+                  ],
+                  [
+                    -3.593e-05,
+                    5.39e-05
+                  ],
+                  [
+                    -0.0002156,
+                    5.39e-05
+                  ],
+                  [
+                    -0.0002156,
+                    -5.39e-05
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {},
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    5.39e-05,
+                    -7.187e-05
+                  ],
+                  [
+                    0.00012576,
+                    -7.187e-05
+                  ],
+                  [
+                    0.00012576,
+                    7.187e-05
+                  ],
+                  [
+                    5.39e-05,
+                    7.187e-05
+                  ],
+                  [
+                    5.39e-05,
+                    -7.187e-05
+                  ]
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "center": [
+    0.0,
+    5.389891743126024e-05
+  ],
+  "zoom": 18,
+  "pitch": 50,
+  "bearing": -20,
+  "light": {
+    "anchor": "map",
+    "position": [
+      1.5,
+      90,
+      70
+    ],
+    "intensity": 0.6
+  },
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "#e8e4dc"
+      }
+    },
+    {
+      "id": "extrusion",
+      "type": "fill-extrusion",
+      "source": "geojson",
+      "paint": {
+        "fill-extrusion-height": 12,
+        "fill-extrusion-color": "#d9cfc0"
+      },
+      "layout": {
+        "fill-extrusion-roof-shape": "gabled",
+        "fill-extrusion-roof-direction": 90
+      }
+    }
+  ]
+}

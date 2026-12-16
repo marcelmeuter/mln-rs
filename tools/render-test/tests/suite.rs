@@ -5,13 +5,11 @@
 // The Metal backend draws a few tests differently (ignores/metal.json), and
 // D3D12's WARP, CI's software rasterizer on Windows, a few more
 // (ignores/d3d12.json). OpenGL's manifests allow a few
-// tests more pixels than the others (allowed-opengl.json). Android's Vulkan
-// manifest adds what Mali GPUs draw differently (ignores/mali.json), as the
-// Pixel 9 that CI tests on has, and its OpenGL manifest what the emulator's
-// SwiftShader draws differently (ignores/android-swiftshader.json,
-// allowed-swiftshader.json), OpenHarmony's what the emulator's Mesa
-// llvmpipe draws differently (ignores/ohos-llvmpipe.json,
-// allowed-ohos-llvmpipe.json), and iOS's Metal
+// tests more pixels than the others (allowed-opengl.json). Android's OpenGL
+// manifest adds what the emulator's SwiftShader draws differently
+// (ignores/no-anisotropy.json, allowed-swiftshader.json), OpenHarmony's
+// what the emulator's Mesa llvmpipe draws differently (ignores/no-anisotropy.json,
+// ignores/ohos-llvmpipe.json, allowed-ohos-llvmpipe.json), and iOS's Metal
 // manifest what the iOS simulator can't draw (ignores/ios.json). The Vulkan
 // backend on macOS runs on MoltenVK, whose manifest on CI (where `CI` is set)
 // leaves out what it fails to draw on CI's virtual machines

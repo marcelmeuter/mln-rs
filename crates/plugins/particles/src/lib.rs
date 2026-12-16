@@ -19,6 +19,7 @@ mod msl;
 mod program;
 mod schema;
 mod sprite;
+mod travel;
 #[rustfmt::skip]
 mod wgsl;
 
@@ -35,8 +36,8 @@ pub fn register<R: PluginRegistrar>(registrar: &mut R) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use mln_engine::RegistryBuilder;
     use mln_engine::draw::{Pass, Passes};
+    use mln_engine::{RegistryBuilder, Repaint};
     use mln_style::time::Instant;
     use mln_style::{PropertyEvaluationParameters, Style};
 
@@ -73,7 +74,7 @@ mod tests {
             let mut params = PropertyEvaluationParameters::new(zoom);
             params.now = clock;
             render_layer.evaluate(&params);
-            (render_layer.base().passes(), render_layer.needs_repaint())
+            (render_layer.base().passes(), render_layer.repaint() == Repaint::Now)
         };
 
         let cases: &[EvalCase<'_>] = &[

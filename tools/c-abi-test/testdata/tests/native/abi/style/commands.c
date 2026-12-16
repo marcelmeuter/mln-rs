@@ -7,20 +7,6 @@
 #include "support/style.h"
 #include "support/test_support.h"
 
-static bool source_exists(mln_map map, const char* id) {
-  mln_test_completion completion =
-    mln_test_completion_default(sizeof(mln_style_source_info));
-  MLN_TEST_OK(mln_map_get_style_source(
-    map, mln_buffer_view_from_cstr(id), &completion.descriptor, NULL
-  ));
-  mln_style_source_info result;
-  bool found = false;
-  MLN_TEST_OK(mln_test_completion_finish_optional(
-    &completion, &result, sizeof(result), &found
-  ));
-  return found;
-}
-
 static bool image_exists(mln_map map, const char* id) {
   mln_test_completion completion =
     mln_test_completion_default(sizeof(mln_style_image_info));
@@ -52,7 +38,7 @@ static void style_commands_copy_inputs_and_fail_on_duplicate_or_missing_ids(
   memset(id, 'x', strlen(id));
   memset(json, ' ', strlen(json));
   MLN_TEST_OK(mln_test_completion_settle(&add));
-  TEST_ASSERT_TRUE(source_exists(map, "owned-source"));
+  TEST_ASSERT_TRUE(mln_test_style_source_exists(map, "owned-source"));
 
   const mln_buffer_view source = MLN_BUFFER_LITERAL("owned-source");
   const mln_buffer_view empty_source =
@@ -66,7 +52,7 @@ static void style_commands_copy_inputs_and_fail_on_duplicate_or_missing_ids(
   MLN_TEST_AWAIT_OK(
     mln_map_remove_style_source(map, source, &completion.descriptor, NULL)
   );
-  TEST_ASSERT_FALSE(source_exists(map, "owned-source"));
+  TEST_ASSERT_FALSE(mln_test_style_source_exists(map, "owned-source"));
 
   const uint8_t pixel[4] = {0, 0, 0, 0};
   mln_premultiplied_rgba8_image image = {
@@ -144,56 +130,75 @@ static void missing_style_ids_report_not_found(void) {
     MLN_STATUS_NOT_FOUND, missing_source,
     mln_map_remove_style_source(map, source, &completion.descriptor, NULL)
   );
-  MLN_TEST_EXPECT_COMMAND_FAILED(
-    MLN_STATUS_NOT_FOUND, missing_source,
-    mln_map_set_image_source_url(
-      map, source, MLN_BUFFER_LITERAL("fixture://image.png"),
-      &completion.descriptor, NULL
-    )
-  );
   const mln_lat_lng corners[4] = {{1, 0}, {1, 1}, {0, 1}, {0, 0}};
+  const mln_image_source_options image_source = {
+    .size = sizeof(mln_image_source_options),
+    .fields = MLN_IMAGE_SOURCE_OPTION_COORDINATES | MLN_IMAGE_SOURCE_OPTION_URL,
+    .coordinates = corners,
+    .coordinate_count = 4,
+    .url = MLN_BUFFER_LITERAL("fixture://image.png"),
+  };
   MLN_TEST_EXPECT_COMMAND_FAILED(
     MLN_STATUS_NOT_FOUND, missing_source,
-    mln_map_set_image_source_coordinates(
-      map, source, corners, 4, &completion.descriptor, NULL
+    mln_map_update_image_source(
+      map, source, &image_source, &completion.descriptor, NULL
     )
   );
   MLN_TEST_EXPECT_COMMAND_FAILED(
     MLN_STATUS_NOT_FOUND, missing_source,
-    mln_map_set_geo_json_source_url(
-      map, source, MLN_BUFFER_LITERAL("fixture://points.geojson"),
+    mln_map_set_geo_json_source_data(
+      map, source,
+      MLN_TEST_JSON_URL(MLN_BUFFER_LITERAL("fixture://points.geojson")),
+      &completion.descriptor, NULL
+    )
+  );
+  const mln_style_source_options source_options = {
+    .size = sizeof(mln_style_source_options),
+    .fields = MLN_STYLE_SOURCE_OPTION_VOLATILE |
+              MLN_STYLE_SOURCE_OPTION_SYNCHRONOUS_TILING,
+    .is_volatile = true,
+    .synchronous_tiling = true,
+  };
+  MLN_TEST_EXPECT_COMMAND_FAILED(
+    MLN_STATUS_NOT_FOUND, missing_source,
+    mln_map_set_style_source_options(
+      map, source, &source_options, &completion.descriptor, NULL
+    )
+  );
+  MLN_TEST_EXPECT_COMMAND_FAILED(
+    MLN_STATUS_NOT_FOUND, missing_source,
+    mln_map_invalidate_source_tiles(
+      map, source,
+      &(mln_source_tile_selection){
+        .size = sizeof(mln_source_tile_selection),
+        .kind = MLN_SOURCE_TILE_SELECTION_KIND_TILE,
+        .data.tile = (mln_canonical_tile_id){.z = 0, .x = 0, .y = 0}
+      },
       &completion.descriptor, NULL
     )
   );
   MLN_TEST_EXPECT_COMMAND_FAILED(
     MLN_STATUS_NOT_FOUND, missing_source,
-    mln_map_set_geo_json_source_synchronous_tiling(
-      map, source, true, &completion.descriptor, NULL
-    )
-  );
-  MLN_TEST_EXPECT_COMMAND_FAILED(
-    MLN_STATUS_NOT_FOUND, missing_source,
-    mln_map_set_style_source_volatile(
-      map, source, true, &completion.descriptor, NULL
-    )
-  );
-  MLN_TEST_EXPECT_COMMAND_FAILED(
-    MLN_STATUS_NOT_FOUND, missing_source,
-    mln_map_invalidate_source_tile(
-      map, source, (mln_canonical_tile_id){.z = 0, .x = 0, .y = 0},
+    mln_map_invalidate_source_tiles(
+      map, source,
+      &(mln_source_tile_selection){
+        .size = sizeof(mln_source_tile_selection),
+        .kind = MLN_SOURCE_TILE_SELECTION_KIND_REGION,
+        .data.region = (mln_lat_lng_bounds){{-1, -1}, {1, 1}}
+      },
       &completion.descriptor, NULL
     )
   );
   MLN_TEST_EXPECT_COMMAND_FAILED(
     MLN_STATUS_NOT_FOUND, missing_source,
-    mln_map_invalidate_source_region(
-      map, source, (mln_lat_lng_bounds){{-1, -1}, {1, 1}},
+    mln_map_invalidate_source_tiles(
+      map, source,
+      &(mln_source_tile_selection){
+        .size = sizeof(mln_source_tile_selection),
+        .kind = MLN_SOURCE_TILE_SELECTION_KIND_ALL
+      },
       &completion.descriptor, NULL
     )
-  );
-  MLN_TEST_EXPECT_COMMAND_FAILED(
-    MLN_STATUS_NOT_FOUND, missing_source,
-    mln_map_clear_source_tiles(map, source, &completion.descriptor, NULL)
   );
 
   // A query of one attribute of a missing layer completes with
@@ -297,161 +302,6 @@ static void the_loaded_style_document_reads_back_as_loaded(void) {
   mln_test_destroy_runtime(runtime);
 }
 
-static mln_style_transition_options read_transition_options(mln_map map) {
-  mln_test_completion completion =
-    mln_test_completion_default(sizeof(mln_style_transition_options));
-  MLN_TEST_OK(
-    mln_map_get_style_transition_options(map, &completion.descriptor, NULL)
-  );
-  mln_style_transition_options value = {0};
-  MLN_TEST_OK(
-    mln_test_completion_finish_value(&completion, &value, sizeof(value))
-  );
-  return value;
-}
-
-static void set_transition_options(
-  mln_map map, const mln_style_transition_options* options
-) {
-  MLN_TEST_AWAIT_OK(mln_map_set_style_transition_options(
-    map, options, &completion.descriptor, NULL
-  ));
-}
-
-static const uint32_t timing =
-  MLN_STYLE_TRANSITION_OPTION_DURATION | MLN_STYLE_TRANSITION_OPTION_DELAY;
-
-// MapLibre picks the default duration, so the case checks only which fields
-// the read reports.
-static void transition_options_report_the_fields_the_style_sets(void) {
-  mln_runtime runtime = mln_test_create_runtime();
-  mln_map map = mln_test_create_map(runtime);
-  TEST_ASSERT_EQUAL_UINT32(0, read_transition_options(map).fields & timing);
-
-  mln_test_load_style_and_wait(
-    map, MLN_BUFFER_LITERAL(
-           "{\"version\":8,\"transition\":{\"delay\":50},\"sources\":{},"
-           "\"layers\":[]}"
-         )
-  );
-  const mln_style_transition_options read = read_transition_options(map);
-  TEST_ASSERT_EQUAL_UINT32(
-    MLN_STYLE_TRANSITION_OPTION_DELAY, read.fields & timing
-  );
-  TEST_ASSERT_EQUAL_DOUBLE(50.0, read.delay_ms);
-
-  mln_test_destroy_map(map);
-  mln_test_destroy_runtime(runtime);
-}
-
-static void transition_easing_reads_back_until_a_style_loads(void) {
-  mln_runtime runtime = mln_test_create_runtime();
-  mln_map map = mln_test_create_styled_map(runtime);
-
-  mln_style_transition_options native = {
-    .size = sizeof(mln_style_transition_options)
-  };
-  native.fields = MLN_STYLE_TRANSITION_OPTION_EASING;
-  native.easing = (mln_unit_bezier){.x1 = 0, .y1 = 0, .x2 = 0.25, .y2 = 1};
-  set_transition_options(map, &native);
-  mln_style_transition_options read = read_transition_options(map);
-  TEST_ASSERT_BITS_HIGH(MLN_STYLE_TRANSITION_OPTION_EASING, read.fields);
-  TEST_ASSERT_EQUAL_DOUBLE(0.25, read.easing.x2);
-  TEST_ASSERT_EQUAL_DOUBLE(1.0, read.easing.y2);
-
-  mln_style_transition_options rejected = native;
-  rejected.easing.x1 = 1.5;
-  MLN_TEST_EXPECT_COMMAND_FAILED(
-    MLN_STATUS_INVALID_ARGUMENT, "easing",
-    mln_map_set_style_transition_options(
-      map, &rejected, &completion.descriptor, NULL
-    )
-  );
-
-  mln_test_load_style_and_wait(map, mln_test_empty_style_json);
-  read = read_transition_options(map);
-  TEST_ASSERT_BITS_LOW(MLN_STYLE_TRANSITION_OPTION_EASING, read.fields);
-
-  mln_test_destroy_map(map);
-  mln_test_destroy_runtime(runtime);
-}
-
-// Raw callers can hand the transition setter a struct no binding would build.
-static void style_transition_options_reject_unsafe_raw_input(void) {
-  mln_runtime runtime = mln_test_create_runtime();
-  mln_map map = mln_test_create_styled_map(runtime);
-
-  mln_style_transition_options applied = {
-    .size = sizeof(mln_style_transition_options)
-  };
-  applied.fields = timing;
-  applied.duration_ms = 250.0;
-  applied.delay_ms = 75.0;
-  set_transition_options(map, &applied);
-  mln_style_transition_options read = read_transition_options(map);
-  TEST_ASSERT_EQUAL_DOUBLE(250.0, read.duration_ms);
-  TEST_ASSERT_EQUAL_DOUBLE(75.0, read.delay_ms);
-  TEST_ASSERT_TRUE(read.enable_placement_transitions);
-
-  mln_style_transition_options placement = {
-    .size = sizeof(mln_style_transition_options)
-  };
-  placement.fields = MLN_STYLE_TRANSITION_OPTION_ENABLE_PLACEMENT_TRANSITIONS;
-  placement.enable_placement_transitions = false;
-  set_transition_options(map, &placement);
-  read = read_transition_options(map);
-  TEST_ASSERT_BITS_HIGH(placement.fields, read.fields);
-  TEST_ASSERT_FALSE(read.enable_placement_transitions);
-  set_transition_options(map, &applied);
-
-  MLN_TEST_EXPECT_COMMAND_REJECTED(
-    "options must not be null",
-    mln_map_set_style_transition_options(
-      map, NULL, &completion.descriptor, MLN_TEST_DIAGNOSTIC
-    )
-  );
-  mln_style_transition_options rejected = applied;
-  rejected.size = sizeof(mln_style_transition_options) - 1;
-  MLN_TEST_EXPECT_COMMAND_REJECTED(
-    "size is too small",
-    mln_map_set_style_transition_options(
-      map, &rejected, &completion.descriptor, MLN_TEST_DIAGNOSTIC
-    )
-  );
-
-  rejected = applied;
-  rejected.fields |= UINT32_C(1) << 31;
-  MLN_TEST_EXPECT_COMMAND_FAILED(
-    MLN_STATUS_INVALID_ARGUMENT, "unknown bits",
-    mln_map_set_style_transition_options(
-      map, &rejected, &completion.descriptor, NULL
-    )
-  );
-  rejected = applied;
-  rejected.duration_ms = -1.0;
-  MLN_TEST_EXPECT_COMMAND_FAILED(
-    MLN_STATUS_INVALID_ARGUMENT, "duration_ms",
-    mln_map_set_style_transition_options(
-      map, &rejected, &completion.descriptor, NULL
-    )
-  );
-  rejected = applied;
-  rejected.delay_ms = INFINITY;
-  MLN_TEST_EXPECT_COMMAND_FAILED(
-    MLN_STATUS_INVALID_ARGUMENT, "delay_ms",
-    mln_map_set_style_transition_options(
-      map, &rejected, &completion.descriptor, NULL
-    )
-  );
-
-  read = read_transition_options(map);
-  TEST_ASSERT_EQUAL_DOUBLE(250.0, read.duration_ms);
-  TEST_ASSERT_EQUAL_DOUBLE(75.0, read.delay_ms);
-
-  mln_test_destroy_map(map);
-  mln_test_destroy_runtime(runtime);
-}
-
 // Expects one root property's JSON, or "" when the style doesn't set it.
 #define EXPECT_ROOT_PROPERTY(expected, map, name)                     \
   do {                                                                \
@@ -487,19 +337,6 @@ static void root_properties_change_the_light_and_the_transition(void) {
     &completion.descriptor, NULL
   ));
   EXPECT_ROOT_PROPERTY("{\"duration\":300,\"delay\":50}", map, "transition");
-  const mln_style_transition_options transition = read_transition_options(map);
-  TEST_ASSERT_EQUAL_DOUBLE(300.0, transition.duration_ms);
-  TEST_ASSERT_EQUAL_DOUBLE(50.0, transition.delay_ms);
-  TEST_ASSERT_TRUE(transition.enable_placement_transitions);
-
-  // A fractional millisecond from the typed setter keeps its fraction.
-  mln_style_transition_options fine = {
-    .size = sizeof(mln_style_transition_options)
-  };
-  fine.fields = MLN_STYLE_TRANSITION_OPTION_DURATION;
-  fine.duration_ms = 0.5;
-  set_transition_options(map, &fine);
-  EXPECT_ROOT_PROPERTY("{\"duration\":0.5}", map, "transition");
 
   MLN_TEST_EXPECT_COMMAND_FAILED(
     MLN_STATUS_INVALID_ARGUMENT, "style root property \"light\"",
@@ -732,9 +569,6 @@ MLN_TEST_GROUP {
   RUN_TEST(missing_style_ids_report_not_found);
   RUN_TEST(global_state_reads_back_defaults_and_set_properties);
   RUN_TEST(the_loaded_style_document_reads_back_as_loaded);
-  RUN_TEST(transition_options_report_the_fields_the_style_sets);
-  RUN_TEST(transition_easing_reads_back_until_a_style_loads);
-  RUN_TEST(style_transition_options_reject_unsafe_raw_input);
   RUN_TEST(root_properties_change_the_light_and_the_transition);
   RUN_TEST(other_root_properties_read_back_as_loaded_and_reject_changes);
   RUN_TEST(the_projection_and_the_sky_change);

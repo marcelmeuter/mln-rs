@@ -1,4 +1,15 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::print_stdout,
+        clippy::print_stderr,
+    )
+)]
 //! The `org.maplibre.gltf` layer plugin for `mln-rs`.
 //!
 //! Renders binary glTF 2.0 (`.glb`) 3D models at point features of a geometry
@@ -9,9 +20,15 @@
 mod glb;
 mod glsl;
 mod layer;
+#[cfg(target_vendor = "apple")]
 mod msl;
 mod program;
 mod wgsl;
 mod wire;
 
 pub use layer::{GltfInstance, GltfPlugin, GltfTileResources, LAYER_TYPE};
+
+/// Registers [`GltfPlugin`] on `registrar`.
+pub fn register<R: mln_plugin::PluginRegistrar>(registrar: &mut R) -> mln_plugin::Result<()> {
+    registrar.add_layer_plugin(GltfPlugin::new())
+}

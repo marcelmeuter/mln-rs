@@ -9,9 +9,9 @@
 //! pixels or fewer, 2 for 512 px tiles. `mln_engine`'s conformance case
 //! `terrain_heights` checks each backend against [`sample`].
 //!
-//! A DEM tile of `dim` pixels a side is kept behind a one-texel border, so
-//! its bordered texels run from 0 to `dim + 1` and pixel `i` is texel
-//! `i + 1`. Pixel `i` describes the cell centred at `(i + 0.5) / dim` of the
+//! A DEM tile of `dim` pixels a side is kept behind a two-texel border, so
+//! its bordered texels run from 0 to `dim + 3` and pixel `i` is texel
+//! `i + 2`. Pixel `i` describes the cell centred at `(i + 0.5) / dim` of the
 //! tile, as hillshade and color-relief read it.
 
 use mln_style::tileset::RasterEncoding;
@@ -78,17 +78,17 @@ impl DemCoords {
 
 /// The unexaggerated height at `uv` (0 to 1 across the tile, y down) of a
 /// DEM with `dim` pixels a side, read through `coords`. `texel(x, y)`
-/// decodes the bordered texel at `x`, `y`, each in `0..=dim + 1`. A `dim` of
+/// decodes the bordered texel at `x`, `y`, each in `0..=dim + 3`. A `dim` of
 /// 0 is no DEM: the height is 0.
 ///
 /// The height interpolates bilinearly, in `f32`, between the four texels
-/// around the texel coordinate `(uv · scale + offset) · dim + 0.5`, each
+/// around the texel coordinate `(uv · scale + offset) · dim + 1.5`, each
 /// clamped to the bordered texels.
 pub fn sample(dim: u32, coords: DemCoords, uv: [f32; 2], texel: impl Fn(u32, u32) -> f32) -> f32 {
     if dim == 0 {
         return 0.0;
     }
-    let last = i64::from(dim) + 1;
+    let last = i64::from(dim) + 3;
     let tap = |at: f32| {
         let floor = at.floor();
         let first = (floor as i64).clamp(0, last) as u32;
@@ -96,8 +96,8 @@ pub fn sample(dim: u32, coords: DemCoords, uv: [f32; 2], texel: impl Fn(u32, u32
         (first, second, at - floor)
     };
     let dim = dim as f32;
-    let (x0, x1, fx) = tap((uv[0] * coords.scale + coords.offset[0]) * dim + 0.5);
-    let (y0, y1, fy) = tap((uv[1] * coords.scale + coords.offset[1]) * dim + 0.5);
+    let (x0, x1, fx) = tap((uv[0] * coords.scale + coords.offset[0]) * dim + 1.5);
+    let (y0, y1, fy) = tap((uv[1] * coords.scale + coords.offset[1]) * dim + 1.5);
     let mix = |a: f32, b: f32, t: f32| a * (1.0 - t) + b * t;
     let top = mix(texel(x0, y0), texel(x1, y0), fx);
     let bottom = mix(texel(x0, y1), texel(x1, y1), fx);

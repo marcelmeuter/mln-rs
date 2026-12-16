@@ -76,18 +76,20 @@ pub mod terrain {
     pub use crate::render::terrain::{programs, ubo};
 
     pub mod glsl {
+        pub use crate::render::terrain::glsl::TERRAIN_DECLARATIONS;
         pub use crate::{
-            terrain_glsl_ground_height as ground_height, terrain_glsl_terrain_fog as terrain_fog,
-            terrain_glsl_terrain_props as terrain_props,
+            terrain_glsl_ground_height as ground_height, terrain_glsl_surface as surface,
+            terrain_glsl_terrain_fog as terrain_fog, terrain_glsl_terrain_props as terrain_props,
         };
     }
 
     pub mod msl {
-        pub use crate::terrain_msl_ground_height as ground_height;
+        pub use crate::{terrain_msl_ground_height as ground_height, terrain_msl_surface as surface};
     }
 
     pub mod wgsl {
         pub use crate::render::terrain::wgsl::TERRAIN_PRELUDE;
+        pub use crate::terrain_wgsl_surface as surface;
     }
 }
 
@@ -105,6 +107,7 @@ pub static PROGRAMS: &[&Program] = &[
     &programs::LAYER_COMPOSITE,
     &crate::render::terrain::programs::TERRAIN,
     &crate::render::terrain::programs::TERRAIN_DEPTH,
+    &crate::render::shadow::programs::GROUND_SHADOW,
 ];
 
 const _: () = Program::assert_textures_fit(PROGRAMS);

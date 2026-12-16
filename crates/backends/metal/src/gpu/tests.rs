@@ -3,10 +3,13 @@ use std::sync::Barrier;
 use mln_builtins::conformance::{assert_checks_pass, custom_layers, foreign_ids, imported_textures};
 use mln_builtins::layers::fill_extrusion::programs::FILL_EXTRUSION_INSTANCED;
 use mln_gfx::Rgba;
-use mln_gfx::gpu::ColorAttachment;
+use mln_gfx::gfx_types::AttributeDataType;
+use mln_gfx::gpu::{ColorAttachment, VertexAttribute as GpuVertexAttribute, VertexBufferLayout};
+use objc2::runtime::NSObjectProtocol as _;
 use objc2::{msg_send, sel};
 use objc2_metal::MTLSharedEvent as _;
 
+use super::reflect::{Reflected, ReflectedKind, compile, needs_argument_fallback};
 use super::*;
 
 /// Each check passes on a backend of its own. Metal runs none of its own,
@@ -23,6 +26,56 @@ fn the_reflected_pipelines_buffers_have_strides_of_a_multiple_of_4_bytes() {
     for program in mln_builtins::shaders::every_program() {
         for layout in reflection_layouts(program) {
             assert_eq!(layout.stride % 4, 0, "{}: {layout:?}", program.name);
+        }
+    }
+}
+
+/// A shader's first pipeline gives it the table of what it reads, whatever
+/// the pipeline draws into and writes: the table of each is the one of the
+/// pipeline that [`MetalGpu::reflect`] makes for bindings made first.
+#[test]
+fn a_shaders_table_is_the_same_from_each_of_its_pipelines() {
+    use mln_builtins::shaders::{every_program, projection_variants};
+
+    let device = Device::new(None).expect("Metal device");
+    let mut gpu = MetalGpu::new(&device);
+    let unblended = FixedState {
+        primitive: DrawModeType::Triangles,
+        cull: CullFaceMode::disabled(),
+        blend: BlendFunction::Replace,
+        color_mask: Mask { r: true, g: true, b: true, a: true },
+        depth: DepthState { compare: CompareFunction::Always, write: false },
+        stencil: StencilState::from(&StencilMode::disabled()),
+    };
+    let depth_stencil = Some(TextureFormat::Depth32FloatStencil8);
+    let pipelines = [
+        (
+            "no color target",
+            FixedState { depth: DepthState { compare: CompareFunction::Less, write: true }, ..unblended },
+            TargetFormats { color: None, depth_stencil },
+        ),
+        (
+            "no color writes",
+            FixedState { color_mask: Mask { r: false, g: false, b: false, a: false }, ..unblended },
+            TargetFormats { color: Some(TextureFormat::Rgba8Unorm), depth_stencil },
+        ),
+        ("one channel", unblended, TargetFormats { color: Some(TextureFormat::R8Unorm), depth_stencil: None }),
+    ];
+    for program in every_program().filter(|program| program.sources.msl.is_some()) {
+        let layouts = reflection_layouts(program);
+        for &projection in projection_variants(program) {
+            for key in [&[][..], program.properties].map(|uniforms| program.variant_key(uniforms, projection)) {
+                let shader = gpu.create_shader(&key).expect("the shader");
+                gpu.reflect(shader).expect("the reflection");
+                let reflected =
+                    gpu.shaders.get_mut(shader).and_then(|shader| shader.table.take()).expect("the reflected table");
+                for (pipeline, state, targets) in &pipelines {
+                    let desc = PipelineDesc { shader, vertex_buffers: &layouts, state: *state, targets: *targets };
+                    autoreleasepool(|_| gpu.make_pipeline(&desc)).expect("the pipeline");
+                    let table = gpu.shaders.get_mut(shader).and_then(|shader| shader.table.take());
+                    assert_eq!(table.as_ref(), Some(&reflected), "{key:?}, {pipeline}");
+                }
+            }
         }
     }
 }
@@ -258,4 +311,133 @@ fn a_faulted_command_buffer_fails_flush_and_readback() {
     let error = gpu.take_readback(readback, true).expect_err("a faulted command buffer fails readback");
     assert!(error.to_string().contains("readback fault"), "{error}");
     assert!(matches!(gpu.take_readback(readback, false), Err(GpuError::UnknownId("readback"))));
+}
+
+#[test]
+fn small_buffers_share_pages_and_zero_reused_slots() {
+    let device = Device::new(None).expect("Metal device");
+    let mut gpu = MetalGpu::new(&device);
+
+    let mut shared = Vec::new();
+    for i in 0..64 {
+        let usage = if i % 2 == 0 { BufferUsage::Uniform } else { BufferUsage::Storage };
+        let id = gpu.create_buffer(&BufferDesc { label: "shared", usage, size: 64 }).unwrap();
+        let entry = gpu.buffers.require(id).unwrap();
+        assert_eq!(entry.offset % BUFFER_OFFSET_ALIGNMENT as usize, 0);
+        shared.push(id);
+    }
+    assert_eq!(gpu.shared_pages.page_count(), 1);
+
+    let mut private = Vec::new();
+    for i in 0..64 {
+        let usage = if i % 2 == 0 { BufferUsage::Vertex } else { BufferUsage::Index };
+        let id = gpu.create_buffer(&BufferDesc { label: "private", usage, size: 64 }).unwrap();
+        let entry = gpu.buffers.require(id).unwrap();
+        if usage == BufferUsage::Vertex {
+            assert_eq!(entry.offset % BUFFER_OFFSET_ALIGNMENT as usize, 0);
+        } else {
+            assert_eq!(entry.offset % 4, 0);
+        }
+        private.push(id);
+    }
+    assert_eq!(gpu.private_pages.page_count(), 1);
+
+    // Keep the first shared slot alive so the page stays live; dirty and free
+    // the last slot, flush, and verify its replacement reuses the exact same
+    // backing buffer and offset with all windows zeroed.
+    let last = shared.pop().unwrap();
+    let (old_ptr, old_offset, window_bytes) = {
+        let entry = gpu.buffers.require(last).unwrap();
+        let stride = entry.windows.as_ref().unwrap().stride() as usize;
+        let window_bytes = stride * WINDOWS;
+        // SAFETY: shared buffer is idle and owns `[entry.offset..entry.offset + window_bytes]`.
+        unsafe {
+            std::ptr::write_bytes(entry.buffer.contents().as_ptr().cast::<u8>().add(entry.offset), 0xAB, window_bytes);
+        }
+        (Retained::as_ptr(&entry.buffer), entry.offset, window_bytes)
+    };
+    gpu.destroy(ResourceId::Buffer(last)).unwrap();
+    gpu.flush(true).unwrap();
+    let reused = gpu.create_buffer(&BufferDesc { label: "reused", usage: BufferUsage::Uniform, size: 64 }).unwrap();
+    let entry = gpu.buffers.require(reused).unwrap();
+    assert_eq!(Retained::as_ptr(&entry.buffer), old_ptr);
+    assert_eq!(entry.offset, old_offset);
+    // SAFETY: shared buffer is idle and owns `[old_offset..old_offset + window_bytes]`.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(entry.buffer.contents().as_ptr().cast::<u8>().add(old_offset), window_bytes)
+    };
+    assert!(bytes.iter().all(|&b| b == 0), "reused shared page slot was not zeroed across all windows");
+
+    for id in shared {
+        gpu.destroy(ResourceId::Buffer(id)).unwrap();
+    }
+    for id in private {
+        gpu.destroy(ResourceId::Buffer(id)).unwrap();
+    }
+    gpu.destroy(ResourceId::Buffer(reused)).unwrap();
+
+    // Oversized buffers fail cleanly without wrapping or panicking.
+    for usage in [BufferUsage::Uniform, BufferUsage::Storage, BufferUsage::Vertex, BufferUsage::Index] {
+        assert!(matches!(
+            gpu.create_buffer(&BufferDesc { label: "huge", usage, size: u64::MAX }),
+            Err(GpuError::Invalid(_))
+        ));
+    }
+}
+
+#[test]
+fn stage_bound_tracks_offset_only_and_global_index_transitions() {
+    let device = Device::new(None).expect("Metal device");
+    let buf_a =
+        device.device().newBufferWithLength_options(512, MTLResourceOptions::StorageModeShared).expect("buffer A");
+    let buf_b =
+        device.device().newBufferWithLength_options(512, MTLResourceOptions::StorageModeShared).expect("buffer B");
+    let mut table: [Option<BoundBuffer>; MAX_BUFFERS] = std::array::from_fn(|_| None);
+
+    assert_eq!(record_buffer(&mut table, 2, &buf_a, 0), BufferBind::Changed);
+    assert_eq!(record_buffer(&mut table, 2, &buf_a, 0), BufferBind::Same);
+    assert_eq!(record_buffer(&mut table, 2, &buf_a, 256), BufferBind::OffsetOnly);
+    assert_eq!(record_buffer(&mut table, 2, &buf_a, 256), BufferBind::Same);
+    assert_eq!(record_buffer(&mut table, 2, &buf_b, 256), BufferBind::Changed);
+
+    assert!(record_global_index(&mut table, 2, 0));
+    assert!(!record_global_index(&mut table, 2, 0));
+    assert!(record_global_index(&mut table, 2, 1));
+    assert!(!record_global_index(&mut table, 2, 1));
+
+    // After set*Bytes overwrote the slot, binding a buffer again must do a full
+    // bind rather than an offset-only update.
+    assert_eq!(record_buffer(&mut table, 2, &buf_b, 0), BufferBind::Changed);
+}
+
+#[test]
+fn encode_native_and_signal_share_the_frames_command_buffer() {
+    let device = Device::new(None).expect("Metal device");
+    let mut gpu = MetalGpu::new(&device);
+    let target = gpu
+        .create_texture(&TextureDesc {
+            label: "target",
+            size: Size { width: 4, height: 4 },
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage { render_target: true, ..Default::default() },
+            mipmapped: false,
+        })
+        .unwrap();
+    let shared = device.device().newSharedEvent().expect("a shared event");
+    let event = ProtocolObject::<dyn MTLEvent>::from_ref(&*shared);
+    let committed_before = gpu.submitted;
+
+    gpu.begin_pass(&PassDesc {
+        label: "clear",
+        color: Some(ColorAttachment { texture: target, load: LoadOp::Clear(Rgba::new(0.0, 0.0, 0.0, 1.0)) }),
+        depth_stencil: None,
+    })
+    .unwrap();
+    gpu.end_pass().unwrap();
+    gpu.encode_native(|_| {}).unwrap();
+    gpu.signal_after_next_submit(event, 1);
+    gpu.flush(true).unwrap();
+
+    assert_eq!(gpu.submitted, committed_before + 1, "frame pass, overlay, and signal commit in one command buffer");
+    assert_eq!(shared.signaledValue(), 1);
 }

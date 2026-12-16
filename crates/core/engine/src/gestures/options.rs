@@ -3,101 +3,32 @@
 
 use std::time::Duration;
 
-use crate::camera::{InvalidMomentum, MomentumDecay, MomentumSnap};
-
-/// Values every `spacing` from `offset`, in the part's unit, that report a
-/// [`GestureEvent::Notch`](crate::gestures::GestureEvent::Notch) as a gesture moves the
-/// part to or across one, for the host to play as haptic feedback. Bearing
-/// notches lie within one turn from the offset.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Notch {
-    /// Positive.
-    pub spacing: f64,
-    pub offset: f64,
-    /// The host's name for the feedback, such as which haptic to play, which
-    /// the notch's events carry.
-    pub kind: u32,
-}
-
-impl Notch {
-    /// North.
-    pub(crate) const NORTH: Notch = Notch { spacing: 360.0, offset: 0.0, kind: 0 };
-}
-
-/// The point that a gesture's zoom or rotation holds in place.
+/// The point that a gesture's zoom or rotation holds in place. An
+/// [`Input::Delta`](crate::gestures::Input::Delta) or a
+/// [`Fling`](crate::gestures::Fling) carries its own anchor instead.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum GestureAnchor {
     /// The gesture's focal point: pointer position, pinch midpoint, or press
     /// point.
     #[default]
     FocalPoint,
-    /// The camera's center, which the viewport's padding offsets.
+    /// The camera's center, where the camera's focus places it in the
+    /// visible area, the view less the viewport's padding.
     CameraCenter,
 }
 
-/// How gestures move the map's content.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PanOptions {
-    /// Whether gestures pan: drags, two fingers moving together, and deltas.
-    pub enabled: bool,
-    /// How a release glides; without it, the pan stops where the gesture
-    /// leaves it.
-    pub momentum: Option<MomentumDecay>,
-}
-
-/// How gestures move the zoom, the bearing or the pitch.
-#[derive(Clone, Debug, PartialEq)]
-pub struct AxisOptions {
-    /// Whether gestures move the part.
-    pub enabled: bool,
-    /// How a release glides; without it, the part stops where the gesture
-    /// leaves it.
-    pub momentum: Option<MomentumDecay>,
-    /// Where the part settles once its glide ends, after a gesture that
-    /// changed it.
-    pub snap: Option<MomentumSnap>,
-    /// Where the part reports notches while the recognizer's gestures, their
-    /// glides and their snaps move it. Several notches at one value report
-    /// one event, with the kind of the first in the list.
-    pub notches: Vec<Notch>,
-}
-
-/// One part of the camera that a gesture moves along a single value.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Axis {
-    /// In zoom levels.
-    Zoom,
-    /// In degrees clockwise from north.
-    Bearing,
-    /// In degrees from looking straight down.
-    Pitch,
-}
-
-/// Camera-level rules: what each camera part is allowed to do, and how it
-/// glides, settles, and emits haptic notches regardless of which gesture moved
-/// it.
-#[derive(Clone, Debug, PartialEq)]
+/// Which camera axes gestures may drive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GestureAxes {
-    pub pan: PanOptions,
-    pub zoom: AxisOptions,
-    pub bearing: AxisOptions,
-    pub pitch: AxisOptions,
+    pub pan: bool,
+    pub zoom: bool,
+    pub bearing: bool,
+    pub pitch: bool,
 }
 
 impl Default for GestureAxes {
     fn default() -> Self {
-        let axis = |momentum: MomentumDecay, snap: Option<MomentumSnap>, notches: Vec<Notch>| AxisOptions {
-            enabled: true,
-            momentum: Some(momentum),
-            snap,
-            notches,
-        };
-        GestureAxes {
-            pan: PanOptions { enabled: true, momentum: Some(MomentumDecay::PAN) },
-            zoom: axis(MomentumDecay::ZOOM, None, Vec::new()),
-            bearing: axis(MomentumDecay::BEARING, Some(MomentumSnap::BEARING), vec![Notch::NORTH]),
-            pitch: axis(MomentumDecay::PITCH, None, Vec::new()),
-        }
+        GestureAxes { pan: true, zoom: true, bearing: true, pitch: true }
     }
 }
 
@@ -218,7 +149,7 @@ impl Default for BoxZoomOptions {
 }
 
 /// How discrete and continuous deltas (wheel, trackpad, keys, rotary, tap
-/// zooms) step and end.
+/// zooms) step and end. Each delta holds the anchor it carries.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DeltaOptions {
     /// How long a discrete delta eases; zero applies the full delta immediately
@@ -311,12 +242,6 @@ impl Default for GestureMetrics {
 /// Why [`GestureOptions`] are out of range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InvalidGestureOptions {
-    #[error("the momentum of {0}: {1}")]
-    Momentum(&'static str, InvalidMomentum),
-    #[error("the snap of {0}: {1}")]
-    Snap(&'static str, InvalidMomentum),
-    #[error("a notch of {0} needs a positive spacing and a finite offset")]
-    Notch(&'static str),
     #[error("gesture rates and tap zoom levels must be finite")]
     Rate,
     #[error("deltas.max_step_zoom must be finite and at least 1e-6")]
@@ -335,11 +260,6 @@ pub struct GestureOptions {
     pub gestures: GestureBehavior,
     pub metrics: GestureMetrics,
 
-    /// Whether a release that catches the recognizer's last glide (a flick
-    /// that interrupts a glide going its way) adds that glide's speed, as
-    /// `UIScrollView`, Android's scroll flywheel and Compose do. Each part's
-    /// decay still caps the speed.
-    pub(crate) carry_caught_glide: bool,
     /// Whether a press stops every camera animation, so that the map holds
     /// still under it, or only the recognizer's own.
     pub(crate) interrupt_animations: bool,
@@ -349,34 +269,8 @@ pub struct GestureOptions {
 }
 
 impl GestureOptions {
-    /// The options of `axis`.
-    #[must_use]
-    pub(crate) fn axis(&self, axis: Axis) -> &AxisOptions {
-        match axis {
-            Axis::Zoom => &self.axes.zoom,
-            Axis::Bearing => &self.axes.bearing,
-            Axis::Pitch => &self.axes.pitch,
-        }
-    }
-
-    /// Checks every axis's momentum, snap and notches, every gesture rate, and
-    /// every platform metric.
+    /// Checks every gesture rate and platform metric.
     pub fn validate(&self) -> Result<(), InvalidGestureOptions> {
-        let momentum = |name, momentum: Option<MomentumDecay>| {
-            momentum
-                .map_or(Ok(()), |decay| decay.validate().map_err(|error| InvalidGestureOptions::Momentum(name, error)))
-        };
-        momentum("pan", self.axes.pan.momentum)?;
-        for (name, part) in [("zoom", &self.axes.zoom), ("bearing", &self.axes.bearing), ("pitch", &self.axes.pitch)] {
-            momentum(name, part.momentum)?;
-            if let Some(snap) = part.snap {
-                snap.validate().map_err(|error| InvalidGestureOptions::Snap(name, error))?;
-            }
-            let valid = |notch: &Notch| notch.spacing.is_finite() && notch.spacing > 0.0 && notch.offset.is_finite();
-            if !part.notches.iter().all(valid) {
-                return Err(InvalidGestureOptions::Notch(name));
-            }
-        }
         let rates = [
             self.gestures.drag.rotate_bearing_per_px,
             self.gestures.drag.rotate_pitch_per_px,
@@ -416,7 +310,6 @@ impl Default for GestureOptions {
             axes: GestureAxes::default(),
             gestures: GestureBehavior::default(),
             metrics: GestureMetrics::default(),
-            carry_caught_glide: true,
             interrupt_animations: true,
             // "gestures" in ASCII.
             transition_id: 0x6765_7374_7572_6573,

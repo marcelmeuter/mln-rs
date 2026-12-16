@@ -77,6 +77,7 @@ pub(crate) fn blend_op(value: ColorBlendEquationType) -> vk::BlendOp {
         ColorBlendEquationType::Add => vk::BlendOp::ADD,
         ColorBlendEquationType::Subtract => vk::BlendOp::SUBTRACT,
         ColorBlendEquationType::ReverseSubtract => vk::BlendOp::REVERSE_SUBTRACT,
+        ColorBlendEquationType::Max => vk::BlendOp::MAX,
     }
 }
 

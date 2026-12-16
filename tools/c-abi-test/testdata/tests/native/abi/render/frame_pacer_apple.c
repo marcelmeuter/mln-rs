@@ -17,7 +17,7 @@ static void visionos_has_no_frame_pacing(void) {
   mln_frame_pacing_options options = {.size = sizeof(mln_frame_pacing_options)};
   MLN_TEST_STATUS(
     MLN_STATUS_UNSUPPORTED,
-    mln_render_session_set_frame_pacing(fixture.session, &options, NULL)
+    mln_map_set_frame_pacing(fixture.map, &options, NULL)
   );
   mln_test_render_fixture_destroy(&fixture);
   mln_test_destroy_map(map);
@@ -55,12 +55,12 @@ static void expect_paced_frames(
   mln_test_render_prepare_map(map);
   mln_test_render_fixture fixture = {0};
   TEST_ASSERT_TRUE(mln_test_render_fixture_create_offscreen(map, &fixture));
-  MLN_TEST_OK(mln_render_session_set_frame_pacing(
-    fixture.session, options, MLN_TEST_DIAGNOSTIC
+  MLN_TEST_OK(mln_map_set_frame_pacing(
+    fixture.map, options, MLN_TEST_DIAGNOSTIC
   ));
   mln_test_render_wait_for_update(&fixture, move_camera(map, 2.0));
-  MLN_TEST_OK(mln_render_session_set_frame_pacing(
-    fixture.session, changed, MLN_TEST_DIAGNOSTIC
+  MLN_TEST_OK(mln_map_set_frame_pacing(
+    fixture.map, changed, MLN_TEST_DIAGNOSTIC
   ));
   mln_test_render_wait_for_update(&fixture, move_camera(map, 3.0));
 

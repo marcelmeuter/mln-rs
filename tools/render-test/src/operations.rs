@@ -4,11 +4,10 @@
 
 use std::time::Duration;
 
+use mln_engine::geo::EdgeInsets;
 use mln_style::feature::{PropertyMap, Value};
 use mln_style::geo::LatLng;
 use serde_json::Value as Json;
-
-use crate::padding::Padding;
 
 /// The camera fields an operation sets.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -21,7 +20,6 @@ pub struct Camera {
     pub roll: Option<f64>,
     /// The vertical field of view, in degrees.
     pub fov: Option<f64>,
-    pub padding: Option<Padding>,
 }
 
 /// The feature whose state an operation sets, reads or removes, or with
@@ -31,19 +29,6 @@ pub struct FeatureSelector {
     pub source: String,
     pub source_layer: Option<String>,
     pub id: Option<String>,
-}
-
-/// A tile level-of-detail setting.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum TileLod {
-    MinRadius(f64),
-    Scale(f64),
-    /// In radians.
-    PitchThreshold(f64),
-    ZoomShift(f64),
-    /// Whether the level of detail depends on the distance from the
-    /// camera.
-    DistanceMode(bool),
 }
 
 /// A style to load: a URL, or a style's JSON.
@@ -62,9 +47,11 @@ pub enum Operation {
     /// Waits until the view is loaded, after which the map may fade (see
     /// [`TestOptions::fade_duration`](crate::options::TestOptions)).
     Idle,
-    /// Eases the camera to the fields it sets over the duration.
+    /// Sets the viewport's padding, if given, and then eases the camera to
+    /// the fields it sets over the duration.
     EaseTo {
         camera: Camera,
+        padding: Option<EdgeInsets>,
         duration: Duration,
     },
     /// Lets the map run for the duration: a continuous map's clock moves on
@@ -84,6 +71,8 @@ pub enum Operation {
     /// `setCenter`, `setZoom`, `setBearing`, `setPitch`, `setRoll`,
     /// `setCenterElevation`, `setVerticalFieldOfView`.
     Camera(Camera),
+    /// Sets the viewport's padding, keeping the center.
+    SetPadding(EdgeInsets),
     SetCenterClampedToGround(bool),
     SetFilter {
         layer: String,
@@ -127,7 +116,8 @@ pub enum Operation {
         feature: FeatureSelector,
         key: Option<String>,
     },
-    SetTileLod(TileLod),
+    /// Adds zoom levels to the map's zoom for picking the tiles' detail.
+    SetTileLodZoomShift(f64),
 }
 
 impl Operation {
@@ -194,7 +184,7 @@ fn parse_operation(operation: &Json) -> Result<Operation, String> {
             style => StyleSource::Json(style.to_string()),
         })),
         "setCenter" => camera(Camera { center: Some(lat_lng(name, args.value(0)?)?), ..Camera::default() }),
-        "setPadding" => camera(Camera { padding: Some(padding(name, args.value(0)?)?), ..Camera::default() }),
+        "setPadding" => Ok(Operation::SetPadding(padding(name, args.value(0)?)?)),
         "easeTo" => {
             let Json::Object(options) = args.value(0)? else {
                 return Err(format!("easeTo takes an object of options, not {}", args.value(0)?));
@@ -202,6 +192,7 @@ fn parse_operation(operation: &Json) -> Result<Operation, String> {
             // GL JS's default.
             let mut duration = Duration::from_millis(500);
             let mut camera = Camera::default();
+            let mut padding = None;
             for (key, value) in options {
                 let number = || value.as_f64().ok_or_else(|| format!("easeTo's {key} is a number, not {value}"));
                 match key.as_str() {
@@ -209,12 +200,12 @@ fn parse_operation(operation: &Json) -> Result<Operation, String> {
                     "zoom" => camera.zoom = Some(number()?),
                     "bearing" => camera.bearing = Some(number()?),
                     "pitch" => camera.pitch = Some(number()?),
-                    "padding" => camera.padding = Some(padding(name, value)?),
+                    "padding" => padding = Some(self::padding(name, value)?),
                     "duration" => duration = self::duration(name, number()?)?,
                     _ => return Err(format!("Unsupported easeTo option: {key}")),
                 }
             }
-            Ok(Operation::EaseTo { camera, duration })
+            Ok(Operation::EaseTo { camera, padding, duration })
         }
         "setZoom" => camera(Camera { zoom: Some(args.number(0)?), ..Camera::default() }),
         "setBearing" => camera(Camera { bearing: Some(args.number(0)?), ..Camera::default() }),
@@ -256,15 +247,7 @@ fn parse_operation(operation: &Json) -> Result<Operation, String> {
             feature: args.feature(0)?,
             key: args.optional(1).map(|_| args.string(1)).transpose()?,
         }),
-        "setTileLodMinRadius" => Ok(Operation::SetTileLod(TileLod::MinRadius(args.number(0)?))),
-        "setTileLodScale" => Ok(Operation::SetTileLod(TileLod::Scale(args.number(0)?))),
-        "setTileLodPitchThreshold" => Ok(Operation::SetTileLod(TileLod::PitchThreshold(args.number(0)?))),
-        "setTileLodZoomShift" => Ok(Operation::SetTileLod(TileLod::ZoomShift(args.number(0)?))),
-        "setTileLodMode" => match args.string(0)?.as_str() {
-            "default" => Ok(Operation::SetTileLod(TileLod::DistanceMode(false))),
-            "distance" => Ok(Operation::SetTileLod(TileLod::DistanceMode(true))),
-            mode => Err(format!("setTileLodMode takes \"default\" or \"distance\", not {mode:?}")),
-        },
+        "setTileLodZoomShift" => Ok(Operation::SetTileLodZoomShift(args.number(0)?)),
         _ => Err(format!("Unsupported operation: {name}")),
     }
 }
@@ -286,11 +269,11 @@ fn lat_lng(name: &str, value: &Json) -> Result<LatLng, String> {
 
 /// The padding that `name` takes: `top`, `bottom`, `left` and `right`, in
 /// pixels.
-fn padding(name: &str, value: &Json) -> Result<Padding, String> {
+fn padding(name: &str, value: &Json) -> Result<EdgeInsets, String> {
     let side = |side: &str| {
         value.get(side).and_then(Json::as_f64).ok_or_else(|| format!("{name}'s padding has no {side}: {value}"))
     };
-    Ok(Padding { top: side("top")?, left: side("left")?, bottom: side("bottom")?, right: side("right")? })
+    Ok(EdgeInsets { top: side("top")?, left: side("left")?, bottom: side("bottom")?, right: side("right")? })
 }
 
 /// `millis` milliseconds, which `name` takes.

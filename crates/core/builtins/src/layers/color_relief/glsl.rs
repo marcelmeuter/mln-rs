@@ -21,8 +21,8 @@ void main() {
     gl_Position = projectTile(vec2(a_pos), vec2(a_pos));
 
     vec2 dimension = MLN_ELEM(tilePropsVector).dimension;
-    highp vec2 epsilon = 1.0 / dimension;
-    float scale = (dimension.x - 2.0) / dimension.x;
+    highp vec2 epsilon = 2.0 / dimension;
+    float scale = (dimension.x - 4.0) / dimension.x;
     v_pos = (vec2(a_pos) / 8192.0) * scale + epsilon;
 
     // Handle poles

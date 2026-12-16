@@ -3,10 +3,11 @@
 //! The library logs through `tracing`. This module installs the process's
 //! subscriber, [`Bridge`], which forwards events to the host's handler: on the
 //! thread that logged them, or, for the severities of the async mask, on a log
-//! thread of its own, in the order they were logged. An event that no handler
-//! takes, or whose severity the handler's platform severities name, goes to
-//! the platform's log. wgpu and naga log through `log`, whose records
-//! `tracing-log` turns into events.
+//! thread of its own, in the order they were logged. Each event goes to the
+//! handler that was set when it was logged, even once another replaces it. An
+//! event that no handler takes, or whose severity that handler's platform
+//! severities name, goes to the platform's log. wgpu and naga log through
+//! `log`, whose records `tracing-log` turns into events.
 //!
 //! A library crate names an event's kind in its target, as
 //! `<crate>::<event>`: `mln_style::parse_style` is
@@ -18,8 +19,9 @@
 
 use core::cell::Cell;
 use core::fmt;
+use core::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Once, mpsc};
+use std::sync::{Arc, Once, mpsc};
 
 use parking_lot::{Mutex, RwLock};
 use tracing::field::{Field, Visit};
@@ -30,7 +32,6 @@ use tracing_log::NormalizeEvent;
 use crate::abi::{self, Fields};
 use crate::buffer::LentText;
 use crate::callback::Registration;
-use crate::error::Error;
 use crate::export::ForbidReentry;
 use crate::generated::abi::KNOWN_LOG_SEVERITY_FLAGS;
 use crate::generated::types::{
@@ -51,15 +52,32 @@ const NO_CODE: i64 = i64::MIN;
 
 type Callback = unsafe extern "C" fn(*mut core::ffi::c_void, mln_log_severity, mln_log_event, i64, mln_buffer_view);
 
+/// A host's handler. Whichever drops it last releases it, on its own thread:
+/// the replacement, or the last record logged for it.
 struct Handler {
     callback: Callback,
-    registration: Registration,
+    /// Released as a log callback runs: unable to call the library.
+    registration: ManuallyDrop<Registration>,
     platform_severities: mln_log_severity_flags,
 }
 
-/// The host's handler. Calls hold it for reading, so a replacement waits for
-/// the calls that are running and no call runs after it returns.
-static HANDLER: RwLock<Option<Handler>> = RwLock::new(None);
+impl Drop for Handler {
+    fn drop(&mut self) {
+        let _forbid = ForbidReentry::enter(REENTRY);
+        // SAFETY: dropped once, here, and not used again.
+        unsafe { ManuallyDrop::drop(&mut self.registration) };
+    }
+}
+
+/// The host's handler, which each record takes when it is logged and keeps
+/// until it is delivered. The lock is held only to read or replace it, never
+/// during a call.
+static HANDLER: RwLock<Option<Arc<Handler>>> = RwLock::new(None);
+
+/// The handler that records logged now go to.
+fn current() -> Option<Arc<Handler>> {
+    HANDLER.read().clone()
+}
 
 /// The severities that go to the log thread.
 static ASYNC_SEVERITIES: AtomicU32 = AtomicU32::new(MLN_LOG_SEVERITY_FLAG_DEFAULT);
@@ -89,8 +107,9 @@ const EVENTS: [(&str, mln_log_event, &str); 14] = [
     ("timing", MLN_LOG_EVENT_TIMING, "Timing"),
 ];
 
-/// One record, as the log thread carries it.
+/// One record, and the handler it goes to.
 struct Record {
+    handler: Arc<Handler>,
     severity: mln_log_severity,
     event: mln_log_event,
     code: Option<i64>,
@@ -113,18 +132,16 @@ fn flag(severity: mln_log_severity) -> mln_log_severity_flags {
     1 << severity
 }
 
-/// Sends `record` to the host's handler, if there is one.
+/// Sends `record` to its handler.
 fn deliver(record: &Record) {
-    let handler = HANDLER.read();
-    let Some(handler) = &*handler else { return };
-    let callback = handler.callback;
+    let callback = record.handler.callback;
     let _forbid = ForbidReentry::enter(REENTRY);
     let previous = IN_CALLBACK.replace(true);
     let message = LentText::new(&record.message);
     let Record { severity, event, code, .. } = *record;
     let code = code.unwrap_or(NO_CODE);
     // A record that the handler's released queue refuses is dropped.
-    let _ = handler.registration.deliver(move |user_data| {
+    let _ = record.handler.registration.deliver(move |user_data| {
         // SAFETY: the host's callback, with its user data and a message that
         // lives until it returns.
         unsafe { callback(user_data.get(), severity, event, code, message.view()) };
@@ -145,8 +162,11 @@ fn deliver_later(record: Record) -> Result<(), Record> {
     let mut thread = LOG_THREAD.lock();
     if thread.is_none() {
         let (sender, receiver) = mpsc::channel::<Record>();
-        let started = mln_engine::exec::thread::builder("mln-log")
-            .spawn(move || receiver.into_iter().for_each(|record| deliver(&record)));
+        let started = mln_engine::exec::thread::spawn("mln-log", move || {
+            for record in receiver {
+                deliver(&record);
+            }
+        });
         if started.is_err() {
             return Err(record);
         }
@@ -164,14 +184,9 @@ fn forward(severity: mln_log_severity, event: mln_log_event, code: Option<i64>, 
     if IN_CALLBACK.get() {
         return false;
     }
-    let platform = {
-        let handler = HANDLER.read();
-        match &*handler {
-            Some(handler) => handler.platform_severities & flag(severity) != 0,
-            None => return false,
-        }
-    };
-    let record = Record { severity, event, code, message: message.to_owned() };
+    let Some(handler) = current() else { return false };
+    let platform = handler.platform_severities & flag(severity) != 0;
+    let record = Record { handler, severity, event, code, message: message.to_owned() };
     if ASYNC_SEVERITIES.load(Ordering::Acquire) & flag(severity) != 0 {
         if let Err(record) = deliver_later(record) {
             deliver(&record);
@@ -357,25 +372,54 @@ fn event(target: &str) -> (mln_log_event, &'static str) {
     (*event, name)
 }
 
-/// Makes [`Bridge`] the process's subscriber, and `log`'s records its events,
-/// once, before the library first logs: when an entry point first runs. A Rust
-/// program that links the library and installed a subscriber of its own keeps
-/// it, and reads the library's events there.
+/// Makes [`Bridge`] the process's subscriber, `log`'s records its events, and
+/// [`report_panic`] part of the panic hook, once, before the library first
+/// logs: when an entry point first runs. A Rust program that links the library
+/// and installed a subscriber of its own keeps it, and reads the library's
+/// events there.
 pub(crate) fn install_logger() {
     static LOGGER: Once = Once::new();
+    // The panic hook can't change on a thread that is panicking, as one that
+    // first calls the library from a `Drop` may be, so a later call installs.
+    if std::thread::panicking() {
+        return;
+    }
     LOGGER.call_once(|| {
         if tracing::subscriber::set_global_default(Bridge).is_ok() {
             // Only wgpu's and naga's warnings and errors reach the handler.
             let _ = tracing_log::LogTracer::init_with_filter(tracing_log::log::LevelFilter::Warn);
+            let previous = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                report_panic(info);
+                previous(info);
+            }));
         }
     });
 }
 
-/// Replaces the handler, and releases the one it replaces as a log callback's
-/// release runs: unable to call the library.
+/// Sends a panic, a bug in the library, to the host's handler as a crash, on
+/// this thread whatever the async mask: a release build aborts the process
+/// next. The previous hook prints it to stderr, the platform's log, so a
+/// handler doesn't send it there again, and a panic in a log callback goes
+/// there only.
+fn report_panic(info: &std::panic::PanicHookInfo<'_>) {
+    if IN_CALLBACK.get() {
+        return;
+    }
+    let Some(handler) = current() else { return };
+    let payload = info.payload_as_str().unwrap_or("a panic without a message");
+    let message = match info.location() {
+        Some(location) => format!("The library panicked at {location}: {payload}"),
+        None => format!("The library panicked: {payload}"),
+    };
+    deliver(&Record { handler, severity: MLN_LOG_SEVERITY_ERROR, event: MLN_LOG_EVENT_CRASH, code: None, message });
+}
+
+/// Replaces the handler. The one it replaces is released once no record
+/// holds it.
 fn replace(handler: Option<Handler>) {
-    let previous = core::mem::replace(&mut *HANDLER.write(), handler);
-    let _forbid = ForbidReentry::enter(REENTRY);
+    let previous = core::mem::replace(&mut *HANDLER.write(), handler.map(Arc::new));
+    // Outside the lock: its release may log.
     drop(previous);
 }
 
@@ -391,33 +435,27 @@ pub(crate) unsafe extern "C" fn mln_log_set_callback(
 ) -> mln_status {
     export!(out_diagnostic, {
         if handler.is_null() {
-            return Err(Error::invalid_argument("log handler must not be null"));
+            replace(None);
+            return Ok(());
         }
         // SAFETY: the caller's contract.
         let handler = unsafe { abi::read_sized(handler) }?;
         Fields::new(handler.platform_severities, KNOWN_LOG_SEVERITY_FLAGS, "log handler platform_severities")?;
-        let Some(callback) = handler.callback else {
-            return Err(Error::invalid_argument("log handler requires a callback"));
-        };
-        let registration =
-            Registration::new("log handler", true, handler.user_data, handler.release_user_data, handler.queue)?;
+        let (callback, registration) = Registration::new(
+            "log handler",
+            handler.callback,
+            handler.user_data,
+            handler.release_user_data,
+            handler.queue,
+        )?;
         registration.accept();
         // Before the log thread can call the host.
         crate::process_exit::watch();
-        replace(Some(Handler { callback, registration, platform_severities: handler.platform_severities }));
-        Ok(())
-    })
-}
-
-/// `mln_log_clear_callback()`.
-///
-/// # Safety
-///
-/// `out_diagnostic` is null or valid for the header's use of it.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_log_clear_callback(out_diagnostic: *mut mln_diagnostic) -> mln_status {
-    export!(out_diagnostic, {
-        replace(None);
+        replace(Some(Handler {
+            callback,
+            registration: ManuallyDrop::new(registration),
+            platform_severities: handler.platform_severities,
+        }));
         Ok(())
     })
 }
@@ -442,14 +480,15 @@ pub(crate) unsafe extern "C" fn mln_log_set_async_severity_mask(
 #[cfg(test)]
 pub(crate) mod tests {
     use core::ffi::c_void;
-    use std::sync::Arc;
     use std::thread::ThreadId;
 
-    use parking_lot::MutexGuard;
+    use parking_lot::{Condvar, MutexGuard};
 
     use super::*;
-    use crate::generated::types::{MLN_LOG_SEVERITY_FLAG_ERROR, MLN_LOG_SEVERITY_FLAG_INFO, MLN_STATUS_OK};
-    use crate::gpu_device::{mln_gpu_device_create, mln_gpu_device_release};
+    use crate::generated::types::{
+        MLN_LOG_SEVERITY_FLAG_ALL, MLN_LOG_SEVERITY_FLAG_ERROR, MLN_LOG_SEVERITY_FLAG_INFO, MLN_STATUS_OK,
+    };
+    use crate::gpu_device::mln_gpu_device_create;
 
     const NULL_DIAGNOSTIC: *mut mln_diagnostic = core::ptr::null_mut();
 
@@ -468,7 +507,7 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             // SAFETY: null diagnostics.
             unsafe {
-                mln_log_clear_callback(NULL_DIAGNOSTIC);
+                mln_log_set_callback(core::ptr::null(), NULL_DIAGNOSTIC);
                 mln_log_set_async_severity_mask(MLN_LOG_SEVERITY_FLAG_DEFAULT, NULL_DIAGNOSTIC);
             }
         }
@@ -483,11 +522,14 @@ pub(crate) mod tests {
         pub(crate) thread: ThreadId,
     }
 
-    /// What a handler saw: the records with this test's marker.
+    /// What a handler saw: the records with this test's marker, and whether
+    /// the library has released it.
     #[derive(Default)]
     pub(crate) struct Probe {
         marker: String,
         records: Mutex<Vec<Seen>>,
+        released: Mutex<bool>,
+        released_changed: Condvar,
     }
 
     impl Probe {
@@ -497,6 +539,14 @@ pub(crate) mod tests {
 
         pub(crate) fn records(&self) -> Vec<Seen> {
             self.records.lock().clone()
+        }
+
+        /// Waits until the library releases the handler.
+        fn wait_for_release(&self) {
+            let mut released = self.released.lock();
+            while !*released {
+                self.released_changed.wait(&mut released);
+            }
         }
     }
 
@@ -520,7 +570,9 @@ pub(crate) mod tests {
 
     unsafe extern "C" fn release(user_data: *mut c_void) {
         // SAFETY: the `Arc` that `handler` leaked, released once.
-        drop(unsafe { Arc::from_raw(user_data.cast_const().cast::<Probe>()) });
+        let probe = unsafe { Arc::from_raw(user_data.cast_const().cast::<Probe>()) };
+        *probe.released.lock() = true;
+        probe.released_changed.notify_all();
     }
 
     /// A handler that records into `probe` on the logging thread.
@@ -547,7 +599,7 @@ pub(crate) mod tests {
 
     fn clear() -> mln_status {
         // SAFETY: a null diagnostic.
-        unsafe { mln_log_clear_callback(NULL_DIAGNOSTIC) }
+        unsafe { mln_log_set_callback(core::ptr::null(), NULL_DIAGNOSTIC) }
     }
 
     #[test]
@@ -565,6 +617,67 @@ pub(crate) mod tests {
         assert_eq!(probe.records().len(), 3);
         assert_eq!(clear(), MLN_STATUS_OK);
         assert!(!kept_out(MLN_LOG_SEVERITY_WARNING));
+    }
+
+    #[test]
+    fn a_record_goes_to_the_handler_set_when_it_was_logged() {
+        let _state = LogState::take();
+        assert_eq!(set_async(MLN_LOG_SEVERITY_FLAG_ALL), MLN_STATUS_OK);
+        let first = Probe::new("replaced handler");
+        let second = Probe::new("replaced handler");
+        assert_eq!(set(&handler(&first)), MLN_STATUS_OK);
+        tracing::warn!(target: "mln_engine::general", "replaced handler");
+        assert_eq!(set(&handler(&second)), MLN_STATUS_OK);
+        first.wait_for_release();
+        let seen: Vec<_> = first.records().into_iter().map(|seen| seen.message).collect();
+        assert_eq!(seen, ["replaced handler"]);
+        assert_eq!(second.records(), []);
+    }
+
+    #[test]
+    fn a_cleared_handler_receives_its_records_before_its_release() {
+        let _state = LogState::take();
+        assert_eq!(set_async(MLN_LOG_SEVERITY_FLAG_ALL), MLN_STATUS_OK);
+        let probe = Probe::new("cleared handler");
+        assert_eq!(set(&handler(&probe)), MLN_STATUS_OK);
+        tracing::warn!(target: "mln_engine::general", "cleared handler");
+        assert_eq!(clear(), MLN_STATUS_OK);
+        probe.wait_for_release();
+        let seen: Vec<_> = probe.records().into_iter().map(|seen| seen.message).collect();
+        assert_eq!(seen, ["cleared handler"]);
+    }
+
+    #[test]
+    fn a_panic_reaches_the_handler_as_a_crash_on_its_thread() {
+        let _state = LogState::take();
+        install_logger();
+        // Even with errors on the log thread: the process may end next.
+        assert_eq!(set_async(MLN_LOG_SEVERITY_FLAG_ALL), MLN_STATUS_OK);
+        let probe = Probe::new("crash marker");
+        assert_eq!(set(&handler(&probe)), MLN_STATUS_OK);
+        assert!(mln_engine::exec::panic::catch(|| panic!("crash marker")).is_err());
+        let seen = probe.records();
+        assert_eq!(
+            seen.iter().map(|seen| (seen.severity, seen.event, seen.code, seen.thread)).collect::<Vec<_>>(),
+            [(MLN_LOG_SEVERITY_ERROR, MLN_LOG_EVENT_CRASH, NO_CODE, std::thread::current().id())]
+        );
+        assert!(seen[0].message.starts_with("The library panicked at "), "{}", seen[0].message);
+        assert!(seen[0].message.ends_with(": crash marker"), "{}", seen[0].message);
+    }
+
+    #[test]
+    fn a_first_call_while_the_thread_panics_unwinds_on() {
+        struct CallsOnDrop;
+        impl Drop for CallsOnDrop {
+            fn drop(&mut self) {
+                install_logger();
+            }
+        }
+        let unwound = std::panic::catch_unwind(|| {
+            let _calls = CallsOnDrop;
+            panic!("a host's panic");
+        });
+        assert!(unwound.is_err());
     }
 
     #[test]
@@ -759,7 +872,7 @@ pub(crate) mod tests {
             eprintln!("skipped: no GPU device");
             return;
         }
-        mln_gpu_device_release(device);
+        crate::base::tests::dispose(device);
         // Other tests' devices log on their own threads.
         let here = std::thread::current().id();
         let records: Vec<_> = probe.records().into_iter().filter(|seen| seen.thread == here).collect();

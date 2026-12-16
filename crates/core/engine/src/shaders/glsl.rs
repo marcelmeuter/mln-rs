@@ -89,9 +89,10 @@ vec3 blend(vec3 cs, vec3 cb, int mode) {
         return mix(darkened, lightened, step(0.5, cs));
     }
     // Color dodge and burn keep their divisors above zero, which gives the
-    // spec's results where the source or backdrop is 0 or 1.
-    if (mode == 11) return min(vec3(1.0), cb / max(1.0 - cs, vec3(1e-6)));
-    if (mode == 12) return 1.0 - min(vec3(1.0), (1.0 - cb) / max(cs, vec3(1e-6)));
+    // spec's results where the source or backdrop is 0 or 1. The floor is a
+    // normal 16-bit float, which `mediump` doesn't flush to 0.
+    if (mode == 11) return min(vec3(1.0), cb / max(1.0 - cs, vec3(1e-4)));
+    if (mode == 12) return 1.0 - min(vec3(1.0), (1.0 - cb) / max(cs, vec3(1e-4)));
     if (mode == 13) return set_lum(set_sat(cs, sat(cb)), lum(cb));
     return set_lum(set_sat(cb, sat(cs)), lum(cb));
 }

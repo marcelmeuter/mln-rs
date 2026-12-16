@@ -7,7 +7,8 @@
 //!   "assets": ["../testdata/assets", "../testdata/style-spec/assets"],
 //!   "expectations": "../expectations",
 //!   "allowed": ["../allowed.json"],
-//!   "ignores": ["../ignores/all.json"]
+//!   "ignores": ["../ignores/all.json"],
+//!   "level_of_detail": "gl-js"
 //! }
 //! ```
 //!
@@ -25,7 +26,9 @@
 //! `{"allowed": <fraction>, "reason": "..."}`, the fraction of pixels that
 //! may differ in place of the test's own. An ignore file maps test ids to
 //! why they are expected to fail; a test whose reason starts with "skip"
-//! doesn't run.
+//! doesn't run. `level_of_detail` says whose level of detail the tests'
+//! expected images show ([`LevelOfDetail`]): GL JS's unless it says the
+//! map's.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -34,6 +37,19 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::compare::expected_files;
+
+/// Whose level of detail a manifest's expected images show.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LevelOfDetail {
+    /// GL JS's, as the images of the style spec's suite do: the runner sets
+    /// the map's zoom tolerance to what GL JS does for each view.
+    #[default]
+    GlJs,
+    /// The map's own, with the zoom tolerance a map starts with: images that
+    /// mln-rs drew with its defaults.
+    Map,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +62,8 @@ struct ManifestFile {
     allowed: Vec<PathBuf>,
     #[serde(default)]
     ignores: Vec<PathBuf>,
+    #[serde(default)]
+    level_of_detail: LevelOfDetail,
 }
 
 #[derive(Deserialize)]
@@ -72,6 +90,9 @@ pub struct TestCase {
     pub allowed: Option<f64>,
     /// Why the test is expected to fail, if it is.
     pub ignored: Option<String>,
+    /// Whose level of detail the test's expected images show.
+    #[serde(default)]
+    pub level_of_detail: LevelOfDetail,
 }
 
 impl TestCase {
@@ -137,6 +158,7 @@ pub fn load(path: &Path) -> Result<Vec<TestCase>, String> {
                 expectations: None,
                 allowed: None,
                 ignored: None,
+                level_of_detail: manifest.level_of_detail,
             };
             if let Some(other) = tests.insert(id.clone(), test) {
                 return Err(format!("{id} is a test of two suites: {} and {}", other.dir.display(), suite.display()));

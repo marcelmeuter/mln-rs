@@ -3,17 +3,18 @@
 //! both directly (`tile_worker_codec = 0`) and across the tile-worker wire
 //! codec (`tile_worker_codec = 2`).
 
-mod common;
-
 use std::path::Path;
 
-use common::RegistryBuilder;
 use mln_gltf::GltfPlugin;
+use mln_projections::{Epsg3413Plugin, Epsg4326Plugin};
+
+use crate::common::RegistryBuilder;
 
 fn run_gltf_render_suite(tile_worker_codec: usize) {
-    let mut builder = RegistryBuilder::new().expect("registry builder");
-    builder.register_builtins().expect("register builtins");
+    let mut builder = RegistryBuilder::with_builtins().expect("registry builder");
     builder.register_layer(GltfPlugin::new()).expect("register gltf plugin");
+    builder.register_projection(Epsg3413Plugin::new()).expect("register EPSG:3413");
+    builder.register_projection(Epsg4326Plugin::new()).expect("register EPSG:4326");
     let registry = builder.build().expect("build registry");
     let extracted = maplibre_native_c::extract_registry(registry.raw()).expect("resolve registry handle");
     let engine_registry = extracted.registry();

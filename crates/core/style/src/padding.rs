@@ -69,7 +69,7 @@ mod tests {
     use crate::conversion::{Convertible, Error};
     use crate::expression::{EvaluationContext, Functions};
     use crate::feature::Value as FeatureValue;
-    use crate::property::convert::convert_property_value;
+    use crate::property::convert::{ParseOptions, convert_property_value};
     use crate::property::expression::PropertyExpression;
     use crate::tests::util::{StubGeometryTileFeature, property_map};
 
@@ -98,9 +98,7 @@ mod tests {
         let converted = convert_property_value::<Padding>(
             &Convertible::from(&value),
             &mut error,
-            true,
-            false,
-            true,
+            ParseOptions { allow_data_expressions: true, convert_tokens: false, interpolated: true },
             &Functions::with_builtins(),
         );
         converted.unwrap_or_else(|| panic!("{json}: {}", error.message)).as_expression().unwrap().clone()

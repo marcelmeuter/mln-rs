@@ -3,7 +3,9 @@
 // after another, each on a new OffscreenCanvas and a device of its own, that
 // render until the canvas shows the style. The sessions run on a core worker,
 // or with `?driver=caller` on this thread's services of their driver work. A
-// session that fails reports its failure. Struct
+// session that fails reports its failure. With WebGL2, a session also loses
+// its context and must fail, and a new session on its canvas must render
+// once the browser restores the context. Struct
 // offsets are wasm32's (clang's layout of the headers). Posts the outcome to
 // the page.
 
@@ -13,13 +15,113 @@ const log = (...args) => postMessage({ log: args.map(String) });
 const pkg = params.get("pkg");
 const driver = params.get("driver") ?? "core";
 
-// Counts the tile workers' Web Workers that the library starts.
+// Tracks the tile workers' Web Workers that the library starts and terminates,
+// and wraps each module worker script with a test-only channel tracker so the
+// `closed-ports` case can close every tile worker's local pump MessageChannel
+// as well as this worker's own.
 let spawned = 0;
+let tileWorkerReplies = 0;
+const liveWorkers = new Set();
+const workerChannelCloseResolvers = new WeakMap();
+const workerPatchUrl = URL.createObjectURL(
+  new Blob(
+    [
+      `const channels = new Set();
+const NativeMC = globalThis.MessageChannel;
+globalThis.MessageChannel = class extends NativeMC {
+  constructor() {
+    super();
+    channels.add(this);
+  }
+};
+addEventListener("message", (event) => {
+  if (event.data && event.data.__testCloseChannels) {
+    event.stopImmediatePropagation();
+    const count = channels.size;
+    for (const ch of channels) {
+      ch.port1.close();
+      ch.port2.close();
+    }
+    channels.clear();
+    postMessage({ __testChannelsClosed: count });
+  }
+});
+`,
+    ],
+    { type: "text/javascript" },
+  ),
+);
 const NativeWorker = globalThis.Worker;
 globalThis.Worker = class extends NativeWorker {
-  constructor(...args) {
-    super(...args);
+  constructor(url, options) {
+    const resolved = new URL(url, self.location.href).href;
+    let wrapperUrl = null;
+    if (options?.type === "module") {
+      wrapperUrl = URL.createObjectURL(
+        new Blob(
+          [
+            `import ${JSON.stringify(workerPatchUrl)};\nimport ${JSON.stringify(resolved)};\n`,
+          ],
+          { type: "text/javascript" },
+        ),
+      );
+      super(wrapperUrl, options);
+    } else {
+      super(url, options);
+    }
+    this._wrapperUrl = wrapperUrl;
+    this.addEventListener("message", (event) => {
+      if (
+        event.data &&
+        typeof event.data === "object" &&
+        "__testChannelsClosed" in event.data
+      ) {
+        event.stopImmediatePropagation();
+        const resolve = workerChannelCloseResolvers.get(this);
+        if (resolve) {
+          workerChannelCloseResolvers.delete(this);
+          resolve(event.data.__testChannelsClosed);
+        }
+        return;
+      }
+      if (Array.isArray(event.data) && Array.isArray(event.data[1])) {
+        tileWorkerReplies += event.data[1].length;
+      }
+    });
     spawned++;
+    liveWorkers.add(this);
+  }
+  terminate() {
+    liveWorkers.delete(this);
+    if (this._wrapperUrl) {
+      URL.revokeObjectURL(this._wrapperUrl);
+      this._wrapperUrl = null;
+    }
+    return super.terminate();
+  }
+};
+function closeWorkerChannels(worker) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error("timed out closing tile worker MessageChannels")),
+      10000,
+    );
+    workerChannelCloseResolvers.set(worker, (count) => {
+      clearTimeout(timer);
+      resolve(count);
+    });
+    worker.postMessage({ __testCloseChannels: true });
+  });
+}
+
+// Tracks MessageChannels created by this worker (the pump's local channel) so
+// tests can simulate WebKit closing every MessagePort on Networking restart.
+const activeChannels = new Set();
+const NativeMessageChannel = globalThis.MessageChannel;
+globalThis.MessageChannel = class extends NativeMessageChannel {
+  constructor() {
+    super();
+    activeChannels.add(this);
   }
 };
 
@@ -44,6 +146,22 @@ function text(string) {
   const pointer = alloc(8, 4);
   view().setUint32(pointer, data, true);
   view().setUint32(pointer + 4, bytes.length, true);
+  return pointer;
+}
+// wasm32 layout of mln_json_document (align 4): size @ 0, kind @ 4, then the
+// text's mln_buffer_view, data @ 8 and size @ 12.
+const MLN_JSON_DOCUMENT_SIZE = 16;
+const MLN_JSON_DOCUMENT_KIND_TEXT = 2;
+/** A mln_json_document of the JSON text `string`, by address. */
+function jsonText(string) {
+  const bytes = new TextEncoder().encode(string);
+  const data = alloc(bytes.length, 1);
+  new Uint8Array(wasm.memory.buffer, data, bytes.length).set(bytes);
+  const pointer = alloc(MLN_JSON_DOCUMENT_SIZE, 4);
+  view().setUint32(pointer, MLN_JSON_DOCUMENT_SIZE, true);
+  view().setUint32(pointer + 4, MLN_JSON_DOCUMENT_KIND_TEXT, true);
+  view().setUint32(pointer + 8, data, true);
+  view().setUint32(pointer + 12, bytes.length, true);
   return pointer;
 }
 // wasm32 layout of mln_runtime_options (align 8):
@@ -197,13 +315,13 @@ function showsLabel() {
 }
 const styled = completion();
 check(
-  wasm.mln_map_set_style_json(
+  wasm.mln_map_set_style(
     map,
-    text(JSON.stringify(style)),
+    jsonText(JSON.stringify(style)),
     styled.pointer,
     prepare(),
   ),
-  "mln_map_set_style_json",
+  "mln_map_set_style",
 );
 
 const demand = alloc(16);
@@ -219,17 +337,17 @@ const failureLength = alloc(8);
 const wake = glue.mlnWebUpcallPointer("mln_wake_callback");
 let frames = 0;
 
-/** The message of a failed session. */
-function failureOf(session) {
+/** The message of a failed render target on `targetMap`. */
+function failureOf(targetMap) {
   check(
-    wasm.mln_render_session_get_failure(
-      session,
+    wasm.mln_map_get_render_failure(
+      targetMap,
       failure,
       1024,
       failureLength,
       prepare(),
     ),
-    "mln_render_session_get_failure",
+    "mln_map_get_render_failure",
   );
   const length = Math.min(view().getUint32(failureLength, true), 1023);
   return new TextDecoder().decode(
@@ -237,14 +355,33 @@ function failureOf(session) {
   );
 }
 
+const MLN_STATUS_TARGET_LOST = -8;
+
+/** The status of `targetMap`'s render failure, from its render snapshot. */
+function failureStatusOf(targetMap) {
+  const snapshot = alloc(56);
+  view().setUint32(snapshot, 56, true);
+  check(
+    wasm.mln_map_get_render_snapshot(targetMap, snapshot, prepare()),
+    "mln_map_get_render_snapshot",
+  );
+  return view().getInt32(snapshot + 44, true); // failure_status
+}
+
 /**
- * Attaches a session on a device of its own to a new OffscreenCanvas,
- * renders until the canvas shows the layer, and ends the session by `end`:
- * "detach" detaches and then releases it, and "abandon" abandons and then
- * releases it, as a binding's finalizer does.
+ * Attaches a target on a device of its own to `canvas`, renders until the
+ * canvas shows the layer, and ends the target by `end`: "detach" detaches it,
+ * "abandon" abandons it, and "lose" loses its WebGL2 context, waits for the
+ * session to fail, and detaches it. "cancel" detaches it before its attach
+ * completes, which must not wait for the attach. `attaching` runs once the
+ * attach call returns, before the attach completes.
  */
-async function show(label, end) {
-  const canvas = new OffscreenCanvas(SIZE, SIZE);
+async function show(
+  label,
+  end,
+  canvas = new OffscreenCanvas(SIZE, SIZE),
+  attaching = () => {},
+) {
   const handle = glue.mlnWebObjectInsert(canvas);
   const target = alloc(64);
   view().setUint32(target, 64, true);
@@ -253,17 +390,18 @@ async function show(label, end) {
   view().setUint32(target + 12, SIZE, true);
   view().setUint32(target + 16, handle, true);
 
-  let session = 0n;
+  let detaching = false;
   let released = false;
+  let isShown = (r, g, b) => b > 200 && r < 50 && showsLabel();
   const demandFrame = () => {
-    if (!released)
+    if (!released && !detaching)
       check(
-        wasm.mln_render_session_demand_frame(session, demand, prepare()),
+        wasm.mln_map_demand_frame(map, demand, prepare()),
         `${label}: demand`,
       );
   };
   // What the last frame showed. A map that is done drawing renders no more
-  // frames, so a timer, not a frame, fails the session.
+  // frames, so a timer, not a frame, fails the check.
   let seen = "no frame";
   const outcome = new Promise(
     (resolve, reject) => (settled = { resolve, reject }),
@@ -283,16 +421,11 @@ async function show(label, end) {
   view().setUint32(
     attach + 20,
     callback(() => {
-      if (released) return;
+      if (released || detaching) return;
       view().setBigUint64(batch, 0n, true);
       view().setUint32(results, 16, true);
       check(
-        wasm.mln_render_session_drain_frame_results(
-          session,
-          batch,
-          results,
-          prepare(),
-        ),
+        wasm.mln_map_drain_frame_results(map, batch, results, prepare()),
         `${label}: drain`,
       );
       const count = view().getUint32(results + 12, true);
@@ -305,17 +438,16 @@ async function show(label, end) {
         rendered ||= disposition === 0; // MLN_RENDER_RESULT_RENDERED
         failed ||= disposition === 4; // MLN_RENDER_RESULT_FAILED
       }
-      wasm.mln_render_frame_batch_release(view().getBigUint64(batch, true));
+      wasm.mln_handle_dispose(view().getBigUint64(batch, true), 0);
       if (failed)
-        settled.reject(new Error(`${label} failed: ${failureOf(session)}`));
+        settled.reject(new Error(`${label} failed: ${failureOf(map)}`));
       if (!rendered) return;
       frames++;
       scratch.clearRect(0, 0, SIZE, SIZE);
       scratch.drawImage(canvas, 0, 0);
       const [r, g, b] = scratch.getImageData(SIZE / 2, SIZE / 2, 1, 1).data;
-      const labelled = showsLabel();
-      if (b > 200 && r < 50 && labelled) settled.resolve();
-      seen = `the center ${[r, g, b]}, ${labelled ? "with" : "without"} the label`;
+      if (isShown(r, g, b)) settled.resolve();
+      seen = `the center ${[r, g, b]}`;
     }),
     true,
   );
@@ -335,7 +467,7 @@ async function show(label, end) {
           queued = false;
           if (!released)
             check(
-              wasm.mln_render_session_service_driver_work(session, prepare()),
+              wasm.mln_map_service_driver_work(map, prepare()),
               `${label}: service`,
             );
         });
@@ -344,49 +476,205 @@ async function show(label, end) {
     );
   }
   const attached = completion();
-  out = alloc(8);
   check(
-    wasm.mln_map_attach(
+    wasm.mln_map_attach_target(
       map,
       target,
       0n,
       attach,
-      out,
       attached.pointer,
       prepare(),
     ),
-    `${label}: mln_map_attach`,
+    `${label}: mln_map_attach_target`,
   );
-  session = view().getBigUint64(out, true);
-  check(await attached.done, `${label}: the attach`);
+  attaching();
+  if (end === "cancel") {
+    const detached = completion();
+    check(
+      wasm.mln_map_detach_target(map, detached.pointer, prepare()),
+      `${label}: mln_map_detach_target`,
+    );
+    check(
+      await Promise.race([detached.done, outcome]).finally(() =>
+        clearTimeout(timer),
+      ),
+      `${label}: the detach`,
+    );
+    released = true;
+    wasm.mln_web_object_release(handle);
+    log(label, "detached before its attach completed");
+    return;
+  }
+  // The session's timer also ends an attach that never completes.
+  check(await Promise.race([attached.done, outcome]), `${label}: the attach`);
   log(label, "attached");
   check(await styled.done, "the style");
   demandFrame();
   await outcome;
   log(label, "shown; ending it with", end);
 
-  if (end === "detach") {
+  if (end === "lose") {
+    // The library's context on the canvas.
+    lostContext = canvas
+      .getContext("webgl2")
+      .getExtension("WEBGL_lose_context");
+    const failed = new Promise(
+      (resolve) => (settled = { resolve: () => {}, reject: resolve }),
+    );
+    const timer = setTimeout(
+      () =>
+        settled.reject(
+          new Error(`${label}: no failure 60 s after losing its context`),
+        ),
+      60000,
+    );
+    lostContext.loseContext();
+    demandFrame();
+    const error = await failed.finally(() => clearTimeout(timer));
+    if (failureStatusOf(map) !== MLN_STATUS_TARGET_LOST) throw error;
+    log(label, "failed with its context lost");
+  }
+  if (end === "preempt" || end === "closed-ports") {
+    const preempted = [...liveWorkers];
+    if (preempted.length === 0)
+      throw new Error(`${label}: expected live tile workers`);
+    const spawnedBefore = spawned;
+    let repliesBefore = tileWorkerReplies;
+    if (end === "preempt") {
+      for (const w of preempted) NativeWorker.prototype.terminate.call(w);
+    } else {
+      // Simulate WebKit Networking process restart: close every MessagePort in
+      // this worker AND in every tile worker (each context's local pump
+      // MessageChannel). Tile workers multiplex over Worker.postMessage, so
+      // both pumps self-heal without respawning any worker.
+      const workerClosed = await Promise.all(
+        preempted.map((w) => closeWorkerChannels(w)),
+      );
+      if (workerClosed.some((count) => count === 0)) {
+        throw new Error(
+          `${label}: expected active MessageChannels in every tile worker (${workerClosed.join(", ")})`,
+        );
+      }
+      const channels = [...activeChannels];
+      activeChannels.clear();
+      if (channels.length === 0)
+        throw new Error(`${label}: expected active MessageChannels`);
+      for (const ch of channels) {
+        ch.port1.close();
+        ch.port2.close();
+      }
+      repliesBefore = tileWorkerReplies;
+    }
+    isShown = (r, g, b) => g > 200 && r < 50 && b < 50;
+    const recovered = new Promise(
+      (resolve, reject) => (settled = { resolve, reject }),
+    );
+    const recoveryTimer = setTimeout(
+      () => settled.reject(new Error(`${label}: after 60 s, ${seen}`)),
+      60000,
+    );
+    const greenStyle = {
+      ...style,
+      sources: { recovered: style.sources.shape },
+      layers: [
+        {
+          id: "recovered",
+          type: "fill",
+          source: "recovered",
+          paint: { "fill-color": "#00ff00" },
+        },
+      ],
+    };
+    if (end === "preempt") {
+      await glue.mlnWebEnsureTileWorkers(150);
+      if (spawned <= spawnedBefore)
+        throw new Error(
+          `${label}: expected replacement workers (${spawnedBefore} -> ${spawned})`,
+        );
+    }
+    const restyled = completion();
+    check(
+      wasm.mln_map_set_style(
+        map,
+        jsonText(JSON.stringify(greenStyle)),
+        restyled.pointer,
+        prepare(),
+      ),
+      `${label}: set green style`,
+    );
+    check(await restyled.done, `${label}: green style`);
+    demandFrame();
+    await recovered.finally(() => clearTimeout(recoveryTimer));
+    if (end === "preempt") {
+      if (preempted.some((w) => liveWorkers.has(w)))
+        throw new Error(`${label}: preempted worker was not terminated`);
+    } else {
+      if (spawned !== spawnedBefore)
+        throw new Error(
+          `${label}: tile workers should not respawn on closed MessagePorts (${spawnedBefore} -> ${spawned})`,
+        );
+      if (!preempted.every((w) => liveWorkers.has(w)))
+        throw new Error(`${label}: tile worker unexpectedly terminated`);
+      if (tileWorkerReplies <= repliesBefore)
+        throw new Error(
+          `${label}: expected fresh tile worker replies after closing MessageChannels (${repliesBefore} -> ${tileWorkerReplies})`,
+        );
+    }
+    const restored = completion();
+    check(
+      wasm.mln_map_set_style(
+        map,
+        jsonText(JSON.stringify(style)),
+        restored.pointer,
+        prepare(),
+      ),
+      `${label}: restore style`,
+    );
+    check(await restored.done, `${label}: restore style`);
+    log(label, "recovered");
+  }
+  detaching = true;
+
+  if (
+    end === "detach" ||
+    end === "lose" ||
+    end === "preempt" ||
+    end === "closed-ports"
+  ) {
     const detached = completion();
     check(
-      wasm.mln_render_session_detach(session, detached.pointer, prepare()),
-      `${label}: mln_render_session_detach`,
+      wasm.mln_map_detach_target(map, detached.pointer, prepare()),
+      `${label}: mln_map_detach_target`,
     );
     check(await detached.done, `${label}: the detach`);
   } else {
     view().setUint32(abandoned, 16, true);
     check(
-      wasm.mln_render_session_abandon(session, abandoned, prepare()),
-      `${label}: mln_render_session_abandon`,
+      wasm.mln_map_abandon_target(map, false, abandoned, prepare()),
+      `${label}: mln_map_abandon_target`,
     );
   }
-  const release = completion();
-  check(
-    wasm.mln_render_session_release(session, release.pointer, prepare()),
-    `${label}: mln_render_session_release`,
-  );
-  check(await release.done, `${label}: the release`);
   released = true;
   wasm.mln_web_object_release(handle);
+}
+
+// The `WEBGL_lose_context` of the context that a "lose" session lost.
+let lostContext = null;
+
+/**
+ * A session whose WebGL2 context the browser loses fails. A session attached
+ * to the canvas while the context is lost detaches without waiting for it,
+ * and another renders once the browser restores it.
+ */
+async function showAfterContextLoss() {
+  const canvas = new OffscreenCanvas(SIZE, SIZE);
+  await show("the session that loses its context", "lose", canvas);
+  if (!canvas.getContext("webgl2").isContextLost())
+    throw new Error("the lost context was restored before a session asked");
+  await show("a session detached while its context is lost", "cancel", canvas);
+  await show("the session after the restore", "detach", canvas, () =>
+    setTimeout(() => lostContext.restoreContext()),
+  );
 }
 
 // Each session asks the browser for a device of its own, which must render
@@ -456,8 +744,8 @@ async function showBorrowedWebGl() {
   };
 
   const contextHandle = glue.mlnWebObjectInsert(gl);
-  const deviceDesc = alloc(60);
-  view().setUint32(deviceDesc, 60, true); // sizeof(mln_gpu_device_descriptor) on wasm32
+  const deviceDesc = alloc(64);
+  view().setUint32(deviceDesc, 64, true); // sizeof(mln_gpu_device_descriptor) on wasm32
   view().setUint32(deviceDesc + 4, 6, true); // MLN_GPU_DEVICE_KIND_WEB_GL
   view().setUint32(deviceDesc + 8, contextHandle, true);
   out = alloc(8);
@@ -514,7 +802,7 @@ async function showBorrowedWebGl() {
   let activeRing = makeRing();
   const initialTarget = makeTarget(activeRing);
 
-  let session = 0n;
+  let detaching = false;
   let released = false;
   let swapping = false;
   let replaced = false;
@@ -529,10 +817,10 @@ async function showBorrowedWebGl() {
   outcome.finally(() => clearTimeout(timer)).catch(() => {});
 
   const demandFrame = () => {
-    if (!released) {
+    if (!released && !detaching) {
       dirtyHostState();
       check(
-        wasm.mln_render_session_demand_frame(session, demand, prepare()),
+        wasm.mln_map_demand_frame(map, demand, prepare()),
         "borrowed WebGL: demand",
       );
     }
@@ -540,7 +828,7 @@ async function showBorrowedWebGl() {
 
   const syncBuf = alloc(24);
   const frameInfo = alloc(32);
-  const textureBuf = alloc(16);
+  const textureBuf = alloc(64);
   const acquiredOut = alloc(8);
   const pixels = new Uint8Array(SIZE * SIZE * 4);
   const hostPixel = new Uint8Array(4);
@@ -553,16 +841,11 @@ async function showBorrowedWebGl() {
   view().setUint32(
     attach + 20,
     callback(() => {
-      if (released) return;
+      if (released || detaching) return;
       view().setBigUint64(batch, 0n, true);
       view().setUint32(results, 16, true);
       check(
-        wasm.mln_render_session_drain_frame_results(
-          session,
-          batch,
-          results,
-          prepare(),
-        ),
+        wasm.mln_map_drain_frame_results(map, batch, results, prepare()),
         "borrowed WebGL: drain",
       );
       const count = view().getUint32(results + 12, true);
@@ -575,16 +858,14 @@ async function showBorrowedWebGl() {
         rendered ||= disposition === 0;
         failed ||= disposition === 4;
       }
-      wasm.mln_render_frame_batch_release(view().getBigUint64(batch, true));
+      wasm.mln_handle_dispose(view().getBigUint64(batch, true), 0);
       if (failed)
-        settled.reject(
-          new Error(`borrowed WebGL failed: ${failureOf(session)}`),
-        );
+        settled.reject(new Error(`borrowed WebGL failed: ${failureOf(map)}`));
       if (!rendered) return;
 
       view().setBigUint64(acquiredOut, 0n, true);
       check(
-        wasm.mln_render_session_acquire_frame(session, acquiredOut, prepare()),
+        wasm.mln_map_acquire_frame(map, acquiredOut, prepare()),
         "borrowed WebGL: acquire",
       );
       const frame = view().getBigUint64(acquiredOut, true);
@@ -607,18 +888,19 @@ async function showBorrowedWebGl() {
         "borrowed WebGL: get info",
       );
       const slot = view().getUint32(frameInfo + 24, true);
-      view().setUint32(textureBuf, 16, true);
+      view().setUint32(textureBuf, 64, true); // sizeof(mln_acquired_frame_texture) on wasm32
       check(
-        wasm.mln_acquired_frame_get_web_gl_texture(
+        wasm.mln_acquired_frame_get_texture(
           frame,
+          4, // MLN_ACQUIRED_FRAME_TEXTURE_KIND_WEB_GL
           textureBuf,
           prepare(),
         ),
         "borrowed WebGL: get texture",
       );
-      const texHandle = view().getUint32(textureBuf + 4, true);
-      const glTarget = view().getUint32(textureBuf + 8, true);
-      const depthHandle = view().getUint32(textureBuf + 12, true);
+      const texHandle = view().getUint32(textureBuf + 8, true);
+      const glTarget = view().getUint32(textureBuf + 12, true);
+      const depthHandle = view().getUint32(textureBuf + 16, true);
       const colorTexture = glue.mlnWebObjectGet(texHandle);
       const depthTexture = depthHandle
         ? glue.mlnWebObjectGet(depthHandle)
@@ -690,8 +972,8 @@ async function showBorrowedWebGl() {
           const swapDone = completion();
           dirtyHostState();
           check(
-            wasm.mln_render_session_set_target(
-              session,
+            wasm.mln_map_set_target(
+              map,
               nextTarget.target,
               swapDone.pointer,
               prepare(),
@@ -730,7 +1012,7 @@ async function showBorrowedWebGl() {
           if (!released) {
             dirtyHostState();
             check(
-              wasm.mln_render_session_service_driver_work(session, prepare()),
+              wasm.mln_map_service_driver_work(map, prepare()),
               "borrowed WebGL: service",
             );
           }
@@ -741,43 +1023,35 @@ async function showBorrowedWebGl() {
   }
 
   const attached = completion();
-  out = alloc(8);
   dirtyHostState();
   check(
-    wasm.mln_map_attach(
+    wasm.mln_map_attach_target(
       map,
       initialTarget.target,
       device,
       attach,
-      out,
       attached.pointer,
       prepare(),
     ),
     "borrowed WebGL: attach",
   );
   initialTarget.handles.forEach((h) => wasm.mln_web_object_release(h));
-  session = view().getBigUint64(out, true);
   check(await attached.done, "borrowed WebGL: the attach");
   log("borrowed WebGL attached");
   check(await styled.done, "the style");
   demandFrame();
   await outcome;
+  detaching = true;
   log("borrowed WebGL shown and replaced; detaching");
 
   const detached = completion();
   check(
-    wasm.mln_render_session_detach(session, detached.pointer, prepare()),
+    wasm.mln_map_detach_target(map, detached.pointer, prepare()),
     "borrowed WebGL: detach",
   );
   check(await detached.done, "borrowed WebGL: the detach");
-  const release = completion();
-  check(
-    wasm.mln_render_session_release(session, release.pointer, prepare()),
-    "borrowed WebGL: release",
-  );
-  check(await release.done, "borrowed WebGL: the release");
   released = true;
-  wasm.mln_gpu_device_release(device);
+  wasm.mln_handle_dispose(device, 0);
 }
 
 /**
@@ -824,7 +1098,7 @@ async function showPluginSourceAndLayer() {
   {
     view().setBigUint64(outHandle, 0n, true);
     check(
-      wasm.mln_registry_builder_create(outHandle, prepare()),
+      wasm.mln_registry_builder_create(0, outHandle, prepare()),
       "plugin error check: mln_registry_builder_create",
     );
     const errBuilder = view().getBigUint64(outHandle, true);
@@ -874,7 +1148,7 @@ async function showPluginSourceAndLayer() {
       if (nullModStatus === 0)
         throw new Error("plugin: null web_module handle unexpectedly loaded");
     } finally {
-      wasm.mln_registry_builder_release(errBuilder);
+      wasm.mln_handle_dispose(errBuilder, 0);
     }
   }
 
@@ -955,14 +1229,10 @@ async function showPluginSourceAndLayer() {
 
   view().setBigUint64(outHandle, 0n, true);
   check(
-    wasm.mln_registry_builder_create(outHandle, prepare()),
+    wasm.mln_registry_builder_create(1, outHandle, prepare()),
     "plugin: mln_registry_builder_create",
   );
   const builder = view().getBigUint64(outHandle, true);
-  check(
-    wasm.mln_registry_builder_register_builtins(builder, prepare()),
-    "plugin: mln_registry_builder_register_builtins",
-  );
   check(
     wasm.mln_registry_builder_register_source_type(
       builder,
@@ -990,7 +1260,7 @@ async function showPluginSourceAndLayer() {
     "plugin: mln_registry_builder_build",
   );
   const registry = view().getBigUint64(outHandle, true);
-  wasm.mln_registry_builder_release(builder);
+  wasm.mln_handle_dispose(builder, 0);
 
   // Verify expression plugins and config propagation via standalone expression evaluation.
   const evalExpr = (exprJson) => {
@@ -1032,7 +1302,7 @@ async function showPluginSourceAndLayer() {
         ),
       );
     } finally {
-      wasm.mln_style_expression_release(expr);
+      wasm.mln_handle_dispose(expr, 0);
     }
   };
 
@@ -1061,7 +1331,7 @@ async function showPluginSourceAndLayer() {
     "plugin: mln_runtime_create",
   );
   const pluginRuntime = view().getBigUint64(outHandle, true);
-  wasm.mln_registry_release(registry);
+  wasm.mln_handle_dispose(registry, 0);
 
   const mapCreated = completion();
   view().setBigUint64(outHandle, 0n, true);
@@ -1107,13 +1377,13 @@ async function showPluginSourceAndLayer() {
   };
   const pluginStyled = completion();
   check(
-    wasm.mln_map_set_style_json(
+    wasm.mln_map_set_style(
       pluginMap,
-      text(JSON.stringify(pluginStyle)),
+      jsonText(JSON.stringify(pluginStyle)),
       pluginStyled.pointer,
       prepare(),
     ),
-    "plugin: mln_map_set_style_json",
+    "plugin: mln_map_set_style",
   );
 
   const canvas = new OffscreenCanvas(SIZE, SIZE);
@@ -1125,7 +1395,7 @@ async function showPluginSourceAndLayer() {
   view().setUint32(target + 12, SIZE, true);
   view().setUint32(target + 16, handle, true);
 
-  let session = 0n;
+  let detaching = false;
   let released = false;
   let seen = "no plugin frame";
   const outcome = new Promise(
@@ -1138,9 +1408,9 @@ async function showPluginSourceAndLayer() {
   outcome.finally(() => clearTimeout(timer)).catch(() => {});
 
   const demandFrame = () => {
-    if (!released)
+    if (!released && !detaching)
       check(
-        wasm.mln_render_session_demand_frame(session, demand, prepare()),
+        wasm.mln_map_demand_frame(pluginMap, demand, prepare()),
         "plugin: demand",
       );
   };
@@ -1152,16 +1422,11 @@ async function showPluginSourceAndLayer() {
   view().setUint32(
     attach + 20,
     callback(() => {
-      if (released) return;
+      if (released || detaching) return;
       view().setBigUint64(batch, 0n, true);
       view().setUint32(results, 16, true);
       check(
-        wasm.mln_render_session_drain_frame_results(
-          session,
-          batch,
-          results,
-          prepare(),
-        ),
+        wasm.mln_map_drain_frame_results(pluginMap, batch, results, prepare()),
         "plugin: drain",
       );
       const count = view().getUint32(results + 12, true);
@@ -1174,9 +1439,9 @@ async function showPluginSourceAndLayer() {
         rendered ||= disposition === 0;
         failed ||= disposition === 4;
       }
-      wasm.mln_render_frame_batch_release(view().getBigUint64(batch, true));
+      wasm.mln_handle_dispose(view().getBigUint64(batch, true), 0);
       if (failed)
-        settled.reject(new Error(`plugin failed: ${failureOf(session)}`));
+        settled.reject(new Error(`plugin failed: ${failureOf(pluginMap)}`));
       if (!rendered) return;
       frames++;
       scratch.clearRect(0, 0, SIZE, SIZE);
@@ -1208,7 +1473,7 @@ async function showPluginSourceAndLayer() {
           queued = false;
           if (!released)
             check(
-              wasm.mln_render_session_service_driver_work(session, prepare()),
+              wasm.mln_map_service_driver_work(pluginMap, prepare()),
               "plugin: service",
             );
         });
@@ -1218,38 +1483,30 @@ async function showPluginSourceAndLayer() {
   }
 
   const attached = completion();
-  view().setBigUint64(outHandle, 0n, true);
   check(
-    wasm.mln_map_attach(
+    wasm.mln_map_attach_target(
       pluginMap,
       target,
       0n,
       attach,
-      outHandle,
       attached.pointer,
       prepare(),
     ),
-    "plugin: mln_map_attach",
+    "plugin: mln_map_attach_target",
   );
-  session = view().getBigUint64(outHandle, true);
   check(await attached.done, "plugin: the attach");
   check(await pluginStyled.done, "plugin: the style");
   demandFrame();
   await outcome;
+  detaching = true;
   log("plugin source + wasm dynamic layer rendered", seen);
 
   const detached = completion();
   check(
-    wasm.mln_render_session_detach(session, detached.pointer, prepare()),
+    wasm.mln_map_detach_target(pluginMap, detached.pointer, prepare()),
     "plugin: detach",
   );
   check(await detached.done, "plugin: the detach");
-  const sessionRel = completion();
-  check(
-    wasm.mln_render_session_release(session, sessionRel.pointer, prepare()),
-    "plugin: session release",
-  );
-  check(await sessionRel.done, "plugin: the session release");
   released = true;
   wasm.mln_web_object_release(handle);
 
@@ -1273,14 +1530,32 @@ async function showPluginSourceAndLayer() {
 
 try {
   await show("the first session", "detach");
+  if (liveWorkers.size !== 0)
+    throw new Error(`tile workers leaked after detach (${liveWorkers.size})`);
+  const spawnedAfterFirst = spawned;
   await show("the second session", "abandon");
+  if (spawned <= spawnedAfterFirst)
+    throw new Error("expected fresh tile workers after pool drained");
   await show("the third session", "detach");
-  if (params.get("backend") === "gl") await showBorrowedWebGl();
+  if (liveWorkers.size !== 0)
+    throw new Error(
+      `tile workers leaked after abandon+detach (${liveWorkers.size})`,
+    );
+  if (params.get("backend") === "gl") {
+    await showBorrowedWebGl();
+    await showAfterContextLoss();
+  }
+  await show("after silent worker preemption", "preempt");
+  await show("after closed MessagePorts", "closed-ports");
   await showPluginSourceAndLayer();
+  if (liveWorkers.size !== 0)
+    throw new Error(
+      `tile workers leaked on exit (${liveWorkers.size} still live)`,
+    );
   postMessage({
     ok: true,
     backend: params.get("backend"),
-    sessions: params.get("backend") === "gl" ? 5 : 4,
+    sessions: params.get("backend") === "gl" ? 10 : 6,
     frames,
     spawned,
   });

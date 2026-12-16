@@ -232,6 +232,14 @@ impl Snapshot {
         style.to_string()
     }
 
+    /// The style over the street tiles, in `projection`, such as `globe`.
+    #[must_use]
+    pub fn street_style_in(&self, projection: &str) -> String {
+        let mut style = self.style_value(Tiles::Street);
+        style["projection"] = serde_json::json!({ "type": projection });
+        style.to_string()
+    }
+
     /// The style over the world's tiles, in the identity projection, a
     /// registered one. The map asks for the tiles of the identity's grid, and
     /// the world's archive has a tile for every id to zoom 4, so the map draws

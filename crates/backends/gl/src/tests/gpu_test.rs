@@ -161,7 +161,7 @@ impl Background {
 /// The background, of `props`, whose draw at each index projects the quad
 /// with the projection there of `projections`.
 fn background(gpu: &mut GlGpu, props: &BackgroundPropsUBO, projections: &[ProjectionUBO]) -> Background {
-    let shader = gpu.create_shader(&ShaderKey::new(&BACKGROUND, [])).unwrap();
+    let shader = gpu.create_shader(&ShaderKey::new(&BACKGROUND)).unwrap();
     let quad = buffer(gpu, BufferUsage::Vertex, bytemuck::cast_slice(&[[-1i16, -1], [1, -1], [-1, 1], [1, 1]]));
     let indices = buffer(gpu, BufferUsage::Index, bytemuck::cast_slice(&[0u16, 1, 2, 1, 2, 3]));
     let drawable = vec![<BackgroundDrawableUnionUBO as bytemuck::Zeroable>::zeroed(); projections.len()];

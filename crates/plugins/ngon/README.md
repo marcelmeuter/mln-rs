@@ -6,8 +6,8 @@ draws a regular polygon, of 3 to 360 corners, at each of its points. It has a
 circle layer's paint properties, named `ngon-*`, and two more: `ngon-corners`
 and `ngon-rotate`.
 
-An app adds it to the registry it starts its runtime with
-(`mln_rs::Runtime::with_registry`):
+An app adds it to the registry it starts its context with
+(`mln_rs::Context::with_registry`):
 
 ```rust,ignore
 let mut builder = mln_rs::mln_engine::RegistryBuilder::new();

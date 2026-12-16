@@ -24,9 +24,33 @@ import {
   type ToMap,
   type WebLabHostEffect,
 } from "./protocol.ts";
-import { type Style, type StyleCamera, sameStyle, styleFor } from "./styles.ts";
+import {
+  type SavedStyle,
+  loadSavedStyles,
+  persistSavedStyles,
+  removeSavedStyle,
+  setSavedStyleDark,
+  updateLoadedStyleName,
+  upsertSavedStyle,
+} from "./saved-styles.ts";
+import {
+  DEFAULT_STYLE_KEY,
+  type Style,
+  type StyleCamera,
+  customStyleFor,
+  sameStyle,
+  styleFor,
+  styleUrlParam,
+} from "./styles.ts";
+import {
+  DEFAULT_FOV,
+  UrlStateController,
+  cameraFromHash,
+  extractLodFromControls,
+  parseUrl,
+} from "./url-state.ts";
 import { wheelDelta } from "./wheel.ts";
-import { startTileWorker, tileWorker } from "./workers.ts";
+import { watchWorkers } from "./workers.ts";
 
 declare global {
   interface Window {
@@ -52,22 +76,28 @@ function element<T extends Element>(
   return found;
 }
 
-const params = new URLSearchParams(location.search);
-const number = (name: string, fallback: number) =>
-  params.has(name) ? Number(params.get(name)) : fallback;
+function getLocalStorage(): Storage | null {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+const parsedUrl = parseUrl(location.search, location.hash);
 const banner = element("error", HTMLElement);
 const mapBox = element("map-box", HTMLElement);
 const canvas = element("map", HTMLCanvasElement);
 const box = element("box", HTMLElement);
 const uiRoot = element("ui-root", HTMLElement);
 
-const fixedViewport = params.has("width") && params.has("height");
-if (fixedViewport) {
+const fixedViewport = parsedUrl.fixedViewport !== null;
+if (parsedUrl.fixedViewport) {
   mapBox.classList.add("fixed");
-  mapBox.style.width = `${number("width", 0)}px`;
-  mapBox.style.height = `${number("height", 0)}px`;
+  mapBox.style.width = `${parsedUrl.fixedViewport.width}px`;
+  mapBox.style.height = `${parsedUrl.fixedViewport.height}px`;
 }
-let ratio = number("ratio", window.devicePixelRatio || 1);
+let ratio = parsedUrl.ratio ?? (window.devicePixelRatio || 1);
 let size: [number, number] = [mapBox.clientWidth, mapBox.clientHeight];
 
 function fitCanvas(width: number, height: number, drawnRatio: number) {
@@ -76,9 +106,8 @@ function fitCanvas(width: number, height: number, drawnRatio: number) {
 }
 fitCanvas(size[0], size[1], 1);
 
-const localFamily = params.get("localIdeographFontFamily");
-const localIdeographs = localFamily !== "" && localFamily !== "false";
-const fallbackFontFaces = params.get("fallbackFontFaces");
+const localIdeographs = parsedUrl.localIdeographs;
+const fallbackFontFaces = parsedUrl.fallbackFontFaces;
 
 const OTHER_BACKEND: Record<Backend, Backend> = {
   webgpu: "webgl2",
@@ -104,23 +133,16 @@ function hasApi(b: Backend): boolean {
 function canDraw(b: Backend): boolean {
   return hasApi(b) && !failed.includes(b);
 }
-const requested = params.get("backend");
 const backend: Backend =
-  requested === "webgpu" || requested === "webgl2"
-    ? requested
-    : canDraw("webgpu")
-      ? "webgpu"
-      : "webgl2";
+  parsedUrl.backend ?? (canDraw("webgpu") ? "webgpu" : "webgl2");
 
 const compiling = WebAssembly.compileStreaming(
   fetch(backend === "webgl2" ? webglWasmUrl : wasmUrl),
 );
 
-const count = number(
-  "workers",
-  Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 2) - 1)),
-);
-const tileWorkers = Array.from({ length: count }, () => tileWorker(backend));
+const count =
+  parsedUrl.workers ??
+  Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 2) - 1));
 const map =
   backend === "webgl2"
     ? new Worker(new URL("./map-worker.ts", import.meta.url), {
@@ -137,78 +159,63 @@ function sendInputs() {
   map.postMessage({ type: "input", inputs } satisfies ToMap);
   inputs = [];
 }
-const endOfTask = new MessageChannel();
-endOfTask.port1.onmessage = sendInputs;
 const toMap = (message: ToMap, transfer: Transferable[] = []) => {
   sendInputs();
   map.postMessage(message, transfer);
 };
 
-function cameraFromHash(hash: string): Camera | null {
-  const parts = hash.slice(1).split("/").map(Number);
-  if (parts.some((part) => !Number.isFinite(part))) return null;
-  const [zoom, lat, lon, bearing = 0, pitch = 0, ...rest] = parts;
-  if (
-    zoom === undefined ||
-    lat === undefined ||
-    lon === undefined ||
-    rest.length > 0
-  )
-    return null;
-  return [lat, lon, zoom, bearing, pitch];
-}
-
-function hashFromCamera([lat, lon, zoom, bearing, pitch]: Camera): string {
-  const digits = Math.max(
-    0,
-    Math.ceil(Math.log10((2 ** zoom * 512) / 360 / 0.5)),
-  );
-  const round = (value: number, places: number) =>
-    String(Number(value.toFixed(places)));
-  let hash = `#${round(zoom, 2)}/${round(lat, digits)}/${round(lon, digits)}`;
-  if (Math.abs(bearing) >= 0.05 || Math.abs(pitch) >= 0.5)
-    hash += `/${round(bearing, 1)}/${round(pitch, 0)}`;
-  return hash;
-}
-
-let current = styleFor(params.get("style"));
+let savedStyles: SavedStyle[] = loadSavedStyles(getLocalStorage());
+let current = styleFor(parsedUrl.view.style, savedStyles);
+let customStyleDark = Boolean(current.dark);
 const place: StyleCamera = current.camera ?? {
   center: [4.89, 52.37],
   zoom: 13,
 };
-const initialCamera: Camera = cameraFromHash(location.hash) ?? [
-  number("lat", place.center[1]),
-  number("lon", place.center[0]),
-  number("zoom", place.zoom),
-  number("bearing", 0),
-  number("pitch", 0),
+const initialCamera: Camera = parsedUrl.hashCamera ?? [
+  parsedUrl.queryCamera.lat ?? place.center[1],
+  parsedUrl.queryCamera.lon ?? place.center[0],
+  parsedUrl.queryCamera.zoom ?? place.zoom,
+  parsedUrl.queryCamera.bearing ?? 0,
+  parsedUrl.queryCamera.pitch ?? 0,
 ];
 let latestCamera: Camera = initialCamera;
-let latestCameraFull: CameraFull = [...initialCamera, 0, 36.87];
+let latestCameraFull: CameraFull = [
+  ...initialCamera,
+  parsedUrl.view.roll,
+  parsedUrl.view.fov,
+];
+
+const urlState = new UrlStateController(
+  {
+    ...parsedUrl.view,
+    style: styleUrlParam(current),
+  },
+  DEFAULT_STYLE_KEY,
+  initialCamera,
+  location.hash,
+);
 
 const { source: initialStyle, terrain: initialTerrain } = current;
 toMap({ type: "preload", style: initialStyle, ratio, zoom: initialCamera[2] });
 
-const panic = params.get("panic");
+const panic = parsedUrl.panic;
 const panicMessage = "panic=<map|tile> asked for this panic";
-const capDrapeMemory = params.has("drape-cap");
+const capDrapeMemory = parsedUrl.view.capDrapeMemory;
+const fixedLimits =
+  new URLSearchParams(location.search).get("fixedLimits") === "true";
+
+let started = false;
 
 compiling.then(
   (module) => {
-    const controls = tileWorkers.map((worker, i) =>
-      startTileWorker(
-        worker,
-        module,
-        panic === "tile" && i === 0 ? panicMessage : undefined,
-      ),
-    );
+    started = true;
     const offscreen = canvas.transferControlToOffscreen();
     toMap(
       {
         type: "start",
         module,
         canvas: offscreen,
-        tileWorkers: controls,
+        tileWorkers: count,
         width: size[0],
         height: size[1],
         ratio,
@@ -218,9 +225,11 @@ compiling.then(
         camera: initialCamera,
         localIdeographs,
         capDrapeMemory,
+        fixedLimits,
         panic: panic === "map" ? panicMessage : undefined,
+        panicTile: panic === "tile" ? panicMessage : undefined,
       },
-      [offscreen, ...controls],
+      [offscreen],
     );
   },
   (error: unknown) =>
@@ -260,7 +269,7 @@ const LOST_KEY = "mln-lost-device";
 const LOST_AGAIN_MS = 60_000;
 
 function lost(message: string) {
-  history.replaceState(history.state, "", hashFromCamera(latestCamera));
+  urlState.flush();
   try {
     const last = Number(sessionStorage.getItem(LOST_KEY));
     if (Date.now() - last >= LOST_AGAIN_MS) {
@@ -335,15 +344,16 @@ function stop(message: string) {
   }
 }
 
-let writtenHash = location.hash;
-let hashTimer: ReturnType<typeof setTimeout> | null = null;
+function currentCustomUrl(): string | null {
+  return current.key === null && "url" in current.source
+    ? current.source.url
+    : null;
+}
 
-function setParam(name: string, value: string | null) {
-  const url = new URL(location.href);
-  if (value === null) url.searchParams.delete(name);
-  else url.searchParams.set(name, value);
-  url.hash = writtenHash;
-  history.replaceState(history.state, "", url);
+function updateSavedStyles(next: SavedStyle[]) {
+  savedStyles = next;
+  persistSavedStyles(getLocalStorage(), savedStyles);
+  bridge.update({ savedStyles });
 }
 
 function sanitizeAttribution(entries: string[]): string[] {
@@ -390,24 +400,11 @@ let comparison: Comparison | null = null;
 let comparing = false;
 let currentProjection: ProjectionType | null = null;
 let styleName = "";
+let styleSeq = 0;
 let probeOwnsStyle = false;
 let probeStyleDark: boolean | null = null;
 
-const PROJECTION_PARAMS: Record<string, ProjectionType | null> = {
-  style: null,
-  flat: "mercator",
-  globe: "vertical-perspective",
-  handoff: "globe",
-};
-
-function projectionParamKey(projection: ProjectionType | null): string | null {
-  if (projection === "mercator") return "flat";
-  if (projection === "vertical-perspective") return "globe";
-  if (projection === "globe") return "handoff";
-  return null;
-}
-
-const initialShowcaseId = params.get("probe");
+const initialShowcaseId = parsedUrl.view.probe;
 
 const bridge = new MapBridge(
   {
@@ -415,14 +412,20 @@ const bridge = new MapBridge(
     backend,
     canSwitchBackend: false,
     styleKey: current.key,
+    styleUrl: currentCustomUrl(),
     styleName: current.name,
+    savedStyles,
+    customStyleDark,
     attributions: [],
     projection: null,
+    projectionOverridable: true,
     camera: initialCamera,
     cameraFull: latestCameraFull,
+    northDirection: { kind: "angle", degrees: -initialCamera[3] },
     mapSize: size,
     ratio,
     lab: null,
+    hover: null,
     compare: false,
     capDrapeMemory,
     telemetry: {
@@ -439,11 +442,17 @@ const bridge = new MapBridge(
   },
   {
     selectShowcase(id) {
-      setParam("probe", id);
+      urlState.patch({ probe: id });
       toMap({ type: "labSelectProbe", id });
     },
     setControl(id, value) {
       toMap({ type: "labControl", id, value });
+    },
+    setCameraControl(id, value) {
+      toMap({ type: "labCameraControl", id, value });
+    },
+    setLodControl(id, value) {
+      toMap({ type: "labLodControl", id, value });
     },
     setTool(id, on) {
       toMap({ type: "labTool", id, on });
@@ -467,7 +476,7 @@ const bridge = new MapBridge(
             ]
           : undefined;
         toMap({ type: "labDismissStyleProbe", nextCamera });
-        setParam("probe", null);
+        urlState.patch({ probe: null });
         loadCatalogStyle(next, false);
         return;
       }
@@ -477,12 +486,43 @@ const bridge = new MapBridge(
       loadCatalogStyle(next, true);
     },
     selectStyleUrl(url) {
-      const next = styleFor(url);
+      const next = customStyleFor(url, savedStyles, location.href);
+      if (!next) return false;
       if (probeOwnsStyle) {
         toMap({ type: "labDismissStyleProbe" });
-        setParam("probe", null);
+        urlState.patch({ probe: null });
       }
       loadCatalogStyle(next, false);
+      return true;
+    },
+    saveCurrentCustomStyle() {
+      const url = currentCustomUrl();
+      if (!url) return;
+      const nextName = styleName || current.name;
+      updateSavedStyles(
+        upsertSavedStyle(savedStyles, {
+          url,
+          name: nextName,
+          dark: customStyleDark,
+        }),
+      );
+    },
+    removeSavedStyle(url) {
+      updateSavedStyles(removeSavedStyle(savedStyles, url));
+    },
+    setCustomStyleDark(url, dark) {
+      const updated = setSavedStyleDark(savedStyles, url, dark);
+      if (updated) {
+        updateSavedStyles(updated);
+      }
+      if (currentCustomUrl() === url) {
+        customStyleDark = dark;
+        current = { ...current, dark };
+        syncThemeAndStyle();
+      }
+    },
+    getShareUrl() {
+      return urlState.buildReloadUrl().href;
     },
     zoomBy(delta) {
       comparison?.lead();
@@ -502,19 +542,19 @@ const bridge = new MapBridge(
       void setComparing(on);
     },
     setCapDrapeMemory(on) {
-      const url = new URL(location.href);
-      if (on) url.searchParams.set("drape-cap", "");
-      else url.searchParams.delete("drape-cap");
-      url.hash = hashFromCamera(latestCamera);
+      const url = urlState.buildReloadUrl((nextUrl) => {
+        if (on) nextUrl.searchParams.set("drape-cap", "");
+        else nextUrl.searchParams.delete("drape-cap");
+      });
       location.assign(url);
     },
     setTelemetry(on) {
       setTelemetry(on);
     },
     switchBackend() {
-      const url = new URL(location.href);
-      url.searchParams.set("backend", OTHER_BACKEND[backend]);
-      url.hash = hashFromCamera(latestCamera);
+      const url = urlState.buildReloadUrl((nextUrl) => {
+        nextUrl.searchParams.set("backend", OTHER_BACKEND[backend]);
+      });
       location.assign(url);
     },
     getPreviewModule() {
@@ -536,7 +576,9 @@ document.documentElement.dataset.theme = current.dark ? "dark" : "light";
 function syncThemeAndStyle() {
   const isDark = probeOwnsStyle
     ? (probeStyleDark ?? true)
-    : Boolean(current.dark);
+    : current.key === null
+      ? customStyleDark
+      : Boolean(current.dark);
   const name = probeOwnsStyle
     ? styleName || current.name
     : current.key === null
@@ -545,18 +587,22 @@ function syncThemeAndStyle() {
   bridge.update({
     theme: isDark ? "dark" : "light",
     styleKey: current.key,
+    styleUrl: currentCustomUrl(),
     styleName: name,
+    customStyleDark,
   });
 }
 
 function loadCatalogStyle(next: Style, jumpToStyleCamera: boolean) {
   current = next;
+  customStyleDark = Boolean(next.dark);
   probeOwnsStyle = false;
   probeStyleDark = null;
   styleName = "";
+  const seq = ++styleSeq;
   bridge.update({ attributions: [] });
   syncThemeAndStyle();
-  toMap({ type: "style", style: next.source, terrain: next.terrain });
+  toMap({ type: "style", seq, style: next.source, terrain: next.terrain });
   if (jumpToStyleCamera && next.camera) {
     const [, , , bearing, pitch] = latestCamera;
     const { center, zoom } = next.camera;
@@ -567,7 +613,7 @@ function loadCatalogStyle(next: Style, jumpToStyleCamera: boolean) {
     });
   }
   comparison?.setStyle(next);
-  setParam("style", next.key);
+  urlState.patch({ style: styleUrlParam(next) });
 }
 
 function applyProjection(
@@ -575,7 +621,7 @@ function applyProjection(
   notifyMap: boolean,
 ) {
   currentProjection = projection;
-  setParam("projection", projectionParamKey(projection));
+  urlState.patch({ projection });
   comparison?.setProjection(projection);
   bridge.update({ projection });
   if (notifyMap) toMap({ type: "projection", projection });
@@ -585,7 +631,7 @@ async function setComparing(on: boolean) {
   if (on === comparing) return;
   comparing = on;
   bridge.update({ compare: on });
-  setParam("compare", on ? "" : null);
+  urlState.patch({ compare: on });
   if (!on) {
     comparison?.remove();
     comparison = null;
@@ -617,7 +663,7 @@ async function setComparing(on: boolean) {
 }
 
 function setTelemetry(on: boolean) {
-  setParam("debug", on ? "" : null);
+  urlState.patch({ debug: on });
   bridge.setTelemetryEnabled(on);
   toMap({ type: "debug", on });
 }
@@ -625,14 +671,21 @@ function setTelemetry(on: boolean) {
 function applyLabSnapshot(snapshot: LabSnapshot) {
   probeOwnsStyle = Boolean(snapshot.active?.owns_style);
   if (!probeOwnsStyle) probeStyleDark = null;
+  urlState.patch({
+    lod: extractLodFromControls(snapshot.lod),
+    tools: snapshot.tools,
+  });
   bridge.update({ lab: snapshot });
   syncThemeAndStyle();
 }
 
 function applyLabHostEffect(effect: WebLabHostEffect) {
   switch (effect.type) {
+    case "hover":
+      bridge.update({ hover: effect.popup });
+      break;
     case "loadCatalogStyle": {
-      const next = styleFor(effect.key);
+      const next = styleFor(effect.key, savedStyles);
       if (probeOwnsStyle || !sameStyle(next, current)) {
         loadCatalogStyle(next, false);
       }
@@ -651,7 +704,7 @@ function applyLabHostEffect(effect: WebLabHostEffect) {
       applyProjection(effect.projection, false);
       break;
     case "freeBearing":
-      setParam("freeBearing", effect.on ? "" : null);
+      urlState.patch({ freeBearing: effect.on });
       break;
     case "syncClock":
       break;
@@ -714,24 +767,41 @@ map.onmessage = ({ data }: MessageEvent<FromMap>) => {
     case "lost":
       lost(data.message);
       break;
+    case "pong":
+      break;
     case "camera":
       latestCamera = data.camera;
       latestCameraFull = data.full;
       comparison?.cameraChanged(data.camera);
-      bridge.update({ camera: data.camera, cameraFull: data.full });
-      hashTimer ??= setTimeout(() => {
-        hashTimer = null;
-        writtenHash = hashFromCamera(latestCamera);
-        history.replaceState(history.state, "", writtenHash);
-      }, 300);
+      bridge.update({
+        camera: data.camera,
+        cameraFull: data.full,
+        northDirection: data.northDirection,
+      });
+      urlState.onCameraChange(data.full);
       break;
     case "attribution":
       bridge.update({ attributions: sanitizeAttribution(data.attribution) });
       break;
-    case "styleName":
+    case "projectionOverridable":
+      if (data.seq !== styleSeq) break;
+      bridge.update({ projectionOverridable: data.overridable });
+      break;
+    case "styleName": {
+      if (data.seq !== styleSeq) break;
       styleName = data.name;
+      const customUrl = currentCustomUrl();
+      if (!probeOwnsStyle && customUrl && data.name) {
+        const updated = updateLoadedStyleName(
+          savedStyles,
+          customUrl,
+          data.name,
+        );
+        if (updated) updateSavedStyles(updated);
+      }
       syncThemeAndStyle();
       break;
+    }
     case "frame":
       bridge.pushSample(data.sample);
       break;
@@ -749,7 +819,7 @@ map.onmessage = ({ data }: MessageEvent<FromMap>) => {
 
 // Map canvas input forwarding (runs directly on #map outside React).
 const send = (input: Input) => {
-  if (inputs.push(input) === 1) endOfTask.port2.postMessage(null);
+  if (inputs.push(input) === 1) queueMicrotask(sendInputs);
 };
 const time = (e: Event) => performance.timeOrigin + e.timeStamp;
 const modifiers = (e: MouseEvent | KeyboardEvent) =>
@@ -789,8 +859,16 @@ canvas.addEventListener("pointerdown", (e) => {
 });
 
 const raw = "onpointerrawupdate" in HTMLElement.prototype;
+const hovering = (e: PointerEvent) =>
+  e.pointerType !== "touch" && e.buttons === 0;
 const move = (e: PointerEvent) =>
-  send({ kind: "pointer_move", id: e.pointerId, ...at(e), time: time(e) });
+  send({
+    kind: "pointer_move",
+    id: e.pointerId,
+    ...at(e),
+    time: time(e),
+    hovering: hovering(e),
+  });
 if (raw) {
   canvas.addEventListener("pointerrawupdate", (e) => {
     if (e instanceof PointerEvent && e.pointerType !== "touch") move(e);
@@ -798,7 +876,21 @@ if (raw) {
 }
 canvas.addEventListener("pointermove", (e) => {
   if (!raw || e.pointerType === "touch") move(e);
+  // Move the tooltip on coalesced events even when its content hasn't changed.
+  const lab = bridge.getSnapshot().lab;
+  if (hovering(e) && lab?.tools.inspect && !lab.popup) {
+    const below = e.clientY < window.innerHeight / 2;
+    uiRoot.style.setProperty("--inspect-x", `${e.clientX}px`);
+    uiRoot.style.setProperty(
+      "--inspect-y",
+      `${e.clientY + (below ? 16 : -16)}px`,
+    );
+    uiRoot.style.setProperty("--inspect-offset", below ? "0%" : "-100%");
+  }
 });
+const leave = (e: Event) => send({ kind: "pointer_leave", time: time(e) });
+canvas.addEventListener("pointerleave", leave);
+window.addEventListener("blur", leave);
 canvas.addEventListener("pointerup", (e) =>
   send({ kind: "pointer_up", id: e.pointerId, ...at(e), time: time(e) }),
 );
@@ -852,7 +944,7 @@ new ResizeObserver(() => {
   bridge.update({ mapSize: size });
 }).observe(mapBox);
 
-if (!params.has("ratio")) {
+if (parsedUrl.ratio === null) {
   const watchRatio = (currentRatio: number) => {
     matchMedia(`(resolution: ${currentRatio}dppx)`).addEventListener(
       "change",
@@ -868,10 +960,35 @@ if (!params.has("ratio")) {
   watchRatio(ratio);
 }
 
+const WORKER_LOST_KEY = "mln-lost-worker";
+const WORKER_LOST_AGAIN_MS = 10_000;
+watchWorkers({
+  owner: map,
+  isActive: () => started && fatal === null,
+  onOwnerLost: () => {
+    urlState.flush();
+    try {
+      const last = Number(sessionStorage.getItem(WORKER_LOST_KEY));
+      if (Date.now() - last >= WORKER_LOST_AGAIN_MS) {
+        sessionStorage.setItem(WORKER_LOST_KEY, String(Date.now()));
+        location.reload();
+        return;
+      }
+    } catch {
+      // ignore storage failures
+    }
+    stop("the map worker stopped responding");
+  },
+  onEnsureTileWorkers: () => toMap({ type: "ensureTileWorkers" }),
+});
+
 window.addEventListener("hashchange", () => {
-  if (location.hash === writtenHash) return;
+  if (urlState.isOwnHash(location.hash)) return;
   const next = cameraFromHash(location.hash);
-  if (next) toMap({ type: "jumpTo", camera: next });
+  if (next) {
+    urlState.acceptExternalHash(location.hash, next);
+    toMap({ type: "jumpTo", camera: next });
+  }
 });
 
 async function otherBackendCanDraw(): Promise<boolean> {
@@ -890,16 +1007,74 @@ void otherBackendCanDraw().then((can) => {
 });
 
 // Apply initial URL parameters.
-if (params.has("compare")) void setComparing(true);
-if (params.has("freeBearing")) {
-  setParam("freeBearing", "");
+if (parsedUrl.view.compare) void setComparing(true);
+if (parsedUrl.view.freeBearing) {
   toMap({ type: "globeFreeBearing", on: true });
 }
-const projectionParam = params.get("projection");
-if (projectionParam !== null) {
-  applyProjection(PROJECTION_PARAMS[projectionParam] ?? null, true);
+if (parsedUrl.view.projection !== null) {
+  applyProjection(parsedUrl.view.projection, true);
 }
-if (params.has("debug")) setTelemetry(true);
+if (parsedUrl.view.debug) setTelemetry(true);
+if (Math.abs(parsedUrl.view.roll) >= 0.05) {
+  toMap({
+    type: "labCameraControl",
+    id: "roll",
+    value: { type: "number", value: parsedUrl.view.roll },
+  });
+}
+if (Math.abs(parsedUrl.view.fov - DEFAULT_FOV) >= 0.05) {
+  toMap({
+    type: "labCameraControl",
+    id: "fov",
+    value: { type: "number", value: parsedUrl.view.fov },
+  });
+}
+if (parsedUrl.view.tools.label_boxes) {
+  toMap({ type: "labTool", id: "label-boxes", on: true });
+}
+if (parsedUrl.view.tools.inspect) {
+  toMap({ type: "labTool", id: "inspect", on: true });
+}
+if (parsedUrl.view.tools.tile_borders) {
+  toMap({
+    type: "labLodControl",
+    id: "tile-borders",
+    value: { type: "bool", value: true },
+  });
+}
+if (parsedUrl.view.tools.tile_colors) {
+  toMap({
+    type: "labLodControl",
+    id: "tile-colors",
+    value: { type: "bool", value: true },
+  });
+}
+if (
+  parsedUrl.view.lod.preset !== null &&
+  parsedUrl.view.lod.preset !== "default"
+) {
+  toMap({
+    type: "labLodControl",
+    id: "preset",
+    value: { type: "string", value: parsedUrl.view.lod.preset },
+  });
+} else if (
+  parsedUrl.view.lod.preset === null &&
+  parsedUrl.view.lod.zoomTolerance !== null
+) {
+  toMap({
+    type: "labLodControl",
+    id: "zoom-tolerance",
+    value: { type: "number", value: parsedUrl.view.lod.zoomTolerance },
+  });
+}
+if (Math.abs(parsedUrl.view.lod.zoomShift) >= 0.01) {
+  toMap({
+    type: "labLodControl",
+    id: "zoom-shift",
+    value: { type: "number", value: parsedUrl.view.lod.zoomShift },
+  });
+}
 if (initialShowcaseId) {
   toMap({ type: "labSelectProbe", id: initialShowcaseId });
 }

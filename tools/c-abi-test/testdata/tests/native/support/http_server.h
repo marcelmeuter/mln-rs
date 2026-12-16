@@ -2,7 +2,7 @@
 #define MLN_NATIVE_TESTS_HTTP_SERVER_H
 
 // A scripted HTTP/1.1 server on the loopback interface, for the cases that
-// exercise the platform transport and the header transform. It never reaches
+// exercise the platform transport and the resource transform. It never reaches
 // past 127.0.0.1, answers each request from a fixed route table, closes every
 // connection after one response, and logs each request's path and headers for
 // a case to inspect.

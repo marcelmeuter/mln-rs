@@ -32,6 +32,13 @@ use crate::surface_target::{Overlay, OverlayTarget};
 
 const MAXIMUM_SURFACE_UPDATE_RETRIES: u8 = 3;
 
+/// How long an acquire waits for a swapchain image, in nanoseconds. Android's
+/// loader waits for a free buffer of the window's queue only with a finite
+/// timeout: with none, a consumer that holds on to its buffers, as a
+/// `SurfaceTexture`'s can, fails the acquire with `VK_ERROR_SURFACE_LOST_KHR`.
+/// A frame whose acquire times out isn't ready, and a later one tries again.
+const ACQUIRE_TIMEOUT: u64 = if cfg!(target_os = "android") { 16_000_000 } else { u64::MAX };
+
 /// The format of the depth and stencil attachment.
 const DEPTH_STENCIL: TextureFormat = TextureFormat::Depth24PlusStencil8;
 
@@ -68,6 +75,10 @@ struct SurfaceState {
     surface: vk::SurfaceKHR,
     swapchain: vk::SwapchainKHR,
     present_mode: vk::PresentModeKHR,
+    /// The size asked for, which the next swapchain is made with when the
+    /// surface doesn't give one.
+    requested: vk::Extent2D,
+    /// The extent of the swapchain and its images.
     extent: vk::Extent2D,
     color_format: vk::Format,
     /// Whether the images can be copied from (`TRANSFER_SRC`).
@@ -134,6 +145,7 @@ impl SurfaceResource {
                 surface,
                 swapchain: vk::SwapchainKHR::null(),
                 present_mode,
+                requested: vk::Extent2D { width: size.width, height: size.height },
                 extent: vk::Extent2D::default(),
                 color_format: vk::Format::UNDEFINED,
                 readable: false,
@@ -151,7 +163,7 @@ impl SurfaceResource {
             readback: None,
             torn_down: false,
         };
-        resource.init(gpu, size.width, size.height);
+        resource.init(gpu);
         resource
     }
 
@@ -179,15 +191,21 @@ impl SurfaceResource {
         self.state.images.len() as u32
     }
 
+    /// The extent of the swapchain last made, which the frame's images have.
     pub(crate) fn extent(&self) -> vk::Extent2D {
         self.state.extent
     }
 
-    fn init_swapchain(device: &Device, state: &mut SurfaceState, w: u32, h: u32) -> Result<Vec<vk::Image>, String> {
+    fn init_swapchain(device: &Device, state: &mut SurfaceState) -> Result<Vec<vk::Image>, String> {
         let physical_device = device.shared.physical_device();
         let surface_loader = device.shared.surface().ok_or("The instance has no surfaces")?;
         let swapchain_loader = device.shared.swapchain().ok_or("The device has no swapchains")?;
         let surface = state.surface;
+
+        let mut surface_error = |operation: &str, error: vk::Result| {
+            state.lost |= error == vk::Result::ERROR_SURFACE_LOST_KHR;
+            format!("{operation}: {error}")
+        };
 
         // SAFETY: the surface is the instance's, and the device can present
         // to it.
@@ -195,13 +213,13 @@ impl SurfaceResource {
             (
                 surface_loader
                     .get_physical_device_surface_formats(physical_device, surface)
-                    .map_err(|e| format!("Surface formats: {e}"))?,
+                    .map_err(|e| surface_error("Surface formats", e))?,
                 surface_loader
                     .get_physical_device_surface_present_modes(physical_device, surface)
-                    .map_err(|e| format!("Surface present modes: {e}"))?,
+                    .map_err(|e| surface_error("Surface present modes", e))?,
                 surface_loader
                     .get_physical_device_surface_capabilities(physical_device, surface)
-                    .map_err(|e| format!("Surface capabilities: {e}"))?,
+                    .map_err(|e| surface_error("Surface capabilities", e))?,
             )
         };
         let format = formats
@@ -231,9 +249,10 @@ impl SurfaceResource {
 
         // The surface's extent, or the requested size within its limits.
         let extent = if capabilities.current_extent.width == u32::MAX {
+            let (min, max) = (capabilities.min_image_extent, capabilities.max_image_extent);
             vk::Extent2D {
-                width: w.max(capabilities.min_image_extent.width).min(capabilities.max_image_extent.width),
-                height: h.max(capabilities.min_image_extent.height).min(capabilities.max_image_extent.height),
+                width: state.requested.width.max(min.width).min(max.width),
+                height: state.requested.height.max(min.height).min(max.height),
             }
         } else {
             capabilities.current_extent
@@ -253,6 +272,8 @@ impl SurfaceResource {
         } else {
             vk::CompositeAlphaFlagsKHR::OPAQUE
         };
+        // Passing the old swapchain retires it even if creation fails.
+        let old = std::mem::take(&mut state.swapchain);
         let create_info = vk::SwapchainCreateInfoKHR::default()
             .surface(surface)
             .min_image_count(swapchain_image_count)
@@ -267,20 +288,18 @@ impl SurfaceResource {
             .composite_alpha(composite_alpha)
             // The device's one queue renders and presents.
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .old_swapchain(state.swapchain);
+            .old_swapchain(old);
 
         // SAFETY: the create info is valid for the surface, and the old
         // swapchain's images aren't in use (the device is idle when a
         // swapchain is replaced).
         let images = unsafe {
-            let swapchain = swapchain_loader
-                .create_swapchain(&create_info, None)
-                .map_err(|e| format!("Failed to create a swapchain: {e}"))?;
-            if state.swapchain != vk::SwapchainKHR::null() {
-                swapchain_loader.destroy_swapchain(state.swapchain, None);
+            let created = swapchain_loader.create_swapchain(&create_info, None);
+            if old != vk::SwapchainKHR::null() {
+                swapchain_loader.destroy_swapchain(old, None);
             }
-            state.swapchain = swapchain;
-            swapchain_loader.get_swapchain_images(swapchain).map_err(|e| format!("Swapchain images: {e}"))?
+            state.swapchain = created.map_err(|e| surface_error("Failed to create a swapchain", e))?;
+            swapchain_loader.get_swapchain_images(state.swapchain).map_err(|e| surface_error("Swapchain images", e))?
         };
         state.color_format = format.format;
         state.extent = extent;
@@ -289,10 +308,8 @@ impl SurfaceResource {
 
     /// Makes the swapchain, its images and their textures in `gpu`, the
     /// depth and stencil attachment, and the semaphores.
-    fn init(&mut self, gpu: &mut VulkanGpu, w: u32, h: u32) -> bool {
-        match Self::init_swapchain(&self.device, &mut self.state, w, h)
-            .and_then(|images| self.init_images(gpu, &images))
-        {
+    fn init(&mut self, gpu: &mut VulkanGpu) -> bool {
+        match Self::init_swapchain(&self.device, &mut self.state).and_then(|images| self.init_images(gpu, &images)) {
             Ok(()) => true,
             Err(error) => {
                 tracing::error!(target: log_target::RENDER, error = %error, "Setting up the swapchain failed");
@@ -452,14 +469,14 @@ impl SurfaceResource {
                 }
             }
         }
-        let (width, height) = (self.state.extent.width, self.state.extent.height);
-        self.init(gpu, width, height)
+        self.init(gpu)
     }
 
-    /// Sets the size the swapchain is made with when the surface doesn't give
-    /// one.
-    pub(crate) fn set_extent(&mut self, size: Size) {
-        self.state.extent = vk::Extent2D { width: size.width, height: size.height };
+    /// Sets the size the next swapchain is made with when the surface doesn't
+    /// give one. The swapchain there is, and a frame begun in it, keep their
+    /// extent.
+    pub(crate) fn request_extent(&mut self, size: Size) {
+        self.state.requested = vk::Extent2D { width: size.width, height: size.height };
     }
 
     /// Has the swapchain rebuilt, a few frames from now or, without
@@ -475,6 +492,30 @@ impl SurfaceResource {
         }
         state.update_requested = true;
         state.update_latency = if use_delay { max_frames as i32 * 3 } else { 0 };
+    }
+
+    /// Has the swapchain, which an acquire or present found suboptimal,
+    /// rebuilt a few frames from now, unless the rebuild would make the same
+    /// swapchain. Swapchains are made with the identity transform, so one on
+    /// a surface turned away from its natural orientation, such as an
+    /// Android phone's held sideways, stays suboptimal until the surface's
+    /// extent changes.
+    fn suboptimal(&mut self) {
+        let device = &self.device;
+        let capabilities = device.shared.surface().and_then(|loader| {
+            // SAFETY: the surface is the instance's.
+            unsafe {
+                loader.get_physical_device_surface_capabilities(device.shared.physical_device(), self.state.surface)
+            }
+            .ok()
+        });
+        let only_turned = capabilities.is_some_and(|capabilities| {
+            capabilities.current_transform != vk::SurfaceTransformFlagsKHR::IDENTITY
+                && capabilities.current_extent == self.state.extent
+        });
+        if !only_turned {
+            self.request_surface_update(true);
+        }
     }
 
     fn update_surface(&mut self, gpu: &mut VulkanGpu) {
@@ -524,7 +565,11 @@ impl SurfaceResource {
             }
         }
         let acquired = match self.acquire(gpu) {
-            Ok(acquired) => acquired,
+            Ok(Some(acquired)) => acquired,
+            Ok(None) => {
+                tracing::debug!(target: log_target::RENDER, "No swapchain image was free in time");
+                return None;
+            }
             Err(error) => {
                 tracing::error!(target: log_target::RENDER, error = %error, "Acquiring a swapchain image failed");
                 return None;
@@ -551,13 +596,15 @@ impl SurfaceResource {
             color,
             depth_stencil: state.depth_stencil,
             keeps_depth: false,
+            depth_attachable_to_any_color: true,
             targets,
         })
     }
 
     /// Acquires an image with the next frame in flight's semaphore, making
-    /// the swapchain again where it is out of date.
-    fn acquire(&mut self, gpu: &mut VulkanGpu) -> Result<Acquired, String> {
+    /// the swapchain again where it is out of date. `None` when no image
+    /// was free within [`ACQUIRE_TIMEOUT`].
+    fn acquire(&mut self, gpu: &mut VulkanGpu) -> Result<Option<Acquired>, String> {
         let device = self.device.clone();
         let loader = device.shared.swapchain().ok_or("the device has no swapchains")?;
         for _ in 0..MAXIMUM_SURFACE_UPDATE_RETRIES {
@@ -578,14 +625,17 @@ impl SurfaceResource {
             gpu.wait_for(serial).map_err(|error| format!("waiting for a frame: {error}"))?;
             // SAFETY: the swapchain and the semaphore are the surface's, and
             // the semaphore has no signal pending.
-            let result = unsafe { loader.acquire_next_image(swapchain, u64::MAX, semaphore, vk::Fence::null()) };
-            match result {
+            let result = unsafe { loader.acquire_next_image(swapchain, ACQUIRE_TIMEOUT, semaphore, vk::Fence::null()) };
+            match device.note_loss("acquiring a swapchain image", result) {
                 Ok((image, suboptimal)) => {
                     if suboptimal {
-                        self.request_surface_update(true);
+                        self.suboptimal();
                     }
-                    return Ok(Acquired { image, slot });
+                    return Ok(Some(Acquired { image, slot }));
                 }
+                // The acquire left the semaphore unsignaled, so the slot can
+                // take it again.
+                Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => return Ok(None),
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::ERROR_MEMORY_MAP_FAILED) => {
                     // Mesa's software Win32 WSI (llvmpipe) marks a swapchain
                     // with VK_ERROR_MEMORY_MAP_FAILED once its blit to the
@@ -605,10 +655,11 @@ impl SurfaceResource {
         Err("the swapchain stays out of date".to_owned())
     }
 
-    /// Has the overlay draw over the acquired image in a submit of its own.
-    fn draw_overlay(&mut self, gpu: &mut VulkanGpu, texture: TextureId) -> Result<(), Error> {
+    /// Records the overlay over the acquired image into a command buffer for
+    /// [`end_frame`](Self::end_frame) to submit after the frame's commands.
+    fn record_overlay(&mut self, gpu: &mut VulkanGpu, texture: TextureId) -> Result<Option<vk::CommandBuffer>, Error> {
         let Some(overlay) = self.overlay.as_mut() else {
-            return Ok(());
+            return Ok(None);
         };
         let begun = gpu.load_pass(texture).and_then(|pass| Ok((pass, gpu.begin_recording()?)));
         let ((render_pass, framebuffer, extent), command_buffer) = match begun {
@@ -638,12 +689,7 @@ impl SurfaceResource {
         // SAFETY: the command buffer is in the overlay's render pass.
         unsafe { device.cmd_end_render_pass(command_buffer) };
         self.device.end_debug_label(command_buffer);
-        gpu.take_waits_into_next_submit(texture);
-        if let Err(error) = gpu.submit_recording(command_buffer) {
-            tracing::error!(target: log_target::RENDER, error = %error, "Submitting the overlay failed");
-            return Err(Error::failed(format!("Submitting the overlay failed: {error}")));
-        }
-        Ok(())
+        Ok(Some(command_buffer))
     }
 
     /// Draws the overlay over the acquired image, reads it back if asked,
@@ -659,9 +705,19 @@ impl SurfaceResource {
             };
             (image.texture, image.present_semaphore, state.swapchain, state.readable)
         };
-        let overlay = self.draw_overlay(gpu, texture);
+        let (mut overlay_cb, mut overlay) = match self.record_overlay(gpu, texture) {
+            Ok(cb) => (cb, Ok(())),
+            Err(error) => (None, Err(error)),
+        };
         if std::mem::take(&mut self.read_requested) {
             if readable {
+                if let Some(command_buffer) = overlay_cb.take() {
+                    gpu.take_waits_into_next_submit(texture);
+                    if let Err(error) = gpu.submit_recording(command_buffer) {
+                        tracing::error!(target: log_target::RENDER, error = %error, "Submitting the overlay failed");
+                        overlay = Err(Error::failed(format!("Submitting the overlay failed: {error}")));
+                    }
+                }
                 let extent = self.extent();
                 let size = Size::new(extent.width, extent.height);
                 match gpu.read_texture(texture, TextureRegion::whole(size)) {
@@ -680,7 +736,10 @@ impl SurfaceResource {
         }
         gpu.take_waits_into_next_submit(texture);
         gpu.signal_after_next_submit(present_semaphore, None);
-        let submitted = gpu.flush(false);
+        let submitted = match overlay_cb {
+            Some(command_buffer) => gpu.submit_recording(command_buffer),
+            None => gpu.flush(false),
+        };
         let serial = gpu.last_serial();
         if let Some(entry) = self.state.acquire_semaphores.get_mut(acquired.slot) {
             entry.1 = serial;
@@ -706,7 +765,7 @@ impl SurfaceResource {
         // the semaphore.
         let handoff = match self.device.present(&present_info) {
             Ok(true) => {
-                self.request_surface_update(true);
+                self.suboptimal();
                 Ok(Handoff::Presented)
             }
             Ok(false) => Ok(Handoff::Presented),

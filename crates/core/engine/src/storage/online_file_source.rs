@@ -13,6 +13,10 @@
 // response as its own. A shared transfer takes one place in the active set,
 // and is cancelled when the last of its requests is.
 //
+// A request's attempt starts with the resource transform, when one is set:
+// it gets the URL as requested, and its answer gives the URL and the
+// headers of that attempt's transfer.
+//
 // The resource transform's answers and the transfers' responses come back
 // to the core as tasks, from whichever thread posts them, numbered with a
 // generation: an answer whose generation is no longer the one its request
@@ -41,16 +45,20 @@ use parking_lot::Mutex;
 
 use crate::exec::queue::{Queue, TimedTask};
 use crate::log_target;
+use crate::storage::cache_policy;
 use crate::storage::chrono::{Timestamp, now};
 use crate::storage::constants::{ASSET_PROTOCOL, DEFAULT_MAXIMUM_CONCURRENT_REQUESTS, FILE_PROTOCOL};
+#[cfg(target_family = "wasm")]
+use crate::storage::fetch_transport::FetchTransport;
 use crate::storage::file_source::FileSource;
-use crate::storage::http_file_source::{self, HTTPFileSource};
-use crate::storage::http_header_transform::HttpHeaderTransform;
 use crate::storage::http_timeout::{error_retry_timeout, until};
+use crate::storage::http_transport::{self, TransferRequest, sanitize_url};
+#[cfg(not(target_family = "wasm"))]
+use crate::storage::http_transport::{HttpTransport, USER_AGENT, default_transport};
 use crate::storage::network_status::{NetworkStatus, Status, Subscription};
 use crate::storage::request::{Request, Responder};
-use crate::storage::resource::{Priority, RequestOrder, Resource};
-use crate::storage::resource_transform::{ResourceTransform, TransformResult};
+use crate::storage::resource::{Prior, Priority, RequestOrder, Resource};
+use crate::storage::resource_transform::{HttpHeaders, ResourceTransform, TransformResult, Transformed};
 use crate::storage::response::{Reason, ResourceError, Response};
 
 /// The queue of an [`OnlineCore`], whose tasks run in the order they were
@@ -59,6 +67,8 @@ use crate::storage::response::{Reason, ResourceError, Response};
 pub(crate) type OnlineQueue = Queue<OnlineCore>;
 
 struct OnlineRequest {
+    /// What the request's transfer loads: the resource as requested, at the
+    /// URL of the attempt.
     resource: Resource,
     responder: Responder,
     /// The generation of the transfer in flight that it waits for.
@@ -72,9 +82,11 @@ struct OnlineRequest {
     /// This decides when it retries with `None` meaning "succeded last".
     failure: Option<Failure>,
 
-    /// Whether the resource transform failed the request. A retry calls the
-    /// transform again instead of loading the original URL.
-    transform_failed: bool,
+    /// The URL as requested, while the resource transform's answer replaces
+    /// it in `resource` for an attempt.
+    requested_url: Option<String>,
+    /// The headers that the resource transform added to the attempt.
+    headers: HttpHeaders,
 }
 
 /// A request's run of failures, the last of which failed for `reason`.
@@ -97,14 +109,17 @@ struct Transfer {
     waiters: Vec<u64>,
 }
 
-/// Whether transfers of `a` and `b` would send the same, so that their
+/// Whether transfers of `a` and `b` would send the same, so that the
 /// requests can share one.
-fn same_transfer(a: &Resource, b: &Resource) -> bool {
-    a.kind == b.kind
-        && a.url == b.url
-        && a.data_range == b.data_range
-        && a.prior_etag == b.prior_etag
-        && a.prior_modified == b.prior_modified
+fn same_transfer(a: &OnlineRequest, b: &OnlineRequest) -> bool {
+    let (a_resource, b_resource) = (&a.resource, &b.resource);
+    a_resource.kind == b_resource.kind
+        && a_resource.url == b_resource.url
+        && a_resource.data_range == b_resource.data_range
+        && a_resource.tile_data.as_ref().map(|t| t.format) == b_resource.tile_data.as_ref().map(|t| t.format)
+        && a_resource.prior.as_ref().map(|p| (&p.etag, p.modified))
+            == b_resource.prior.as_ref().map(|p| (&p.etag, p.modified))
+        && a.headers == b.headers
 }
 
 /// What waiting requests start by, lowest first: regular priority before
@@ -165,14 +180,6 @@ impl PendingRequests {
     }
 }
 
-/// The URL without its query string.
-fn sanitize_url(url: &str) -> &str {
-    match url.find('?') {
-        Some(query_index) => &url[..query_index],
-        None => url,
-    }
-}
-
 impl OnlineRequest {
     /// When to request the resource again after a response: after an error,
     /// its retry's backoff; else when the data expires, if it came fresh. A
@@ -180,7 +187,7 @@ impl OnlineRequest {
     /// isn't asked for again until it is requested anew.
     fn update_interval(&self, response: &Response) -> Option<Duration> {
         let now = now();
-        if response.error.is_some() {
+        if response.is_error() {
             let failure = self.failure?;
             return error_retry_timeout(failure.reason, failure.count.get(), failure.retry_after, now);
         }
@@ -220,7 +227,10 @@ pub struct OnlineCore {
 
     online: bool,
     maximum_concurrent_requests: u32,
-    http_file_source: HTTPFileSource,
+    #[cfg(not(target_family = "wasm"))]
+    transport: Arc<dyn HttpTransport>,
+    #[cfg(target_family = "wasm")]
+    transport: FetchTransport,
     resource_transform: Option<ResourceTransform>,
     network: Arc<NetworkStatus>,
     /// A task that tells the core the network is reachable again is on its
@@ -266,11 +276,7 @@ impl OnlineCore {
     fn deadline_passed(&mut self, id: u64) {
         let Some(req) = self.requests.get_mut(&id) else { return };
         req.timer = None;
-        if req.transform_failed {
-            self.transform(id);
-        } else {
-            self.activate_or_queue_request(id);
-        }
+        self.transform(id);
     }
 
     fn request(&mut self, id: u64, resource: Resource, responder: Responder) {
@@ -288,24 +294,28 @@ impl OnlineCore {
                 transforming: None,
                 timer: None,
                 failure: None,
-                transform_failed: false,
+                requested_url: None,
+                headers: HttpHeaders::new(),
             },
         );
-        self.transform(id);
+        self.activate(id);
     }
 
+    /// Starts an attempt of request `id`: with a resource transform, once
+    /// it has answered with the attempt's URL and headers.
     fn transform(&mut self, id: u64) {
-        let generation = self.next_generation();
-        let transform = self.resource_transform.clone();
         let Some(req) = self.requests.get_mut(&id) else { return };
-        req.transform_failed = false;
-        let Some(transform) = transform else {
-            self.activate(id);
+        // Each attempt starts from the request as it came.
+        if let Some(url) = req.requested_url.take() {
+            req.resource.url = url;
+        }
+        req.headers.clear();
+        let Some(transform) = self.resource_transform.clone() else {
+            self.activate_or_queue_request(id);
             return;
         };
-        // Ask the resource transform for a new URL, and replace the
-        // resource's URL with the transformed one before scheduling the
-        // request.
+        let generation = self.next_generation();
+        let Some(req) = self.requests.get_mut(&id) else { return };
         req.transforming = Some(generation);
         let (kind, url) = (req.resource.kind, req.resource.url.clone());
         let queue = self.queue.clone();
@@ -321,16 +331,22 @@ impl OnlineCore {
     fn set_transform_result(&mut self, id: u64, result: TransformResult) {
         let Some(req) = self.requests.get_mut(&id) else { return };
         req.transforming = None;
+        // The network may have been forced offline while the transform
+        // answered.
+        if result.is_ok() && self.waits_for_network(id) {
+            return;
+        }
+        let Some(req) = self.requests.get_mut(&id) else { return };
         match result {
-            Ok(url) => {
-                req.resource.url = url;
-                self.activate(id);
+            Ok(Transformed { url, headers }) => {
+                if let Some(url) = url {
+                    req.requested_url = Some(std::mem::replace(&mut req.resource.url, url));
+                }
+                req.headers = headers;
+                self.activate_or_queue_request(id);
             }
             Err(error) => {
-                req.transform_failed = true;
-                let mut response = Response::new();
-                response.error = Some(Box::new(error));
-                self.completed(id, response);
+                self.completed(id, Response::error(error));
             }
         }
     }
@@ -367,7 +383,7 @@ impl OnlineCore {
                     .waiters
                     .first()
                     .and_then(|waiter| requests.get(waiter))
-                    .is_some_and(|waiter| same_transfer(&waiter.resource, &req.resource))
+                    .is_some_and(|waiter| same_transfer(waiter, req))
             })
             .map(|(&generation, _)| generation);
         if let Some(generation) = shared {
@@ -388,9 +404,10 @@ impl OnlineCore {
     /// share it join.
     fn activate_request(&mut self, id: u64) {
         if !self.online {
-            let mut response = Response::new();
-            response.error = Some(Box::new(ResourceError::new(Reason::Connection, "Online connectivity is disabled.")));
-            self.completed(id, response);
+            self.completed(
+                id,
+                Response::error(ResourceError::new(Reason::Connection, "Online connectivity is disabled.")),
+            );
             return;
         }
         let generation = self.next_generation();
@@ -400,12 +417,12 @@ impl OnlineCore {
             queue.post(move |core| core.transferred(generation, &response));
         });
         req.transfer = Some(generation);
-        self.http_file_source.start(&req.resource, responder);
+        self.transport.start(TransferRequest::new(req.resource.clone(), req.headers.clone(), responder));
         let requests = &self.requests;
-        let resource = &requests[&id].resource;
+        let started = &requests[&id];
         let joined = self
             .pending_requests
-            .take(|pending| requests.get(&pending).is_some_and(|pending| same_transfer(&pending.resource, resource)));
+            .take(|pending| requests.get(&pending).is_some_and(|pending| same_transfer(pending, started)));
         for &pending in &joined {
             if let Some(req) = self.requests.get_mut(&pending) {
                 req.transfer = Some(generation);
@@ -448,31 +465,35 @@ impl OnlineCore {
         }
     }
 
+    /// Whether the network is forced offline, so that request `id` starts
+    /// again once the network is back. A requester that shows no copy of the
+    /// resource hears at once that it failed to connect; one that does keeps
+    /// it meanwhile.
+    fn waits_for_network(&mut self, id: u64) -> bool {
+        if self.network.get() != Status::Offline {
+            return false;
+        }
+        let Some(req) = self.requests.get_mut(&id) else { return true };
+        req.failure = Some(Failure { count: NonZeroU32::MIN, reason: Reason::Connection, retry_after: None });
+        let has_copy = req.resource.prior.as_ref().is_some_and(|prior| {
+            prior.withheld.is_none()
+                && (prior.caching.expires.is_some() || prior.etag.is_some() || prior.modified.is_some())
+        });
+        if !has_copy {
+            req.responder
+                .send(Response::error(ResourceError::new(Reason::Connection, "Online connectivity is disabled.")));
+        }
+        true
+    }
+
     fn activate(&mut self, id: u64) {
-        // With the network forced offline, a request starts again once the
-        // network is back. A requester that shows no copy of the resource
-        // hears at once that it failed to connect; one that does keeps it
-        // meanwhile.
-        if self.network.get() == Status::Offline {
-            let Some(req) = self.requests.get_mut(&id) else { return };
-            req.failure = Some(Failure { count: NonZeroU32::MIN, reason: Reason::Connection, retry_after: None });
-            let resource = &req.resource;
-            let has_copy = resource.prior_data.is_none()
-                && (resource.prior_caching.expires.is_some()
-                    || resource.prior_etag.is_some()
-                    || resource.prior_modified.is_some());
-            if !has_copy {
-                let mut error = Response::new();
-                error.error =
-                    Some(Box::new(ResourceError::new(Reason::Connection, "Online connectivity is disabled.")));
-                req.responder.send(error);
-            }
+        if self.waits_for_network(id) {
             return;
         }
         let Some(req) = self.requests.get(&id) else { return };
         // A copy that is still fresh is revalidated once it expires, and not
         // before the resource's minimum update interval; anything else at once.
-        let timeout = match req.resource.prior_caching.expires {
+        let timeout = match req.resource.prior.as_ref().and_then(|prior| prior.caching.expires) {
             Some(prior_expires) => until(prior_expires, now()).max(req.resource.minimum_update_interval),
             None => Duration::ZERO,
         };
@@ -518,7 +539,7 @@ impl OnlineCore {
 
     fn completed(&mut self, id: u64, response: Response) {
         let Some(req) = self.requests.get_mut(&id) else { return };
-        if let Some(error) = &response.error {
+        if let Some(error) = response.error_ref() {
             if error.reason == Reason::NotFound {
                 tracing::error!(
                     target: log_target::GENERAL,
@@ -535,11 +556,10 @@ impl OnlineCore {
         // shows a stale copy.
         let interval = req.update_interval(&response);
 
-        let resource = &mut req.resource;
-        let response = resource.deliver(response);
-        if response.error.is_none() {
+        let response = cache_policy::merge_not_modified_validators(req.resource.prior.as_ref(), response);
+        if !response.is_error() {
             // The next revalidation is of this copy.
-            resource.set_prior(&response);
+            req.resource.prior = Some(Prior::from_response(&response));
         }
 
         self.schedule(id, interval);
@@ -583,7 +603,7 @@ impl OnlineCore {
     /// most once for each, or undefined. A promise that rejects is fetched
     /// again. `None` stops looking.
     pub fn set_fetch_preloads(&mut self, take: Option<js_sys::Function>) {
-        self.http_file_source.set_fetch_preloads(take);
+        self.transport.set_preloads(take);
     }
 }
 
@@ -591,7 +611,7 @@ impl OnlineFileSource {
     /// Checks that `value` is a non-empty HTTP `User-Agent` header value made
     /// of printable ASCII or horizontal tabs.
     pub fn validate_user_agent(value: &str) -> Result<(), mln_style::error::Error> {
-        http_file_source::validate_user_agent(value)
+        http_transport::validate_user_agent(value)
     }
 
     /// A source whose requests run on a thread of its own and follow
@@ -599,11 +619,11 @@ impl OnlineFileSource {
     #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub fn new(network: Arc<NetworkStatus>) -> Self {
-        Self::spawn(network, HTTPFileSource::new)
+        Self::spawn(network, || default_transport(&Arc::from(USER_AGENT)))
     }
 
     /// A source like [`new`](Self::new) whose requests send `user_agent` by
-    /// default unless an [`HttpHeaderTransform`] overrides it.
+    /// default unless the resource transform's headers override it.
     ///
     /// Fails with [`ErrorKind::InvalidArgument`](mln_style::error::ErrorKind)
     /// when `user_agent` isn't a valid HTTP `User-Agent` header value.
@@ -615,22 +635,18 @@ impl OnlineFileSource {
         let user_agent = user_agent.into();
         Self::validate_user_agent(&user_agent)?;
         let user_agent: Arc<str> = Arc::from(user_agent);
-        Ok(Self::spawn(network, move || HTTPFileSource::with_user_agent(user_agent)))
+        Ok(Self::spawn(network, move || default_transport(&user_agent)))
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn spawn(network: Arc<NetworkStatus>, make_http: impl FnOnce() -> HTTPFileSource + Send + 'static) -> Self {
-        let (mut source, core) = Self::with_core_http(network, make_http);
+    fn spawn(
+        network: Arc<NetworkStatus>,
+        make_transport: impl FnOnce() -> Arc<dyn HttpTransport> + Send + 'static,
+    ) -> Self {
+        let (mut source, core) = Self::with_core_transport(network, make_transport);
         let queue = source.queue.clone();
         // The core, and its HTTP client, are made on the thread.
-        let thread = crate::exec::thread::spawn("OnlineFileSource", move || {
-            let mut core = core();
-            queue.run(&mut core);
-            // What comes once the source has dropped, such as a transfer's
-            // late response, drops at once.
-            queue.close();
-            drop(core);
-        });
+        let thread = crate::exec::thread::spawn("OnlineFileSource", move || queue.run_until_closed(core));
         match thread {
             Ok(thread) => *source.thread.get_mut() = Some(thread),
             Err(error) => {
@@ -651,21 +667,16 @@ impl OnlineFileSource {
     #[cfg(target_family = "wasm")]
     #[must_use]
     pub fn local(network: Arc<NetworkStatus>) -> (Self, OnlineQueue, OnlineCore) {
-        let (source, core) = Self::with_core(network);
+        let (source, core) = Self::with_core_transport(network, FetchTransport::default);
         let queue = source.queue.clone();
         (source, queue, core())
     }
 
-    /// The source, and what makes its core.
-    #[cfg(any(target_family = "wasm", test, feature = "bench"))]
-    fn with_core(network: Arc<NetworkStatus>) -> (Self, impl FnOnce() -> OnlineCore + Send + 'static) {
-        Self::with_core_http(network, HTTPFileSource::new)
-    }
-
-    /// The source, and what makes its core with `make_http`.
-    fn with_core_http(
+    /// The source, and what makes its core with `make_transport`.
+    fn with_core_transport(
         network: Arc<NetworkStatus>,
-        make_http: impl FnOnce() -> HTTPFileSource + Send + 'static,
+        #[cfg(not(target_family = "wasm"))] make_transport: impl FnOnce() -> Arc<dyn HttpTransport> + Send + 'static,
+        #[cfg(target_family = "wasm")] make_transport: impl FnOnce() -> FetchTransport + Send + 'static,
     ) -> (Self, impl FnOnce() -> OnlineCore + Send + 'static) {
         let queue = OnlineQueue::new();
         let reachable = Arc::new(AtomicBool::new(false));
@@ -689,7 +700,7 @@ impl OnlineFileSource {
             generation: 0,
             online: true,
             maximum_concurrent_requests: DEFAULT_MAXIMUM_CONCURRENT_REQUESTS,
-            http_file_source: make_http(),
+            transport: make_transport(),
             resource_transform: None,
             network,
             reachable,
@@ -716,13 +727,12 @@ impl OnlineFileSource {
     #[cfg(all(any(test, feature = "bench"), not(target_family = "wasm")))]
     pub(crate) fn driven(
         network: Arc<NetworkStatus>,
-        transport: Arc<dyn http_file_source::HttpTransport>,
+        transport: Arc<dyn HttpTransport>,
         clock: crate::storage::simulated_network::Clock,
     ) -> (Self, OnlineQueue, OnlineCore) {
-        let (mut source, core) = Self::with_core(network);
+        let (mut source, core) = Self::with_core_transport(network, move || transport);
         source.driven = true;
         let mut core = core();
-        core.http_file_source = HTTPFileSource::with_transport(transport);
         core.clock = Some(clock);
         let queue = source.queue.clone();
         (source, queue, core)
@@ -735,33 +745,29 @@ impl OnlineFileSource {
         self.queue.post(move |core| core.maximum_concurrent_requests = maximum);
     }
 
-    /// Rewrites the URLs of requests before they load, or stops rewriting
+    /// Changes requests before each attempt to load them, or stops changing
     /// them for `None`.
     pub fn set_resource_transform(&self, transform: Option<ResourceTransform>) {
         self.queue.post(move |core| core.resource_transform = transform);
     }
 
-    /// Sets the headers to add to each transfer.
-    pub fn set_http_header_transform(&self, transform: HttpHeaderTransform) {
-        self.queue.post(move |core| core.http_file_source.set_http_header_transform(transform));
-    }
-
     /// Whether a thread, or the caller, runs the source's core.
-    #[cfg(not(target_family = "wasm"))]
     fn is_running(&self) -> bool {
+        if self.queue.is_closed() {
+            return false;
+        }
         #[cfg(all(any(test, feature = "bench"), not(target_family = "wasm")))]
         if self.driven {
             return true;
         }
-        self.thread.lock().is_some()
-    }
-
-    /// Whether a thread runs the source's core: in the browser the host's
-    /// does.
-    #[cfg(target_family = "wasm")]
-    #[expect(clippy::unused_self, reason = "the threads of other builds can fail to start")]
-    fn is_running(&self) -> bool {
-        true
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.thread.lock().is_some()
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            true
+        }
     }
 
     /// Stops the source, as its drop does, for an owner that must know its
@@ -795,10 +801,10 @@ impl Drop for OnlineFileSource {
 impl FileSource for OnlineFileSource {
     fn load(&self, resource: &Resource, responder: Responder) {
         if !self.is_running() {
-            let mut response = Response::new();
-            response.error =
-                Some(Box::new(ResourceError::new(Reason::Other, "The online file source's thread isn't running.")));
-            responder.send(response);
+            responder.send(Response::error(ResourceError::new(
+                Reason::Other,
+                "The online file source's thread isn't running.",
+            )));
             return;
         }
         let id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
@@ -820,7 +826,6 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
-    use crate::storage::http_file_source::{HttpTransport, TransferRequest};
     use crate::storage::resource::Kind;
     use crate::storage::resource_transform::FinishedCallback;
 
@@ -838,9 +843,9 @@ mod tests {
     /// itself, whose transfers stay in flight, and the source whose drop
     /// ends it.
     fn core(maximum: u32) -> (OnlineFileSource, OnlineCore) {
-        let (source, core) = OnlineFileSource::with_core(Arc::new(NetworkStatus::new()));
+        let (source, core) =
+            OnlineFileSource::with_core_transport(Arc::new(NetworkStatus::new()), || Arc::new(Unanswered::default()));
         let mut core = core();
-        core.http_file_source = HTTPFileSource::with_transport(Arc::new(Unanswered::default()));
         core.maximum_concurrent_requests = maximum;
         (source, core)
     }
@@ -884,16 +889,16 @@ mod tests {
         let first = transfer(&core, 1).expect("the first request's transfer");
         assert!(core.pending_requests.contains(2));
 
-        core.transferred(first + 1000, &Response::new());
+        core.transferred(first + 1000, &Response::no_content());
         assert_eq!(Some(first), transfer(&core, 1));
         assert!(core.pending_requests.contains(2));
 
-        core.transferred(first, &Response::new());
+        core.transferred(first, &Response::no_content());
         assert_eq!(None, transfer(&core, 1));
         let second = transfer(&core, 2).expect("the second request's transfer");
         assert_eq!(1, core.transfers.len());
 
-        core.transferred(first, &Response::new());
+        core.transferred(first, &Response::no_content());
         assert_eq!(Some(second), transfer(&core, 2));
         assert_eq!(1, core.transfers.len());
         assert!(!core.pending_requests.contains(2));
@@ -915,9 +920,7 @@ mod tests {
     }
 
     fn data() -> Response {
-        let mut response = Response::new();
-        response.data = Some(Arc::new(b"tile".to_vec()));
-        response
+        Response::ok(Arc::new(b"tile".to_vec()))
     }
 
     /// A shared transfer goes on while a request waits for it, and stops
@@ -970,7 +973,7 @@ mod tests {
         let (_source, mut core) = core(4);
         let url = url("/apart");
         let mut validated = tile(&url);
-        validated.prior_etag = Some("\"v1\"".to_owned());
+        validated.prior = Some(Prior { etag: Some("\"v1\"".to_owned()), ..Prior::default() });
         let mut ranged = tile(&url);
         ranged.data_range = Some((0, 99));
         let _requests =
@@ -991,19 +994,45 @@ mod tests {
         core.resource_transform = Some(Arc::new(move |_, _: &str, finished| saved.lock().push(finished)));
         let original = "http://example.invalid/original";
         let _request = request(&mut core, 1, original);
+        pass_deadline(&mut core, 1);
         let generation = core.requests[&1].transforming.expect("a transform");
 
-        core.transformed(1, generation - 1, Ok("stale".to_owned()));
+        let stale = Transformed { url: Some("stale".to_owned()), ..Transformed::default() };
+        core.transformed(1, generation - 1, Ok(stale));
         assert_eq!(Some(generation), core.requests[&1].transforming);
         assert_eq!(original, core.requests[&1].resource.url);
+        assert_eq!(None, transfer(&core, 1));
 
         let url = url("/transformed");
         let finished = answers.lock().pop().expect("the transform's callback");
-        finished(Ok(url.clone()));
+        finished(Ok(Transformed { url: Some(url.clone()), ..Transformed::default() }));
         let queue = core.queue.clone();
         assert!(queue.run_once(&mut core), "the transform's answer");
         assert_eq!(None, core.requests[&1].transforming);
         assert_eq!(url, core.requests[&1].resource.url);
+        assert!(transfer(&core, 1).is_some());
+    }
+
+    /// Requests of one URL whose transforms added different headers don't
+    /// share a transfer.
+    #[test]
+    fn requests_of_other_headers_transfer_apart() {
+        let (_source, mut core) = core(4);
+        let tokens = AtomicU32::new(0);
+        core.resource_transform = Some(Arc::new(move |_, _: &str, finished| {
+            let token = tokens.fetch_add(1, Ordering::SeqCst) / 2;
+            finished(Ok(Transformed { url: None, headers: vec![("X-Token".to_owned(), token.to_string())] }));
+        }));
+        let url = url("/tokens");
+        let _requests = [1, 2, 3].map(|id| request(&mut core, id, &url));
+        let queue = core.queue.clone();
+        for id in 1..=3 {
+            pass_deadline(&mut core, id);
+        }
+        assert!(queue.run_once(&mut core), "the transform's answers");
+        assert!(transfer(&core, 1).is_some());
+        assert_eq!(transfer(&core, 1), transfer(&core, 2));
+        assert_ne!(transfer(&core, 1), transfer(&core, 3));
     }
 
     /// A response that expires, for a resource whose minimum update
@@ -1018,8 +1047,7 @@ mod tests {
         pass_deadline(&mut core, 1);
         let generation = transfer(&core, 1).expect("the request's transfer");
 
-        let mut response = Response::new();
-        response.data = Some(Arc::new(b"tile".to_vec()));
+        let mut response = Response::ok(Arc::new(b"tile".to_vec()));
         response.caching.expires = Some(Timestamp::from_secs(now().secs_since_epoch() + 60));
         core.transferred(generation, &response);
         assert_eq!(None, core.requests[&1].timer);
@@ -1034,8 +1062,7 @@ mod tests {
         let _request = request(&mut core, 1, &url("/retry"));
         pass_deadline(&mut core, 1);
         let generation = transfer(&core, 1).expect("the request's transfer");
-        let mut response = Response::new();
-        response.error = Some(Box::new(ResourceError::new(Reason::Connection, "refused")));
+        let response = Response::error(ResourceError::new(Reason::Connection, "refused"));
         core.transferred(generation, &response);
         let retry = core.queue.next_deadline().expect("the retry, after its backoff");
 

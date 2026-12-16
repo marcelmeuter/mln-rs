@@ -9,7 +9,7 @@ use crate::conversion::{Convertible, Error};
 use crate::expression::{EvaluationContext, Functions};
 use crate::feature::Value;
 use crate::geo::LatLng;
-use crate::property::convert::convert_property_value;
+use crate::property::convert::{ParseOptions, convert_property_value};
 use crate::property::evaluation::{PropertyEvaluationParameters, ZoomHistory};
 use crate::property::set::TransitionableValue;
 use crate::property::stage::{PropertySet, Stage, Transitionable};
@@ -36,9 +36,7 @@ fn convert(json: &str) -> Result<PropertyValue<LatLng>, Error> {
     convert_property_value::<LatLng>(
         &Convertible::from(&parse_json(json)),
         &mut error,
-        false,
-        false,
-        true,
+        ParseOptions { allow_data_expressions: false, convert_tokens: false, interpolated: true },
         &Functions::with_builtins(),
     )
     .ok_or(error)

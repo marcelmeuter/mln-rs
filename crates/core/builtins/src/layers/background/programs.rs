@@ -31,11 +31,12 @@ pub static BACKGROUND: Program = Program {
     buffers: BACKGROUND_BUFFERS,
     paint_params: None,
     projection: Projection::PerDraw,
-    clip_layer_depth: false,
+    clip_layer_depth: true,
     attributes: &[POS],
     instance_attributes: &[],
     textures: &[],
     properties: &[],
+    defines: &[],
     sources: Sources::NONE
         .wgsl(&wgsl::BACKGROUND)
         .msl(&msl::BACKGROUND)
@@ -48,11 +49,12 @@ pub static BACKGROUND_PATTERN: Program = Program {
     buffers: BACKGROUND_PATTERN_BUFFERS,
     paint_params: None,
     projection: Projection::PerDraw,
-    clip_layer_depth: false,
+    clip_layer_depth: true,
     attributes: &[POS],
     instance_attributes: &[],
     textures: &[IMAGE],
     properties: &[],
+    defines: &[],
     sources: Sources::NONE
         .wgsl(&wgsl::BACKGROUND_PATTERN)
         .msl(&msl::BACKGROUND_PATTERN)

@@ -1,33 +1,87 @@
-// The tile workers' Web Workers (tile-worker.ts), which the page starts for
-// the map's Web Worker (main.ts) and for the style picker's previews'
-// (picker.ts).
+// Liveness checks for the page's Web Workers (map-worker.ts and
+// preview-worker.ts) on `document` `visibilitychange` returning to `visible`,
+// recovering from silent iOS Safari background preemption without using any
+// shipped `MessagePort`s.
 
-import type { Backend, StartTileWorker } from "./protocol.ts";
+let nextPingId = 1;
 
 /**
- * A tile workers' Web Worker on `backend`'s build of the module. It loads its
- * script at once, and waits for `startTileWorker`.
+ * Pings a Web Worker directly over `Worker.postMessage` and resolves `false`
+ * only on silence (e.g., after iOS Safari preempts background workers).
  */
-export function tileWorker(backend: Backend): Worker {
-  return backend === "webgl2"
-    ? new Worker(new URL("./worker-webgl.ts", import.meta.url), {
-        type: "module",
-      })
-    : new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
+export function pingWorker(worker: Worker, timeoutMs = 500): Promise<boolean> {
+  const id = nextPingId++;
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (alive: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      worker.removeEventListener("message", onMessage);
+      resolve(alive);
+    };
+    const onMessage = ({ data }: MessageEvent<unknown>) => {
+      if (
+        typeof data === "object" &&
+        data !== null &&
+        "type" in data &&
+        data.type === "pong" &&
+        "id" in data &&
+        data.id === id
+      ) {
+        finish(true);
+      }
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    worker.addEventListener("message", onMessage);
+    try {
+      worker.postMessage({ type: "ping", id });
+    } catch {
+      finish(false);
+    }
+  });
 }
 
 /**
- * Starts `worker` on `module`. Returns its control port, for the Web Worker
- * whose maps it serves. `panic` is a message to panic with once its instance
- * starts, for check/check.mjs.
+ * Watches `document` `visibilitychange` for an owner Web Worker, invoking
+ * `onOwnerLost` if the owner worker itself was terminated and otherwise asking
+ * it to verify its nested tile workers. Returns an unsubscribe function.
  */
-export function startTileWorker(
-  worker: Worker,
-  module: WebAssembly.Module,
-  panic?: string,
-): MessagePort {
-  const channel = new MessageChannel();
-  const start: StartTileWorker = { module, control: channel.port2, panic };
-  worker.postMessage(start, [channel.port2]);
-  return channel.port1;
+export function watchWorkers(options: {
+  owner: Worker;
+  isActive: () => boolean;
+  onOwnerLost: () => void;
+  onEnsureTileWorkers: () => void;
+}): () => void {
+  let generation = 0;
+  const check = () => {
+    if (!options.isActive()) return;
+    const gen = ++generation;
+    const current = () =>
+      gen === generation &&
+      options.isActive() &&
+      document.visibilityState === "visible";
+    void (async () => {
+      const ownerAlive = await pingWorker(options.owner);
+      if (!current()) return;
+      if (!ownerAlive) {
+        // Confirm with a longer timeout before reloading/stopping in case a
+        // live owner was busy rendering a heavy frame on foreground resume.
+        const confirmed = await pingWorker(options.owner, 1500);
+        if (!current()) return;
+        if (!confirmed) {
+          options.onOwnerLost();
+          return;
+        }
+      }
+      options.onEnsureTileWorkers();
+    })();
+  };
+  const onVisibilityChange = () => {
+    if (document.visibilityState === "visible") check();
+    else generation++;
+  };
+  document.addEventListener("visibilitychange", onVisibilityChange);
+  return () =>
+    document.removeEventListener("visibilitychange", onVisibilityChange);
 }

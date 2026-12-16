@@ -57,19 +57,22 @@ static mln_status start_attach(
   mln_test_completion* completion, mln_test_render_fixture* fixture
 ) {
   const mln_render_target target = ring_target(formats, format_count);
-  mln_render_session_attach_options options = {
-    .size = sizeof(mln_render_session_attach_options),
+  mln_render_attach_options options = {
+    .size = sizeof(mln_render_attach_options),
     .driver = driver,
     .producer_sync_kinds =
       MLN_GPU_SYNC_KIND_FLAG_SYNC_FD | MLN_GPU_SYNC_KIND_FLAG_CPU_COMPLETE,
   };
   options.frame_wake = mln_test_pulse_wake();
+  fixture->map = map;
   fixture->driver = driver;
-  const mln_status status = mln_map_attach(
-    map, &target, device, &options, &fixture->session, &completion->descriptor,
-    MLN_TEST_DIAGNOSTIC
+  const mln_status status = mln_map_attach_target(
+    map, &target, device, &options, &completion->descriptor, MLN_TEST_DIAGNOSTIC
   );
-  if (status != MLN_STATUS_OK) mln_test_completion_reject(completion);
+  if (status != MLN_STATUS_OK) {
+    fixture->map = MLN_HANDLE_NULL;
+    mln_test_completion_reject(completion);
+  }
   return status;
 }
 
@@ -96,7 +99,7 @@ static void expect_attach_status(
     )
   );
   mln_test_completion_destroy(&completion);
-  TEST_ASSERT_EQUAL_UINT64(MLN_HANDLE_NULL, fixture.session);
+  TEST_ASSERT_EQUAL_UINT64(MLN_HANDLE_NULL, fixture.map);
 }
 
 // Attaches a ring of linear buffers on `device`.
@@ -113,10 +116,9 @@ static void attach(
 }
 
 static mln_dma_buf_frame frame_buffer(mln_acquired_frame frame) {
-  mln_dma_buf_frame buffer = {.size = sizeof(mln_dma_buf_frame)};
-  MLN_TEST_OK(
-    mln_acquired_frame_get_dma_buf(frame, &buffer, MLN_TEST_DIAGNOSTIC)
-  );
+  const mln_dma_buf_frame buffer =
+    mln_test_frame_texture(frame, MLN_ACQUIRED_FRAME_TEXTURE_KIND_DMA_BUF)
+      .dma_buf;
   TEST_ASSERT_EQUAL_HEX32(DRM_FORMAT_ABGR8888, buffer.fourcc);
   TEST_ASSERT_EQUAL_HEX64(DRM_FORMAT_MOD_LINEAR, buffer.modifier);
   TEST_ASSERT_EQUAL_size_t(1, buffer.plane_count);
@@ -183,18 +185,7 @@ static void expect_buffer_size(
   mln_acquired_frame frame, uint32_t logical_width, uint32_t logical_height
 ) {
   const mln_acquired_frame_info info = mln_test_frame_info(frame);
-  uint32_t width = 0;
-  uint32_t height = 0;
-  MLN_TEST_OK(mln_logical_extent_physical_size(
-    (mln_logical_extent){
-      .width = logical_width,
-      .height = logical_height,
-      .scale_factor = info.scale_factor,
-    },
-    &width, &height, MLN_TEST_DIAGNOSTIC
-  ));
-  TEST_ASSERT_EQUAL_UINT32(width, info.width);
-  TEST_ASSERT_EQUAL_UINT32(height, info.height);
+  mln_test_expect_physical_size(&info, logical_width, logical_height);
 }
 
 static void release_frame(mln_acquired_frame* frame) {
@@ -202,10 +193,10 @@ static void release_frame(mln_acquired_frame* frame) {
 }
 
 static void release_session(mln_test_render_fixture* fixture) {
-  if (fixture->session != MLN_HANDLE_NULL) {
-    (void)mln_test_render_session_release(fixture->session);
+  if (fixture->map != MLN_HANDLE_NULL) {
+    (void)mln_test_map_detach_target(fixture->map);
   }
-  fixture->session = MLN_HANDLE_NULL;
+  fixture->map = MLN_HANDLE_NULL;
 }
 
 static mln_map create_red_map(mln_runtime runtime) {
@@ -229,16 +220,16 @@ static void a_frame_renders_into_a_dma_buf_that_the_host_reads(void) {
       );
     } else {
       attach(map, device, &fixture);
-      mln_render_session_capabilities capabilities = {
-        .size = sizeof(mln_render_session_capabilities)
+      mln_render_capabilities capabilities = {
+        .size = sizeof(mln_render_capabilities)
       };
-      MLN_TEST_OK(mln_render_session_get_capabilities(
-        fixture.session, &capabilities, MLN_TEST_DIAGNOSTIC
+      MLN_TEST_OK(mln_map_get_render_capabilities(
+        fixture.map, &capabilities, MLN_TEST_DIAGNOSTIC
       ));
       TEST_ASSERT_EQUAL_UINT32(buffer_count, capabilities.texture_ring_depth);
       TEST_ASSERT_TRUE(
         (capabilities.flags &
-         MLN_RENDER_SESSION_CAPABILITY_FRAME_ACQUISITION) != 0
+         MLN_RENDER_CAPABILITY_FRAME_ACQUISITION) != 0
       );
       TEST_ASSERT_EQUAL_UINT32(
         MLN_GPU_EXPORT_KIND_DMA_BUF, capabilities.export_kind
@@ -260,7 +251,7 @@ static void a_frame_renders_into_a_dma_buf_that_the_host_reads(void) {
   }
   release_frame(&frame);
   release_session(&fixture);
-  mln_gpu_device_release(device);
+  mln_handle_dispose(device, NULL);
   destroy_map_and_runtime(map, runtime);
 }
 
@@ -303,7 +294,7 @@ static void a_held_frame_keeps_its_buffer(void) {
   release_frame(&next);
   release_frame(&held);
   release_session(&fixture);
-  mln_gpu_device_release(device);
+  mln_handle_dispose(device, NULL);
   destroy_map_and_runtime(map, runtime);
 }
 
@@ -325,10 +316,10 @@ static void a_resize_keeps_the_buffer_of_a_held_frame(void) {
 
       MLN_TEST_RENDER_AWAIT(
         MLN_STATUS_OK, &fixture,
-        mln_render_session_resize(
-          fixture.session,
-          mln_test_session_extent(
-            fixture.session,
+        mln_map_resize(
+          fixture.map,
+          mln_test_render_extent(
+            fixture.map,
             (mln_logical_size){.width = ring_height, .height = ring_width}
           ),
           &completion.descriptor, MLN_TEST_DIAGNOSTIC
@@ -351,7 +342,7 @@ static void a_resize_keeps_the_buffer_of_a_held_frame(void) {
   release_frame(&next);
   release_frame(&held);
   release_session(&fixture);
-  mln_gpu_device_release(device);
+  mln_handle_dispose(device, NULL);
   destroy_map_and_runtime(map, runtime);
 }
 
@@ -367,11 +358,11 @@ static void a_release_takes_the_hosts_sync_file(void) {
   if (TEST_PROTECT()) {
     if (exports) {
       attach(map, device, &fixture);
-      mln_render_session_capabilities capabilities = {
-        .size = sizeof(mln_render_session_capabilities)
+      mln_render_capabilities capabilities = {
+        .size = sizeof(mln_render_capabilities)
       };
-      MLN_TEST_OK(mln_render_session_get_capabilities(
-        fixture.session, &capabilities, MLN_TEST_DIAGNOSTIC
+      MLN_TEST_OK(mln_map_get_render_capabilities(
+        fixture.map, &capabilities, MLN_TEST_DIAGNOSTIC
       ));
       for (uint64_t token = 1; token <= 2 * buffer_count; ++token) {
         frame = mln_test_render_and_acquire(&fixture, token);
@@ -392,7 +383,7 @@ static void a_release_takes_the_hosts_sync_file(void) {
   }
   release_frame(&frame);
   release_session(&fixture);
-  mln_gpu_device_release(device);
+  mln_handle_dispose(device, NULL);
   destroy_map_and_runtime(map, runtime);
 }
 
@@ -440,13 +431,6 @@ static void a_dma_buf_ring_needs_formats(void) {
   destroy_map_and_runtime(map, runtime);
 }
 
-static void getting_a_dma_buf_needs_a_live_frame(void) {
-  mln_dma_buf_frame buffer = {.size = sizeof(mln_dma_buf_frame)};
-  MLN_TEST_INVALID(
-    mln_acquired_frame_get_dma_buf(MLN_HANDLE_NULL, &buffer, NULL)
-  );
-}
-
 MLN_TEST_GROUP {
   RUN_TEST(a_frame_renders_into_a_dma_buf_that_the_host_reads);
   RUN_TEST(a_held_frame_keeps_its_buffer);
@@ -455,5 +439,4 @@ MLN_TEST_GROUP {
   RUN_TEST(a_dma_buf_ring_rejects_the_callers_graphics_thread);
   RUN_TEST(a_dma_buf_ring_rejects_formats_that_it_cannot_render);
   RUN_TEST(a_dma_buf_ring_needs_formats);
-  RUN_TEST(getting_a_dma_buf_needs_a_live_frame);
 }

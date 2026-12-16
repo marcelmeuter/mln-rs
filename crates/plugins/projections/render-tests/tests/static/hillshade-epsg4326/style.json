@@ -1,0 +1,41 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 256,
+      "height": 256,
+      "description": "In EPSG:4326 at 60° N, where a degree east spans half the meters a degree north does, a cone as steep in every direction in meters on the ground shades as steep on its east and west flanks as on its north and south ones, as the same cone does on the Mercator map."
+    }
+  },
+  "projection": {
+    "type": "EPSG:4326"
+  },
+  "center": [10.546875, 59.765625],
+  "zoom": 8,
+  "sources": {
+    "dem": {
+      "type": "raster-dem",
+      "tiles": ["local://tiles/cone-epsg4326/{z}/{x}/{y}.png"],
+      "tileSize": 512,
+      "minzoom": 8,
+      "maxzoom": 8
+    }
+  },
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "white"
+      }
+    },
+    {
+      "id": "hillshade",
+      "type": "hillshade",
+      "source": "dem",
+      "paint": {
+        "hillshade-illumination-anchor": "map"
+      }
+    }
+  ]
+}

@@ -5,7 +5,7 @@
 
 use mln_engine::camera::CameraOptions;
 use mln_engine::map::MapMode;
-use mln_runtime::RenderedQueryGeometry;
+use mln_rs::RenderedQueryGeometry;
 use mln_style::geo::LatLng;
 use mln_style::geometry::Point;
 
@@ -40,12 +40,12 @@ pub(crate) const SCENARIOS: &[Scenario] = &[
 fn point(bench: &mut Bench) {
     const QUERIES: usize = 120;
 
-    let map = open(bench);
+    let mut map = open(bench);
     let mut random = Random::new(1);
     let mut features = 0;
     for _ in 0..QUERIES {
         let point = Point::new(random.range(0.0, VIEW.width.into()), random.range(0.0, VIEW.height.into()));
-        features += bench.measure(|| map.query_rendered_features(RenderedQueryGeometry::Point(point)).len());
+        features += bench.measure(|| map.query_rendered_features(&RenderedQueryGeometry::Point(point)).len());
     }
     bench.per_part("query");
     bench.count("features", features as u64);
@@ -57,10 +57,10 @@ fn point(bench: &mut Bench) {
 /// so it shows how a query's cost grows with what it finds. One query is
 /// measured; it also reports the features it found.
 fn view(bench: &mut Bench) {
-    let map = open(bench);
+    let mut map = open(bench);
     let max = Point::new(VIEW.width.into(), VIEW.height.into());
     let geometry = RenderedQueryGeometry::Box { min: Point::new(0.0, 0.0), max };
-    let features = bench.measure(|| map.query_rendered_features(geometry).len());
+    let features = bench.measure(|| map.query_rendered_features(&geometry).len());
     bench.count("features", features as u64);
 }
 

@@ -48,8 +48,8 @@ name = "mln-rs"
 changelog_update = true
 # The commits of every published package: mln-rs re-exports the libraries.
 changelog_include = [
-  "mln-rs-building",
   "mln-rs-builtins",
+  "mln-rs-clip",
   "mln-rs-d3d12",
   "mln-rs-debug-overlays",
   "mln-rs-engine",
@@ -60,10 +60,9 @@ changelog_include = [
   "mln-rs-image-process",
   "mln-rs-location-puck",
   "mln-rs-mtl",
-  "mln-rs-ngon",
-  "mln-rs-particles",
   "mln-rs-plugin",
-  "mln-rs-runtime",
+  "mln-rs-projections",
+  "mln-rs-regex",
   "mln-rs-style",
   "mln-rs-style-derive",
   "mln-rs-vulkan",

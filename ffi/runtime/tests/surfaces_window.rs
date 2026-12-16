@@ -10,10 +10,9 @@
 
 use std::sync::Arc;
 
-use mln_engine::map::MapMode;
 use mln_runtime::{
     AttachOptions, DemandMode, DemandOrigin, Driver, DriverWork, FrameDemand, FrameDisposition, FrameResult, Map,
-    MapOptions, RenderSession, RenderTarget, Runtime, Surface,
+    RenderTarget, Reply, Runtime, Surface,
 };
 use mln_style::size::Size;
 use winit::dpi::PhysicalSize;
@@ -27,25 +26,28 @@ const STYLE: &str =
     r##"{"version":8,"sources":{},"layers":[{"id":"bg","type":"background","paint":{"background-color":"#00ff00"}}]}"##;
 
 fn map(runtime: &Runtime) -> Map {
-    let options = MapOptions {
-        map: mln_engine::map::MapOptions {
-            size: Size::new(256, 256),
-            map_mode: MapMode::Continuous,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let (map, created) = runtime.create_map(options).unwrap();
-    created.wait().unwrap();
-    wait(map.set_style_json(STYLE));
+    let map = crate::support::map(runtime);
+    wait(|r| map.set_style_json(STYLE, r));
     map
+}
+
+fn waking_reply<T: Send + 'static>(
+    wakes: &Count,
+) -> (Reply<T>, std::sync::mpsc::Receiver<Result<T, mln_runtime::Error>>) {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let wakes = wakes.clone();
+    let reply = Reply::callback(move |result| {
+        let _ = sender.send(result);
+        wakes.add();
+    });
+    (reply, receiver)
 }
 
 /// A session, its driver work when the host drives it, and a count of its
 /// frame and driver work wakes and of the completions that the test waits
 /// for, which the test waits on.
 struct Presenting {
-    session: RenderSession,
+    map: Map,
     driver: Option<DriverWork>,
     wakes: Count,
 }
@@ -64,10 +66,10 @@ impl Presenting {
 
     /// Demands a forced frame, and takes its result.
     fn frame(&self, token: u64) -> FrameResult {
-        self.session.demand_frame(FrameDemand::new(DemandMode::Force, token)).unwrap();
+        self.map.demand_frame(FrameDemand::new(DemandMode::Force, token)).unwrap();
         let mut results = Vec::new();
         self.until(|| {
-            results.extend(self.session.drain_frame_results().unwrap());
+            results.extend(self.map.drain_frame_results().unwrap());
             !results.is_empty()
         });
         assert_eq!(1, results.len(), "{results:?}");
@@ -75,20 +77,21 @@ impl Presenting {
         results.swap_remove(0)
     }
 
-    /// Waits for a completion.
-    fn done<T: Send + 'static>(&self, completion: mln_runtime::Completion<T>) -> T {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let wakes = self.wakes.clone();
-        completion.on_complete(move |result| {
-            let _ = sender.send(result);
-            wakes.add();
-        });
+    /// Waits for a reply made with [`waking_reply`] on `self.wakes`.
+    fn wait_reply<T: Send + 'static>(&self, receiver: &std::sync::mpsc::Receiver<Result<T, mln_runtime::Error>>) -> T {
         let mut result = None;
         self.until(|| {
             result = result.take().or_else(|| receiver.try_recv().ok());
             result.is_some()
         });
         result.unwrap().unwrap()
+    }
+
+    /// Sends a command and waits for its reply, servicing the driver meanwhile.
+    fn done<T: Send + 'static>(&self, send: impl FnOnce(Reply<T>) -> Result<(), mln_runtime::Error>) -> T {
+        let (reply, receiver) = waking_reply(&self.wakes);
+        send(reply).unwrap();
+        self.wait_reply(&receiver)
     }
 }
 
@@ -103,31 +106,31 @@ fn present(map: &Map, driver_kind: Driver, first: &Arc<Window>, second: &Arc<Win
         driver_work_wake: Some(wakes.wake()),
         ..Default::default()
     };
-    let (session, attached) = map.attach(target, options).unwrap();
-    let driver = (driver_kind == Driver::CallerThread).then(|| session.take_driver_work().unwrap());
-    let host = Presenting { session, driver, wakes };
-    let session = &host.session;
-    host.done(attached);
-    assert!(session.capabilities().unwrap().presentation);
-    assert!(session.snapshot().unwrap().has_target);
+    let (reply, attached) = waking_reply(&wakes);
+    map.attach_target(target, options, reply).unwrap();
+    let driver = (driver_kind == Driver::CallerThread).then(|| map.take_driver_work().unwrap());
+    let host = Presenting { map: map.clone(), driver, wakes };
+    host.wait_reply(&attached);
+    assert!(map.render_capabilities().unwrap().presentation);
+    assert!(map.render_snapshot().unwrap().unwrap().has_target);
 
     let shown = host.frame(1);
     assert_eq!(FrameDisposition::Rendered, shown.disposition);
     assert_eq!(Size::new(64, 48), shown.view.unwrap().extent.size);
 
-    host.done(session.release_target().unwrap());
-    assert!(!session.snapshot().unwrap().has_target);
+    host.done(|r| map.release_target(r));
+    assert!(!map.render_snapshot().unwrap().unwrap().has_target);
     assert_eq!(FrameDisposition::TargetNotReady, host.frame(2).disposition);
 
-    host.done(session.set_surface(Size::new(80, 40), Surface::window(Arc::clone(second))).unwrap());
-    let snapshot = session.snapshot().unwrap();
+    host.done(|r| map.set_surface(Size::new(80, 40), Surface::window(Arc::clone(second)), r));
+    let snapshot = map.render_snapshot().unwrap().unwrap();
     assert!(snapshot.has_target);
     assert_eq!(Size::new(80, 40), snapshot.extent.size);
     let moved = host.frame(3);
     assert_eq!(FrameDisposition::Rendered, moved.disposition);
     assert_eq!(Size::new(80, 40), moved.view.unwrap().extent.size);
 
-    host.done(session.release().unwrap());
+    host.done(|r| map.detach_target(r));
 }
 
 #[test]

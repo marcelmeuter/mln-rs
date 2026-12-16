@@ -1,7 +1,7 @@
 //! The map's style loader: it fetches a style document, the sprites the
 //! document names and the descriptions of the style's sources, and parses
-//! the sprites and the descriptions that need it, and decodes image sources'
-//! images, on the thread pool.
+//! the style document, the sprites and the descriptions that need it, and
+//! decodes image sources' images, on the thread pool.
 //!
 //! Requests and jobs answer into one inbox of [`Reply`]s, from whichever
 //! thread sends the response or finishes the job. The map drains it in
@@ -35,13 +35,16 @@ use crate::log_target;
 use crate::registry::Registry;
 use crate::source::erased::{DescribeImageJob, DescribeJob, ErasedSourceType};
 use crate::source::{Described, Fetch, Load, Respond};
-use crate::storage::{Data, FileSource, FileSourceExt, Request, Resource, ResourceError, Response};
+use crate::storage::{Data, FileSource, FileSourceExt, Request, Resource, ResourceError, Response, ResponseBody};
 use crate::text::glyph::{FontFaces, style_font_faces};
 
 /// What a request or a job of the loader answers.
 pub(crate) enum Reply {
     /// A response to the style document's request.
     Style { load: u64, response: Response },
+    /// A style document parsed on the pool, for the `parsing`th response to
+    /// the load, or why it didn't.
+    StyleParsed { load: u64, parsing: u64, result: Result<Arc<Style>, Error> },
     /// A response to a sprite's index or image request.
     Sprite { id: String, load: u64, part: SpritePart, response: Response },
     /// A sprite parsed, or why it didn't.
@@ -162,6 +165,9 @@ pub(crate) struct StyleLoader {
     loads: u64,
     /// The load that the document request answers.
     style_load: u64,
+    /// Counts the responses to the document request whose data went to parse,
+    /// so that an older parse finishing late doesn't replace a newer one.
+    style_parsing: u64,
     /// Whether a response to the document request brought a style, which a
     /// later response without content or not modified confirms.
     delivered: bool,
@@ -172,7 +178,8 @@ pub(crate) struct StyleLoader {
     sprites: Vec<SpriteLoad>,
     pixel_ratio: f32,
     fallback_font_faces: Option<Arc<FontFaces>>,
-    /// The last error of a sprite or a source, which fails still images.
+    /// The last error of the style's document, a sprite or a source, which
+    /// fails still images.
     last_error: Option<Error>,
     /// A style document parsed, and no URL load began since.
     document_loaded: bool,
@@ -184,8 +191,8 @@ pub(crate) struct StyleLoader {
 }
 
 impl StyleLoader {
-    /// A loader that requests from `file_source` and parses sprites and
-    /// describes sources in a group of its own on `pool`, for
+    /// A loader that requests from `file_source` and parses style documents
+    /// and sprites and describes sources in a group of its own on `pool`, for
     /// `pixel_ratio`.
     pub(crate) fn new(file_source: Option<Arc<dyn FileSource>>, pool: &Pool, pixel_ratio: f32) -> Self {
         StyleLoader {
@@ -196,6 +203,7 @@ impl StyleLoader {
             request: None,
             loads: 0,
             style_load: 0,
+            style_parsing: 0,
             delivered: false,
             failing: false,
             sprite_list: Vec::new(),
@@ -231,12 +239,12 @@ impl StyleLoader {
     /// Loads the style document `json`, parsed against `registry`, and
     /// cancels a URL load.
     pub(crate) fn load_json(&mut self, registry: &Arc<StyleRegistry>, json: &str) -> Vec<LoadEvent> {
-        self.last_error = None;
         let mut events = vec![LoadEvent::Loading];
         self.request = None;
         self.style_load = self.next_load();
         self.url = None;
-        self.parse(registry, json, &mut events);
+        let result = Style::from_json(registry, json).map(Arc::new);
+        self.apply_parsed(result, &mut events);
         events
     }
 
@@ -272,6 +280,12 @@ impl StyleLoader {
         match reply {
             Reply::Style { load, response } => {
                 self.on_document_response(style.registry(), load, &response, &mut events);
+            }
+            Reply::StyleParsed { load, parsing, result } => {
+                if load != self.style_load || parsing != self.style_parsing || (self.edited && self.document_loaded) {
+                    return events;
+                }
+                self.apply_parsed(result, &mut events);
             }
             Reply::Sprite { id, load, part, response } => {
                 self.on_sprite_response(&id, load, part, response, &mut events);
@@ -318,7 +332,7 @@ impl StyleLoader {
         let world = style.world();
         let mut edits = Vec::new();
         for source in sources.iter() {
-            let source_type = registry.source_type(source.info().name);
+            let source_type = registry.source_type(source.info().name());
             let load = SourceLoadId {
                 id: Arc::from(source.id()),
                 instance: source.instance(),
@@ -349,7 +363,7 @@ impl StyleLoader {
                     if let Some(source_type) = source_type {
                         entry.loaded = false;
                         entry.describing = 1;
-                        self.describe(source_type, source, &world, load.clone(), 1, None);
+                        self.describe(&**source_type, source, &world, load.clone(), 1, None);
                     }
                 }
                 Load::Fetch(target) => {
@@ -402,11 +416,16 @@ impl StyleLoader {
             }
             return;
         }
-        if res.not_modified {
+        if res.is_not_modified() {
             return;
         }
-        let Some(source_type) = registry.source_type(source.info().name) else { return };
-        let data = if res.no_content { None } else { Some(res.data.unwrap_or_default()) };
+        let Some(source_type) = registry.source_type(source.info().name()) else { return };
+        let data = match res.body {
+            ResponseBody::Data(data) => Some(data),
+            ResponseBody::NoContent | ResponseBody::AbsentTile | ResponseBody::NotModified | ResponseBody::Error(_) => {
+                None
+            }
+        };
         entry.describing += 1;
         let describing = entry.describing;
         if entry.image {
@@ -417,7 +436,7 @@ impl StyleLoader {
             self.jobs.spawn(move || describe_image(data, describe, respond));
             return;
         }
-        self.describe(source_type, source, &style.world(), load, describing, data);
+        self.describe(&**source_type, source, &style.world(), load, describing, data);
     }
 
     /// Describes `data`, the `describing`th data of `source`'s load `load`,
@@ -460,47 +479,72 @@ impl StyleLoader {
             if let Some(error) = error {
                 let message = format!("loading style failed: {}", error.message);
                 tracing::error!(target: log_target::SETUP, error = %error.message, "Loading the style failed");
+                let error = Error::failed(error.message.clone());
                 if !self.delivered {
+                    self.last_error = Some(error.clone());
                     events.push(LoadEvent::Failed(StyleLoadError::Load(message)));
                 }
-                events.push(LoadEvent::ResourceError(Error::failed(error.message.clone())));
+                events.push(LoadEvent::ResourceError(error));
             }
             return;
         }
         // A response without content or not modified confirms the style an
         // earlier response brought. Without one, the load has no style, so
         // it fails.
-        let empty = res.no_content || res.not_modified;
-        if empty && !self.delivered {
-            let error = if res.no_content {
-                "the style request returned no content"
-            } else {
-                "the style request returned not modified, but no earlier response delivered the style"
-            };
-            let message = format!("loading style failed: {error}");
-            tracing::error!(target: log_target::SETUP, error, "Loading the style failed");
-            events.push(LoadEvent::Failed(StyleLoadError::Load(message)));
-            events.push(LoadEvent::ResourceError(Error::failed(error)));
-        }
-        if !empty && let Some(data) = &res.data {
-            self.delivered = true;
-            let json = String::from_utf8_lossy(data);
-            self.parse(registry, &json, events);
+        match &res.body {
+            ResponseBody::NoContent | ResponseBody::NotModified | ResponseBody::AbsentTile => {
+                if !self.delivered {
+                    let error = if res.is_not_modified() {
+                        "the style request returned not modified, but no earlier response delivered the style"
+                    } else {
+                        "the style request returned no content"
+                    };
+                    let message = format!("loading style failed: {error}");
+                    tracing::error!(target: log_target::SETUP, error, "Loading the style failed");
+                    let error = Error::failed(error);
+                    self.last_error = Some(error.clone());
+                    events.push(LoadEvent::Failed(StyleLoadError::Load(message)));
+                    events.push(LoadEvent::ResourceError(error));
+                }
+            }
+            ResponseBody::Data(data) => {
+                self.delivered = true;
+                self.style_parsing += 1;
+                let parsing = self.style_parsing;
+                let data = Arc::clone(data);
+                let registry = Arc::clone(registry);
+                let replies = self.replies.clone();
+                self.jobs.spawn(move || {
+                    let json = String::from_utf8_lossy(&data);
+                    let result = Style::from_json(&registry, &json).map(Arc::new);
+                    replies.push(Reply::StyleParsed { load, parsing, result });
+                });
+            }
+            ResponseBody::Error(_) => {}
         }
     }
 
-    /// Parses `json` against `registry` and requests its sprites.
-    fn parse(&mut self, registry: &Arc<StyleRegistry>, json: &str, events: &mut Vec<LoadEvent>) {
-        let parsed = match Style::from_json(registry, json) {
+    /// Applies the result of parsing a style document and requests its sprites.
+    fn apply_parsed(&mut self, result: Result<Arc<Style>, Error>, events: &mut Vec<LoadEvent>) {
+        let parsed = match result {
             Ok(parsed) => parsed,
             Err(error) => {
                 let message = format!("Failed to parse style: {error}");
                 tracing::error!(target: log_target::PARSE_STYLE, error = %error, "Failed to parse the style");
+                // A document that fails to parse leaves a loaded style as it
+                // is, its error with it.
+                if !self.document_loaded {
+                    self.last_error = Some(error.clone());
+                }
                 events.push(LoadEvent::Failed(StyleLoadError::Parse(message)));
                 events.push(LoadEvent::ResourceError(error));
                 return;
             }
         };
+        // The document's sprites and sources load anew, so an error of the
+        // load so far, as of a request that failed before its retry brought
+        // this document, is past.
+        self.last_error = None;
         self.document_loaded = true;
         self.edited = false;
         self.sprites.clear();
@@ -528,7 +572,7 @@ impl StyleLoader {
         // stand.
         let font_faces =
             style_font_faces(parsed.font_faces().map(|faces| &**faces), self.fallback_font_faces.as_deref());
-        events.push(LoadEvent::Parsed(Arc::new(parsed), font_faces));
+        events.push(LoadEvent::Parsed(parsed, font_faces));
         events.extend(sprite_events);
         events.push(LoadEvent::Loaded);
     }
@@ -579,11 +623,15 @@ impl StyleLoader {
             }
             return;
         }
-        if res.not_modified {
+        if res.is_not_modified() {
             return;
         }
         // Only parse again for new data.
-        let value = if res.no_content { Some(Arc::new(Vec::new())) } else { res.data };
+        let value = match res.body {
+            ResponseBody::Data(data) => Some(data),
+            ResponseBody::NoContent => Some(Arc::new(Vec::new())),
+            ResponseBody::AbsentTile | ResponseBody::NotModified | ResponseBody::Error(_) => None,
+        };
         match part {
             SpritePart::Json => entry.json = value,
             SpritePart::Image => entry.image = value,
@@ -662,12 +710,19 @@ impl StyleLoader {
         self.document_loaded
     }
 
+    /// Whether a URL's style document is requested, which its answer may
+    /// yet load.
+    pub(crate) fn document_requested(&self) -> bool {
+        self.request.is_some()
+    }
+
     /// Records that an edit changed the style since its document parsed.
     pub(crate) fn edited(&mut self) {
         self.edited = true;
     }
 
-    /// The last error of a sprite or a source since the last load began.
+    /// The last error of the style's document, a sprite or a source since
+    /// the last load began or the document last parsed.
     pub(crate) fn last_error(&self) -> Option<&Error> {
         self.last_error.as_ref()
     }
@@ -683,13 +738,25 @@ impl StyleLoader {
     pub(crate) fn push_style_response(&self, response: Response) {
         self.replies.push(Reply::Style { load: self.style_load, response });
     }
+
+    /// Queues `reply` into the loader's inbox.
+    #[cfg(test)]
+    pub(crate) fn push_reply(&self, reply: Reply) {
+        self.replies.push(reply);
+    }
+
+    /// Waits for every background job of the loader to finish.
+    #[cfg(test)]
+    pub(crate) fn wait_jobs(&self) {
+        self.jobs.wait();
+    }
 }
 
 /// Follows a request's streak of errors in `failing`, so that each streak
 /// reports once: returns `res`'s error as `Err`, which is `Some` only for
 /// the first of a streak.
 fn error_streak<'r>(failing: &mut bool, res: &'r Response) -> Result<(), Option<&'r ResourceError>> {
-    let Some(error) = res.error.as_deref() else {
+    let Some(error) = res.error_ref() else {
         *failing = false;
         return Ok(());
     };

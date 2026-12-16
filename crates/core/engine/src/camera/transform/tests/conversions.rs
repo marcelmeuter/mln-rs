@@ -1,5 +1,5 @@
 //! Where the flat map draws a location and which location a point shows:
-//! world copies, padding, anchors, moves, tile matrices and the Mercator
+//! world copies, the viewport's padding, anchors, moves, tile matrices and the Mercator
 //! transform's answers.
 
 use approx::{assert_abs_diff_eq, assert_relative_eq, assert_ulps_eq};
@@ -8,9 +8,10 @@ use mln_style::constants::{EXTENT, LATITUDE_MAX};
 use mln_style::geo::LatLngBounds;
 use mln_style::geometry::Point;
 use mln_style::tile_id::CanonicalTileID;
+use rstest::rstest;
 
 use super::*;
-use crate::camera::TileProjector;
+use crate::camera::{CameraProjection, TileProjector};
 use crate::tile::UnwrappedTileID;
 
 #[test]
@@ -92,7 +93,8 @@ fn the_copy_of_a_location_near_the_center_is_the_nearest() {
 
 /// With the center across the antimeridian from a location, the location
 /// draws a world away, and its copy nearest the center draws beside it;
-/// both convert back to the location.
+/// both convert back to the location. The center keeps the world copy it is
+/// given, so the location draws beside the same center a world west.
 #[test]
 fn a_location_across_the_antimeridian_draws_a_world_away() {
     let san_francisco = ll(37.7833, -122.4167);
@@ -102,21 +104,22 @@ fn a_location_across_the_antimeridian_draws_a_world_away() {
     assert_relative_eq!(151.792_494_371_764_32, pixel.x, max_relative = 1e-7);
     assert_relative_eq!(383.767_207_825_276_6, pixel.y, max_relative = 1e-7);
 
-    for center in [ll(0.0, -181.0), ll(0.0, 179.0)] {
-        transform.jump_to(&CameraOptions { center: Some(center), ..Default::default() });
-        let longest = transform.lat_lng_to_screen_coordinate(&san_francisco);
-        assert_relative_eq!(-357.363_066_164_128_16, longest.x, max_relative = 1e-7);
-        assert_ulps_eq!(pixel.y, longest.y);
-        let mut nearest = san_francisco.wrapped();
-        nearest.unwrap_for_shortest_path(&super::center(&transform));
-        let shortest = transform.lat_lng_to_screen_coordinate(&nearest);
-        assert_relative_eq!(666.636_943_852_191_7, shortest.x, max_relative = 1e-7);
-        assert_ulps_eq!(pixel.y, shortest.y);
-    }
+    transform.jump_to(&CameraOptions { center: Some(ll(0.0, 179.0)), ..Default::default() });
+    let longest = transform.lat_lng_to_screen_coordinate(&san_francisco);
+    assert_relative_eq!(-357.363_066_164_128_16, longest.x, max_relative = 1e-7);
+    assert_ulps_eq!(pixel.y, longest.y);
+    let mut nearest = san_francisco.wrapped();
+    nearest.unwrap_for_shortest_path(&center(&transform));
+    let shortest = transform.lat_lng_to_screen_coordinate(&nearest);
+    assert_relative_eq!(666.636_943_852_191_7, shortest.x, max_relative = 1e-7);
+    assert_ulps_eq!(pixel.y, shortest.y);
+
+    transform.jump_to(&CameraOptions { center: Some(ll(0.0, -181.0)), ..Default::default() });
+    assert_relative_eq!(shortest.x, transform.lat_lng_to_screen_coordinate(&san_francisco).x, max_relative = 1e-7);
 
     let waikiri = ll(-16.9310, 179.9787);
     transform.jump_to(&CameraOptions {
-        center: Some(ll(waikiri.latitude(), 180.0213)),
+        center: Some(ll(waikiri.latitude(), -179.9787)),
         zoom: Some(10.0),
         ..Default::default()
     });
@@ -134,99 +137,179 @@ fn a_location_across_the_antimeridian_draws_a_world_away() {
     assert_abs_diff_eq!(waikiri.longitude(), back.longitude(), epsilon = 1e-4);
 }
 
-/// A zoom around a point across the antimeridian leaves the center wrapped;
-/// bounds across the antimeridian keep it in their range.
-#[test]
-fn a_zoom_around_a_point_across_the_antimeridian_wraps_the_center() {
-    for (bounded, (west, east)) in [(false, (-180.0, -178.0)), (true, (180.0, 190.0))] {
-        let mut transform = sized(256, 256);
-        if bounded {
-            limit(&mut transform, |limits| limits.bounds = Some(LatLngBounds::hull(ll(-10.0, 170.0), ll(10.0, 190.0))))
-                .unwrap();
-        }
-        transform.jump_to(&CameraOptions { center: Some(ll(0.0, 179.9)), zoom: Some(5.0), ..Default::default() });
-        transform.jump_to(&CameraOptions { zoom: Some(6.0), anchor: Some(sc(230.0, 128.0)), ..Default::default() });
-        let longitude = unwrapped_center(&transform).longitude();
-        assert!(west < longitude && longitude < east, "bounded {bounded}: {longitude}");
+/// A zoom around a point across the antimeridian moves the center past it,
+/// in the world copy the center was in, with or without bounds across the
+/// antimeridian.
+#[rstest]
+#[case::unbounded(None)]
+#[case::bounded(Some(LatLngBounds::hull(ll(-10.0, 170.0), ll(10.0, 190.0))))]
+fn a_zoom_around_a_point_across_the_antimeridian_keeps_the_centers_world_copy(#[case] bounds: Option<LatLngBounds>) {
+    let mut transform = sized(256, 256);
+    if bounds.is_some() {
+        limit(&mut transform, |limits| limits.bounds = bounds).unwrap();
     }
+    transform.jump_to(&CameraOptions { center: Some(ll(0.0, 179.9)), zoom: Some(5.0), ..Default::default() });
+    transform.jump_to(&CameraOptions { zoom: Some(6.0), anchor: Some(sc(230.0, 128.0)), ..Default::default() });
+    let longitude = unwrapped_center(&transform).longitude();
+    assert!(180.0 < longitude && longitude < 182.0, "{longitude}");
 }
 
 /// A change around an anchor applies the change and holds the location under
 /// the anchor; the same change without one keeps the center.
-#[test]
-fn a_jump_around_an_anchor_holds_the_location_under_it() {
+#[rstest]
+#[case::zoom(CameraOptions { zoom: Some(5.5), ..Default::default() })]
+#[case::bearing(CameraOptions { bearing: Some(45.0), ..Default::default() })]
+#[case::pitch(CameraOptions { pitch: Some(20.0), ..Default::default() })]
+fn a_jump_around_an_anchor_holds_the_location_under_it(#[case] change: CameraOptions) {
     let anchor = sc(150.0, 150.0);
-    for change in [
-        CameraOptions { zoom: Some(5.5), ..Default::default() },
-        CameraOptions { bearing: Some(45.0), ..Default::default() },
-        CameraOptions { pitch: Some(20.0), ..Default::default() },
-    ] {
-        let start = || {
-            let mut transform = sized(1000, 1000);
-            transform.jump_to(&CameraOptions {
-                center: Some(ll(10.0, -100.0)),
-                zoom: Some(10.0),
-                ..Default::default()
-            });
-            transform
-        };
-        let mut centered = start();
-        centered.jump_to(&change);
-        assert_abs_diff_eq!(10.0, center(&centered).latitude(), epsilon = 1e-9);
-        assert_abs_diff_eq!(-100.0, center(&centered).longitude(), epsilon = 1e-9);
+    let start = || {
+        let mut transform = sized(1000, 1000);
+        transform.jump_to(&CameraOptions { center: Some(ll(10.0, -100.0)), zoom: Some(10.0), ..Default::default() });
+        transform
+    };
+    let mut centered = start();
+    centered.jump_to(&change);
+    assert_abs_diff_eq!(10.0, center(&centered).latitude(), epsilon = 1e-9);
+    assert_abs_diff_eq!(-100.0, center(&centered).longitude(), epsilon = 1e-9);
 
-        let mut anchored = start();
-        let location = anchored.screen_coordinate_to_lat_lng(&anchor, WrapMode::Unwrapped).unwrap();
-        anchored.jump_to(&CameraOptions { anchor: Some(anchor), ..change });
-        let point = anchored.lat_lng_to_screen_coordinate(&location);
-        assert_abs_diff_eq!(anchor.x, point.x, epsilon = 1e-6);
-        assert_abs_diff_eq!(anchor.y, point.y, epsilon = 1e-6);
+    let mut anchored = start();
+    let location = anchored.screen_coordinate_to_lat_lng(&anchor, WrapMode::Unwrapped).unwrap();
+    anchored.jump_to(&CameraOptions { anchor: Some(anchor), ..change });
+    let point = anchored.lat_lng_to_screen_coordinate(&location);
+    assert_abs_diff_eq!(anchor.x, point.x, epsilon = 1e-6);
+    assert_abs_diff_eq!(anchor.y, point.y, epsilon = 1e-6);
 
-        for transform in [&centered, &anchored] {
-            let options = transform.camera_options(None);
-            assert_abs_diff_eq!(change.zoom.unwrap_or(10.0), options.zoom.unwrap(), epsilon = 1e-9);
-            assert_abs_diff_eq!(change.bearing.unwrap_or(0.0), options.bearing.unwrap(), epsilon = 1e-9);
-            assert_abs_diff_eq!(change.pitch.unwrap_or(0.0), options.pitch.unwrap(), epsilon = 1e-9);
-        }
+    for transform in [&centered, &anchored] {
+        let options = transform.camera_options();
+        assert_abs_diff_eq!(change.zoom.unwrap_or(10.0), options.zoom.unwrap(), epsilon = 1e-9);
+        assert_abs_diff_eq!(change.bearing.unwrap_or(0.0), options.bearing.unwrap(), epsilon = 1e-9);
+        assert_abs_diff_eq!(change.pitch.unwrap_or(0.0), options.pitch.unwrap(), epsilon = 1e-9);
     }
 }
 
-/// Padding moves the point that shows the center to the middle of the area
-/// it leaves, and keeps the center.
-#[test]
-fn padding_moves_the_center_to_the_middle_of_the_padded_area() {
-    let mut transform = sized(1000, 1000);
-    transform.jump_to(&CameraOptions { center: Some(ll(10.0, -100.0)), zoom: Some(10.0), ..Default::default() });
-    let at =
-        |transform: &Transform, y| transform.screen_coordinate_to_lat_lng(&sc(500.0, y), WrapMode::Wrapped).unwrap();
-    let (middle, upper) = (at(&transform, 500.0), at(&transform, 250.0));
+/// The location `transform` shows at `pixel`.
+fn shown_at(transform: &Transform, pixel: ScreenCoordinate) -> LatLng {
+    transform.screen_coordinate_to_lat_lng(&pixel, WrapMode::Unwrapped).unwrap()
+}
 
-    transform.jump_to(&CameraOptions { padding: Some(insets(500.0, 0.0, 0.0, 0.0)), ..Default::default() });
+fn assert_same_place(expected: LatLng, actual: LatLng) {
+    assert_abs_diff_eq!(expected.latitude(), actual.latitude(), epsilon = 1e-10);
+    assert_abs_diff_eq!(expected.longitude(), actual.longitude(), epsilon = 1e-10);
+}
+
+/// By default, a change of the viewport's padding keeps the center, which
+/// moves to the new focal point, and the picture moves with it, in both
+/// perspective and oblique views.
+#[rstest]
+#[case::perspective(CameraProjection::Perspective)]
+#[case::oblique(CameraProjection::oblique(0.4, -0.75))]
+fn a_padding_change_keeps_the_center_by_default(#[case] camera_projection: CameraProjection) {
+    let mut transform = sized(1000, 1000);
+    transform.set_camera_projection(camera_projection);
+    let target = ll(10.0, -100.0);
+    transform.jump_to(&CameraOptions { center: Some(target), zoom: Some(10.0), ..Default::default() });
+    let (middle, upper) = (shown_at(&transform, sc(500.0, 500.0)), shown_at(&transform, sc(500.0, 250.0)));
+
+    transform.set_padding(&insets(500.0, 0.0, 0.0, 0.0), PaddingKeep::default());
     assert_ulps_eq!(10.0, center(&transform).latitude());
     assert_ulps_eq!(-100.0, center(&transform).longitude());
-    for (expected, y) in [(middle, 750.0), (upper, 500.0)] {
-        let actual = at(&transform, y);
-        assert_abs_diff_eq!(expected.latitude(), actual.latitude(), epsilon = 1e-10);
-        assert_abs_diff_eq!(expected.longitude(), actual.longitude(), epsilon = 1e-10);
+    let drawn = transform.lat_lng_to_screen_coordinate(&target);
+    assert_abs_diff_eq!(500.0, drawn.x, epsilon = 1e-9);
+    assert_abs_diff_eq!(750.0, drawn.y, epsilon = 1e-9);
+    assert_same_place(middle, shown_at(&transform, sc(500.0, 750.0)));
+    assert_same_place(upper, shown_at(&transform, sc(500.0, 500.0)));
+}
+
+/// A change of the viewport's padding that keeps the picture moves nothing
+/// on the screen of an unpitched flat map: the location at the new focal
+/// point becomes the center.
+#[rstest]
+#[case::north_up(0.0)]
+#[case::turned(30.0)]
+fn a_padding_change_that_keeps_the_picture_moves_nothing_on_screen(#[case] bearing: f64) {
+    let mut transform = sized(1000, 800);
+    transform.jump_to(&CameraOptions {
+        center: Some(ll(10.0, -100.0)),
+        zoom: Some(10.0),
+        bearing: Some(bearing),
+        ..Default::default()
+    });
+    transform.set_padding(&insets(0.0, 100.0, 0.0, 0.0), PaddingKeep::Center);
+    let pixels = [sc(550.0, 400.0), sc(120.0, 700.0), sc(900.0, 60.0)];
+    let before = pixels.map(|pixel| shown_at(&transform, pixel));
+    let focal = sc(200.0 + 0.5 * 600.0, 100.0 + 0.5 * 400.0);
+    let at_focal_point = shown_at(&transform, focal);
+
+    transform.set_padding(&insets(100.0, 200.0, 300.0, 200.0), PaddingKeep::Picture);
+    assert_same_place(at_focal_point, unwrapped_center(&transform));
+    for (pixel, location) in pixels.into_iter().zip(before) {
+        assert_same_place(location, shown_at(&transform, pixel));
     }
 }
 
-/// Padding that would animate through NaN, from infinite padding, keeps the
-/// insets it has.
+/// A change of the viewport's padding that keeps the picture of a pitched
+/// view, flat or on the globe, makes the location drawn at the new focal
+/// point the center, and it stays where it drew.
+#[rstest]
+#[case::flat(sized(800, 600), 10.0)]
+#[case::globe(globe(ll(0.0, 0.0), 0.0, 0.0, 0.0), 5.0)]
+fn a_pitched_padding_change_that_keeps_the_picture_keeps_the_location_at_the_new_focal_point(
+    #[case] mut transform: Transform,
+    #[case] zoom: f64,
+) {
+    transform.jump_to(&CameraOptions {
+        center: Some(ll(10.0, -100.0)),
+        zoom: Some(zoom),
+        bearing: Some(30.0),
+        pitch: Some(50.0),
+        ..Default::default()
+    });
+    let focal = sc(200.0 + 0.5 * 400.0, 100.0 + 0.5 * 200.0);
+    let at_focal_point = shown_at(&transform, focal);
+
+    transform.set_padding(&insets(100.0, 200.0, 300.0, 200.0), PaddingKeep::Picture);
+    assert_same_place(at_focal_point, unwrapped_center(&transform));
+    let drawn = transform.lat_lng_to_screen_coordinate(&at_focal_point);
+    assert_abs_diff_eq!(focal.x, drawn.x, epsilon = 1e-6);
+    assert_abs_diff_eq!(focal.y, drawn.y, epsilon = 1e-6);
+}
+
+/// A change of the viewport's padding that keeps the picture keeps the
+/// center where the new focal point, 10 pixels from the top of the view,
+/// shows no location: in the sky above a pitched map, and in the space
+/// around the globe.
+#[rstest]
+#[case::sky(sized(800, 600), 12.0, 85.0)]
+#[case::space(globe(ll(0.0, 0.0), 0.0, 0.0, 0.0), 0.0, 0.0)]
+fn a_padding_change_that_keeps_the_picture_keeps_the_center_where_the_focal_point_shows_no_location(
+    #[case] mut transform: Transform,
+    #[case] zoom: f64,
+    #[case] pitch: f64,
+) {
+    limit(&mut transform, |limits| limits.max_pitch = crate::camera::PitchLimit::Fixed(85.0)).unwrap();
+    let camera =
+        CameraOptions { center: Some(ll(10.0, 20.0)), zoom: Some(zoom), pitch: Some(pitch), ..Default::default() };
+    transform.jump_to(&camera);
+    let before = unwrapped_center(&transform);
+    let padding = insets(0.0, 0.0, 580.0, 0.0);
+
+    transform.set_padding(&padding, PaddingKeep::Picture);
+    assert_eq!(padding, transform.view().padding());
+    assert_eq!(before, unwrapped_center(&transform));
+}
+
+/// A viewport padding with an inset that is negative or not finite leaves
+/// the padding as it was.
 #[test]
-fn infinite_padding_stays_where_animating_it_would_reach_nan() {
-    let mut transform = sized(1000, 1000);
-    let infinite = insets(f64::INFINITY, 0.0, 0.0, 0.0);
-    transform.jump_to(&CameraOptions { padding: Some(infinite), ..Default::default() });
-    assert_eq!(infinite, transform.state().view().padding());
-    transform.jump_to(&CameraOptions { padding: Some(EdgeInsets::default()), ..Default::default() });
-    assert_eq!(infinite, transform.state().view().padding());
-    transform.fly_to(
-        &CameraOptions { padding: Some(EdgeInsets::default()), ..Default::default() },
-        &AnimationOptions::default(),
-        false,
-    );
-    assert_eq!(infinite, transform.state().view().padding());
+fn an_invalid_padding_is_ignored() {
+    let mut transform = sized(800, 600);
+    let padding = insets(0.0, 0.0, 200.0, 0.0);
+    transform.set_padding(&padding, PaddingKeep::Center);
+
+    transform.set_padding(&insets(f64::NAN, 0.0, 0.0, 0.0), PaddingKeep::Center);
+    assert_eq!(padding, transform.view().padding());
+    transform.set_padding(&insets(0.0, -10.0, 0.0, 0.0), PaddingKeep::Picture);
+    assert_eq!(padding, transform.view().padding());
 }
 
 /// A move by an offset brings the location that offset from the middle to
@@ -292,9 +375,9 @@ fn a_gestures_camera_reports_the_world_copy_it_moved_to() {
     transform.set_gesture_in_progress(true);
     let start = start_clock(&mut transform);
     transform.move_by(&sc(-2.0 * degree, 0.0), &AnimationOptions::new(Duration::from_secs(10))).unwrap();
-    transform.update_transitions(Some(start));
-    assert!(unwrapped_center(&transform).longitude() < -180.0);
-    let reported = transform.camera_options(None).center.unwrap();
+    run_to_end(&mut transform, start);
+    assert_abs_diff_eq!(181.0, unwrapped_center(&transform).longitude(), epsilon = 1e-6);
+    let reported = transform.camera_options().center.unwrap();
     assert_abs_diff_eq!(unwrapped_center(&transform).longitude(), reported.longitude(), epsilon = 1e-9);
     let point = transform.lat_lng_to_screen_coordinate(&reported);
     assert_abs_diff_eq!(400.0, point.x, epsilon = 1e-6);
@@ -316,7 +399,7 @@ fn a_tiles_matrix_places_it_in_the_world() {
         ..Default::default()
     });
     let view = transform.view();
-    let world_size = Projection::world_size(view.scale());
+    let world_size = world_size(view.scale());
     for tile_id in [
         UnwrappedTileID::new(0, 0, 0),
         UnwrappedTileID::new(3, 5, 2),
@@ -392,13 +475,14 @@ fn mercator_answers() -> Vec<(String, f64)> {
     for (name, size, center_ll, zoom, bearing, pitch, padding) in cameras {
         let mut add = |label: &str, value: f64| answers.push((format!("{name} {label}"), value));
         let mut transform = new_transform();
+        transform.set_limits(CameraLimits::fixed()).unwrap();
         transform.resize(size).unwrap();
+        transform.set_padding(&padding, PaddingKeep::Center);
         let options = CameraOptions {
             center: Some(center_ll),
             zoom: Some(zoom),
             bearing: Some(bearing),
             pitch: Some(pitch),
-            padding: Some(padding),
             ..CameraOptions::default()
         };
         transform.jump_to(&options);
@@ -414,13 +498,19 @@ fn mercator_answers() -> Vec<(String, f64)> {
             view.lat_lng_to_screen_coordinate(&ll(center_ll.latitude() + 0.001, center_ll.longitude() - 0.002));
         add("screen x", screen.x);
         add("screen y", screen.y);
-        let at_screen = view.screen_coordinate_to_lat_lng(&sc(50.0, 60.0), WrapMode::Unwrapped).unwrap();
+        let at_screen =
+            view.screen_coordinate_to_lat_lng(&sc(50.0, f64::from(size.height) - 60.0), WrapMode::Unwrapped).unwrap();
         add("at screen latitude", at_screen.latitude());
         add("at screen longitude", at_screen.longitude());
         add("max pitch scale factor", view.max_pitch_scale_factor());
 
         let mut moved = state.clone();
-        moved.move_lat_lng(&ll(center_ll.latitude() + 0.01, center_ll.longitude() + 0.02), &sc(100.0, 150.0)).unwrap();
+        moved
+            .move_lat_lng(
+                &ll(center_ll.latitude() + 0.01, center_ll.longitude() + 0.02),
+                &sc(100.0, f64::from(size.height) - 150.0),
+            )
+            .unwrap();
         add("moved latitude", moved.view().center(WrapMode::Unwrapped).latitude());
         add("moved longitude", moved.view().center(WrapMode::Unwrapped).longitude());
 
@@ -478,7 +568,7 @@ fn mercator_keeps_its_answers() {
         ("San Francisco camera y", 0.386_679_510_709_237_56, MERCATOR),
         ("San Francisco camera z", 0.000_183_105_468_75, MERCATOR),
         ("San Francisco screen x", 236.533_398_455_225_52, THROUGH_SCREEN),
-        ("San Francisco screen y", 256.556_825_795_493_86, THROUGH_SCREEN),
+        ("San Francisco screen y", 255.443_174_204_506_14, THROUGH_SCREEN),
         ("San Francisco at screen latitude", 37.764_423_616_805_36, THROUGH_SCREEN),
         ("San Francisco at screen longitude", -122.450_054_415_613_64, THROUGH_SCREEN),
         ("San Francisco max pitch scale factor", 1.5, MAX_PITCH_SCALE_FACTOR),
@@ -499,7 +589,7 @@ fn mercator_keeps_its_answers() {
         ("Sydney camera y", 0.600_092_251_458_776_2, MERCATOR),
         ("Sydney camera z", 0.191_283_082_755_496_02, MERCATOR),
         ("Sydney screen x", 390.023_731_355_705_93, THROUGH_SCREEN),
-        ("Sydney screen y", 310.019_179_322_483_1, THROUGH_SCREEN),
+        ("Sydney screen y", 289.980_820_677_516_9, THROUGH_SCREEN),
         ("Sydney at screen latitude", -47.379_211_768_724_836, THROUGH_SCREEN),
         ("Sydney at screen longitude", 178.081_512_635_435_4, THROUGH_SCREEN),
         ("Sydney max pitch scale factor", 1.0, MAX_PITCH_SCALE_FACTOR),
@@ -520,12 +610,12 @@ fn mercator_keeps_its_answers() {
         ("Arctic camera y", 0.821_467_012_244_570_4, MERCATOR),
         ("Arctic camera z", 0.346_259_366_253_257_8, MERCATOR),
         ("Arctic screen x", 483.831_518_150_223_64, THROUGH_SCREEN),
-        ("Arctic screen y", 463.852_284_095_300_9, THROUGH_SCREEN),
+        ("Arctic screen y", 304.147_715_904_699_1, THROUGH_SCREEN),
         ("Arctic at screen latitude", 15.513_337_760_683_484, THROUGH_SCREEN),
         ("Arctic at screen longitude", 87.665_272_005_597_84, THROUGH_SCREEN),
         ("Arctic max pitch scale factor", 1.169_744_133_949_279_8, MAX_PITCH_SCALE_FACTOR),
         ("Arctic moved latitude", 69.115_018_594_564_19, THROUGH_SCREEN),
-        ("Arctic moved longitude", -111.765_303_625_466_56, THROUGH_SCREEN),
+        ("Arctic moved longitude", 248.234_696_374_541_24, THROUGH_SCREEN),
         ("Arctic from camera latitude", 69.115_018_594_564_19, MERCATOR),
         ("Arctic from camera longitude", 170.25, MERCATOR),
         ("Arctic from camera zoom", 1.7, MERCATOR),

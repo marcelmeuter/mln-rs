@@ -2,7 +2,7 @@ use glam::Vec2;
 use mln_engine::text::PositionedIcon;
 use mln_engine::text::atlas::{ImagePosition, ImagePositions, RectU16};
 use mln_engine::text::constants::ONE_EM;
-use mln_engine::text::glyph::Shaping;
+use mln_engine::text::glyph::{PositionedContent, Shaping};
 use mln_style::image::ImageStretch;
 use mln_style::layers::symbol_layer_properties::SymbolLayoutProperties;
 use mln_style::math::deg2radf;
@@ -235,14 +235,14 @@ pub(crate) fn glyph_quads(
                 continue;
             }
 
-            let (rect_buffer, pixel_ratio, is_sdf) = match &glyph.image_id {
-                Some(image_id) => {
+            let (rect_buffer, pixel_ratio, is_sdf) = match &glyph.content {
+                PositionedContent::Image(image_id) => {
                     let Some(image) = icons.get(image_id) else {
                         continue;
                     };
                     (f32::from(ImagePosition::PADDING) / image.pixel_ratio, image.pixel_ratio, image.sdf)
                 }
-                None => (GLYPH_RECT_BUFFER, 1.0, true),
+                PositionedContent::Glyph(_) => (GLYPH_RECT_BUFFER, 1.0, true),
             };
 
             let rotate_vertical_glyph = (along_line || allow_vertical_placement) && glyph.vertical;
@@ -252,7 +252,12 @@ pub(crate) fn glyph_quads(
             let line_offset = if allow_vertical_placement && shaped_text.verticalizable {
                 let scaled_glyph_offset = (glyph.scale - 1.0) * ONE_EM;
                 let image_offset = (ONE_EM - glyph.metrics.width as f32 * glyph.scale) / 2.0;
-                line.line_offset / 2.0 - if glyph.image_id.is_some() { -image_offset } else { scaled_glyph_offset }
+                line.line_offset / 2.0
+                    - if matches!(glyph.content, PositionedContent::Image(_)) {
+                        -image_offset
+                    } else {
+                        scaled_glyph_offset
+                    }
             } else {
                 0.0
             };
@@ -296,8 +301,11 @@ pub(crate) fn glyph_quads(
                 // between full-width and half-width advance: 0 for full-width
                 // glyphs, and it pulls up half-width glyphs.
                 let x_half_width_offset_correction = ONE_EM / 2.0 - half_advance;
-                let y_image_offset_correction =
-                    if glyph.image_id.is_some() { x_half_width_offset_correction } else { 0.0 };
+                let y_image_offset_correction = if matches!(glyph.content, PositionedContent::Image(_)) {
+                    x_half_width_offset_correction
+                } else {
+                    0.0
+                };
                 let offset_correction =
                     Vec2::new(5.0 - Shaping::Y_OFFSET - x_half_width_offset_correction, -y_image_offset_correction);
 
@@ -342,7 +350,16 @@ mod tests {
     /// The glyph `A` at the rectangle `size` × `size` in the atlas.
     fn glyph(size: u16, metrics: GlyphMetrics) -> PositionedGlyph {
         let rect = RectU16 { x: 0, y: 0, w: size, h: size };
-        PositionedGlyph { glyph: GlyphID::new(u16::from(b'A')), scale: 1.0, rect, metrics, ..Default::default() }
+        PositionedGlyph {
+            content: PositionedContent::Glyph(GlyphID::new(u16::from(b'A'))),
+            x: 0.0,
+            y: 0.0,
+            vertical: false,
+            scale: 1.0,
+            rect,
+            metrics,
+            section_index: 0,
+        }
     }
 
     // Atlas padding is not scaled with the texture scale, so a 2x glyph quad

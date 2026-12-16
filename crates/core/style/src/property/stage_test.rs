@@ -6,7 +6,7 @@ use crate::conversion::{Converter, Convertible, Error};
 use crate::expression::{EvaluationContext, Functions, GlobalStateMap, Image, ValueConverter};
 use crate::feature::{PropertyMap, Value};
 use crate::layer::{LayoutSet, PaintSet};
-use crate::property::convert::convert_property_value;
+use crate::property::convert::{ParseOptions, convert_property_value};
 use crate::property::evaluated::Faded;
 use crate::property::evaluation::{PropertyEvaluationParameters, ZoomHistory};
 use crate::property::table::{PropertyInfo, PropertyTable, SetTable};
@@ -19,9 +19,7 @@ fn parsed<T: Converter + ValueConverter + Clone>(json: &str) -> PropertyValue<T>
     let value = convert_property_value::<T>(
         &Convertible::from(&parse_json(json)),
         &mut error,
-        true,
-        false,
-        T::INTERPOLATED,
+        ParseOptions { allow_data_expressions: true, convert_tokens: false, interpolated: T::INTERPOLATED },
         &Functions::with_builtins(),
     );
     value.unwrap_or_else(|| panic!("{json}: {}", error.message))

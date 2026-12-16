@@ -10,6 +10,7 @@ use std::sync::Arc;
 use mln_style::constants::EXTENT;
 use mln_style::feature::{
     GeometryCollection, GeometryCoordinates, GeometryTileFeature, Identifier, PropertyMap, Value, ValueRef,
+    classify_rings,
 };
 use mln_style::geometry::{FeatureType, Point};
 use mln_style::hash::HashMap;
@@ -29,6 +30,13 @@ fn buffer(extent: u32) -> i64 {
     let units = ((extent + 16) / 32).max(128);
     units * i64::from(EXTENT) / extent
 }
+
+/// How many tiles across a polygon has to be for a tile that holds a part of
+/// it not to hold the whole of it too
+/// ([`GeometryTileFeature::whole_polygons`]). The whole of a smaller polygon
+/// that reaches into a tile's buffer, which is at most a tile wide, fits the
+/// tile's coordinates.
+pub const WHOLE_POLYGON_TILES: u8 = 2;
 
 /// Where a tile lies in the tile of a shallower zoom it's cut from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +68,24 @@ impl Cut {
         let ceil = |at: i64| (at + size - 1).div_euclid(size);
         let max = [ceil(edge(self.x, 1) + buffer), ceil(edge(self.y, 1) + buffer)];
         Bounds { min, max }
+    }
+
+    /// The rings of `polygon` of the source tile, which `bounds` bound, in
+    /// the cut tile's units, where they reach past its buffer; `None` for a
+    /// polygon [`WHOLE_POLYGON_TILES`] tiles across or more, and for one
+    /// past the cut tile's coordinates.
+    fn whole(&self, polygon: &GeometryCollection, bounds: &Bounds) -> Option<Vec<GeometryCoordinates>> {
+        let scale = 1i64 << self.dz;
+        let extent = i64::from(EXTENT);
+        let limit = i64::from(WHOLE_POLYGON_TILES) * extent;
+        if (0..2).any(|axis| (bounds.max[axis] - bounds.min[axis]) * scale >= limit) {
+            return None;
+        }
+        let in_tile = |at: i16, tile: u32| i16::try_from(i64::from(at) * scale - i64::from(tile) * extent).ok();
+        let ring = |ring: &GeometryCoordinates| {
+            ring.iter().map(|p| Some(Point::new(in_tile(p.x, self.x)?, in_tile(p.y, self.y)?))).collect()
+        };
+        polygon.iter().map(ring).collect()
     }
 
     /// `geometry` of the source tile, as a feature of `kind` of a layer of
@@ -335,6 +361,29 @@ impl CutLayer {
     pub fn uncut(&self) -> Uncut<'_> {
         Uncut { layer: self }
     }
+
+    /// The geometry of `feature`, one of the layer's polygon features, in
+    /// the cut tile's units, with each polygon whole that reaches the tile's
+    /// buffer and is under [`WHOLE_POLYGON_TILES`] tiles across; a larger
+    /// one is clipped to the buffer, as the feature's own geometry is.
+    /// `None` for a feature of another type.
+    pub(crate) fn whole_polygons(&self, feature: &CutFeature) -> Option<GeometryCollection> {
+        if feature.kind != FeatureType::Polygon {
+            return None;
+        }
+        let whole = self.ancestor.features.get(feature.ancestor_index)?;
+        let extent = self.ancestor.extent;
+        let reach = self.cut.reach(buffer(extent));
+        let mut rings = Vec::new();
+        for polygon in classify_rings(&whole.geometry) {
+            let Some(bounds) = Bounds::of(&polygon).filter(|bounds| bounds.overlaps(&reach)) else { continue };
+            match self.cut.whole(&polygon, &bounds) {
+                Some(whole) => rings.extend(whole),
+                None => rings.extend(self.cut.geometry(FeatureType::Polygon, &polygon, extent).iter().cloned()),
+            }
+        }
+        Some(GeometryCollection::from(rings))
+    }
 }
 
 /// A cut layer's view of its ancestor's layer: each feature's whole
@@ -482,7 +531,10 @@ impl CutData {
     pub(crate) fn read(r: &mut Reader<'_>) -> Option<Self> {
         let ancestor = shared::read::<SharedAncestor>(r)?;
         let cut = Cut { dz: r.byte()?, x: u32::read(r)?, y: u32::read(r)? };
-        Some(CutData::new(ancestor, cut))
+        // What `Cut::of` gives: a tile at most 32 zooms deeper, inside its
+        // ancestor.
+        let side = 1u64.checked_shl(u32::from(cut.dz)).filter(|_| (1..=32).contains(&cut.dz))?;
+        (u64::from(cut.x) < side && u64::from(cut.y) < side).then(|| CutData::new(ancestor, cut))
     }
 }
 
@@ -598,5 +650,51 @@ mod tests {
         let near: Vec<_> = uncut.nearby(1000).map(GeometryTileFeature::id).collect();
         assert_eq!(near, [Identifier::Uint(1)]);
         assert_eq!(uncut.to_cut([f64::from(half), 10.0]), [f64::from(EXTENT), 20.0]);
+    }
+
+    #[test]
+    fn a_cut_layer_holds_whole_the_polygons_under_two_tiles_across() {
+        let square = |x: i16, y: i16, width: i16, depth: i16| {
+            geo_types::Polygon::new(
+                vec![(x, y), (x + width, y), (x + width, y + depth), (x, y + depth), (x, y)].into(),
+                Vec::new(),
+            )
+        };
+        let (half, extent) = ((EXTENT / 2) as i16, EXTENT as i16);
+        // Tiles half as wide as the ancestor: a square across the edge
+        // between the two at the top, a band as wide as both, and a square
+        // in the tile below them.
+        let across = square(half - 200, 1000, 700, 700);
+        let polygons = vec![across, square(0, 3000, extent, 500), square(7000, 7000, 500, 500)];
+        let buildings = mln_style::feature::Feature {
+            geometry: Some(geo_types::MultiPolygon(polygons).into()),
+            properties: Arc::new(PropertyMap::new()),
+            id: Identifier::Null,
+        };
+        let river = mln_style::feature::Feature {
+            geometry: Some(geo_types::LineString::from(vec![(half - 200, 100), (half + 500, 100)]).into()),
+            ..buildings.clone()
+        };
+        let ancestor = Arc::new(Ancestor::new(TileData::Features(Arc::new(vec![buildings, river]))));
+        let layer = |x| CutData::new(Arc::clone(&ancestor), Cut { dz: 1, x, y: 0 }).layer("any").unwrap().unwrap();
+        let ring = |x: i16| {
+            vec![(x, 2000), (x + 1400, 2000), (x + 1400, 3400), (x, 3400), (x, 2000)]
+                .into_iter()
+                .map(|(x, y)| Point::new(x, y))
+                .collect::<GeometryCoordinates>()
+        };
+
+        let (west, east) = (layer(0), layer(1));
+        let [west_buildings, west_river] = west.features() else { panic!("two features") };
+        let whole = west.whole_polygons(west_buildings).unwrap();
+        // The square, all of it, where the tile's own part ends at its
+        // buffer; the band, cut there; and nothing of the square below.
+        assert_eq!(whole.len(), 2);
+        assert_eq!(whole[0], ring(extent - 400));
+        assert_ne!(whole[0], west_buildings.geometry()[0]);
+        assert_eq!(whole[1], west_buildings.geometry()[1]);
+        // The same square in the tile beside it.
+        assert_eq!(east.whole_polygons(&east.features()[0]).unwrap()[0], ring(-400));
+        assert_eq!(west.whole_polygons(west_river), None);
     }
 }

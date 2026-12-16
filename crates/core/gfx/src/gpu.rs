@@ -19,18 +19,25 @@
 //! locations.
 
 mod ids;
+#[cfg(not(target_family = "wasm"))]
+mod once_cache;
+mod pages;
 mod pass;
 mod staging;
 pub mod validation;
 mod windows;
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 pub use self::ids::{
     BindingsId, BufferId, GeometryId, Id, IdData, PipelineId, ReadbackId, ResourceId, SamplerId, ShaderId, SlotMap,
     TextureId,
 };
+#[cfg(not(target_family = "wasm"))]
+pub use self::once_cache::OnceCache;
+pub use self::pages::{PageSlot, Pages};
 pub use self::pass::{DynamicChanges, PassState};
 pub use self::staging::StagingPages;
 pub use self::windows::{BufferWindows, WindowRing, WindowSync};
@@ -39,15 +46,19 @@ use crate::cull_face_mode::CullFaceMode;
 use crate::depth_mode::DepthMode;
 use crate::gfx_types::{AttributeDataType, DrawModeType};
 use crate::log_target;
+use crate::projection_variant::ProjectionVariant;
 use crate::shaders::bindings::{BufferBinding, TextureSlot};
-use crate::shaders::program::{Attribute, Program, TERRAIN_DEFINE, Variants};
+use crate::shaders::program::{
+    Attribute, CLIP_LAYER_DEPTH_DEFINE, Define, ENGINE_DEFINES, GLOBE_DEFINE, Program, ProgramBuffer, ProgramTexture,
+    PropertySet, TERRAIN_DEFINE, UNIFORM_DEFINE_PREFIX, Variants,
+};
 use crate::size::Size;
 use crate::stencil_mode::{StencilMode, Test};
 use crate::texture2d::SamplerState;
 use crate::types::{CompareFunction, DepthMaskType, StencilOpType};
 
 /// Why a [`Gpu`] call failed.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum GpuError {
     /// The call named a resource this backend doesn't have: one another
     /// backend made, or one already destroyed.
@@ -66,6 +77,10 @@ pub enum GpuError {
     /// reads, or a draw past its geometry.
     #[error("{0}")]
     Invalid(String),
+    /// The device ran out of memory for the call. The same call may succeed
+    /// once memory is freed.
+    #[error("out of memory: {0}")]
+    OutOfMemory(String),
 }
 
 /// What a backend's device allows, and how the renderer draws on it.
@@ -78,9 +93,8 @@ pub struct Caps {
     /// Whether passes draw into textures of `Rgba16Float`.
     pub half_float_render_targets: bool,
     pub clip_depth: ClipDepthRange,
-    /// The format of the depth attachment of the passes that draw into a
-    /// render target's texture, `None` for passes without one.
-    pub render_target_depth: Option<TextureFormat>,
+    /// Where texel `(0, 0)` of a render target lies in NDC.
+    pub framebuffer_origin: FramebufferOrigin,
     /// How the renderer clears the stencil inside a pass.
     pub stencil_clear: StencilClearMethod,
     /// Whether the device rasterizes on the CPU, as Mesa's llvmpipe and
@@ -125,6 +139,15 @@ pub enum ClipDepthRange {
     NegativeOneToOne,
 }
 
+/// Where texel `(0, 0)` of a rendered texture lies when sampled back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FramebufferOrigin {
+    /// Top-left (NDC y = +1 maps to v = 0): Metal, Vulkan, D3D12 and WebGPU.
+    TopLeft,
+    /// Bottom-left (NDC y = -1 maps to v = 0): OpenGL and WebGL.
+    BottomLeft,
+}
+
 /// How a buffer is bound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BufferUsage {
@@ -147,10 +170,6 @@ pub struct BufferDesc<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextureFormat {
     R8Unorm,
-    /// One 8-bit channel that shaders read as alpha, with red, green and
-    /// blue 0. WebGPU, which has no such format, stores it as `R8Unorm`,
-    /// which its shaders read as red.
-    A8Unorm,
     R16Float,
     R32Float,
     Rgba8Unorm,
@@ -160,6 +179,7 @@ pub enum TextureFormat {
     Rgb10a2Unorm,
     Rgba16Float,
     Rgba32Float,
+    Depth16Unorm,
     Depth32Float,
     Depth24PlusStencil8,
     Depth32FloatStencil8,
@@ -169,7 +189,6 @@ impl TextureFormat {
     /// Every format.
     pub const ALL: [TextureFormat; 14] = [
         TextureFormat::R8Unorm,
-        TextureFormat::A8Unorm,
         TextureFormat::R16Float,
         TextureFormat::R32Float,
         TextureFormat::Rgba8Unorm,
@@ -179,6 +198,7 @@ impl TextureFormat {
         TextureFormat::Rgb10a2Unorm,
         TextureFormat::Rgba16Float,
         TextureFormat::Rgba32Float,
+        TextureFormat::Depth16Unorm,
         TextureFormat::Depth32Float,
         TextureFormat::Depth24PlusStencil8,
         TextureFormat::Depth32FloatStencil8,
@@ -188,9 +208,9 @@ impl TextureFormat {
     /// [`write_texture`](Gpu::write_texture)'s data; `None` for a depth
     /// format.
     #[must_use]
-    pub fn bytes_per_texel(self) -> Option<u32> {
+    pub const fn bytes_per_texel(self) -> Option<u32> {
         match self {
-            TextureFormat::R8Unorm | TextureFormat::A8Unorm => Some(1),
+            TextureFormat::R8Unorm => Some(1),
             TextureFormat::R16Float => Some(2),
             TextureFormat::R32Float
             | TextureFormat::Rgba8Unorm
@@ -200,14 +220,26 @@ impl TextureFormat {
             | TextureFormat::Rgb10a2Unorm => Some(4),
             TextureFormat::Rgba16Float => Some(8),
             TextureFormat::Rgba32Float => Some(16),
-            TextureFormat::Depth32Float | TextureFormat::Depth24PlusStencil8 | TextureFormat::Depth32FloatStencil8 => {
-                None
-            }
+            TextureFormat::Depth16Unorm
+            | TextureFormat::Depth32Float
+            | TextureFormat::Depth24PlusStencil8
+            | TextureFormat::Depth32FloatStencil8 => None,
         }
     }
 
     #[must_use]
-    pub fn has_stencil(self) -> bool {
+    pub const fn is_depth(self) -> bool {
+        matches!(
+            self,
+            TextureFormat::Depth16Unorm
+                | TextureFormat::Depth32Float
+                | TextureFormat::Depth24PlusStencil8
+                | TextureFormat::Depth32FloatStencil8
+        )
+    }
+
+    #[must_use]
+    pub const fn has_stencil(self) -> bool {
         matches!(self, TextureFormat::Depth24PlusStencil8 | TextureFormat::Depth32FloatStencil8)
     }
 
@@ -216,9 +248,8 @@ impl TextureFormat {
     /// backend filters and draws into, as making its mips takes. (A backend
     /// may still lack a format, as GL lacks the BGRA ones.)
     #[must_use]
-    pub fn mipmappable(self) -> bool {
-        self.bytes_per_texel().is_some()
-            && !matches!(self, TextureFormat::A8Unorm | TextureFormat::R32Float | TextureFormat::Rgba32Float)
+    pub const fn mipmappable(self) -> bool {
+        !self.is_depth() && !matches!(self, TextureFormat::R32Float | TextureFormat::Rgba32Float)
     }
 }
 
@@ -329,36 +360,130 @@ pub struct VertexBufferLayout {
     pub attributes: Vec<VertexAttribute>,
 }
 
-/// A program and the defines it is compiled with, from the source the
-/// backend has registered for the program. Clones share the defines.
+/// A variant of a program: what its shaders are compiled with, from the
+/// source the backend has registered for the program. Two keys are equal
+/// where they compile the same shaders.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ShaderKey {
     program: &'static Program,
-    defines: Arc<[String]>,
+    projection: ProjectionVariant,
+    uniforms: PropertySet,
+    /// The program's [`defines`](Program::defines) it has, a bit by index.
+    defines: u8,
+    /// The defines given by name ([`with_named_define`](Self::with_named_define)),
+    /// each once, in name order.
+    named: Option<Arc<[NamedDefine]>>,
+    row_layout: Option<Arc<[(&'static str, u32)]>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct NamedDefine {
+    name: Box<str>,
+    value: Box<str>,
+}
+
+/// Why [`ShaderKey::with_named_define`] refused a define.
+#[derive(Debug, thiserror::Error)]
+#[error("invalid define {name:?}: {reason}")]
+pub struct InvalidDefine {
+    name: String,
+    reason: &'static str,
 }
 
 impl ShaderKey {
-    /// `program` with `defines`, in any order and with repeats: names such
-    /// as `PROJECTION_GLOBE` or `HAS_UNIFORM_u_color`, or `NAME=value` for
-    /// a define with a value, such as `DEVICE_PIXEL_RATIO=2.0`.
+    /// The variant of `program` for Mercator that reads every property per
+    /// vertex, with none of its defines.
     #[must_use]
-    pub fn new(program: &'static Program, defines: impl IntoIterator<Item = String>) -> ShaderKey {
-        let mut defines: Vec<String> = defines
-            .into_iter()
-            .filter(|define| define.split(|c: char| c == '=' || c.is_whitespace()).next() != Some("CLIP_LAYER_DEPTH"))
-            .collect();
-        if program.clip_layer_depth {
-            defines.push("CLIP_LAYER_DEPTH".to_owned());
+    pub fn new(program: &'static Program) -> ShaderKey {
+        ShaderKey {
+            program,
+            projection: ProjectionVariant::Mercator,
+            uniforms: PropertySet::default(),
+            defines: 0,
+            named: None,
+            row_layout: None,
         }
-        defines.sort_unstable();
-        defines.dedup();
-        ShaderKey { program, defines: defines.into() }
     }
 
-    /// The variant of the same program with the define `define` too.
+    /// The variant of `program` for `projection` that reads `uniforms` from
+    /// their uniforms.
     #[must_use]
-    pub fn with_define(&self, define: &str) -> ShaderKey {
-        ShaderKey::new(self.program, self.defines.iter().cloned().chain([define.to_owned()]))
+    pub fn variant(program: &'static Program, projection: ProjectionVariant, uniforms: PropertySet) -> ShaderKey {
+        ShaderKey { projection, uniforms, ..ShaderKey::new(program) }
+    }
+
+    /// The variant that reads `uniforms` from their uniforms instead.
+    #[must_use]
+    pub fn with_uniforms(self, uniforms: PropertySet) -> ShaderKey {
+        ShaderKey { uniforms, ..self }
+    }
+
+    /// The variant with `define` too, where the program declares it.
+    #[must_use]
+    pub fn with_define(mut self, define: Define) -> ShaderKey {
+        self.set_define(define, true);
+        self
+    }
+
+    /// Adds `define` if `enabled`, and removes it otherwise, where the
+    /// program declares it. Whether the key changed.
+    pub fn set_define(&mut self, define: Define, enabled: bool) -> bool {
+        let Some(index) = self.program.define_index(define.name()) else {
+            return false;
+        };
+        let defines = if enabled { self.defines | 1 << index } else { self.defines & !(1 << index) };
+        let changed = defines != self.defines;
+        self.defines = defines;
+        changed
+    }
+
+    /// The variant with the given feature row layout. Each entry gives the
+    /// unsigned value of a `ROW_<name>` constant.
+    #[must_use]
+    pub fn with_row_layout(mut self, mut layout: Vec<(&'static str, u32)>) -> Self {
+        layout.sort_unstable();
+        self.row_layout = (!layout.is_empty()).then(|| layout.into());
+        self
+    }
+
+    /// The feature row constants of this variant.
+    #[must_use]
+    pub fn row_layout(&self) -> &[(&'static str, u32)] {
+        self.row_layout.as_deref().unwrap_or_default()
+    }
+
+    /// The variant with the define `name` of `value` (`""` for none) too:
+    /// one the program declares, which has no value, or another that none
+    /// of the engine's defines name, for a program made at run time.
+    /// Giving the same name two different values is an error.
+    pub fn with_named_define(mut self, name: &str, value: &str) -> Result<ShaderKey, InvalidDefine> {
+        let invalid = |reason| InvalidDefine { name: name.to_owned(), reason };
+        let identifier = name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            && name.bytes().next().is_some_and(|byte| !byte.is_ascii_digit());
+        if !identifier {
+            return Err(invalid("not an identifier"));
+        }
+        if ENGINE_DEFINES.contains(&name) || name.starts_with(UNIFORM_DEFINE_PREFIX) {
+            return Err(invalid("the engine sets it"));
+        }
+        if value.contains(['\n', '\r']) {
+            return Err(invalid("its value spans lines"));
+        }
+        if let Some(index) = self.program.define_index(name) {
+            if !value.is_empty() {
+                return Err(invalid("the program declares it without a value"));
+            }
+            self.defines |= 1 << index;
+            return Ok(self);
+        }
+        let mut named = self.named.as_deref().unwrap_or_default().to_vec();
+        match named.binary_search_by(|other| other.name.as_ref().cmp(name)) {
+            Ok(at) if named[at].value.as_ref() != value => return Err(invalid("already has a different value")),
+            Ok(_) => return Ok(self),
+            Err(at) => named.insert(at, NamedDefine { name: name.into(), value: value.into() }),
+        }
+        self.named = Some(named.into());
+        Ok(self)
     }
 
     #[must_use]
@@ -366,26 +491,52 @@ impl ShaderKey {
         self.program
     }
 
-    /// The defines, sorted.
     #[must_use]
-    pub fn defines(&self) -> &[String] {
-        &self.defines
+    pub fn projection(&self) -> ProjectionVariant {
+        self.projection
     }
 
-    /// Each define's name and value, `""` for one without a value.
-    pub fn define_values(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.defines.iter().map(|define| define.split_once('=').unwrap_or((define, "")))
-    }
-
-    fn defines_name(&self, name: &str) -> bool {
-        self.define_values().any(|(define, _)| define == name)
+    /// Each define it compiles with, by name with its value (`""` for none),
+    /// in the order of their `NAME` or `NAME=value` text.
+    #[must_use]
+    pub fn define_values(&self) -> Vec<(Cow<'_, str>, Cow<'_, str>)> {
+        let bare = |name: &'static str| (Cow::Borrowed(name), Cow::Borrowed(""));
+        let program = self.program;
+        let mut defines = Vec::new();
+        if program.clip_layer_depth {
+            defines.push(bare(CLIP_LAYER_DEPTH_DEFINE));
+        }
+        for (index, property) in program.properties.iter().enumerate() {
+            if self.uniforms.contains(index) {
+                defines.push((Cow::Owned(format!("{UNIFORM_DEFINE_PREFIX}{}", property.name)), Cow::Borrowed("")));
+            }
+        }
+        if self.projection.is_globe() {
+            defines.push(bare(GLOBE_DEFINE));
+        }
+        if self.projection.stands() {
+            defines.push(bare(TERRAIN_DEFINE));
+        }
+        for (index, &name) in program.defines.iter().enumerate().take(Define::CAPACITY) {
+            if self.defines & 1 << index != 0 {
+                defines.push(bare(name));
+            }
+        }
+        for define in self.named.iter().flat_map(|named| named.iter()) {
+            defines.push((Cow::Borrowed(&*define.name), Cow::Borrowed(&*define.value)));
+        }
+        for &(name, value) in self.row_layout() {
+            defines.push((Cow::Owned(format!("ROW_{name}")), Cow::Owned(format!("{value}u"))));
+        }
+        defines.sort_by(|(a, a_value), (b, b_value)| define_text(a, a_value).cmp(define_text(b, b_value)));
+        defines.dedup();
+        defines
     }
 
     /// Whether the variant reads the program's property `name` from its
-    /// uniform (`HAS_UNIFORM_u_<name>`).
-    #[must_use]
-    pub fn reads_uniform(&self, name: &str) -> bool {
-        self.define_values().any(|(define, _)| define.strip_prefix("HAS_UNIFORM_u_") == Some(name))
+    /// uniform.
+    fn reads_uniform(&self, name: &str) -> bool {
+        self.program.property_index(name).is_some_and(|index| self.uniforms.contains(index))
     }
 
     /// Whether the variant is one of `variants`.
@@ -393,13 +544,39 @@ impl ShaderKey {
     pub fn includes(&self, variants: Variants) -> bool {
         match variants {
             Variants::All => true,
-            Variants::Standing => self.defines_name(TERRAIN_DEFINE),
+            Variants::Standing => self.projection.stands(),
             Variants::PerVertex => {
-                self.program.properties.is_empty()
-                    || self.program.properties.iter().any(|property| !self.reads_uniform(property.name))
+                let properties = self.program.properties.len();
+                properties == 0 || (0..properties).any(|index| !self.uniforms.contains(index))
             }
             Variants::Defined(name) => self.defines_name(name),
         }
+    }
+
+    /// Whether the variant compiles with a define of `name`
+    /// ([`define_values`](Self::define_values)).
+    fn defines_name(&self, name: &str) -> bool {
+        let engine = match name {
+            GLOBE_DEFINE => self.projection.is_globe(),
+            TERRAIN_DEFINE => self.projection.stands(),
+            CLIP_LAYER_DEPTH_DEFINE => self.program.clip_layer_depth,
+            _ => name.strip_prefix(UNIFORM_DEFINE_PREFIX).is_some_and(|property| self.reads_uniform(property)),
+        };
+        engine
+            || self.program.define_index(name).is_some_and(|index| self.defines & 1 << index != 0)
+            || self.named.iter().flat_map(|named| named.iter()).any(|define| &*define.name == name)
+    }
+
+    /// The buffers declared by this variant, including engine blocks.
+    pub fn buffers(&self) -> impl Iterator<Item = ProgramBuffer> {
+        self.program.all_buffers().filter(|buffer| self.includes(buffer.variants))
+    }
+
+    /// The textures declared by this variant, at their original slots.
+    pub fn textures(&self) -> impl Iterator<Item = (TextureSlot, &'static ProgramTexture)> {
+        TextureSlot::all()
+            .zip(self.program.textures)
+            .filter(|(_, texture)| !texture.is_unused() && self.includes(texture.variants))
     }
 
     /// Whether the variant's shaders declare the program's `attribute`: not
@@ -407,9 +584,14 @@ impl ShaderKey {
     /// nor outside the attribute's variants.
     #[must_use]
     pub fn reads(&self, attribute: &Attribute) -> bool {
-        let property = self.program.properties.iter().any(|property| property.name == attribute.name);
-        self.includes(attribute.variants) && !(property && self.reads_uniform(attribute.name))
+        self.includes(attribute.variants) && !self.reads_uniform(attribute.name)
     }
+}
+
+/// The text of the define `name` of `value`: `NAME`, or `NAME=value`.
+fn define_text<'a>(name: &'a str, value: &'a str) -> impl Iterator<Item = u8> + 'a {
+    let equals = if value.is_empty() { "" } else { "=" };
+    name.bytes().chain(equals.bytes()).chain(value.bytes())
 }
 
 /// The depth test and write of a pipeline. Its depth range is each draw's
@@ -485,6 +667,10 @@ pub struct TargetFormats {
     pub depth_stencil: Option<TextureFormat>,
 }
 
+/// The work of a compile that a backend hands its caller to run on another
+/// thread ([`Gpu::prepare_shader`], [`Gpu::prepare_pipeline`]).
+pub type CompileJob = Box<dyn FnOnce() + Send>;
+
 /// What [`Gpu::create_pipeline`] makes a pipeline of.
 #[derive(Clone, Copy, Debug)]
 pub struct PipelineDesc<'a> {
@@ -493,6 +679,19 @@ pub struct PipelineDesc<'a> {
     pub vertex_buffers: &'a [VertexBufferLayout],
     pub state: FixedState,
     pub targets: TargetFormats,
+}
+
+impl PipelineDesc<'_> {
+    /// An owned [`PipelineKey`] equal to this descriptor.
+    #[must_use]
+    pub fn to_key(self) -> PipelineKey {
+        PipelineKey {
+            shader: self.shader,
+            vertex_buffers: self.vertex_buffers.to_vec(),
+            state: self.state,
+            targets: self.targets,
+        }
+    }
 }
 
 /// A [`PipelineDesc`] that owns its layouts. Equal keys make
@@ -726,6 +925,8 @@ pub struct Draw {
     pub geometry: GeometryId,
     pub first_index: u32,
     pub index_count: u32,
+    /// Apple's paravirtual GPU, that of macOS virtual machines, draws nothing
+    /// at a base vertex past `u16::MAX`.
     pub base_vertex: u16,
     pub first_instance: u32,
     pub instance_count: u32,
@@ -774,9 +975,19 @@ pub struct DrawOffsets {
 ///
 /// A draw reads what the buffers and textures it binds hold when the work
 /// is flushed, or what they held when it was recorded, for each write since
-/// it was recorded; work flushed later reads what the writes wrote.
+/// it was recorded; work flushed later reads what the writes wrote. A write
+/// made while a pass is open, to a texture or to a buffer that isn't
+/// [`Uniform`](BufferUsage::Uniform) or [`Storage`](BufferUsage::Storage),
+/// reaches the work after the pass, but the pass's later draws may read
+/// what it held before.
 pub trait Gpu {
     fn caps(&self) -> &Caps;
+
+    /// Whether a draw can read the destination alpha written by earlier
+    /// draws to this color attachment, including through fixed-function blending.
+    fn preserves_alpha(&self, _color: TextureId) -> bool {
+        true
+    }
 
     /// Makes a buffer of `desc`, whose contents are undefined until written.
     fn create_buffer(&mut self, desc: &BufferDesc<'_>) -> Result<BufferId, GpuError>;
@@ -838,9 +1049,46 @@ pub trait Gpu {
     /// Compiles the program of `key`. Fails with [`GpuError::Unsupported`]
     /// for a program the backend has no source for.
     fn create_shader(&mut self, key: &ShaderKey) -> Result<ShaderId, GpuError>;
+    /// Starts compiling the program of `key` ahead of a
+    /// [`create_shader`](Self::create_shader) of it, for a caller that
+    /// expects to draw with it: returns the part of the compile the backend
+    /// does off the calling thread, as a job for the caller to run on
+    /// another thread, or `None` where it has none, as by default. A later
+    /// `create_shader` of `key` takes what the job made, waiting for it only
+    /// while it runs, and compiles as it would have without it where the job
+    /// hasn't started or the caller dropped it. Either way it fails as it
+    /// would have without the job.
+    fn prepare_shader(&mut self, _key: &ShaderKey) -> Option<CompileJob> {
+        None
+    }
+    /// Whether [`prepare_shader`](Self::prepare_shader) returns jobs, which
+    /// a caller works out the keys of the shaders it expects to draw with
+    /// for: not by default.
+    fn prepares_shaders(&self) -> bool {
+        false
+    }
     /// Makes a pipeline of `desc`'s shader and state. Fails with
     /// [`GpuError::Unsupported`] for a primitive the backend doesn't draw.
     fn create_pipeline(&mut self, desc: &PipelineDesc<'_>) -> Result<PipelineId, GpuError>;
+    /// Starts compiling the pipeline of `desc` ahead of a
+    /// [`create_pipeline`](Self::create_pipeline) of an equal `desc`, as
+    /// [`prepare_shader`](Self::prepare_shader) starts a shader's: returns
+    /// the part of the compile the backend does off the calling thread, as a
+    /// job for the caller to run on another thread, or `None` where it has
+    /// none, as by default. The later `create_pipeline` takes what the job
+    /// made, and fails as it would have without the job; one that comes
+    /// while the job runs waits for it or compiles the pipeline itself, as
+    /// the backend does. The job may read `desc.shader`'s objects: the
+    /// caller runs or drops it before it destroys the shader.
+    fn prepare_pipeline(&mut self, _desc: &PipelineDesc<'_>) -> Option<CompileJob> {
+        None
+    }
+    /// Whether [`prepare_pipeline`](Self::prepare_pipeline) returns jobs,
+    /// which a caller works out the keys of its pipelines for: not by
+    /// default.
+    fn prepares_pipelines(&self) -> bool {
+        false
+    }
     /// Makes the bindings of `desc`'s entries that its shader reads. Fails
     /// as [`validation::check_bindings`] does: for an entry of a buffer of
     /// another usage than [`Uniform`](BufferUsage::Uniform) or
@@ -850,6 +1098,9 @@ pub trait Gpu {
     /// an offset the backend doesn't align, a texture that isn't
     /// [`sampled`](TextureUsage::sampled), two entries of one id, or a
     /// buffer or texture the shader reads and no entry binds.
+    ///
+    /// A backend may learn what the shader reads from a pipeline of it, so
+    /// bindings made after the shader's first pipeline can cost less.
     fn create_bindings(&mut self, desc: &BindingsDesc<'_>) -> Result<BindingsId, GpuError>;
     /// Makes geometry of `desc`'s buffers. Fails as
     /// [`validation::check_geometry`] does: for a buffer of another usage
@@ -866,14 +1117,6 @@ pub trait Gpu {
     /// one size, a color one and a depth one, at least one of them. Fails
     /// while a pass is open.
     fn begin_pass(&mut self, desc: &PassDesc<'_>) -> Result<(), GpuError>;
-    /// Whether a pass can draw into `depth_stencil`, a depth attachment,
-    /// together with any color attachment of its size. Not where it is an
-    /// attachment of a framebuffer made elsewhere, such as a window
-    /// surface's, which a pass draws into only with that framebuffer's
-    /// color.
-    fn attaches_with_any_color(&self, _depth_stencil: TextureId) -> bool {
-        true
-    }
     /// Draws `draw` into the open pass. Fails, drawing nothing, outside a
     /// pass, for a pipeline of other target formats than the pass's
     /// attachments, for bindings or geometry made for another shader or
@@ -953,7 +1196,7 @@ pub fn destroy_unused(gpu: &mut (impl Gpu + ?Sized), resources: impl IntoIterato
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shaders::program::Projection;
+    use crate::shaders::program::{Projection, Property};
     use crate::shaders::source::Sources;
 
     const fn program(name: &'static str) -> Program {
@@ -967,20 +1210,190 @@ mod tests {
             instance_attributes: &[],
             textures: &[],
             properties: &[],
+            defines: &[],
             sources: Sources::NONE,
         }
     }
 
-    static A: Program = program("A");
-    static B: Program = program("B");
+    fn defines(key: &ShaderKey) -> Vec<String> {
+        let text = |(name, value): &(Cow<'_, str>, Cow<'_, str>)| {
+            if value.is_empty() { name.to_string() } else { format!("{name}={value}") }
+        };
+        key.define_values().iter().map(text).collect()
+    }
 
     #[test]
-    fn shader_keys_ignore_define_order_and_repeats() {
-        let key = |defines: &[&str]| ShaderKey::new(&A, defines.iter().map(|&d| d.to_owned()));
-        assert_eq!(key(&["B", "A", "B"]), key(&["A", "B"]));
-        assert_eq!(key(&["B", "A"]).defines(), ["A", "B"]);
-        assert_ne!(key(&["A"]), ShaderKey::new(&B, ["A".to_owned()]));
-        assert_eq!(key(&["B=2.0", "A"]).define_values().collect::<Vec<_>>(), [("A", ""), ("B", "2.0")]);
+    fn a_define_has_one_value() {
+        static P: Program = program("P");
+        let key = ShaderKey::new(&P).with_named_define("A", "1").unwrap();
+        assert!(key.with_named_define("A", "2").is_err());
+    }
+
+    #[test]
+    fn named_defines_ignore_order_and_repeats() {
+        static P: Program = program("P");
+        let key = ShaderKey::new(&P).with_named_define("B", "").unwrap();
+        let key = key.with_named_define("A", "").unwrap().with_named_define("B", "").unwrap();
+        assert_eq!(key, ShaderKey::new(&P).with_named_define("A", "").unwrap().with_named_define("B", "").unwrap());
+        assert_eq!(defines(&key), ["A", "B"]);
+    }
+
+    #[test]
+    fn shader_keys_of_two_programs_differ() {
+        static P: Program = program("P");
+        static Q: Program = program("Q");
+        assert_ne!(ShaderKey::new(&P), ShaderKey::new(&Q));
+    }
+
+    #[test]
+    fn a_program_that_clips_to_its_layers_depth_always_defines_it() {
+        static P: Program = program("P");
+        static CLIPPED: Program = Program { clip_layer_depth: true, ..program("CLIPPED") };
+        assert_eq!(defines(&ShaderKey::new(&P)), Vec::<String>::new());
+        assert_eq!(defines(&ShaderKey::new(&CLIPPED)), ["CLIP_LAYER_DEPTH"]);
+    }
+
+    #[test]
+    fn a_variant_defines_its_projection() {
+        static P: Program = program("P");
+        let variant = |projection| ShaderKey::variant(&P, projection, PropertySet::default());
+        assert_eq!(defines(&variant(ProjectionVariant::Mercator)), Vec::<String>::new());
+        assert_eq!(defines(&variant(ProjectionVariant::Globe)), ["PROJECTION_GLOBE"]);
+        assert_eq!(defines(&variant(ProjectionVariant::Terrain)), ["TERRAIN"]);
+        assert_eq!(defines(&variant(ProjectionVariant::GlobeTerrain)), ["PROJECTION_GLOBE", "TERRAIN"]);
+    }
+
+    #[test]
+    fn a_variant_defines_the_uniforms_it_reads_in_text_order() {
+        static PROPERTIES: [Property; 3] = [Property::new("color"), Property::new("opacity"), Property::new("arc")];
+        static P: Program = Program { properties: &PROPERTIES, ..program("P") };
+        let variant = |uniforms| ShaderKey::variant(&P, ProjectionVariant::Mercator, uniforms);
+        assert_eq!(defines(&variant(PropertySet::default())), Vec::<String>::new());
+        assert_eq!(
+            defines(&variant(PropertySet::of(&P, |property| property.name != "color"))),
+            ["HAS_UNIFORM_u_arc", "HAS_UNIFORM_u_opacity"]
+        );
+        assert_eq!(
+            defines(&variant(PropertySet::of(&P, |_| true))),
+            ["HAS_UNIFORM_u_arc", "HAS_UNIFORM_u_color", "HAS_UNIFORM_u_opacity"]
+        );
+    }
+
+    #[test]
+    fn declared_defines_join_a_variants_in_text_order() {
+        static P: Program =
+            Program { clip_layer_depth: true, defines: &["ELEVATION_COLOR", "TILE_CLIP"], ..program("P") };
+        let key = ShaderKey::variant(&P, ProjectionVariant::GlobeTerrain, PropertySet::default());
+        let key = key.with_define(P.define("TILE_CLIP")).with_define(P.define("ELEVATION_COLOR"));
+        assert_eq!(defines(&key), ["CLIP_LAYER_DEPTH", "ELEVATION_COLOR", "PROJECTION_GLOBE", "TERRAIN", "TILE_CLIP"]);
+    }
+
+    #[test]
+    fn declared_defines_ignore_order_and_repeats() {
+        static P: Program = Program { defines: &["ELEVATION_COLOR", "TILE_CLIP"], ..program("P") };
+        let (tile_clip, elevation_color) = (P.define("TILE_CLIP"), P.define("ELEVATION_COLOR"));
+        assert_eq!(
+            ShaderKey::new(&P).with_define(tile_clip).with_define(elevation_color),
+            ShaderKey::new(&P).with_define(elevation_color).with_define(tile_clip).with_define(tile_clip)
+        );
+    }
+
+    #[test]
+    fn a_declared_define_may_be_added_by_its_name() {
+        static P: Program = Program { defines: &["TILE_CLIP"], ..program("P") };
+        assert_eq!(
+            ShaderKey::new(&P).with_named_define("TILE_CLIP", "").unwrap(),
+            ShaderKey::new(&P).with_define(P.define("TILE_CLIP"))
+        );
+    }
+
+    #[test]
+    fn setting_a_define_says_whether_the_key_changed() {
+        static P: Program = Program { defines: &["TILE_CLIP"], ..program("P") };
+        let tile_clip = P.define("TILE_CLIP");
+        let mut toggled = ShaderKey::new(&P);
+        assert!(toggled.set_define(tile_clip, true));
+        assert!(!toggled.set_define(tile_clip, true));
+        assert!(toggled.set_define(tile_clip, false));
+        assert_eq!(toggled, ShaderKey::new(&P));
+    }
+
+    #[test]
+    fn another_programs_define_leaves_a_key_alone() {
+        static P: Program = Program { defines: &["TILE_CLIP"], ..program("P") };
+        static Q: Program = program("Q");
+        let mut key = ShaderKey::new(&Q);
+        assert!(!key.set_define(P.define("TILE_CLIP"), true));
+        assert_eq!(key, ShaderKey::new(&Q));
+    }
+
+    #[test]
+    fn a_named_define_joins_the_keys_defines_with_its_value() {
+        static P: Program = program("P");
+        let key = ShaderKey::variant(&P, ProjectionVariant::Terrain, PropertySet::default());
+        let key = key.with_named_define("ZZZ", "").unwrap().with_named_define("FOO", "1").unwrap();
+        assert_eq!(defines(&key), ["FOO=1", "TERRAIN", "ZZZ"]);
+    }
+
+    #[test]
+    fn a_named_define_must_not_be_one_the_engine_sets() {
+        static P: Program = program("P");
+        let refused = |name, value| ShaderKey::new(&P).with_named_define(name, value).unwrap_err().to_string();
+        assert_eq!(refused("TERRAIN", ""), r#"invalid define "TERRAIN": the engine sets it"#);
+        assert_eq!(refused("PROJECTION_GLOBE", ""), r#"invalid define "PROJECTION_GLOBE": the engine sets it"#);
+        assert_eq!(refused("CLIP_LAYER_DEPTH", ""), r#"invalid define "CLIP_LAYER_DEPTH": the engine sets it"#);
+        assert_eq!(refused("HAS_UNIFORM_u_color", ""), r#"invalid define "HAS_UNIFORM_u_color": the engine sets it"#);
+        assert_eq!(
+            defines(&ShaderKey::new(&P).with_named_define("DEVICE_PIXEL_RATIO", "3.0").unwrap()),
+            ["DEVICE_PIXEL_RATIO=3.0"]
+        );
+    }
+
+    #[test]
+    fn a_named_define_must_be_an_identifier() {
+        static P: Program = program("P");
+        let refused = |name| ShaderKey::new(&P).with_named_define(name, "").unwrap_err().to_string();
+        assert_eq!(refused(""), r#"invalid define "": not an identifier"#);
+        assert_eq!(refused("FOO BAR"), r#"invalid define "FOO BAR": not an identifier"#);
+        assert_eq!(refused("FOO=1"), r#"invalid define "FOO=1": not an identifier"#);
+        assert_eq!(refused("1FOO"), r#"invalid define "1FOO": not an identifier"#);
+    }
+
+    #[test]
+    fn a_named_defines_value_must_not_span_lines() {
+        static P: Program = program("P");
+        let refused = ShaderKey::new(&P).with_named_define("FOO", "1\n#define TERRAIN").unwrap_err();
+        assert_eq!(refused.to_string(), r#"invalid define "FOO": its value spans lines"#);
+    }
+
+    #[test]
+    fn a_declared_define_takes_no_value() {
+        static P: Program = Program { defines: &["TILE_CLIP"], ..program("P") };
+        let refused = ShaderKey::new(&P).with_named_define("TILE_CLIP", "1").unwrap_err();
+        assert_eq!(refused.to_string(), r#"invalid define "TILE_CLIP": the program declares it without a value"#);
+    }
+
+    #[test]
+    fn a_variant_includes_the_items_of_each_define_it_compiles_with() {
+        static PROPERTIES: [Property; 2] = [Property::new("color"), Property::new("arc")];
+        static P: Program = Program {
+            clip_layer_depth: true,
+            properties: &PROPERTIES,
+            defines: &["ELEVATION_COLOR", "TILE_CLIP"],
+            ..program("P")
+        };
+        let color = PropertySet::of(&P, |property| property.name == "color");
+        let key = ShaderKey::variant(&P, ProjectionVariant::Globe, color);
+        let key = key.with_define(P.define("TILE_CLIP")).with_named_define("FOO", "1").unwrap();
+        assert!(key.includes(Variants::Defined("PROJECTION_GLOBE")));
+        assert!(!key.includes(Variants::Defined("TERRAIN")));
+        assert!(key.includes(Variants::Defined("CLIP_LAYER_DEPTH")));
+        assert!(key.includes(Variants::Defined("HAS_UNIFORM_u_color")));
+        assert!(!key.includes(Variants::Defined("HAS_UNIFORM_u_arc")));
+        assert!(key.includes(Variants::Defined("TILE_CLIP")));
+        assert!(!key.includes(Variants::Defined("ELEVATION_COLOR")));
+        assert!(key.includes(Variants::Defined("FOO")));
+        assert!(!key.includes(Variants::Defined("BAR")));
     }
 
     #[test]

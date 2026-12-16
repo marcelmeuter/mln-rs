@@ -13,20 +13,19 @@ use std::time::Duration;
 
 use mln_engine::MapMode;
 use mln_engine::source::{
-    Cover, DataOrigin, DemTiles, Described, GeometryTiles, Load, LoadContext, OfflineResources, OriginUpdate,
-    RasterTiles, Respond, SourceSummary, SourceType, Supply, TileKind, TileNecessity, TileOperation, TileTimes,
-    WorldCopy,
+    Cover, Described, Load, LoadContext, OfflineResources, OriginUpdate, Respond, SourceType, Supply, TileNecessity,
+    TileOperation, TileOrigin, TilePayload, TileTimes,
 };
+use mln_engine::storage::cache_policy::{self, CacheDecision};
 use mln_engine::storage::chrono::Timestamp;
-use mln_engine::storage::resource::{Priority, TileAddressing, TileFormat};
+use mln_engine::storage::resource::{Prior, Priority, TileAddressing, TileFormat};
 use mln_engine::storage::response::{Caching, Reason};
 use mln_engine::storage::{Data, FileSource, LoadingMethod, Request, Resource, Response, StoragePolicy};
 use mln_engine::tile::cut::{Ancestor, Cut, CutData};
-use mln_engine::tile::{OverscaledTileID, TileData};
+use mln_engine::tile::{DataTileID, TileData};
 use mln_style::crs::{TileMatrixSet, WorldMapping};
 use mln_style::error::Error;
 use mln_style::hash::{HashMap, hash_bytes};
-use mln_style::layer::SourceKind;
 use mln_style::source::{SourceCommon, SourceData};
 use mln_style::sources::tileset::{PromoteId, TilesetSourceOptions, TilesetSourceType};
 pub use mln_style::sources::tileset::{RasterDemKind, RasterKind, TilesetKind, VectorKind};
@@ -42,52 +41,27 @@ pub type VectorSource = TilesetSource<VectorKind>;
 pub type RasterSource = TilesetSource<RasterKind>;
 pub type RasterDemSource = TilesetSource<RasterDemKind>;
 
-/// A tileset kind's kind of tiles, and how a view covers them.
+/// Maps each compile-time [`TilesetKind`] to its runtime [`Tiles`] variant.
 trait TilesetTilesKind: TilesetKind + Sized {
-    type Data: TileKind;
     const TILES: Tiles;
-    /// [`Cover::round_zoom`].
-    const ROUND_ZOOM: bool;
-    /// [`Cover::overscale`].
-    const OVERSCALE: bool;
-
-    /// Sets how the tiles' pixels encode elevations, for a raster-dem
-    /// tileset.
-    fn set_encoding(_update: &mut OriginUpdate<'_, TilesetOrigin<Self>>, _encoding: RasterEncoding) {}
 }
 
 impl TilesetTilesKind for VectorKind {
-    type Data = GeometryTiles;
     const TILES: Tiles = Tiles::Vector;
-    const ROUND_ZOOM: bool = false;
-    const OVERSCALE: bool = true;
 }
 
 impl TilesetTilesKind for RasterKind {
-    type Data = RasterTiles;
     const TILES: Tiles = Tiles::Raster;
-    const ROUND_ZOOM: bool = true;
-    const OVERSCALE: bool = false;
 }
 
 impl TilesetTilesKind for RasterDemKind {
-    type Data = DemTiles;
     const TILES: Tiles = Tiles::Dem;
-    const ROUND_ZOOM: bool = true;
-    // As a raster source's: a DEM tile is the same at every zoom past the
-    // maxzoom, so the map draws it larger rather than load it again.
-    const OVERSCALE: bool = false;
-
-    fn set_encoding(update: &mut OriginUpdate<'_, TilesetOrigin<Self>>, encoding: RasterEncoding) {
-        update.set_encoding(encoding);
-    }
 }
 
 macro_rules! tileset_source_type {
-    ($kind:ty, $data:ty) => {
+    ($kind:ty) => {
         impl SourceType for TilesetSource<$kind> {
             type Style = TilesetSourceType<$kind>;
-            type Data = $data;
             type Description = Tileset;
 
             fn load(source: &SourceData<Self::Style>) -> Load<Tileset> {
@@ -111,10 +85,6 @@ macro_rules! tileset_source_type {
                 source.description::<Tileset>().map(|tileset| tileset.attribution.clone())
             }
 
-            fn summary(source: &SourceData<Self::Style>) -> SourceSummary {
-                summary(source)
-            }
-
             fn offline(source: &SourceData<Self::Style>) -> OfflineResources {
                 offline::<$kind>(source)
             }
@@ -123,16 +93,16 @@ macro_rules! tileset_source_type {
                 source.options.tileset_with_tilejson(tilejson, <$kind as TilesetKind>::INFO.layer_kind)
             }
 
-            fn supply(_source: &Source) -> Supply<Self::Data> {
-                Supply::tiles(TilesetOrigin::<$kind>(Tilesets::new(<$kind>::TILES), PhantomData))
+            fn supply(_source: &Source) -> Supply {
+                Supply::tiles(Tilesets::new(<$kind>::TILES))
             }
         }
     };
 }
 
-tileset_source_type!(VectorKind, GeometryTiles);
-tileset_source_type!(RasterKind, RasterTiles);
-tileset_source_type!(RasterDemKind, DemTiles);
+tileset_source_type!(VectorKind);
+tileset_source_type!(RasterKind);
+tileset_source_type!(RasterDemKind);
 
 /// The TileJSON at the source's URL, or else the tileset the style lists.
 fn load<K: TilesetKind>(source: &SourceData<TilesetSourceType<K>>) -> Load<Tileset> {
@@ -151,24 +121,9 @@ fn describe<K: TilesetKind>(options: &TilesetSourceOptions, data: Option<Data>, 
     respond(tileset.map(Some).map_err(Error::failed));
 }
 
-fn summary<K: TilesetKind>(source: &SourceData<TilesetSourceType<K>>) -> SourceSummary {
-    let options = &source.options;
-    let vector_encoding = (K::INFO.layer_kind == SourceKind::Geometry).then(|| {
-        let loaded = source.description::<Tileset>().and_then(|tileset| tileset.vector_encoding);
-        loaded.or(options.tileset.vector_encoding).unwrap_or(VectorEncoding::Mapbox)
-    });
-    SourceSummary {
-        url: options.url.clone(),
-        tile_size: Some(options.tile_size),
-        inline_tileset: options.inline_tileset(),
-        vector_encoding,
-        geojson: None,
-    }
-}
-
 fn offline<K: TilesetTilesKind>(source: &SourceData<TilesetSourceType<K>>) -> OfflineResources {
     let options = &source.options;
-    let (tile_size, round_zoom) = (options.tile_size, K::ROUND_ZOOM);
+    let (tile_size, round_zoom) = (options.tile_size, K::TILES.round_zoom());
     match &options.url {
         Some(url) => OfflineResources::TileJson { url: url.clone(), tile_size, round_zoom },
         None => match options.inline_tileset() {
@@ -179,7 +134,7 @@ fn offline<K: TilesetTilesKind>(source: &SourceData<TilesetSourceType<K>>) -> Of
 }
 
 /// The kinds of tiles a tileset's are, which decide what a tile's data
-/// delivers.
+/// delivers and how a view covers them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tiles {
     /// Vector tiles: always the default size, in the encoding that the
@@ -189,58 +144,28 @@ enum Tiles {
     Dem,
 }
 
-/// What a tile's data delivers: geometry of a vector tile, or a raster or
-/// raster-dem tile's image.
-enum Item {
-    Geometry(TileData),
-    Image(Data),
-}
-
-/// A tile's item, and the data at the tileset's last zoom that the tile
-/// holds for the tiles cut from it, if it is that data.
-type ItemHeld = (Item, Option<Arc<Ancestor>>);
-
-/// A tileset source's data origin for tiles of the kind `K`. Only the kind
-/// of data differs between kinds, so each hook runs [`Tilesets`]' own.
-struct TilesetOrigin<K>(Tilesets, PhantomData<fn() -> K>);
-
-impl<K: TilesetTilesKind> DataOrigin for TilesetOrigin<K> {
-    type Data = K::Data;
-    type Tile = TilesetTile;
-    type Reply = Response;
-
-    fn update(&mut self, update: &mut OriginUpdate<'_, Self>) -> Option<Cover> {
-        let data = SourceData::<TilesetSourceType<K>>::recover(update.source())?;
-        let (cover, encoding) = self.0.update(&mut update.cast(), &data.options, data.description::<Tileset>())?;
-        if let Some(encoding) = encoding {
-            K::set_encoding(update, encoding);
+impl Tiles {
+    /// [`Cover::round_zoom`].
+    const fn round_zoom(self) -> bool {
+        match self {
+            Tiles::Vector => false,
+            Tiles::Raster | Tiles::Dem => true,
         }
-        Some(Cover { round_zoom: K::ROUND_ZOOM, overscale: K::OVERSCALE, ..cover })
     }
 
-    fn start(&mut self, cx: &mut LoadContext<'_, '_, Self>, copy: Option<WorldCopy<'_, TilesetTile>>) -> TilesetTile {
-        self.0.start(&mut cx.cast(), copy)
-    }
-
-    fn receive(&mut self, tile: &mut TilesetTile, res: Response, cx: &mut LoadContext<'_, '_, Self>) {
-        self.0.receive(tile, res, &mut cx.cast());
-    }
-
-    fn set_necessity(&mut self, tile: &mut TilesetTile, previous: TileNecessity, cx: &mut LoadContext<'_, '_, Self>) {
-        self.0.set_necessity(tile, previous, &mut cx.cast());
-    }
-
-    fn retry(&mut self, tile: &mut TilesetTile, cx: &mut LoadContext<'_, '_, Self>) {
-        self.0.retry(tile, &mut cx.cast());
-    }
-
-    /// The tile's data failed to lay out or decode: it isn't fresh, so the
-    /// tile loads it again when required again, and no longer holds it for
-    /// the tiles cut from it.
-    fn failed(&mut self, tile: &mut TilesetTile, _cx: &mut LoadContext<'_, '_, Self>) {
-        tile.drop_data();
+    /// [`Cover::overscale`]. A DEM tile is the same at every zoom past the
+    /// maxzoom, so the map draws it larger rather than load it again.
+    const fn overscale(self) -> bool {
+        match self {
+            Tiles::Vector => true,
+            Tiles::Raster | Tiles::Dem => false,
+        }
     }
 }
+
+/// A tile's payload, and the data at the tileset's last zoom that the tile
+/// holds for the tiles cut from it, if it is that data.
+type PayloadHeld = (TilePayload, Option<Arc<Ancestor>>);
 
 /// How many zooms, up to the map's last, draw a vector tileset's tiles
 /// scaled up. The zooms between the tileset's last and these have tiles cut
@@ -274,6 +199,9 @@ struct Tilesets {
     data: Option<TilesetData>,
     /// What the source's last version says of network requests.
     params: NetworkParams,
+    /// Bumped whenever `params` changes so retained tiles refresh open network
+    /// requests.
+    version: u64,
     /// The map's pixel ratio, which raster tiles' resources ask for.
     pixel_ratio: f32,
     /// The tile matrix set of the map's world as of the last update, whose
@@ -312,6 +240,7 @@ impl Tilesets {
             tileset: None,
             data: None,
             params: NetworkParams::default(),
+            version: 0,
             pixel_ratio: 1.0,
             tile_matrix_set: TileMatrixSet::WEB_MERCATOR,
         }
@@ -320,7 +249,7 @@ impl Tilesets {
     /// Starts a new tile's loading, whose first request only looks in the
     /// cache, even for a required tile, so that it can go on if the tile
     /// becomes optional.
-    fn start_loading(&mut self, tile: &mut TilesetTile, cx: &mut LoadContext<'_, '_, Self>) {
+    fn start_loading(&mut self, tile: &mut TilesetTile, cx: &mut LoadContext<'_, '_, Response>) {
         match self.data.as_ref().map(|data| data.file_source.as_ref()) {
             Some(None) => fail(tile, Error::failed("Can't load tile."), cx),
             Some(Some(file_source)) if file_source.supports_cache_only() => self.request(tile, Method::Cache, cx),
@@ -332,7 +261,7 @@ impl Tilesets {
     /// another tile's in memory. A required tile that takes data from
     /// memory that expires still asks the network, which the file source
     /// holds until the data expires.
-    fn request(&mut self, tile: &mut TilesetTile, mut method: Method, cx: &mut LoadContext<'_, '_, Self>) {
+    fn request(&mut self, tile: &mut TilesetTile, mut method: Method, cx: &mut LoadContext<'_, '_, Response>) {
         if !tile.is_fresh(mln_engine::storage::chrono::now()) && self.take_in_memory(tile, cx) {
             if cx.necessity() != TileNecessity::Required || tile.has_lasting_data() {
                 return;
@@ -347,7 +276,7 @@ impl Tilesets {
             Method::Cache => TileOperation::RequestedFromCache,
             Method::Network => TileOperation::RequestedFromNetwork,
         });
-        let replier = cx.begin_load_of::<Response>();
+        let replier = cx.begin_load();
         // A cache-only request answers once; a network request stays open
         // while the tile is required.
         let (request, responder) = match method {
@@ -369,23 +298,21 @@ impl Tilesets {
     /// brought fresh from the network, whether a tile cut from it or the
     /// tile itself, takes its data from that, as that load's answer, instead
     /// of loading it again.
-    fn take_in_memory(&mut self, tile: &mut TilesetTile, cx: &mut LoadContext<'_, '_, Self>) -> bool {
+    fn take_in_memory(&mut self, tile: &mut TilesetTile, cx: &mut LoadContext<'_, '_, Response>) -> bool {
         let Some(data) = self.data.as_mut().filter(|_| self.tiles == Tiles::Vector) else {
             return false;
         };
-        let Some(((item, held), fetched)) =
+        let Some(((payload, held), fetched)) =
             data.in_memory(cx.id(), &tile.resource.url, mln_engine::storage::chrono::now())
         else {
             return false;
         };
         let Fetched { modified, caching, etag } = fetched;
-        let resource = &mut tile.resource;
-        (resource.prior_modified, resource.prior_etag) = (modified, etag);
-        resource.prior_caching = caching;
+        tile.resource.prior = Some(Prior { modified, etag, caching, withheld: None });
         tile.took(modified, caching, true, cx);
         tile.data_hash = None;
         tile.held = held;
-        deliver(self.tiles, cx, Some(item));
+        cx.deliver(Some(payload));
         true
     }
 
@@ -398,17 +325,12 @@ impl Tilesets {
         tile: &mut TilesetTile,
         method: Method,
         res: &Response,
-        cx: &mut LoadContext<'_, '_, Self>,
+        cx: &mut LoadContext<'_, '_, Response>,
     ) {
-        if res.not_modified {
-            tile.resource.prior_caching = res.caching;
-        } else {
-            tile.resource.set_prior(res);
-        }
         let from_network = method == Method::Network;
         tile.took(res.modified, res.caching, from_network, cx);
-        let hash = res.data.as_deref().filter(|_| !res.no_content).map(|data| hash_bytes(data));
-        let unchanged = res.not_modified || hash.is_some_and(|hash| tile.data_hash == Some(hash));
+        let hash = res.data().map(|data| hash_bytes(data));
+        let unchanged = res.is_not_modified() || hash.is_some_and(|hash| tile.data_hash == Some(hash));
         if !unchanged {
             tile.data_hash = hash;
         }
@@ -422,17 +344,47 @@ impl Tilesets {
             tile.held = data.deliver(self.tiles, cx, &tile.resource.url, res, from_network);
         }
     }
+}
 
-    /// Takes in a version of the source, with `options` and the tileset
-    /// `loaded` for it, if it has loaded. Returns the cover, and for a
-    /// raster-dem tileset its elevations' encoding.
-    fn update(
-        &mut self,
-        update: &mut OriginUpdate<'_, Self>,
-        options: &TilesetSourceOptions,
-        loaded: Option<&Tileset>,
-    ) -> Option<(Cover, Option<RasterEncoding>)> {
-        self.params = NetworkParams::of(update.source().common());
+impl TileOrigin for Tilesets {
+    type Tile = TilesetTile;
+    type Reply = Response;
+
+    fn kind(&self) -> mln_engine::source::TileKind {
+        match self.tiles {
+            Tiles::Vector => mln_engine::source::TileKind::Geometry,
+            Tiles::Raster => mln_engine::source::TileKind::Raster,
+            Tiles::Dem => mln_engine::source::TileKind::Dem,
+        }
+    }
+
+    fn source_version(&self) -> u64 {
+        self.version
+    }
+
+    /// Takes in a version of the source and returns its cover.
+    fn update(&mut self, update: &mut OriginUpdate<'_, Self>) -> Option<Cover> {
+        let source = update.source();
+        let (options, loaded) = match self.tiles {
+            Tiles::Vector => {
+                let data = SourceData::<TilesetSourceType<VectorKind>>::recover(source)?;
+                (&data.options, data.description::<Tileset>())
+            }
+            Tiles::Raster => {
+                let data = SourceData::<TilesetSourceType<RasterKind>>::recover(source)?;
+                (&data.options, data.description::<Tileset>())
+            }
+            Tiles::Dem => {
+                let data = SourceData::<TilesetSourceType<RasterDemKind>>::recover(source)?;
+                (&data.options, data.description::<Tileset>())
+            }
+        };
+        let params = NetworkParams::of(source.common());
+        if params != self.params {
+            self.params = params;
+            self.version += 1;
+        }
+        let previous_pixel_ratio = self.pixel_ratio;
         self.pixel_ratio = update.map().pixel_ratio;
         // In Continuous mode, keep the existing tiles if the new tileset is
         // not yet available, thus providing smart style transitions without
@@ -449,15 +401,17 @@ impl Tilesets {
         // A tileset without tiles makes no tiles, and the source counts as
         // loaded until its tiles are set.
         let tileset = self.tileset.as_ref().filter(|tileset| !tileset.tiles.is_empty())?;
-        // A tile's `{bbox}` is its box in the grid of the map's world, so the
-        // tiles of URLs that hold one load again when the grid changes.
+        // A tile's `{bbox}` depends on the map's grid, and `{ratio}` switches
+        // between 1x and `@2x` at pixel_ratio > 1.0; reload tiles when either changes.
         let tile_matrix_set = update.map().world.tile_matrix_set();
-        if self.tile_matrix_set != tile_matrix_set {
-            if tileset.tiles.iter().any(|url| url.contains("{bbox}")) {
-                update.clear_tiles();
-            }
-            self.tile_matrix_set = tile_matrix_set;
+        let grid_changed =
+            self.tile_matrix_set != tile_matrix_set && tileset.tiles.iter().any(|url| url.contains("{bbox}"));
+        let ratio_changed = (previous_pixel_ratio > 1.0) != (self.pixel_ratio > 1.0)
+            && tileset.tiles.iter().any(|url| url.contains("{ratio}"));
+        if grid_changed || ratio_changed {
+            update.clear_tiles();
         }
+        self.tile_matrix_set = tile_matrix_set;
         let vector = self.tiles == Tiles::Vector;
         let encoding = if vector && tileset.vector_encoding == Some(VectorEncoding::Mlt) {
             // The encoding is decided once, from the first tileset (`isMLT`).
@@ -488,6 +442,9 @@ impl Tilesets {
                 ancestors: Ancestors::default(),
             });
         }
+        if let Some(encoding) = dem_encoding {
+            update.set_encoding(encoding);
+        }
         let tile_size = if vector { constants::TILE_SIZE_I } else { options.tile_size };
         let mut zoom_range = tileset.zoom_range;
         if vector {
@@ -496,21 +453,18 @@ impl Tilesets {
             let max_zoom = update.map().max_zoom.floor() as i32 - i32::from(OVERSCALED_ZOOMS);
             zoom_range.max = zoom_range.max.max(max_zoom.clamp(0, i32::from(u8::MAX)) as u8);
         }
-        let cover = Cover {
+        Some(Cover {
             tile_size,
             zoom_range,
             bounds: tileset.bounds,
-            round_zoom: false,
-            overscale: false,
+            round_zoom: self.tiles.round_zoom(),
+            overscale: self.tiles.overscale(),
             prefetch: true,
             synchronous: false,
-        };
-        Some((cover, dem_encoding))
+        })
     }
 
-    /// A tile that starts from its copy in another world copy takes the
-    /// copy's validators with its contents, as a cache's answer.
-    fn start(&mut self, cx: &mut LoadContext<'_, '_, Self>, copy: Option<WorldCopy<'_, TilesetTile>>) -> TilesetTile {
+    fn start(&mut self, cx: &mut LoadContext<'_, '_, Response>) -> TilesetTile {
         // The source makes no tiles while it has no data, nor of a tileset
         // without tiles: such a tile can't load.
         let (url, canonical, scheme, encoding) = match &self.data {
@@ -527,20 +481,20 @@ impl Tilesets {
             VectorTileEncoding::Mvt => TileFormat::Mvt,
             VectorTileEncoding::Mlt => TileFormat::Mlt,
         };
-        let (x, y, z) = (canonical.x as i32, canonical.y as i32, canonical.z as i8);
         let addressing = TileAddressing { scheme, tile_matrix_set: self.tile_matrix_set };
-        let mut resource = Resource::tile(url, self.pixel_ratio, x, y, z, addressing, format, LoadingMethod::CacheOnly);
+        let mut resource = Resource::tile(
+            url,
+            self.pixel_ratio,
+            canonical.x,
+            canonical.y,
+            canonical.z,
+            addressing,
+            format,
+            LoadingMethod::CacheOnly,
+        );
         resource.order = cx.order();
         let mut tile = TilesetTile::new(resource);
-        // A copy made at another pixel ratio is of another resource.
-        let taken = copy.filter(|copy| copy.state().resource.url == tile.resource.url).and_then(|copy| {
-            let state = copy.state();
-            copy.take_into(cx).then_some(state)
-        });
-        match taken {
-            Some(copy) => tile.take_validators(copy),
-            None => self.start_loading(&mut tile, cx),
-        }
+        self.start_loading(&mut tile, cx);
         tile
     }
 
@@ -548,14 +502,14 @@ impl Tilesets {
     /// is followed by a network one while the tile is required. A network
     /// request stays open: the file source answers it again after an error,
     /// and when the data expires.
-    fn receive(&mut self, tile: &mut TilesetTile, res: Response, cx: &mut LoadContext<'_, '_, Self>) {
+    fn receive(&mut self, tile: &mut TilesetTile, res: Response, cx: &mut LoadContext<'_, '_, Response>) {
         let method = match tile.fetch {
             Fetch::Cache { .. } => Method::Cache,
             Fetch::Network { .. } => Method::Network,
             Fetch::Idle => return,
         };
         if method == Method::Network {
-            if let Some(error) = res.error.as_ref().filter(|error| error.reason != Reason::NotFound) {
+            if let Some(error) = res.error_ref().filter(|error| error.reason != Reason::NotFound) {
                 // A streak of errors reports once. The request stays open,
                 // for the file source's retry.
                 if !std::mem::replace(&mut tile.failed, true) {
@@ -565,9 +519,7 @@ impl Tilesets {
                 return;
             }
             tile.failed = false;
-            // A 304 renews the copy the tile held back, if the file source
-            // didn't deliver it.
-            let res = if res.not_modified { tile.resource.deliver(res) } else { res };
+            let res = tile.resolve_network_response(res);
             self.take_response(tile, method, &res, cx);
             return;
         }
@@ -579,15 +531,15 @@ impl Tilesets {
         // shows while it revalidates unless its caching rules forbid that;
         // then the tile holds it back for the network request to revalidate.
         // An empty copy has nothing to hold back: the network loads anew.
-        if res.error.is_none() {
-            if res.caching.is_usable(mln_engine::storage::chrono::now()) {
-                tile.resource.set_prior(&res);
-                self.take_response(tile, method, &res, cx);
-            } else if !res.no_content {
-                // The network request carries it, so that a 304 delivers it.
-                tile.resource.set_prior(&res);
-                tile.resource.prior_data.clone_from(&res.data);
+        match cache_policy::evaluate_cached(res, mln_engine::storage::chrono::now()) {
+            CacheDecision::UseAndRevalidate { response, prior } => {
+                tile.resource.prior = Some(prior);
+                self.take_response(tile, method, &response, cx);
             }
+            CacheDecision::WithholdAndRevalidate { prior } => {
+                tile.resource.prior = Some(prior);
+            }
+            CacheDecision::Miss => {}
         }
         if cx.necessity() == TileNecessity::Required && tile.is_idle() {
             self.request(tile, Method::Network, cx);
@@ -596,18 +548,13 @@ impl Tilesets {
 
     /// A required tile asks the network, unless it has data from there that
     /// never expires; an optional one stops a network request, with the file
-    /// source's retries and revalidations. A network request made with other
-    /// parameters than the source's is made again: the cover sets each tile's
-    /// necessity as each update first retains it, so the request restarts
-    /// then.
-    fn set_necessity(&mut self, tile: &mut TilesetTile, previous: TileNecessity, cx: &mut LoadContext<'_, '_, Self>) {
-        if matches!(tile.fetch, Fetch::Network { params, .. } if params != self.params) {
-            tile.stop();
-            self.request(tile, Method::Network, cx);
-        }
-        if previous == cx.necessity() {
-            return;
-        }
+    /// source's retries and revalidations.
+    fn set_necessity(
+        &mut self,
+        tile: &mut TilesetTile,
+        _previous: Option<TileNecessity>,
+        cx: &mut LoadContext<'_, '_, Response>,
+    ) {
         if cx.necessity() == TileNecessity::Required {
             if tile.is_idle() && !tile.has_lasting_data() {
                 self.request(tile, Method::Network, cx);
@@ -618,32 +565,39 @@ impl Tilesets {
         }
     }
 
+    /// Restarts an open network request whose parameters no longer match the
+    /// source's current `NetworkParams`.
+    fn refresh(&mut self, tile: &mut TilesetTile, cx: &mut LoadContext<'_, '_, Response>) -> bool {
+        if matches!(tile.fetch, Fetch::Network { params, .. } if params != self.params) {
+            tile.stop();
+            self.request(tile, Method::Network, cx);
+        }
+        true
+    }
+
     /// Requests a tile whose network request's last answer was an error
     /// again, now rather than after the file source's backoff.
-    fn retry(&mut self, tile: &mut TilesetTile, cx: &mut LoadContext<'_, '_, Self>) {
+    fn retry(&mut self, tile: &mut TilesetTile, cx: &mut LoadContext<'_, '_, Response>) {
         if tile.failed {
             tile.stop();
             self.request(tile, Method::Network, cx);
         }
+    }
+
+    /// The tile's data failed to lay out or decode: it isn't fresh, so the
+    /// tile loads it again when required again, and no longer holds it for
+    /// the tiles cut from it.
+    fn failed(&mut self, tile: &mut TilesetTile, _cx: &mut LoadContext<'_, '_, Response>) {
+        tile.drop_data();
     }
 }
 
 /// Fails the tile with `error`. Its data isn't fresh: the tile loads it
 /// again when required again, and no longer holds it for the tiles cut from
 /// it.
-fn fail(tile: &mut TilesetTile, error: Error, cx: &mut LoadContext<'_, '_, Tilesets>) {
+fn fail(tile: &mut TilesetTile, error: Error, cx: &mut LoadContext<'_, '_, Response>) {
     tile.drop_data();
     cx.fail(error);
-}
-
-/// Gives the tile, one of `tiles`, `item`, as [`LoadContext::deliver`].
-fn deliver(tiles: Tiles, cx: &mut LoadContext<'_, '_, Tilesets>, item: Option<Item>) {
-    match (tiles, item) {
-        (_, Some(Item::Geometry(data))) => cx.deliver_of::<GeometryTiles>(Some(data)),
-        (_, Some(Item::Image(data))) => cx.deliver_of::<RasterTiles>(Some(data)),
-        (Tiles::Vector, None) => cx.deliver_of::<GeometryTiles>(None),
-        (Tiles::Raster | Tiles::Dem, None) => cx.deliver_of::<RasterTiles>(None),
-    }
 }
 
 /// Whether `a` and `b` are both absent or the same file source.
@@ -657,37 +611,40 @@ fn same_file_source(a: Option<&Arc<dyn FileSource>>, b: Option<&Arc<dyn FileSour
 
 impl TilesetData {
     /// Delivers what response `res` to a request of `url` for one of the
-    /// `tiles` brought, from the network or only the cache. A 404, unlike
-    /// an empty response (204, or no tile in an archive), says the tileset
-    /// has no tile here: a vector tile is then empty, and a raster tile
-    /// missing. A sparse tileset's empty tiles are missing.
+    /// `tiles` brought, from the network or only the cache. A 404, or a
+    /// tile an archive leaves out, says the tileset has no tile here: a
+    /// sparse tileset's tile is then missing, drawn from an ancestor within
+    /// the tileset's reach, and any other tile is empty. A response without
+    /// content, such as a 204, is an empty tile.
     /// Returns the data at the tileset's last zoom that the tile holds for
     /// the tiles cut from it, if it delivered that data.
     fn deliver(
         &mut self,
         tiles: Tiles,
-        cx: &mut LoadContext<'_, '_, Tilesets>,
+        cx: &mut LoadContext<'_, '_, Response>,
         url: &str,
         res: &Response,
         network: bool,
     ) -> Option<Arc<Ancestor>> {
-        let not_found = res.tile_not_found || res.error.as_ref().is_some_and(|e| e.reason == Reason::NotFound);
-        let empty = res.no_content || not_found;
-        let vector = tiles == Tiles::Vector;
-        if empty && (self.tileset.sparse || (not_found && !vector)) {
-            cx.missing();
+        let not_found = res.is_absent_tile() || res.error_ref().is_some_and(|e| e.reason == Reason::NotFound);
+        if not_found && self.tileset.sparse {
+            // The reach counts from the tile that isn't there, which a tile
+            // past the tileset's last zoom is cut from.
+            let absent = loaded_tile(&self.tileset, cx.id());
+            cx.missing_down_to(absent.z.saturating_sub(Tileset::SPARSE_REACH));
             return None;
         }
-        let data = if empty { None } else { res.data.clone() };
-        let (item, held) = match data {
-            Some(data) if vector => {
-                let (data, held) = self.decode(cx.id(), url, data, network.then(|| Fetched::of(res)));
-                (Some(Item::Geometry(data)), held)
-            }
-            Some(data) => (Some(Item::Image(data)), None),
+        let (payload, held) = match res.data().cloned() {
+            Some(data) => match tiles {
+                Tiles::Vector => {
+                    let (data, held) = self.decode(cx.id(), url, data, network.then(|| Fetched::of(res)));
+                    (Some(TilePayload::Geometry(data)), held)
+                }
+                Tiles::Raster | Tiles::Dem => (Some(TilePayload::Image(data)), None),
+            },
             None => (None, None),
         };
-        deliver(tiles, cx, item);
+        cx.deliver(payload);
         held
     }
 
@@ -697,7 +654,7 @@ impl TilesetData {
     /// cut from it, and holds it for them, as the second value.
     fn decode(
         &mut self,
-        id: &OverscaledTileID,
+        id: &DataTileID,
         url: &str,
         data: Data,
         fetched: Option<Fetched>,
@@ -722,13 +679,13 @@ impl TilesetData {
     /// `url` on the network and it hasn't expired at `now`, with what that
     /// load knew of it: cut from its ancestor at the tileset's last zoom, or
     /// for a tile at that zoom, its own, which it then holds.
-    fn in_memory(&mut self, id: &OverscaledTileID, url: &str, now: Timestamp) -> Option<(ItemHeld, Fetched)> {
+    fn in_memory(&mut self, id: &DataTileID, url: &str, now: Timestamp) -> Option<(PayloadHeld, Fetched)> {
         let (ancestor, fetched) = self.ancestors.fresh(loaded_tile(&self.tileset, id), url, now)?;
-        let item = match Cut::of(&id.canonical, self.tileset.zoom_range.max) {
-            Some(cut) => (Item::Geometry(TileData::Cut(Arc::new(CutData::new(ancestor, cut)))), None),
-            None => (Item::Geometry(ancestor.data().clone()), Some(ancestor)),
+        let payload = match Cut::of(&id.canonical, self.tileset.zoom_range.max) {
+            Some(cut) => (TilePayload::Geometry(TileData::Cut(Arc::new(CutData::new(ancestor, cut)))), None),
+            None => (TilePayload::Geometry(ancestor.data().clone()), Some(ancestor)),
         };
-        Some((item, fetched))
+        Some((payload, fetched))
     }
 }
 
@@ -748,7 +705,7 @@ impl Fetched {
 
 /// The tile of `tileset` that tile `id` loads: past the tileset's last zoom,
 /// its ancestor there, which it is cut from.
-fn loaded_tile(tileset: &Tileset, id: &OverscaledTileID) -> CanonicalTileID {
+fn loaded_tile(tileset: &Tileset, id: &DataTileID) -> CanonicalTileID {
     if id.canonical.z > tileset.zoom_range.max { id.scaled_to(tileset.zoom_range.max).canonical } else { id.canonical }
 }
 
@@ -803,7 +760,7 @@ fn encoded(data: &TileData) -> Option<&[u8]> {
     match data {
         TileData::Mvt(tile) => Some(tile.bytes().as_slice()),
         TileData::Mlt(tile) => Some(tile.bytes().as_slice()),
-        TileData::Features(_) | TileData::Cut(_) => None,
+        TileData::Features(_) | TileData::Parts(_) | TileData::Cut(_) => None,
     }
 }
 
@@ -874,28 +831,24 @@ impl TilesetTile {
     /// requests of tiles without data if the tile has some.
     fn resource_for(&mut self, method: Method, params: NetworkParams) -> &Resource {
         let resource = &mut self.resource;
+        resource.storage_policy = if params.volatile { StoragePolicy::Volatile } else { StoragePolicy::Permanent };
         match method {
             Method::Cache => resource.loading_method = LoadingMethod::CacheOnly,
             Method::Network => {
                 resource.loading_method = LoadingMethod::NetworkOnly;
                 resource.priority = if self.has_data { Priority::Low } else { Priority::Regular };
                 resource.minimum_update_interval = params.minimum_update_interval;
-                resource.storage_policy =
-                    if params.volatile { StoragePolicy::Volatile } else { StoragePolicy::Permanent };
             }
         }
         &self.resource
     }
 
-    /// Takes the validators of `copy`, the same tile's in another world
-    /// copy, with its data's caching rules and the hash of its bytes, as a
-    /// cache's answer.
-    fn take_validators(&mut self, copy: &TilesetTile) {
-        let resource = &mut self.resource;
-        resource.prior_modified = copy.resource.prior_modified;
-        resource.prior_caching = copy.resource.prior_caching;
-        resource.prior_etag.clone_from(&copy.resource.prior_etag);
-        (self.caching, self.data_hash, self.has_data) = (copy.caching, copy.data_hash, true);
+    /// Resolves a network response against `self.resource.prior`: merges
+    /// missing 304 validators, restores any withheld `must-revalidate` bytes
+    /// when a direct caller-supplied `FileSource` returned a raw 304, and
+    /// advances `self.resource.prior` to the resolved response.
+    fn resolve_network_response(&mut self, res: Response) -> Response {
+        cache_policy::resolve_network_response(&mut self.resource.prior, res)
     }
 
     /// Records that the tile took data last modified at `modified`, under
@@ -906,18 +859,22 @@ impl TilesetTile {
         modified: Option<Timestamp>,
         caching: Caching,
         from_network: bool,
-        cx: &mut LoadContext<'_, '_, Tilesets>,
+        cx: &mut LoadContext<'_, '_, Response>,
     ) {
         (self.caching, self.from_network, self.has_data) = (caching, from_network, true);
-        self.resource.prior_data = None;
+        if let Some(prior) = &mut self.resource.prior {
+            prior.withheld = None;
+        }
         cx.set_times(TileTimes { modified, expires: caching.expires, usable_until: caching.usable_until() });
     }
 
     /// The tile's data failed: it isn't fresh, and the tile no longer holds
-    /// it for the tiles cut from it.
+    /// it for the tiles cut from it or considers its hash unchanged.
     fn drop_data(&mut self) {
         self.from_network = false;
         self.held = None;
+        self.data_hash = None;
+        self.has_data = false;
     }
 
     /// Whether the tile's data came from the network and hasn't expired at
@@ -963,5 +920,38 @@ mod tests {
         assert!(tile.is_fresh(Timestamp::from_secs(4)));
         assert!(!tile.is_fresh(Timestamp::from_secs(5)));
         assert!(!tile.is_requesting_network() && tile.is_idle(), "a new tile asks nothing");
+    }
+
+    #[test]
+    fn raw_304_from_direct_file_source_restores_withheld_bytes_before_replacing_prior() {
+        let mut tile = TilesetTile::new(Resource::source("tiles"));
+        let mut cached = Response::ok(Arc::new(b"withheld-tile".to_vec()));
+        cached.etag = Some("\"v1\"".to_owned());
+        cached.caching.expires = Some(Timestamp::from_secs(10));
+        cached.caching.must_revalidate = true;
+
+        match cache_policy::evaluate_cached(cached, Timestamp::from_secs(20)) {
+            CacheDecision::WithholdAndRevalidate { prior } => tile.resource.prior = Some(prior),
+            other => panic!("expected WithholdAndRevalidate, got {other:?}"),
+        }
+
+        let mut raw_304 = Response::not_modified();
+        raw_304.caching.expires = Some(Timestamp::from_secs(100));
+        let resolved = tile.resolve_network_response(raw_304);
+
+        assert_eq!(resolved.data().map(|d| d.as_slice()), Some(b"withheld-tile".as_slice()));
+        assert_eq!(resolved.etag.as_deref(), Some("\"v1\""));
+        assert_eq!(resolved.caching.expires, Some(Timestamp::from_secs(100)));
+        assert!(
+            tile.resource.prior.as_ref().is_some_and(|p| p.withheld.is_none() && p.etag.as_deref() == Some("\"v1\""))
+        );
+    }
+
+    #[test]
+    fn volatile_policy_applies_to_cache_and_network_requests() {
+        let mut tile = TilesetTile::new(Resource::source("tiles"));
+        let params = NetworkParams { volatile: true, minimum_update_interval: Duration::ZERO };
+        assert_eq!(tile.resource_for(Method::Cache, params).storage_policy, StoragePolicy::Volatile);
+        assert_eq!(tile.resource_for(Method::Network, params).storage_policy, StoragePolicy::Volatile);
     }
 }

@@ -22,9 +22,10 @@ use crate::layer::tile_input::input::Find;
 use crate::render::paint_parameters::TransformParameters;
 use crate::render::pass::{Pass, Passes};
 use crate::source::render_image_source::ImageTile;
-use crate::tile::{OverscaledTileID, UnwrappedTileID};
+use crate::tile::{DataTileID, OverscaledTileID, UnwrappedTileID};
 use crate::tile_store::contents::Contents;
 use crate::tile_store::tile::Tile;
+use crate::tile_store::tile_mask::TileMask;
 
 /// A tile of a source that the frame draws: its id, its projection, and
 /// what of its contents the layers draw.
@@ -34,8 +35,9 @@ pub struct RenderTile {
     pub(crate) projection: ProjectionData,
     pub(crate) matrix: DMat4,
 
-    /// `tile.id`.
-    tile_id: OverscaledTileID,
+    /// The overscaled zoom level at which this tile's data was laid out
+    /// (`>= id.canonical.z`).
+    overscaled_z: u8,
     tile_hold_for_fade: bool,
     /// Where the tile is among its source's, which finds its contents
     /// first; `None` for a tile that isn't among a source's.
@@ -45,6 +47,9 @@ pub struct RenderTile {
     /// Whether the frame has the tile only for another that fades with its
     /// image: no layer draws it.
     pub(crate) fade_parent_only: bool,
+    /// The parts of the tile's extent that should be drawn, omitting sub-tiles
+    /// covered by finer rendered tiles.
+    pub(crate) mask: TileMask,
 }
 
 /// How a render tile fades
@@ -61,23 +66,36 @@ impl RenderTile {
     /// The render tile of `tile`, at `slot` of its source's tiles, drawn as
     /// `id`, before its first update.
     pub(crate) fn new(id: UnwrappedTileID, tile: &Tile, slot: usize, hold_for_fade: bool) -> Self {
-        RenderTile { slot: Some(slot), ..RenderTile::of_tile_id(id, tile.id, hold_for_fade) }
+        RenderTile { slot: Some(slot), ..RenderTile::of_data_id(id, tile.id, hold_for_fade) }
     }
 
-    /// The render tile of the tile `tile_id`, drawn as `id`, before it is
-    /// updated, which isn't among a source's tiles.
-    pub(crate) fn of_tile_id(id: UnwrappedTileID, tile_id: OverscaledTileID, hold_for_fade: bool) -> Self {
+    /// The render tile of the canonical tile `data_id`, drawn as `id`, before
+    /// it is updated, which isn't among a source's tiles.
+    pub(crate) fn of_data_id(id: UnwrappedTileID, data_id: DataTileID, hold_for_fade: bool) -> Self {
+        debug_assert_eq!(id.canonical, data_id.canonical);
         RenderTile {
             id,
             projection: ProjectionData::default(),
             // `set_projection` sets it.
             matrix: DMat4::ZERO,
-            tile_id,
+            overscaled_z: data_id.overscaled_z,
             tile_hold_for_fade: hold_for_fade,
             slot: None,
             fade: None,
             fade_parent_only: false,
+            mask: TileMask::Whole,
         }
+    }
+
+    /// The render tile of `tile_id`, drawn as `id`, before it is updated,
+    /// which isn't among a source's tiles.
+    pub(crate) fn of_tile_id(id: UnwrappedTileID, tile_id: OverscaledTileID, hold_for_fade: bool) -> Self {
+        Self::of_data_id(id, tile_id.data_id(), hold_for_fade)
+    }
+
+    /// Sets the tile's draw mask.
+    pub(crate) fn with_mask(self, mask: TileMask) -> Self {
+        RenderTile { mask, ..self }
     }
 
     /// The layer's translation in tile units, rotated for its anchor.
@@ -91,7 +109,7 @@ impl RenderTile {
         if translation[0] == 0.0 && translation[1] == 0.0 {
             return [0.0, 0.0];
         }
-        let angle = if anchor == TranslateAnchorType::Viewport { (-state.angle()) as f32 } else { 0.0f32 };
+        let angle = if anchor == TranslateAnchorType::Viewport { state.bearing_rad() as f32 } else { 0.0f32 };
         let translate = Vec2::from_angle(angle).rotate(Vec2::new(translation[0], translation[1]));
         let zoom = state.zoom() as f32;
         [id.pixels_to_tile_units(translate.x, zoom), id.pixels_to_tile_units(translate.y, zoom)]
@@ -103,10 +121,16 @@ impl RenderTile {
         self.id
     }
 
-    /// The tile's id.
+    /// The wrap-free canonical tile id in the tile store.
     #[must_use]
-    pub fn overscaled_tile_id(&self) -> &OverscaledTileID {
-        &self.tile_id
+    pub fn data_id(&self) -> DataTileID {
+        DataTileID::new(self.overscaled_z, self.id.canonical)
+    }
+
+    /// The tile's overscaled id in this world copy.
+    #[must_use]
+    pub fn overscaled_tile_id(&self) -> OverscaledTileID {
+        self.id.overscale_to(self.overscaled_z)
     }
 
     /// Where the tile is among its source's, as of its last update; `None`
@@ -134,6 +158,13 @@ impl RenderTile {
         &self.matrix
     }
 
+    /// The parts of the tile's extent that should be drawn, omitting sub-tiles
+    /// covered by finer rendered tiles.
+    #[must_use]
+    pub fn mask(&self) -> &TileMask {
+        &self.mask
+    }
+
     /// Sets the tile's projection and its standard matrix for `transform`.
     pub(crate) fn set_projection(&mut self, transform: &TransformParameters) {
         self.projection = transform.view.projection_data_with(&self.id, &transform.proj_matrix);
@@ -152,11 +183,12 @@ pub(crate) enum TileContent<'a> {
 
 impl TileContent<'_> {
     /// The bucket or the raster, raster-dem or image contents that the
-    /// content shows at `place`, with the generations of their mask or mesh
-    /// and of their DEM's border.
-    pub(crate) fn stamp(self, place: ViewPlace) -> Option<(SimpleIdentity, [u64; 2])> {
+    /// content shows at `place`, with the stamp of `mask` (for raster and
+    /// raster-dem tiles) or the mesh/resource revision and the DEM's border
+    /// generation.
+    pub(crate) fn stamp(self, place: ViewPlace, mask: &TileMask) -> Option<(SimpleIdentity, [u64; 2])> {
         match (self, place) {
-            (TileContent::Tile(contents), place) => contents.stamp(place),
+            (TileContent::Tile(contents), place) => contents.stamp(place, mask),
             (TileContent::Image(image), ViewPlace::Own) => Some(image.stamp()),
             (TileContent::Image(_), ViewPlace::Laid(_)) => None,
         }
@@ -181,18 +213,39 @@ pub(crate) const TILE_BOUNDS: [i32; 4] = [0, 0, constants::EXTENT, constants::EX
 /// the tile `other`. A box that only touches its edge doesn't.
 pub(crate) fn overlaps(tile: &UnwrappedTileID, bounds: [i32; 4], other: &UnwrappedTileID) -> bool {
     // Both boxes in the tile units of the finer of the two zooms, from the
-    // west edge of world copy 0.
+    // west edge of world copy 0. Up to zoom 30 they stay under 2^62, which
+    // an `i64` holds; an `i128` holds a box far outside a tile 32 zooms
+    // above the other.
     let zoom = tile.canonical.z.max(other.canonical.z);
+    if zoom <= 30 {
+        overlaps_in::<i64>(tile, bounds, other, zoom)
+    } else {
+        overlaps_in::<i128>(tile, bounds, other, zoom)
+    }
+}
+
+/// [`overlaps`] at `zoom`, in `T`.
+fn overlaps_in<T>(tile: &UnwrappedTileID, bounds: [i32; 4], other: &UnwrappedTileID, zoom: u8) -> bool
+where
+    T: Copy
+        + PartialOrd
+        + From<i16>
+        + From<i32>
+        + From<u32>
+        + std::ops::Add<Output = T>
+        + std::ops::Mul<Output = T>
+        + std::ops::Shl<u8, Output = T>,
+{
     let place = |id: &UnwrappedTileID| {
-        let scale = 1i64 << (zoom - id.canonical.z);
-        let extent = i64::from(constants::EXTENT) * scale;
-        let x = ((i64::from(id.wrap) << id.canonical.z) + i64::from(id.canonical.x)) * extent;
-        (x, i64::from(id.canonical.y) * extent, scale)
+        let shift = zoom - id.canonical.z;
+        let column = (T::from(id.wrap) << id.canonical.z) + T::from(id.canonical.x);
+        let extent = T::from(constants::EXTENT);
+        ((column * extent) << shift, (T::from(id.canonical.y) * extent) << shift, shift)
     };
-    let (left, top, scale) = place(tile);
-    let [min_x, min_y, max_x, max_y] = bounds.map(|bound| i64::from(bound) * scale);
-    let (other_left, other_top, other_scale) = place(other);
-    let other_extent = i64::from(constants::EXTENT) * other_scale;
+    let (left, top, shift) = place(tile);
+    let [min_x, min_y, max_x, max_y] = bounds.map(|bound| T::from(bound) << shift);
+    let (other_left, other_top, other_shift) = place(other);
+    let other_extent = T::from(constants::EXTENT) << other_shift;
     left + min_x < other_left + other_extent
         && other_left < left + max_x
         && top + min_y < other_top + other_extent
@@ -220,6 +273,9 @@ pub(crate) enum ViewPlace {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TileStamp {
     pub(crate) tile: OverscaledTileID,
+    /// Original source tile wrap before drape re-wrapping; placement state in
+    /// drape draws can fall back to this wrap when the drawing wrap has none.
+    pub(crate) source_wrap: i16,
     pub(crate) bucket: Option<SimpleIdentity>,
     pub(crate) generations: [u64; 2],
 }
@@ -349,7 +405,14 @@ impl<'a, T: Layer> FrameTile<'a, T> {
     /// What the layer's value of the tile is made from, if the tile holds
     /// anything for the layer ([`TileContent::stamp`]).
     pub(crate) fn made_from(self) -> Option<MadeFrom> {
-        self.data.map(<T::Input as Find<T::Style>>::made_from)
+        self.data.map(|data| <T::Input as Find<T::Style>>::made_from(data, &self.tile.mask))
+    }
+
+    /// The parts of the tile's extent that should be drawn, omitting sub-tiles
+    /// covered by finer rendered tiles.
+    #[must_use]
+    pub fn mask(&self) -> &'a TileMask {
+        &self.tile.mask
     }
 
     /// The tile as the frame draws it.
@@ -376,7 +439,7 @@ impl<'a, T: Layer> FrameTile<'a, T> {
     /// The tile's id.
     #[must_use]
     pub fn id(self) -> OverscaledTileID {
-        *self.tile.overscaled_tile_id()
+        self.tile.overscaled_tile_id()
     }
 
     /// The id that the layer draws the tile under: its own, but in a drape
@@ -440,6 +503,19 @@ mod tests {
             // eastern neighbor's tiles.
             (tile(0, 3, 5, 2), sliver, tile(0, 10, 6 * 128, 2 * 128), true),
             (tile(0, 3, 5, 2), sliver, tile(0, 10, 6 * 128 + 1, 2 * 128), false),
+            // 32 zooms apart, a box at a corner of the tile holds the
+            // deepest tile there, and one far east of the tile doesn't.
+            (tile(0, 0, 0, 0), [0, 0, 1, 1], tile(0, 32, 0, 0), true),
+            (tile(1, 0, 0, 0), [i32::MAX - 10, 0, i32::MAX, 10], tile(0, 32, 0, 0), false),
+            // 30 zooms apart, the farthest world copies and the widest box
+            // still compare exactly.
+            (
+                tile(i16::MAX, 0, 0, 0),
+                [i32::MIN, i32::MIN, i32::MAX, i32::MAX],
+                tile(i16::MAX, 30, (1 << 30) - 1, 0),
+                true,
+            ),
+            (tile(i16::MIN, 0, 0, 0), [0, 0, 1, 1], tile(i16::MAX, 30, 0, 0), false),
         ];
         for (tile, bounds, other, expected) in cases {
             assert_eq!(expected, overlaps(&tile, bounds, &other), "{bounds:?} of {tile:?} over {other:?}");

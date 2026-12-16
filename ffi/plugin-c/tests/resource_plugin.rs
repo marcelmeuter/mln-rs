@@ -4,17 +4,16 @@
 //! worker (including host image decoding), reach the tile/layer, and report
 //! liveness through `WeakResource`.
 
-mod common;
-
 use std::sync::Arc;
 
-use common::{CMapHost, RegistryBuilder};
 use mln_plugin::{
     EvaluateCx, EvaluatedLayer, Evaluation, ImageAlpha, LayerDesc, LayerInput, LayerInstance, LayerPlugin,
     PropertyDesc, RenderPasses, ResourceBuilder, ResourceDecodeCx, ResourceUse, Result, TileBuildCx, TileCx,
     TileGeometryBuilder, WeakResource,
 };
 use parking_lot::Mutex;
+
+use crate::common::{CMapHost, RegistryBuilder};
 
 type SeenTileResource = (String, Vec<u8>, u32, u32);
 
@@ -104,8 +103,7 @@ fn a_still_image_draws_with_the_file_a_feature_names_through_the_c_abi() {
     std::fs::write(assets.path().join("car.png"), PNG_1X1_RED).expect("write asset png");
 
     let record = Arc::new(Record::default());
-    let mut builder = RegistryBuilder::new().expect("RegistryBuilder::new");
-    builder.register_builtins().expect("register_builtins");
+    let mut builder = RegistryBuilder::with_builtins().expect("RegistryBuilder::new");
     builder.register_layer(ModelPlugin { record: Arc::clone(&record) }).expect("register_layer");
     let registry = builder.build().expect("build registry");
 
@@ -225,8 +223,7 @@ fn layout_resources_cross_the_c_abi() {
     std::fs::write(assets.path().join("car.txt"), "car").expect("write car");
 
     let record = Arc::new(LayoutRecord::default());
-    let mut builder = RegistryBuilder::new().expect("RegistryBuilder::new");
-    builder.register_builtins().expect("register_builtins");
+    let mut builder = RegistryBuilder::with_builtins().expect("RegistryBuilder::new");
     builder.register_layer(LayoutPlugin { record: Arc::clone(&record) }).expect("register_layer");
     let registry = builder.build().expect("build registry");
 
@@ -320,8 +317,7 @@ fn paint_resources_cross_the_c_abi() {
     std::fs::write(assets.path().join("puck.txt"), "puck").expect("write puck");
 
     let record = Arc::new(PaintRecord::default());
-    let mut builder = RegistryBuilder::new().expect("RegistryBuilder::new");
-    builder.register_builtins().expect("register_builtins");
+    let mut builder = RegistryBuilder::with_builtins().expect("RegistryBuilder::new");
     builder.register_layer(PaintResourcePlugin { record: Arc::clone(&record) }).expect("register_layer");
     let registry = builder.build().expect("build registry");
 
@@ -425,8 +421,7 @@ fn layout_resources_compose_with_reads_style_images() {
     std::fs::write(assets.path().join("manifest.txt"), "badge-icon").expect("write manifest");
 
     let record = Arc::new(ComposedRecord::default());
-    let mut builder = RegistryBuilder::new().expect("RegistryBuilder::new");
-    builder.register_builtins().expect("register_builtins");
+    let mut builder = RegistryBuilder::with_builtins().expect("RegistryBuilder::new");
     builder.register_layer(ComposedPlugin { record: Arc::clone(&record) }).expect("register_layer");
     let registry = builder.build().expect("build registry");
 

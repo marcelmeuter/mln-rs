@@ -3,75 +3,28 @@
 
 mod support;
 
-mod camera;
-mod commands;
+// The runtime's threads, commands, events and resources, through maps that
+// draw nothing. CI's backend jobs leave them out (.config/nextest.toml's
+// `backend` profile), since no backend runs them: a test that draws belongs
+// outside it.
+mod actor;
 mod devices;
 // Continuous maps that the tests draw as a display does, on a held clock.
 mod display;
 mod driver;
-// The tiles of a sparse source that are empty or that its tileset doesn't
-// have.
-mod empty_tiles;
-mod events;
 mod exported;
 mod failures;
-mod feature_state;
-// The fallback font faces of a map's options.
-mod font_faces;
 // Rings and surfaces of the backends that report a frame's depth.
 #[cfg(any(has_native_webgpu, has_vulkan, all(feature = "gl", target_os = "linux")))]
 mod frame_depth;
 mod gestures;
-// The style's global state, as layers draw it.
-mod global_state;
-// Maps drawn as a globe: their tiles and symbols.
-mod globe;
-// The work a hillshade does across a continuous map's frames.
-mod hillshade;
-// Image sources: where they draw, and those without an image yet.
-mod image_sources;
-// Layers that change after they drew.
-mod layer_updates;
 // A layer that draws with the backend's own commands, which the frame lends it.
 mod lent_commands;
 // Sessions that a frame pacer demands frames of.
 mod pacing;
-// Maps whose scale factor changes.
-mod pixel_ratio;
 mod placement;
-// Rendered and source queries through filters, global state and zoom, and
-// in the style's projection.
-mod queries;
-// Maps that load one style after another.
-mod recycle_map;
-// GeoJSON sources tiled again when the style's registered projection changes.
-mod registered_projection_geojson;
-// The images that layers ask for, and the names that are no image.
-mod requested_images;
-// Maps whose size changes.
-mod resize;
-mod resources;
 mod sessions;
-// Shared targets through an extension of the tests' own.
-mod shared_targets;
-// The built-in source types' tiles as a host of the runtime sees them load.
-mod source_tiles;
-mod style;
-// The style's images, as icons.
-mod style_images;
-// Styles from the cache and the network, and what they report and request.
-mod style_loading;
 mod surfaces;
 mod surfaces_win32;
 mod surfaces_window;
-// Symbol placement and its fades in continuous maps.
-mod symbol_placement;
 mod teardown;
-// Maps over terrain whose DEM tiles are missing or let go of.
-mod terrain_dem_tiles;
-// The tiles that a map loads for its view, and what it draws meanwhile.
-mod tile_loading;
-// What layers hold and draw as they leave their zoom range.
-mod tile_release;
-// Tile and glyph requests, and maps whose requests fail.
-mod tile_requests;

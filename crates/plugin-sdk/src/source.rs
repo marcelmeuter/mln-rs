@@ -5,9 +5,7 @@ use crate::error::Result;
 use crate::projection::CrsBounds;
 use crate::types::{CanonicalTileId, LatLngBounds, RasterEncoding, TileNecessity, TileScheme, TileTimes};
 
-// ---------------------------------------------------------------------------
 // Options & callback info
-// ---------------------------------------------------------------------------
 
 /// GeoJSON tiling defaults for a [`SourceKindOptions::Geometry`] plugin source.
 #[derive(Clone, Copy, Debug, Default)]
@@ -245,9 +243,7 @@ pub struct TileCancelInfo<'a> {
     pub tile_id: CanonicalTileId,
 }
 
-// ---------------------------------------------------------------------------
 // Async TileRequest RAII handle
-// ---------------------------------------------------------------------------
 
 /// Owned async tile delivery handle passed to [`SourcePlugin::fetch_tile`].
 ///
@@ -272,9 +268,7 @@ impl TileRequest {
     }
 }
 
-// ---------------------------------------------------------------------------
 // SourcePlugin trait
-// ---------------------------------------------------------------------------
 
 /// Custom tile source type implemented against the MapLibre Plugin SDK.
 pub trait SourcePlugin: Send + Sync + 'static {

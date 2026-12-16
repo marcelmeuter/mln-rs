@@ -10,9 +10,9 @@ use glam::DVec2;
 use mln_style::geo::{LatLng, LatLngBounds, WrapMode};
 
 use super::ground::{STYLE, flat, ground_event, pitchable, report, world};
-use crate::camera::{CameraFitOptions, CameraOptions, Elevation, MapProjection, View};
+use crate::camera::{CameraFitOptions, CameraOptions, Elevation, View, ViewConverter, ViewportOptions};
 use crate::exec::queue::Queue;
-use crate::geo::{EdgeInsets, ScreenCoordinate};
+use crate::geo::{EdgeInsets, Focus, ScreenCoordinate};
 use crate::map::Map;
 
 /// One pixel at zoom 12, in Web Mercator at zoom 0.
@@ -98,15 +98,10 @@ fn pitched(pitch: f64) -> CameraOptions {
     CameraOptions { pitch: Some(pitch), ..Default::default() }
 }
 
-/// `point` (y down) measured from the bottom edge of `view`.
-fn flipped(view: &View, point: &ScreenCoordinate) -> ScreenCoordinate {
-    ScreenCoordinate::new(point.x, f64::from(view.size().height) - point.y)
-}
-
 /// The location under `pixel` (y down) of `view` on the plane `height` meters
 /// above sea level.
 fn on_plane(view: &View, pixel: &ScreenCoordinate, height: f64) -> LatLng {
-    view.screen_coordinate_to_lat_lng_at(&flipped(view, pixel), height, WrapMode::Unwrapped).unwrap()
+    view.screen_coordinate_to_lat_lng_at(pixel, height, WrapMode::Unwrapped).unwrap()
 }
 
 /// Pixels over the lower half of a 512 by 512 view.
@@ -151,7 +146,7 @@ fn a_pixel_meets_the_drawn_ground_and_its_location_stands_on_it() {
         assert_same_pixel(*pixel, map.pixel_for_lat_lng(&location), 0.01);
         if height > 100.0 {
             on_the_ridge += 1;
-            let sea_level = flipped(view, &view.lat_lng_to_screen_coordinate(&location));
+            let sea_level = view.lat_lng_to_screen_coordinate(&location);
             assert!((sea_level.y - pixel.y).abs() > 1.0, "{pixel:?} meets the ridge at {height} m");
         }
     }
@@ -206,7 +201,7 @@ fn before_the_terrain_draws_the_map_converts_on_the_flat_map() {
     for pixel in lower_half() {
         let location = map.lat_lng_for_pixel(&pixel, WrapMode::Unwrapped).unwrap();
         assert_eq!(on_plane(view, &pixel, 0.0), location);
-        assert_eq!(MapProjection::new(&map).lat_lng_for_pixel(&pixel, WrapMode::Unwrapped).unwrap(), location);
+        assert_eq!(ViewConverter::new(&map).lat_lng_for_pixel(&pixel, WrapMode::Unwrapped).unwrap(), location);
     }
 }
 
@@ -221,9 +216,9 @@ fn a_projection_converts_on_the_ground_it_is_given() {
     assert!(std::ptr::addr_eq(Arc::as_ptr(&map.ground().unwrap()), Arc::as_ptr(&ridge)));
 
     let view = map.snapshot().view;
-    let from_map = MapProjection::new(&map);
-    let flat = MapProjection::from_view(&view).unwrap();
-    let grounded = MapProjection::from_view(&view).unwrap().with_ground(map.ground());
+    let from_map = ViewConverter::new(&map);
+    let flat = ViewConverter::from_view(&view).unwrap();
+    let grounded = ViewConverter::from_view(&view).unwrap().with_ground(map.ground());
     let state_view = map.transform_state().view();
     let mut on_the_ridge = 0;
     for pixel in lower_half() {
@@ -248,18 +243,13 @@ fn a_projection_reads_the_height_of_its_ground() {
     let run_loop = Queue::<()>::new();
     let ridge = Ridge::drawn_from(world(&center()).y);
     let map = map_over(STYLE, Some(&ridge), true, pitched(60.0), &run_loop);
-    let from_map = MapProjection::new(&map);
-    let flat = MapProjection::from_view(&map.snapshot().view).unwrap();
+    let from_map = ViewConverter::new(&map);
+    let flat = ViewConverter::from_view(&map.snapshot().view).unwrap();
 
     let at = |pixels_south: f64| {
         let point = world(&center()) + DVec2::new(0.0, pixels_south * PIXEL);
         let point = mln_style::geometry::Point::new(point.x, point.y);
-        crate::geo::projection::Projection::unproject(
-            &point,
-            1.0 / mln_style::constants::TILE_SIZE_D,
-            WrapMode::Wrapped,
-        )
-        .unwrap()
+        mln_style::crs::MERCATOR.lat_lng_from_world(&point).unwrap().wrapped()
     };
     assert_abs_diff_eq!(Ridge::PEAK, from_map.elevation(&at(100.0)).unwrap(), epsilon = 1e-6);
     assert_abs_diff_eq!(Ridge::PEAK / 2.0, from_map.elevation(&at(130.0)).unwrap(), epsilon = 1e-6);
@@ -297,75 +287,33 @@ fn a_projection_reads_no_height_of_ground_not_drawn() {
     let run_loop = Queue::<()>::new();
     let ground: Arc<dyn Elevation> = Arc::new(UndrawnUnderCenter);
     let map = map_over(STYLE, Some(&ground), true, pitched(60.0), &run_loop);
-    assert_eq!(MapProjection::new(&map).elevation(&center()), None);
+    assert_eq!(ViewConverter::new(&map).elevation(&center()), None);
 }
 
 /// A projection given the map's ground fits its view's planes to it as the
 /// map does, so the far rows of a camera at sea level over ground 1000 m
-/// below it meet that ground, past the flat map's far plane; and a camera
-/// it moves fits them again, to convert as the map moved there does.
+/// below it meet that ground, past the flat map's far plane.
 #[test]
 fn a_projection_sees_as_far_as_its_map() {
     let run_loop = Queue::<()>::new();
     let camera = CameraOptions { center_altitude: Some(0.0), ..pitched(60.0) };
     let sunken = flat(Some(-1000.0), -1000.0);
-    let mut map = map_over(STYLE, Some(&sunken), false, camera, &run_loop);
+    let map = map_over(STYLE, Some(&sunken), false, camera, &run_loop);
     assert_eq!(Some(-1000.0), map.transform_state().view().terrain_min_elevation());
 
-    let mut projection = MapProjection::from_view(&map.snapshot().view).unwrap().with_ground(map.ground());
-    let rows = || (0..8).map(|row| ScreenCoordinate::new(256.0, 5.0 * f64::from(row)));
-    let check = |map: &Map, projection: &MapProjection, on_ground: bool| {
-        for pixel in rows() {
-            let expected = map.lat_lng_for_pixel(&pixel, WrapMode::Unwrapped).unwrap();
-            let actual = projection.lat_lng_for_pixel(&pixel, WrapMode::Unwrapped).unwrap();
-            assert_same_place(expected, actual, 1e-9);
-            if on_ground {
-                let view = map.transform_state().view();
-                assert_same_place(on_plane(view, &pixel, -1000.0), actual, 1e-9);
-            }
-        }
-    };
-    check(&map, &projection, true);
-
-    let moved = CameraOptions { center: Some(LatLng::new(20.01, 10.01).unwrap()), ..pitched(70.0) };
-    map.jump_to(&moved);
-    projection.set_camera(&moved);
-    check(&map, &projection, false);
-}
-
-/// A projection on the map's ground moves its camera around an anchor as
-/// the map's `jump_to` does: the ground on the ridge under the anchor stays
-/// under it through a zoom and a turn, where solving on sea level would
-/// slide it away.
-#[test]
-fn a_projection_moves_around_an_anchor_on_its_ground() {
-    let run_loop = Queue::<()>::new();
-    let ridge = Ridge::drawn_from(0.0);
-    let camera = CameraOptions { center_altitude: Some(0.0), ..pitched(60.0) };
-    let mut map = map_over(STYLE, Some(&ridge), false, camera, &run_loop);
-    let mut projection = MapProjection::from_view(&map.snapshot().view).unwrap().with_ground(map.ground());
-
-    let anchor = lower_half()
-        .find(|pixel| {
-            let location = map.lat_lng_for_pixel(pixel, WrapMode::Unwrapped).unwrap();
-            ridge.surface_at(world(&location)).unwrap() > 400.0 && (pixel.x - 256.0).abs() > 100.0
-        })
-        .expect("a pixel high on the ridge, off the center");
-    let grabbed = projection.lat_lng_for_pixel(&anchor, WrapMode::Unwrapped).unwrap();
-    let moved = CameraOptions { zoom: Some(12.7), bearing: Some(15.0), anchor: Some(anchor), ..Default::default() };
-    map.jump_to(&moved);
-    projection.set_camera(&moved);
-
-    let (expected, actual) = (map.transform_state().view().camera(), projection.camera());
-    assert_same_place(expected.center, actual.center, 1e-9);
-    assert_abs_diff_eq!(expected.zoom, actual.zoom, epsilon = 1e-9);
-    assert_abs_diff_eq!(expected.bearing, actual.bearing, epsilon = 1e-9);
-    assert_abs_diff_eq!(expected.center_altitude, actual.center_altitude, epsilon = 1e-6);
-    assert_same_pixel(anchor, projection.pixel_for_lat_lng(&grabbed), 0.01);
+    let projection = ViewConverter::from_view(&map.snapshot().view).unwrap().with_ground(map.ground());
+    for row in 0..8 {
+        let pixel = ScreenCoordinate::new(256.0, 5.0 * f64::from(row));
+        let expected = map.lat_lng_for_pixel(&pixel, WrapMode::Unwrapped).unwrap();
+        let actual = projection.lat_lng_for_pixel(&pixel, WrapMode::Unwrapped).unwrap();
+        assert_same_place(expected, actual, 1e-9);
+        let view = map.transform_state().view();
+        assert_same_place(on_plane(view, &pixel, -1000.0), actual, 1e-9);
+    }
 }
 
 /// Without terrain, the map and its projections convert on the flat map,
-/// to the bit, at any pitch, bearing, padding, center altitude and copy of
+/// to the bit, at any pitch, bearing, focus, center altitude and copy of
 /// the world.
 #[test]
 fn without_terrain_conversions_are_unchanged() {
@@ -376,7 +324,7 @@ fn without_terrain_conversions_are_unchanged() {
         CameraOptions {
             pitch: Some(60.0),
             bearing: Some(-120.0),
-            padding: Some(EdgeInsets::new(100.0, 20.0, 0.0, 50.0)),
+            focus: Some(Focus::new(0.4, 0.7)),
             ..Default::default()
         },
         CameraOptions { pitch: Some(30.0), center_altitude: Some(1200.0), ..Default::default() },
@@ -386,14 +334,14 @@ fn without_terrain_conversions_are_unchanged() {
         let map = map_over(FLAT_STYLE, None, true, camera, &run_loop);
         assert!(map.ground().is_none());
         let view = map.transform_state().view();
-        let from_map = MapProjection::new(&map);
+        let from_map = ViewConverter::new(&map);
         for pixel in lower_half().chain([ScreenCoordinate::new(0.0, 0.0), ScreenCoordinate::new(500.0, 120.0)]) {
             for wrap_mode in [WrapMode::Wrapped, WrapMode::Unwrapped] {
-                let expected = view.screen_coordinate_to_lat_lng(&flipped(view, &pixel), wrap_mode).unwrap();
+                let expected = view.screen_coordinate_to_lat_lng(&pixel, wrap_mode).unwrap();
                 assert_eq!(expected, map.lat_lng_for_pixel(&pixel, wrap_mode).unwrap(), "{camera:?}");
                 assert_eq!(expected, from_map.lat_lng_for_pixel(&pixel, wrap_mode).unwrap(), "{camera:?}");
                 let location = expected.wrapped();
-                let expected = flipped(view, &view.lat_lng_to_screen_coordinate(&view.lat_lng_near_center(&location)));
+                let expected = view.lat_lng_to_screen_coordinate_at(&view.lat_lng_near_center(&location), 0.0);
                 assert_eq!(expected, map.pixel_for_lat_lng(&location), "{camera:?}");
                 assert_eq!(expected, from_map.pixel_for_lat_lng(&location), "{camera:?}");
             }
@@ -413,8 +361,8 @@ fn a_globe_view_converts_on_its_ground() {
     let view = map.snapshot().view;
     assert!(map.snapshot().globe_rendering);
 
-    let flat_globe = MapProjection::from_view(&view).unwrap();
-    let globe = MapProjection::from_view(&view).unwrap().with_ground(Some(flat(Some(1000.0), 1000.0)));
+    let flat_globe = ViewConverter::from_view(&view).unwrap();
+    let globe = ViewConverter::from_view(&view).unwrap().with_ground(Some(flat(Some(1000.0), 1000.0)));
     for pixel in lower_half() {
         let on_ground = globe.lat_lng_for_pixel(&pixel, WrapMode::Unwrapped).unwrap();
         let at_sea_level = flat_globe.lat_lng_for_pixel(&pixel, WrapMode::Unwrapped).unwrap();
@@ -440,8 +388,8 @@ fn a_pixel_on_a_polar_cap_converts_on_sea_level() {
     map.jump_to(&CameraOptions { center_altitude: Some(1000.0), ..Default::default() });
     let view = map.snapshot().view;
     assert!(map.snapshot().globe_rendering);
-    let flat_globe = MapProjection::from_view(&view).unwrap();
-    let globe = MapProjection::from_view(&view).unwrap().with_ground(Some(flat(Some(1000.0), 1000.0)));
+    let flat_globe = ViewConverter::from_view(&view).unwrap();
+    let globe = ViewConverter::from_view(&view).unwrap().with_ground(Some(flat(Some(1000.0), 1000.0)));
 
     let mut on_the_cap = 0;
     for pixel in (0..16).flat_map(|row| {
@@ -466,17 +414,16 @@ fn bounds() -> LatLngBounds {
     LatLngBounds::hull(LatLng::new(20.02, 10.03).unwrap(), LatLng::new(20.12, 10.13).unwrap())
 }
 
-/// Fit options that give the camera `padding` and fit the area inside it.
-fn padded(padding: &EdgeInsets, bearing: Option<f64>, pitch: Option<f64>) -> CameraFitOptions {
-    CameraFitOptions { padding: Some(*padding), bearing, pitch, ..CameraFitOptions::default() }
+fn set_padding(map: &mut Map, padding: EdgeInsets) {
+    map.set_viewport_options(&ViewportOptions { padding: Some(padding), ..ViewportOptions::default() });
 }
 
 /// Over terrain, a fit doesn't depend on the altitude the camera stands at:
 /// from a camera on ground 2000 m high, it is the fit from one at sea level,
 /// at any bearing and pitch. Once a camera that looks straight down moves
 /// there and stands on that ground, the bounds' corners, as high as the
-/// center, touch the padding and stay inside it; and the bounds the camera
-/// shows fit back to it.
+/// center, touch the viewport's padding and stay inside it; and the bounds
+/// the camera shows fit back to it.
 #[test]
 fn a_fit_over_terrain_shows_the_locations_as_high_as_the_center_inside_the_padding() {
     let run_loop = Queue::<()>::new();
@@ -487,10 +434,13 @@ fn a_fit_over_terrain_shows_the_locations_as_high_as_the_center_inside_the_paddi
     {
         let what = format!("from pitch {from}, bearing {bearing:?}, pitch {pitch:?}");
         let mut map = map_over(STYLE, Some(&high), true, pitched(from), &run_loop);
+        set_padding(&mut map, padding);
         assert_eq!(2000.0, map.transform_state().view().center_altitude());
-        let at_sea_level = map_over(STYLE, Some(&flat(Some(0.0), 0.0)), true, pitched(from), &run_loop);
-        let fit = map.camera_for_lat_lng_bounds(&bounds(), &padded(&padding, bearing, pitch)).unwrap();
-        let expected = at_sea_level.camera_for_lat_lng_bounds(&bounds(), &padded(&padding, bearing, pitch)).unwrap();
+        let mut at_sea_level = map_over(STYLE, Some(&flat(Some(0.0), 0.0)), true, pitched(from), &run_loop);
+        set_padding(&mut at_sea_level, padding);
+        let options = CameraFitOptions { bearing, pitch, ..CameraFitOptions::default() };
+        let fit = map.camera_for_lat_lng_bounds(&bounds(), &options).unwrap();
+        let expected = at_sea_level.camera_for_lat_lng_bounds(&bounds(), &options).unwrap();
         assert_same_place(expected.center.unwrap(), fit.center.unwrap(), 1e-9);
         assert_abs_diff_eq!(expected.zoom.unwrap(), fit.zoom.unwrap(), epsilon = 1e-9);
 
@@ -520,9 +470,9 @@ fn a_fit_over_terrain_shows_the_locations_as_high_as_the_center_inside_the_paddi
     }
 
     let map = map_over(STYLE, Some(&high), true, CameraOptions::default(), &run_loop);
-    let camera = map.transform_state().camera_options(None);
+    let camera = map.transform_state().camera_options();
     let shown = map.lat_lng_bounds_for_camera(&camera).unwrap();
-    let fit = map.camera_for_lat_lng_bounds(&shown, &padded(&EdgeInsets::default(), None, None)).unwrap();
+    let fit = map.camera_for_lat_lng_bounds(&shown, &CameraFitOptions::default()).unwrap();
     assert_same_place(camera.center.unwrap(), fit.center.unwrap(), 1e-9);
     assert_abs_diff_eq!(camera.zoom.unwrap(), fit.zoom.unwrap(), epsilon = 1e-9);
 }

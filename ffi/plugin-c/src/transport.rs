@@ -34,9 +34,7 @@ pub(crate) fn next_guest_handle() -> u64 {
     NEXT_GUEST_HANDLE.fetch_add(1, Ordering::Relaxed)
 }
 
-// ---------------------------------------------------------------------------
 // Thread-local scratch buffer pool & zero-alloc guest reply buffers
-// ---------------------------------------------------------------------------
 
 const MAX_RETAINED_SCRATCH: usize = 64 * 1024;
 
@@ -202,9 +200,7 @@ pub(crate) trait GuestRegistration: Send + Sync + 'static {
     fn invoke(&self, host: HostClient, op: GuestOp, handle: u64, request: &[u8], payload: &[u8]) -> Result<GuestReply>;
 }
 
-// ===========================================================================
 // Native transport (`not(target_family = "wasm")`)
-// ===========================================================================
 
 #[cfg(not(target_family = "wasm"))]
 mod imp {
@@ -629,9 +625,7 @@ mod imp {
     }
 }
 
-// ===========================================================================
 // WebAssembly transport (`target_family = "wasm"`)
-// ===========================================================================
 
 #[cfg(target_family = "wasm")]
 mod imp {
@@ -969,7 +963,9 @@ mod imp {
             | GuestOp::ProjectionForward
             | GuestOp::ProjectionInverse
             | GuestOp::MemberParse
-            | GuestOp::RouterRoute => {
+            | GuestOp::RouterRoute
+            | GuestOp::FeatureTransformPlan
+            | GuestOp::FeatureTransformRun => {
                 let reg = WASM_STATE
                     .lock()
                     .map_err(|_| Error::invalid_state("wasm plugin state poisoned"))?
@@ -1038,9 +1034,7 @@ pub use imp::run_native_entry;
 #[cfg(target_family = "wasm")]
 pub use imp::{run_wasm_entry, run_wasm_invoke, wasm_alloc, wasm_free};
 
-// ---------------------------------------------------------------------------
 // Shared typed HostClient RPC helpers
-// ---------------------------------------------------------------------------
 
 impl HostClient {
     pub(crate) fn call_wire<Req: Wire, Rep: Wire>(

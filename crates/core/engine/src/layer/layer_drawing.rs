@@ -45,31 +45,50 @@ impl BitOrAssign for BucketChanges {
     }
 }
 
-/// The buckets whose vertex data changed, by bucket id, with what changed.
+/// The buckets whose vertex data changed, by canonical bucket id (for feature
+/// state / paint changes shared across all world copies) and by `(bucket, wrap)`
+/// (for placement changes specific to one world copy).
 #[derive(Default)]
-pub struct ChangedBuckets(HashMap<SimpleIdentity, BucketChanges>);
+pub struct ChangedBuckets {
+    canonical: HashMap<SimpleIdentity, BucketChanges>,
+    wrapped: HashMap<(SimpleIdentity, i16), BucketChanges>,
+}
 
 impl ChangedBuckets {
-    /// Records that `changes` of the bucket `bucket` changed.
+    /// Records that `changes` of `bucket` changed across every world copy.
     pub fn mark(&mut self, bucket: SimpleIdentity, changes: BucketChanges) {
         if changes.any() {
-            *self.0.entry(bucket).or_default() |= changes;
+            *self.canonical.entry(bucket).or_default() |= changes;
+        }
+    }
+
+    /// Records that `changes` of `bucket` changed for world copy `wrap`.
+    pub fn mark_wrap(&mut self, bucket: SimpleIdentity, wrap: i16, changes: BucketChanges) {
+        if changes.any() {
+            *self.wrapped.entry((bucket, wrap)).or_default() |= changes;
         }
     }
 
     #[must_use]
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.canonical.is_empty() && self.wrapped.is_empty()
     }
 
-    /// Whether the bucket `bucket` changed.
+    /// Whether `bucket` changed globally or for world copy `wrap`.
     #[must_use]
-    pub(crate) fn contains(&self, bucket: SimpleIdentity) -> bool {
-        self.0.contains_key(&bucket)
+    pub(crate) fn contains_for(&self, bucket: SimpleIdentity, wrap: i16) -> bool {
+        self.canonical.contains_key(&bucket) || self.wrapped.contains_key(&(bucket, wrap))
     }
 
-    fn get(&self, bucket: SimpleIdentity) -> Option<BucketChanges> {
-        self.0.get(&bucket).copied()
+    fn get(&self, bucket: SimpleIdentity, wrap: i16) -> Option<BucketChanges> {
+        let mut combined = BucketChanges::default();
+        if let Some(&changes) = self.canonical.get(&bucket) {
+            combined |= changes;
+        }
+        if let Some(&changes) = self.wrapped.get(&(bucket, wrap)) {
+            combined |= changes;
+        }
+        combined.any().then_some(combined)
     }
 }
 
@@ -86,6 +105,9 @@ struct TileState {
     made_from: Option<MadeFrom>,
     /// What of the bucket's vertex data changed since the draws copied it.
     changes: BucketChanges,
+    /// Whether `Layer::tile` has already been called for the current
+    /// `made_from` and layer evaluation (including when it returned `None`).
+    tile_built: bool,
 }
 
 /// The frame's tiles a layer draws, in id order, each with its
@@ -175,37 +197,13 @@ impl TileSet {
         true
     }
 
-    /// Moves the tiles' states to the tiles `wrap_delta` world copies east
-    /// of theirs. Returns whether that changed their order, which `moves`
-    /// then says; only a wrap that overflows does.
-    fn shift_wraps(&mut self, wrap_delta: i16) -> bool {
+    /// Moves the tiles' states to the tiles `wrap_delta` world copies east of
+    /// theirs. The cover clamps root wraps tightly around the camera, so a wrap
+    /// jump never overflows `i16` and shifting uniformly preserves sorted order.
+    fn shift_wraps(&mut self, wrap_delta: i16) {
         for id in &mut self.ids {
-            *id = id.unwrap_to(id.wrap.wrapping_add(wrap_delta));
+            *id = id.shifted(wrap_delta);
         }
-        if self.ids.is_sorted() {
-            return false;
-        }
-        // The shifted ids, in their old order.
-        self.incoming.clone_from(&self.ids);
-        self.ids.sort();
-        // For each tile's old index, its new one. A wrap overflows rarely
-        // enough that this allocates.
-        let mut new_index: Vec<usize> =
-            self.incoming.iter().map(|id| self.ids.binary_search(id).unwrap_or_default()).collect();
-        let moves = &mut self.moves;
-        moves.swaps.clear();
-        for old in 0..new_index.len() {
-            while new_index[old] != old {
-                let new = new_index[old];
-                moves.swaps.push((old, new));
-                new_index.swap(old, new);
-            }
-        }
-        moves.split = moves.swaps.len();
-        moves.kept = self.ids.len();
-        moves.len = self.ids.len();
-        moves.apply(&mut self.states, TileState::default);
-        true
     }
 
     /// The index of `tile_id`, if it is one of the set's.
@@ -231,11 +229,20 @@ impl TileSet {
         self.states.clear();
     }
 
-    fn mark_changed(&mut self, changed: &ChangedBuckets) {
-        for state in &mut self.states {
-            if let Some(changes) = state.made_from.and_then(|(bucket, _)| changed.get(bucket)) {
+    fn mark_changed(&mut self, changed: &ChangedBuckets) -> bool {
+        let mut any = false;
+        for (id, state) in self.ids.iter().zip(&mut self.states) {
+            if let Some(changes) = state.made_from.and_then(|(bucket, _)| changed.get(bucket, id.wrap)) {
                 state.changes |= changes;
+                any = true;
             }
+        }
+        any
+    }
+
+    fn reset_built(&mut self) {
+        for state in &mut self.states {
+            state.tile_built = false;
         }
     }
 }
@@ -299,12 +306,15 @@ impl<T> Default for TileMap<T> {
 impl<T> TileMap<T> {
     /// Makes `tiles`, the frame's tiles of the layer in any order, those the
     /// map has entries for: it keeps the entries of those it had, and drops
-    /// the others.
-    pub(crate) fn set_tiles(&mut self, tiles: impl IntoIterator<Item = OverscaledTileID>) {
+    /// the others. Returns whether the set of tiles changed.
+    pub(crate) fn set_tiles(&mut self, tiles: impl IntoIterator<Item = OverscaledTileID>) -> bool {
         self.set.incoming.clear();
         self.set.incoming.extend(tiles);
         if self.set.set_tiles() {
             self.set.moves.apply(&mut self.values, Slot::default);
+            true
+        } else {
+            false
         }
     }
 
@@ -323,26 +333,32 @@ impl<T> TileMap<T> {
     /// Moves the tiles' entries to the tiles `wrap_delta` world copies east
     /// of theirs.
     pub(crate) fn shift_wraps(&mut self, wrap_delta: i16) {
-        if self.set.shift_wraps(wrap_delta) {
-            self.set.moves.apply(&mut self.values, Slot::default);
-        }
+        self.set.shift_wraps(wrap_delta);
     }
 
     /// Adds `changed` to the changes of the tiles whose values were made from
-    /// a bucket in it.
-    pub(crate) fn mark_changed(&mut self, changed: &ChangedBuckets) {
-        self.set.mark_changed(changed);
+    /// a bucket in it. Returns whether any tile in this map was affected.
+    pub(crate) fn mark_changed(&mut self, changed: &ChangedBuckets) -> bool {
+        self.set.mark_changed(changed)
+    }
+
+    /// Marks every tile's cached value as needing a fresh `Layer::tile` check
+    /// if it currently holds `None`.
+    pub(crate) fn reset_built(&mut self) {
+        self.set.reset_built();
     }
 
     /// Drops the tiles' values and their previous ones. The tiles' entries
     /// stay.
     pub fn clear(&mut self) {
         self.values.fill_with(Slot::default);
+        self.set.reset_built();
     }
 
     /// Makes the tiles' values their previous ones. The tiles' entries stay.
     pub(crate) fn retire(&mut self) {
         self.values.iter_mut().for_each(Slot::retire);
+        self.set.reset_built();
     }
 
     /// Whether `tile_id` is one of the frame's tiles of the layer.
@@ -413,6 +429,25 @@ impl<'a, T> TileEntry<'a, T> {
         if let Some(value) = self.value.take() {
             *self.previous = Some(value);
         }
+        self.state.tile_built = false;
+    }
+
+    /// Whether `Layer::tile` has already been called for this tile's current
+    /// `made_from` and layer evaluation.
+    #[must_use]
+    pub(crate) fn tile_built(&self) -> bool {
+        self.state.tile_built
+    }
+
+    /// Records that `Layer::tile` has been called for this tile.
+    pub(crate) fn mark_tile_built(&mut self) {
+        self.state.tile_built = true;
+    }
+
+    /// Whether the tile's bucket has pending vertex-data changes.
+    #[must_use]
+    pub(crate) fn has_changes(&self) -> bool {
+        self.state.changes.any()
     }
 
     /// Takes the tile's previous value, for the layer's next value of the
@@ -432,12 +467,17 @@ impl<'a, T> TileEntry<'a, T> {
     /// Records what the tile shows the layer: `made_from`, or `None` for
     /// nothing. The tile's value drops for nothing, with its previous one,
     /// and retires where it was made from something else, which drops the
-    /// changes of what it was made from too.
-    pub(crate) fn show(&mut self, made_from: Option<MadeFrom>) {
+    /// changes of what it was made from too. Returns whether what the tile
+    /// shows changed.
+    pub(crate) fn show(&mut self, made_from: Option<MadeFrom>) -> bool {
         match made_from {
             None => {
+                let changed = self.state.made_from.take().is_some() || self.value.is_some();
                 *self.value = None;
                 *self.previous = None;
+                self.state.changes = BucketChanges::default();
+                self.state.tile_built = false;
+                changed
             }
             Some(made_from) if self.state.made_from != Some(made_from) => {
                 if self.state.made_from.is_some() {
@@ -445,8 +485,10 @@ impl<'a, T> TileEntry<'a, T> {
                 }
                 self.state.made_from = Some(made_from);
                 self.state.changes = BucketChanges::default();
+                self.state.tile_built = false;
+                true
             }
-            Some(_) => {}
+            Some(_) => false,
         }
     }
 
@@ -599,8 +641,8 @@ mod tests {
     }
 
     /// What the layer keeps of a tile moves with the tile across a wrap jump,
-    /// even one that changes the tiles' order, and as other tiles come and
-    /// go, and goes when the tile leaves the frame or the map is cleared.
+    /// and as other tiles come and go, and goes when the tile leaves the frame
+    /// or the map is cleared.
     #[test]
     fn caches_follow_their_tiles() {
         let (tile, other) = (OverscaledTileID::with_zxy(1, 0, 1, 1, 0), OverscaledTileID::with_zxy(1, 0, 1, 0, 0));
@@ -621,18 +663,8 @@ mod tests {
         tiles.set_tiles([moved]);
         assert_eq!(Some(&1), tiles.get(&moved));
 
-        let (high, low) = (tile.unwrap_to(i16::MAX), other.unwrap_to(i16::MAX - 1));
-        tiles.set_tiles([high, low, tile]);
-        assert!(set(&mut tiles, &high, 3));
-        assert!(set(&mut tiles, &low, 4));
-        assert!(set(&mut tiles, &tile, 5));
-        tiles.shift_wraps(1);
-        assert_eq!(Some(&3), tiles.get(&tile.unwrap_to(i16::MIN)));
-        assert_eq!(Some(&4), tiles.get(&other.unwrap_to(i16::MAX)));
-        assert_eq!(Some(&5), tiles.get(&tile.unwrap_to(1)));
-
         tiles.clear();
-        assert!(tiles.has_tile(&other.unwrap_to(i16::MAX)));
-        assert!(tiles.get(&other.unwrap_to(i16::MAX)).is_none());
+        assert!(tiles.has_tile(&moved));
+        assert!(tiles.get(&moved).is_none());
     }
 }

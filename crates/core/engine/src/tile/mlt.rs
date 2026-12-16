@@ -110,11 +110,16 @@ impl MltTile {
     }
 }
 
-/// Reads an unsigned LEB128 varint (at most 5 bytes for `u32`).
+/// Reads an unsigned LEB128 varint (at most 5 bytes for `u32`); `None` if
+/// it's cut short or past `u32::MAX`.
 fn read_varint_u32(bytes: &[u8]) -> Option<(u32, usize)> {
     let mut result = 0u32;
     let mut shift = 0u32;
     for (i, &byte) in bytes.iter().take(5).enumerate() {
+        // The fifth byte holds the top four bits.
+        if i == 4 && byte & 0x7f > 0x0f {
+            return None;
+        }
         result |= u32::from(byte & 0x7f) << shift;
         if byte & 0x80 == 0 {
             return Some((result, i + 1));
@@ -132,7 +137,7 @@ fn index_layers(data: &[u8]) -> Result<Vec<LayerSlot>, String> {
     while pos < data.len() {
         let start = pos;
         let (size, varint_len) =
-            read_varint_u32(&data[pos..]).ok_or_else(|| "truncated MLT layer header".to_owned())?;
+            read_varint_u32(&data[pos..]).ok_or_else(|| "truncated or overlong MLT layer size".to_owned())?;
         let body_len = size.checked_sub(1).ok_or_else(|| "zero MLT layer size".to_owned())? as usize;
         let tag_pos = pos.checked_add(varint_len).ok_or_else(|| "MLT layer size overflow".to_owned())?;
         let body_start = tag_pos.checked_add(1).ok_or_else(|| "MLT layer size overflow".to_owned())?;
@@ -147,7 +152,7 @@ fn index_layers(data: &[u8]) -> Result<Vec<LayerSlot>, String> {
         if tag == 1 {
             let body = &data[body_start..end];
             let (name_len, name_varint_len) =
-                read_varint_u32(body).ok_or_else(|| "truncated MLT layer name".to_owned())?;
+                read_varint_u32(body).ok_or_else(|| "truncated or overlong MLT layer name length".to_owned())?;
             let name_end = name_varint_len
                 .checked_add(name_len as usize)
                 .filter(|&end| end <= body.len())
@@ -645,8 +650,9 @@ impl Layer {
         let vertices = self.geometry.vertices().unwrap_or(&[]);
         let scale = f64::from(EXTENT) / f64::from(self.extent);
         let vertex = |i: usize| -> Result<GeometryCoordinate, TileError> {
-            let v = vertices
-                .get(2 * i..2 * i + 2)
+            let v = i
+                .checked_mul(2)
+                .and_then(|start| vertices.get(start..)?.get(..2))
                 .ok_or_else(|| TileError::Geometry("MLT vertex out of range".to_owned()))?;
             let convert = |c: i32| (f64::from(c) * scale).round() as i16;
             Ok(GeometryCoordinate::new(convert(v[0]), convert(v[1])))
@@ -836,8 +842,13 @@ fn rebase_triangles(
     let (mut stored, mut decoded) = (0u32, 0u32);
     for &(stored_len, decoded_len) in rings {
         ring_shifts.push((stored, decoded - stored));
-        stored += stored_len;
-        decoded += decoded_len;
+        // A malformed tile's offsets can make any counts.
+        match (stored.checked_add(stored_len), decoded.checked_add(decoded_len)) {
+            (Some(next_stored), Some(next_decoded)) if decoded_len >= stored_len => {
+                (stored, decoded) = (next_stored, next_decoded);
+            }
+            _ => return false,
+        }
     }
     // Only a closing vertex before the last ring moves any corner.
     let moved = ring_shifts.last().is_some_and(|&(_, shift)| shift > 0);
@@ -957,6 +968,37 @@ mod tests {
         assert_eq!(rebase(&[10, 13, 14, 16, 17, 19], 10, &rings), Some(vec![0, 3, 5, 7, 8, 10]));
         // One ring: its closing vertex moves nothing.
         assert_eq!(rebase(&[2, 3, 5], 2, &[(4, 5)]), Some(vec![0, 1, 3]));
+    }
+
+    /// A malformed tile's ring counts, overflowing or decoding shorter than
+    /// stored, and corners outside the feature's vertices rebase nothing.
+    #[test]
+    fn malformed_rings_and_corners_rebase_nothing() {
+        for (corners, first_vertex, rings) in [
+            (&[0, 1, 2][..], 0, &[(u32::MAX, 0), (1, 2)][..]),
+            (&[0, 1, 2], 0, &[(u32::MAX, u32::MAX), (1, 2)]),
+            (&[0, 1, 2], 0, &[(4, 3)]),
+            (&[1, 2, 3], 2, &[(4, 5)]),
+            (&[2, 3, 6], 2, &[(4, 5)]),
+        ] {
+            assert_eq!(rebase(corners, first_vertex, rings), None, "{corners:?} from {first_vertex} in {rings:?}");
+        }
+    }
+
+    /// A varint holds a `u32` in at most five bytes, the fifth with its top
+    /// four bits.
+    #[test]
+    fn a_varint_past_u32_max_is_rejected() {
+        for (bytes, read) in [
+            (&[0x00][..], Some((0, 1))),
+            (&[0x96, 0x01], Some((150, 2))),
+            (&[0xff, 0xff, 0xff, 0xff, 0x0f], Some((u32::MAX, 5))),
+            (&[0x80, 0x80, 0x80, 0x80, 0x10], None),
+            (&[0xff, 0xff, 0xff, 0xff, 0x7f], None),
+            (&[0x80, 0x80], None),
+        ] {
+            assert_eq!(read_varint_u32(bytes), read, "{bytes:02x?}");
+        }
     }
 
     #[test]

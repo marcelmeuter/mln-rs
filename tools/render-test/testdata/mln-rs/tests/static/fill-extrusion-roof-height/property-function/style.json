@@ -1,0 +1,183 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 384,
+      "height": 192,
+      "description": "Roof heights from a feature property: 0 in the west, a roof without a height, level with the top of its walls; 6 m in the middle; and in the east none, which is the height of the roof's pitch. The fourth roof, of 50 m, is no higher than its extrusion: it starts at the ground."
+    }
+  },
+  "sources": {
+    "geojson": {
+      "type": "geojson",
+      "data": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {
+              "roof": 0
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -0.00032339,
+                    -7.187e-05
+                  ],
+                  [
+                    -0.0002156,
+                    -7.187e-05
+                  ],
+                  [
+                    -0.0002156,
+                    7.187e-05
+                  ],
+                  [
+                    -0.00032339,
+                    7.187e-05
+                  ],
+                  [
+                    -0.00032339,
+                    -7.187e-05
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "roof": 6
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -0.00014373,
+                    -7.187e-05
+                  ],
+                  [
+                    -3.593e-05,
+                    -7.187e-05
+                  ],
+                  [
+                    -3.593e-05,
+                    7.187e-05
+                  ],
+                  [
+                    -0.00014373,
+                    7.187e-05
+                  ],
+                  [
+                    -0.00014373,
+                    -7.187e-05
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {},
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    3.593e-05,
+                    -7.187e-05
+                  ],
+                  [
+                    0.00014373,
+                    -7.187e-05
+                  ],
+                  [
+                    0.00014373,
+                    7.187e-05
+                  ],
+                  [
+                    3.593e-05,
+                    7.187e-05
+                  ],
+                  [
+                    3.593e-05,
+                    -7.187e-05
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "roof": 50
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    0.0002156,
+                    -7.187e-05
+                  ],
+                  [
+                    0.00032339,
+                    -7.187e-05
+                  ],
+                  [
+                    0.00032339,
+                    7.187e-05
+                  ],
+                  [
+                    0.0002156,
+                    7.187e-05
+                  ],
+                  [
+                    0.0002156,
+                    -7.187e-05
+                  ]
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "center": [
+    0.0,
+    5.389891743126024e-05
+  ],
+  "zoom": 18,
+  "pitch": 50,
+  "bearing": -20,
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "#e8e4dc"
+      }
+    },
+    {
+      "id": "extrusion",
+      "type": "fill-extrusion",
+      "source": "geojson",
+      "paint": {
+        "fill-extrusion-height": 12,
+        "fill-extrusion-color": "#d9cfc0",
+        "fill-extrusion-roof-color": "#b4533a",
+        "fill-extrusion-roof-height": [
+          "get",
+          "roof"
+        ]
+      },
+      "layout": {
+        "fill-extrusion-roof-shape": "gabled"
+      }
+    }
+  ]
+}

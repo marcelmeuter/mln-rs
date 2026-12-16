@@ -15,7 +15,7 @@ use geo_types::{Coord, Geometry, Point};
 use mln_style::crs::WorldMapping;
 use mln_style::feature::{Feature, Identifier, PropertyMap, Value};
 
-use crate::sources::geojson::TileFeatures;
+use crate::sources::geojson::{Page, TileFeatures};
 
 /// How points cluster.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -175,7 +175,8 @@ impl Clusters {
     /// Clusters `features`, which must all be points in lng/lat, at their
     /// places in the world square of `world`, with cluster properties from
     /// `aggregate`. A point that `world` has no place for is left out, as
-    /// is one outside the square of a world that doesn't wrap.
+    /// is one outside the square of a world that doesn't wrap; one past the
+    /// sides of a world that wraps is where its copy in the square is.
     pub fn new(
         features: Vec<Feature<f64>>,
         world: &WorldMapping,
@@ -207,7 +208,9 @@ impl Clusters {
             .zip(&features)
             .enumerate()
             .filter_map(|(i, ([x, y], f))| {
-                let pos = Coord { x, y };
+                // The tiles are of the square, where a world that wraps has
+                // a copy of a point past its sides.
+                let pos = Coord { x: if world.wraps() { x.rem_euclid(1.0) } else { x }, y };
                 let placed = pos.x.is_finite()
                     && pos.y.is_finite()
                     && (world.wraps() || (valid.min.x..=valid.max.x).contains(&pos.x))
@@ -277,12 +280,11 @@ impl Clusters {
         Ok(self.child_nodes(ClusterId(cluster_id))?.into_iter().map(|node| self.geojson(node)).collect())
     }
 
-    /// Up to `limit` of the points in cluster `cluster_id`, after skipping
-    /// `offset` of them.
-    pub fn leaves(&self, cluster_id: u32, limit: usize, offset: usize) -> Result<Vec<Feature<f64>>, Error> {
+    /// The points in cluster `cluster_id` on `page`.
+    pub fn leaves(&self, cluster_id: u32, page: Page) -> Result<Vec<Feature<f64>>, Error> {
         let mut leaves = Vec::new();
-        let mut skip = offset;
-        self.append_leaves(ClusterId(cluster_id), limit, &mut skip, &mut leaves)?;
+        let mut skip = page.offset as usize;
+        self.append_leaves(ClusterId(cluster_id), page.limit as usize, &mut skip, &mut leaves)?;
         Ok(leaves)
     }
 

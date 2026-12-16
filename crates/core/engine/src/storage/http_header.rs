@@ -138,16 +138,16 @@ impl CachingHeaders<'_> {
             max_age
         } else if let Some(expires) = self.expires {
             let expires = parse_http_date(expires).unwrap_or_default();
-            u64::try_from(expires.secs_since_epoch() - origin.secs_since_epoch()).unwrap_or(0)
+            u64::try_from(expires.secs_since_epoch().saturating_sub(origin.secs_since_epoch())).unwrap_or(0)
         } else if let Some(modified) = self.last_modified {
-            (u64::try_from(origin.secs_since_epoch() - modified.secs_since_epoch()).unwrap_or(0) / 10)
+            (u64::try_from(origin.secs_since_epoch().saturating_sub(modified.secs_since_epoch())).unwrap_or(0) / 10)
                 .min(MAX_HEURISTIC_LIFETIME)
         } else {
             0
         };
         let remaining = lifetime as i64 - self.age.unwrap_or(0).min(MAX_DELTA_SECONDS) as i64;
         Freshness {
-            expires: Timestamp::from_secs(received.secs_since_epoch() + remaining),
+            expires: Timestamp::from_secs(received.secs_since_epoch().saturating_add(remaining)),
             must_revalidate: cc.must_revalidate || cc.no_cache,
             no_store: cc.no_store,
         }
@@ -271,6 +271,18 @@ mod tests {
         let f = freshness("", None, None, None, Some(0));
         assert_eq!(f.expires, at(MAX_HEURISTIC_LIFETIME as i64));
         assert_eq!(freshness("public", None, None, None, None).expires, at(0));
+    }
+
+    #[test]
+    fn times_at_the_ends_of_the_clock_saturate() {
+        // A modified time as early as the clock goes gets the longest heuristic.
+        let f = freshness("", None, None, None, Some(i64::MIN));
+        assert_eq!(f.expires, at(MAX_HEURISTIC_LIFETIME as i64));
+        // A lifetime past the clock's end expires at its end.
+        let cc = CacheControl::parse("max-age=600");
+        let headers = CachingHeaders { cache_control: &cc, expires: None, date: None, age: None, last_modified: None };
+        let received = Timestamp::from_secs(i64::MAX - 1);
+        assert_eq!(headers.freshness(received).expires, Timestamp::from_secs(i64::MAX));
     }
 
     #[test]

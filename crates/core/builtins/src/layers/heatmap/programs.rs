@@ -34,6 +34,7 @@ pub static HEATMAP: Program = Program {
     instance_attributes: &[],
     textures: &[FEATURE_ROWS_TEXTURE],
     properties: &[],
+    defines: &["FEATURE_ROWS", "ROW_INLINE"],
     sources: Sources::NONE.wgsl(&wgsl::HEATMAP).msl(&msl::HEATMAP).glsl(&glsl::HEATMAP).glsl_es(&glsl::HEATMAP_ES),
 };
 
@@ -53,6 +54,7 @@ pub static HEATMAP_ROW_BUFFER: Program = Program {
     instance_attributes: &[],
     textures: &[],
     properties: &[],
+    defines: &["FEATURE_ROWS", "ROW_INLINE"],
     // No GL ES, whose vertex stages read no storage buffers.
     sources: Sources::NONE
         .wgsl(&wgsl::HEATMAP_ROW_BUFFER)
@@ -77,6 +79,7 @@ pub static HEATMAP_GRID: Program = Program {
     instance_attributes: ATTRIBUTES,
     textures: &[FEATURE_ROWS_TEXTURE],
     properties: &[],
+    defines: &["FEATURE_ROWS", "ROW_INLINE"],
     sources: Sources::NONE
         .wgsl(&wgsl::HEATMAP_GRID)
         .msl(&msl::HEATMAP_GRID)
@@ -100,6 +103,7 @@ pub static HEATMAP_GRID_ROW_BUFFER: Program = Program {
     instance_attributes: ATTRIBUTES,
     textures: &[],
     properties: &[],
+    defines: &["FEATURE_ROWS", "ROW_INLINE"],
     // No GL ES, whose vertex stages read no storage buffers.
     sources: Sources::NONE
         .wgsl(&wgsl::HEATMAP_GRID_ROW_BUFFER)
@@ -117,6 +121,7 @@ pub static HEATMAP_TEXTURE: Program = Program {
     instance_attributes: &[],
     textures: &[IMAGE, ProgramTexture::new("color_ramp", Stages::Fragment)],
     properties: &[],
+    defines: &[],
     sources: Sources::NONE
         .wgsl(&wgsl::HEATMAP_TEXTURE)
         .msl(&msl::HEATMAP_TEXTURE)

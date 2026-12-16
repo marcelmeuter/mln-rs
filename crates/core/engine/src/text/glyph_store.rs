@@ -43,8 +43,8 @@
 // face holds its font file, and loads, waits for the engine and shapes as
 // the style's faces do.
 //
-// Text shapes in the store's language (`set_language`), with the forms each
-// font draws for it.
+// Text shapes and local glyphs rasterize in the store's language
+// (`set_language`), with the forms each font draws for it.
 //
 // Shaped text is kept across the tiles that shape it (`ShapeCache`): the
 // same label is shaped once, not once per tile, and non-system font faces are
@@ -67,13 +67,13 @@ use parking_lot::Mutex;
 use crate::exec::pool::TaskGroup;
 use crate::log_target;
 use crate::render::events::RendererEvent;
-use crate::storage::{FileSource, Request, Resource, Response};
+use crate::storage::{FileSource, Request, Resource, Response, ResponseBody};
 use crate::text::font_face_engine::{FontFaceEngine, FontFaceShaper};
 use crate::text::font_stack::FontStack;
 pub(crate) use crate::text::glyph::ShapeResults;
 use crate::text::glyph::{
     FontData, FontFace, FontFaces, Glyph, GlyphDependencies, GlyphFont, GlyphID, GlyphMap, GlyphRange, ShapeRequests,
-    TextOrientation, glyph_range,
+    TextOrientation, glyph_range, same_font_faces,
 };
 use crate::text::glyph_cache::{GlyphCache, GlyphCacheRange};
 use crate::text::glyph_pbf::parse_glyph_pbf;
@@ -152,6 +152,10 @@ struct Entry {
     /// Local glyphs and the glyphs of font files. PBF glyphs are in the
     /// ranges.
     glyphs: BTreeMap<GlyphID, Arc<Glyph>>,
+    /// The PBF glyph IDs in `glyphs` produced by [`LocalGlyphs::rasterizer`],
+    /// invalidated when the store's language changes without dropping
+    /// fallback-face or device-font glyphs.
+    rasterized: BTreeSet<GlyphID>,
     /// The PBF glyph IDs that no local font has, of the faces that loaded.
     no_local: BTreeSet<GlyphID>,
     /// The local glyphs in `glyphs` drawn because a source before theirs
@@ -385,10 +389,29 @@ impl GlyphStore {
         }
     }
 
+    /// Sets the URL that glyph PBFs load from. What the store resolved under
+    /// another URL goes ([`forget_resolved`](Self::forget_resolved)).
     pub(crate) fn set_url(&mut self, url: &str) {
         if self.glyph_url != url {
             url.clone_into(&mut self.glyph_url);
+            self.forget_resolved();
         }
+    }
+
+    /// Forgets what the store resolved for every font stack, with the
+    /// requests under way, and has waiting resolves look again. A glyph
+    /// comes from the first of the glyphs URL's PBFs, the font faces and
+    /// the device's fonts that has it, so that when the URL or the faces
+    /// change, none of the glyphs resolved before is known to be the one
+    /// that the font stack now draws.
+    fn forget_resolved(&mut self) {
+        self.entries.clear();
+        // The font files that wait for the engine answer requests of the
+        // entries.
+        self.deferred_responses.clear();
+        self.revision += 1;
+        self.shaping_revision += 1;
+        self.shape_cache.clear(self.shaping_revision);
     }
 
     /// What the store reported since the last call, oldest first.
@@ -630,14 +653,16 @@ impl GlyphStore {
 
         let mut sdf_scratch = SdfScratch::default();
         let mut fallback_missed = false;
+        let language = self.language.as_deref();
         for (font_stack, items) in by_stack {
             let ids: Vec<GlyphID> = items.iter().map(|item| item.id).collect();
-            let rasterized = rasterizer.rasterize_glyphs(font_stack, &ids);
+            let rasterized = rasterizer.rasterize_glyphs(font_stack, &ids, language);
             let entry = self.entries.entry(font_stack.clone()).or_default();
             for (item, maybe_glyph) in items.into_iter().zip(rasterized) {
                 if let Some(glyph) = maybe_glyph {
                     let sdf = to_sdf_with(glyph, &mut sdf_scratch);
                     entry.glyphs.insert(item.id, Arc::new(Glyph { id: item.id, ..sdf }));
+                    entry.rasterized.insert(item.id);
                     if item.had_failed {
                         entry.stand_ins.insert(item.id);
                     } else {
@@ -793,6 +818,7 @@ impl GlyphStore {
         let entry = self.entries.entry(font_stack.clone()).or_default();
         if let Some(glyph) = glyph {
             entry.glyphs.insert(glyph_id, Arc::new(Glyph { id: glyph_id, ..glyph }));
+            entry.rasterized.remove(&glyph_id);
             Source::Has { failed }
         } else {
             // A face that failed may have the glyph: a later wait requests
@@ -1076,7 +1102,7 @@ impl GlyphStore {
         // it has one. A revalidation's not-modified isn't an answer.
         let mut answered = false;
         let (req, responder) = Request::new(move |response: Response| {
-            if response.not_modified || std::mem::replace(&mut answered, true) {
+            if response.is_not_modified() || std::mem::replace(&mut answered, true) {
                 return;
             }
             let font_stack = callback_font_stack.clone();
@@ -1185,6 +1211,7 @@ impl GlyphStore {
                     if let Some(entry) = self.entries.get_mut(font_stack) {
                         for glyph_id in std::mem::take(&mut entry.stand_ins) {
                             entry.glyphs.remove(&glyph_id);
+                            entry.rasterized.remove(&glyph_id);
                         }
                     }
                 }
@@ -1201,6 +1228,7 @@ impl GlyphStore {
                         self.recovered.insert((stack.clone(), range));
                         for glyph_id in std::mem::take(&mut entry.stand_ins) {
                             entry.glyphs.remove(&glyph_id);
+                            entry.rasterized.remove(&glyph_id);
                         }
                         if stack != font_stack {
                             entry.ranges.insert(range, RangeState::Loaded(None));
@@ -1235,43 +1263,41 @@ impl GlyphStore {
             .unwrap_or_else(|| Arc::new(Glyph::default()))
     }
 
-    /// Shapes text from font files in `language`, a BCP 47 tag, from now on:
-    /// `None` for the fonts' default forms.
+    /// Shapes text from font files and rasterizes local glyphs in `language`,
+    /// a BCP 47 tag, from now on: `None` for the fonts' default forms.
     pub(crate) fn set_language(&mut self, language: Option<&str>) {
         if self.language.as_deref() != language {
             self.language = language.map(Box::from);
             self.revision += 1;
             self.shaping_revision += 1;
             self.shape_cache.clear(self.shaping_revision);
+            let has_rasterizer = self.local.rasterizer.is_some();
+            for entry in self.entries.values_mut() {
+                for glyph_id in std::mem::take(&mut entry.rasterized) {
+                    entry.glyphs.remove(&glyph_id);
+                    entry.stand_ins.remove(&glyph_id);
+                }
+                if has_rasterizer {
+                    entry.no_local.clear();
+                }
+            }
         }
     }
 
     /// Sets the style's font faces. Once a style has font faces, the engine
-    /// gets ready to load them while their files download.
+    /// gets ready to load them while their files download. What the store
+    /// resolved with other faces goes ([`forget_resolved`](Self::forget_resolved)),
+    /// with the faces it loaded but the device's; equal faces, as a style
+    /// that loads again has, change nothing.
     pub(crate) fn set_font_faces(&mut self, faces: Option<Arc<FontFaces>>) {
         let has_faces = faces.as_ref().is_some_and(|faces| !faces.is_empty());
-        let same = match (&self.font_faces, &faces) {
-            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
-            (None, None) => true,
-            _ => false,
-        };
-        if !same {
-            self.revision += 1;
-            self.shaping_revision += 1;
-            self.shape_cache.clear(self.shaping_revision);
-            // Style face IDs can be reassigned when the style changes; keep
-            // only loaded device fonts and invalidate style font-face ranges
-            // so the new style's faces are requested and loaded.
+        if !same_font_faces(self.font_faces.as_ref(), faces.as_ref()) {
+            // A style's face types can be other faces' in the next style.
             let device_faces = &self.device_faces;
             let is_device = |font: GlyphFont| device_faces.iter().any(|face| face.font == font);
             self.shapers.retain(|font, _| is_device(*font));
             self.face_glyphs.retain(|id, _| is_device(id.font));
-            self.deferred_responses.retain(|(_, _, range, _)| is_device(range.font));
-            for entry in self.entries.values_mut() {
-                entry.ranges.retain(|range, _| range.font == GlyphFont::FontPBF || is_device(range.font));
-                entry.glyphs.retain(|id, _| id.font == GlyphFont::FontPBF || is_device(id.font));
-                entry.no_local.clear();
-            }
+            self.forget_resolved();
         }
         self.font_faces = faces;
         if has_faces {
@@ -1360,9 +1386,10 @@ fn clusters(text: &[char]) -> impl Iterator<Item = &[char]> {
 /// What `response`, which isn't a not-modified one, brought: `None` when it
 /// had no content.
 fn font_data(response: Response) -> Result<Option<FontData>, Error> {
-    match response.error {
-        Some(error) => Err(Error::failed(error.message)),
-        None => Ok((!response.no_content).then(|| FontData::from(response.data.unwrap_or_default()))),
+    match response.body {
+        ResponseBody::Error(error) => Err(Error::failed(error.message)),
+        ResponseBody::Data(data) => Ok(Some(FontData::from(data))),
+        ResponseBody::NoContent | ResponseBody::AbsentTile | ResponseBody::NotModified => Ok(None),
     }
 }
 

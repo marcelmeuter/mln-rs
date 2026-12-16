@@ -18,10 +18,10 @@ pub struct Variant {
     pub defines: String,
 }
 
-/// The `#define` lines of `ProgramParameters(1.0)`, the defines of the
-/// projection `variant`, and a uniform define per name.
+/// The `#define` lines of the projection `variant`, and a uniform define per
+/// name.
 fn defines<'a>(program: &Program, variant: ProjectionVariant, uniforms: impl IntoIterator<Item = &'a str>) -> String {
-    let mut defines = "#define DEVICE_PIXEL_RATIO 1.0\n".to_owned();
+    let mut defines = String::new();
     if program.clip_layer_depth {
         let _ = writeln!(defines, "#define CLIP_LAYER_DEPTH");
     }

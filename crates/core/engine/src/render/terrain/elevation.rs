@@ -14,19 +14,19 @@ use mln_style::sort;
 use mln_style::tile_id::CanonicalTileID;
 use smallvec::SmallVec;
 
-use crate::camera::{Elevation, TileCoordinate, TileProjector, VerticalPerspectiveProjection, View};
+use crate::camera::{Elevation, TileProjector, VerticalPerspectiveProjection, View};
 use crate::geo::ScreenCoordinate;
 use crate::render::terrain::cover::{TerrainCover, dem_contents, place_in, world_copy};
 use crate::tile::dem::{self, DemCoords, DemUnpack};
-use crate::tile::{OverscaledTileID, UnwrappedTileID};
+use crate::tile::{DataTileID, OverscaledTileID, UnwrappedTileID};
 use crate::tile_store::dem::DemContents;
 use crate::tile_store::source_tiles::SourceTiles;
 
 /// The DEM a terrain tile drew with.
 struct DrawnDem {
     /// The DEM tile it read.
-    id: OverscaledTileID,
-    /// The DEM tile's bordered image, `dim + 2` texels a side.
+    id: DataTileID,
+    /// The DEM tile's bordered image, `dim + 4` texels a side.
     image: Arc<PremultipliedImage>,
     /// Monotonic identity of `image`'s contents.
     image_id: u64,
@@ -42,7 +42,7 @@ struct DrawnDem {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct DrawnTileStamp {
     tile: OverscaledTileID,
-    dem: Option<(OverscaledTileID, DemCoords, u64)>,
+    dem: Option<(DataTileID, DemCoords, u64)>,
 }
 
 /// Identity of the subset of a [`TerrainElevation`] surface that overlaps one
@@ -53,6 +53,7 @@ pub(crate) struct TileGroundStamp {
     unpack: DemUnpack,
     exaggeration_bits: u32,
     valid_y_bits: (u64, u64),
+    full_globe: bool,
     tiles: SmallVec<[DrawnTileStamp; 4]>,
 }
 
@@ -93,6 +94,10 @@ pub struct TerrainElevation {
     exaggeration: f32,
     /// How the map's lng/lat maps to the world square the tiles are in.
     world: WorldMapping,
+    /// Whether the terrain cover is on the full globe (`projection_transition >= 1`),
+    /// where every drawn tile has wrap 0 and every world copy maps onto the same
+    /// sphere.
+    full_globe: bool,
     /// The DEM tiles with data that the terrain's source held when this
     /// ground was made, drawn or not, by their id, and their zoom levels,
     /// finest first ([`Elevation::clearance_at`]).
@@ -110,9 +115,121 @@ impl fmt::Debug for TerrainElevation {
     }
 }
 
+fn tile_elevation_range(tile: &DrawnTile, exaggeration: f32) -> (f64, f64) {
+    tile.dem.as_ref().map_or((0.0, 0.0), |dem| {
+        let (min, max) = (f64::from(dem.min * exaggeration), f64::from(dem.max * exaggeration));
+        (min.min(max), min.max(max))
+    })
+}
+
+fn drawn_tile_overlap_uv(
+    id: OverscaledTileID,
+    full_globe: bool,
+    qx0: f64,
+    qy0: f64,
+    qx1: f64,
+    qy1: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    let dtiles = (1u64 << id.canonical.z) as f64;
+    let dx0 = f64::from(id.wrap) + f64::from(id.canonical.x) / dtiles;
+    let dx1 = f64::from(id.wrap) + (f64::from(id.canonical.x) + 1.0) / dtiles;
+    let dy0 = f64::from(id.canonical.y) / dtiles;
+    let dy1 = (f64::from(id.canonical.y) + 1.0) / dtiles;
+    if dy0 > qy1 || dy1 < qy0 {
+        return None;
+    }
+    let (ix0, ix1) = if full_globe {
+        if qx1 - qx0 >= 1.0 {
+            (dx0, dx1)
+        } else {
+            let c0 = qx0.floor();
+            let c1 = qx1.floor();
+            let o0 = (dx0 + c0 <= qx1 && dx1 + c0 >= qx0).then(|| ((dx0 + c0).max(qx0) - c0, (dx1 + c0).min(qx1) - c0));
+            let o1 = (c1 != c0 && dx0 + c1 <= qx1 && dx1 + c1 >= qx0)
+                .then(|| ((dx0 + c1).max(qx0) - c1, (dx1 + c1).min(qx1) - c1));
+            match (o0, o1) {
+                (Some((a0, a1)), Some((b0, b1))) => (a0.min(b0), a1.max(b1)),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => return None,
+            }
+        }
+    } else if dx0 <= qx1 && dx1 >= qx0 {
+        (dx0.max(qx0), dx1.min(qx1))
+    } else {
+        return None;
+    };
+    let span = dx1 - dx0;
+    let u0 = ((ix0 - dx0) / span).clamp(0.0, 1.0);
+    let u1 = ((ix1 - dx0) / span).clamp(0.0, 1.0);
+    let v0 = ((dy0.max(qy0) - dy0) / span).clamp(0.0, 1.0);
+    let v1 = ((dy1.min(qy1) - dy0) / span).clamp(0.0, 1.0);
+    Some((u0, v0, u1, v1))
+}
+
+fn drawn_tile_overlaps_box(id: OverscaledTileID, full_globe: bool, qx0: f64, qy0: f64, qx1: f64, qy1: f64) -> bool {
+    drawn_tile_overlap_uv(id, full_globe, qx0, qy0, qx1, qy1).is_some()
+}
+
+/// Conservative min/max exaggerated elevation across every DEM texel that
+/// bilinear sampling over `uv` in `[u0..=u1, v0..=v1]` can touch. Returns
+/// `None` when the sub-rectangle exceeds the per-tile scan cap so callers fall
+/// back to the precomputed tile-wide `(dem.min, dem.max)`.
+fn dem_subrect_range(
+    dem: &DrawnDem,
+    unpack: DemUnpack,
+    exaggeration: f32,
+    u0: f64,
+    v0: f64,
+    u1: f64,
+    v1: f64,
+) -> Option<(f64, f64)> {
+    const MAX_SCAN_TEXELS: usize = 2048;
+
+    let dim = f64::from(dem.dim);
+    let stride = dem.dim as usize + 2 * crate::tile::dem_data::DEMData::BORDER as usize;
+    let last = stride.checked_sub(1)?;
+    let last_f = last as f64;
+    let scale = f64::from(dem.coords.scale);
+    let ox = f64::from(dem.coords.offset[0]);
+    let oy = f64::from(dem.coords.offset[1]);
+
+    // Match `crate::tile::dem::sample`: `coord = (uv * scale + offset) * dim + 1.5`,
+    // touching integer texels `floor(coord)` and `floor(coord) + 1`.
+    let cx0 = (u0 * scale + ox) * dim + 1.5;
+    let cx1 = (u1 * scale + ox) * dim + 1.5;
+    let cy0 = (v0 * scale + oy) * dim + 1.5;
+    let cy1 = (v1 * scale + oy) * dim + 1.5;
+
+    let tx0 = (cx0.floor().clamp(0.0, last_f)) as usize;
+    let tx1 = ((cx1.floor() + 1.0).clamp(0.0, last_f)) as usize;
+    let ty0 = (cy0.floor().clamp(0.0, last_f)) as usize;
+    let ty1 = ((cy1.floor() + 1.0).clamp(0.0, last_f)) as usize;
+
+    let count = (tx1 - tx0 + 1).checked_mul(ty1 - ty0 + 1)?;
+    if count > MAX_SCAN_TEXELS || dem.image.data.len() < stride * stride * 4 {
+        return None;
+    }
+
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    let data = &dem.image.data;
+    for y in ty0..=ty1 {
+        let row = y * stride;
+        for x in tx0..=tx1 {
+            let start = (row + x) * 4;
+            let texel = [data[start], data[start + 1], data[start + 2], data[start + 3]];
+            let h = unpack.decode(texel) * exaggeration;
+            lo = lo.min(h);
+            hi = hi.max(h);
+        }
+    }
+    (lo.is_finite() && hi.is_finite()).then_some((f64::from(lo), f64::from(hi)))
+}
+
 /// The DEM that a tile of `cover` bound, as `dem`, the terrain source's
 /// tiles, hold it.
-fn drawn_dem(dem: Option<&SourceTiles>, bound: Option<(OverscaledTileID, DemCoords)>) -> Option<DrawnDem> {
+fn drawn_dem(dem: Option<&SourceTiles>, bound: Option<(DataTileID, DemCoords)>) -> Option<DrawnDem> {
     let (id, coords) = bound?;
     let data = dem_contents(dem?.tile(&id)?)?.dem();
     let dim = u32::try_from(data.dim).ok()?;
@@ -135,7 +252,7 @@ impl TerrainElevation {
             .chain(cover.center.iter().map(|tile| (tile, false)))
             .map(|(tile, drawn)| DrawnTile { id: tile.id, dem: drawn_dem(dem, tile.dem), drawn })
             .collect();
-        TerrainElevation::of_drawn(tiles, unpack, exaggeration, cover.world.clone())
+        TerrainElevation::of_drawn(tiles, unpack, exaggeration, cover.world.clone(), cover.full_globe)
     }
 
     /// The ground of a frame that drew `tile` alone, over `dem`, the DEM
@@ -155,14 +272,20 @@ impl TerrainElevation {
         let (tiles, mask) = ((1u32 << dz) as f32, (1u32 << dz) - 1);
         let (x, y) = ((tile.canonical.x & mask) as f32, (tile.canonical.y & mask) as f32);
         let coords = DemCoords { scale: 1.0 / tiles, offset: [x / tiles, y / tiles] };
-        let dem_tile = DrawnDem { id: dem_id, image, image_id: dem.image_id(), dim, coords, min, max };
+        let dem_tile = DrawnDem { id: dem_id.data_id(), image, image_id: dem.image_id(), dim, coords, min, max };
         let tiles = vec![DrawnTile { id: tile, dem: Some(dem_tile), drawn: true }];
-        TerrainElevation::of_drawn(tiles, DemUnpack::of(dem.encoding), exaggeration, WorldMapping::default())
+        TerrainElevation::of_drawn(tiles, DemUnpack::of(dem.encoding), exaggeration, WorldMapping::default(), false)
     }
 
     /// The ground of `tiles`, nearest the center first, decoded by `unpack`
     /// and raised by `exaggeration`, in the world square of `world`.
-    fn of_drawn(tiles: Vec<DrawnTile>, unpack: DemUnpack, exaggeration: f32, world: WorldMapping) -> TerrainElevation {
+    fn of_drawn(
+        tiles: Vec<DrawnTile>,
+        unpack: DemUnpack,
+        exaggeration: f32,
+        world: WorldMapping,
+        full_globe: bool,
+    ) -> TerrainElevation {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let mut index = HashMap::default();
         let mut copies = HashMap::default();
@@ -174,10 +297,7 @@ impl TerrainElevation {
             if !zooms.contains(&tile.id.canonical.z) {
                 zooms.push(tile.id.canonical.z);
             }
-            let (min, max) = tile.dem.as_ref().map_or((0.0, 0.0), |dem| {
-                let (min, max) = (f64::from(dem.min * exaggeration), f64::from(dem.max * exaggeration));
-                (min.min(max), min.max(max))
-            });
+            let (min, max) = tile_elevation_range(tile, exaggeration);
             range = Some(range.map_or((min, max), |(low, high)| (low.min(min), high.max(max))));
         }
         sort::sort_by(&mut zooms, |a, b| b.cmp(a));
@@ -193,6 +313,7 @@ impl TerrainElevation {
             unpack,
             exaggeration,
             world,
+            full_globe,
             clearance,
             clearance_zooms,
         }
@@ -202,6 +323,38 @@ impl TerrainElevation {
     #[must_use]
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Conservative exaggerated elevation bounds `(min_m, max_m)` across the
+    /// portions of all drawn terrain tiles intersecting the normalized
+    /// world-square box `[min_x..=max_x, min_y..=max_y]`, or `None` if no drawn
+    /// tile overlaps.
+    ///
+    /// When a coarse DEM tile only partially overlaps the box (for example a
+    /// zoomed-in viewport inside a low-zoom DEM tile), scans the exact DEM
+    /// texels covering the clipped overlap so bounds stay tight without missing
+    /// intervening hills.
+    #[must_use]
+    pub(crate) fn range_in_world_box(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Option<(f64, f64)> {
+        let qy0 = min_y.clamp(0.0, 1.0);
+        let qy1 = max_y.clamp(0.0, 1.0);
+        let mut range: Option<(f64, f64)> = None;
+        for drawn in self.tiles.iter().filter(|drawn| drawn.drawn) {
+            let Some((u0, v0, u1, v1)) = drawn_tile_overlap_uv(drawn.id, self.full_globe, min_x, qy0, max_x, qy1)
+            else {
+                continue;
+            };
+            let (min, max) = match &drawn.dem {
+                None => (0.0, 0.0),
+                Some(_) if u0 <= 0.0 && u1 >= 1.0 && v0 <= 0.0 && v1 >= 1.0 => {
+                    tile_elevation_range(drawn, self.exaggeration)
+                }
+                Some(dem) => dem_subrect_range(dem, self.unpack, self.exaggeration, u0, v0, u1, v1)
+                    .unwrap_or_else(|| tile_elevation_range(drawn, self.exaggeration)),
+            };
+            range = Some(range.map_or((min, max), |(low, high)| (low.min(min), high.max(max))));
+        }
+        range
     }
 
     /// Identity of the drawn terrain tiles overlapping the inclusive tile-unit
@@ -216,12 +369,7 @@ impl TerrainElevation {
 
         let mut matched: SmallVec<[DrawnTileStamp; 4]> = SmallVec::new();
         for drawn in self.tiles.iter().filter(|drawn| drawn.drawn) {
-            let dtiles = (1u64 << drawn.id.canonical.z) as f64;
-            let dx0 = f64::from(drawn.id.wrap) + f64::from(drawn.id.canonical.x) / dtiles;
-            let dx1 = f64::from(drawn.id.wrap) + (f64::from(drawn.id.canonical.x) + 1.0) / dtiles;
-            let dy0 = f64::from(drawn.id.canonical.y) / dtiles;
-            let dy1 = (f64::from(drawn.id.canonical.y) + 1.0) / dtiles;
-            if dx0 <= qx1 && dx1 >= qx0 && dy0 <= qy1 && dy1 >= qy0 {
+            if drawn_tile_overlaps_box(drawn.id, self.full_globe, qx0, qy0, qx1, qy1) {
                 let dem = drawn.dem.as_ref().map(|d| (d.id, d.coords, d.image_id));
                 matched.push(DrawnTileStamp { tile: drawn.id, dem });
             }
@@ -232,6 +380,7 @@ impl TerrainElevation {
             unpack: self.unpack,
             exaggeration_bits: self.exaggeration.to_bits(),
             valid_y_bits: (valid.min.y.to_bits(), valid.max.y.to_bits()),
+            full_globe: self.full_globe,
             tiles: matched,
         }
     }
@@ -290,6 +439,7 @@ impl TerrainElevation {
         self.unpack == other.unpack
             && self.exaggeration == other.exaggeration
             && self.world == other.world
+            && self.full_globe == other.full_globe
             && self.tiles.len() == other.tiles.len()
             && self.tiles.iter().zip(&other.tiles).all(|(a, b)| same_tile(a, b))
     }
@@ -343,7 +493,7 @@ impl TerrainElevation {
     /// order, give them, which the index must agree with.
     #[cfg(test)]
     pub(crate) fn scanned(&self, location: LatLng) -> (Option<f64>, Option<f64>) {
-        let world = TileCoordinate::from_lat_lng(0.0, &location).p;
+        let world = self.world.world_from_lat_lng(&location);
         let found = self.tiles.iter().find_map(|tile| {
             let [u, v] = place_in(tile.id.canonical, [world.x, world.y])?;
             Some((tile, [u as f32, v as f32]))
@@ -356,10 +506,14 @@ impl TerrainElevation {
     #[cfg(test)]
     pub(crate) fn scanned_surface(&self, world: DVec2) -> Option<f64> {
         let copy = world_copy(world.x).0;
-        let found = self.tiles.iter().filter(|tile| tile.drawn && f64::from(tile.id.wrap) == copy).find_map(|tile| {
-            let [u, v] = place_in(tile.id.canonical, [world.x, world.y])?;
-            Some((tile, [u as f32, v as f32]))
-        });
+        let found = self
+            .tiles
+            .iter()
+            .filter(|tile| tile.drawn && (self.full_globe || f64::from(tile.id.wrap) == copy))
+            .find_map(|tile| {
+                let [u, v] = place_in(tile.id.canonical, [world.x, world.y])?;
+                Some((tile, [u as f32, v as f32]))
+            });
         let (tile, uv) = found?;
         Some(self.height_of(tile, uv))
     }
@@ -394,7 +548,7 @@ pub(crate) fn dem_height(
     unpack: DemUnpack,
     exaggeration: f32,
 ) -> f64 {
-    let stride = dim as usize + 2;
+    let stride = dim as usize + 2 * crate::tile::dem_data::DEMData::BORDER as usize;
     let texel = |x: u32, y: u32| {
         let start = (y as usize * stride + x as usize) * 4;
         let texel: [u8; 4] = image.data[start..start + 4].try_into().unwrap_or_default();
@@ -481,7 +635,7 @@ impl<'a> TileGround<'a> {
                 view.globe_camera_position(),
             )
         } else {
-            let Some((near, _)) = view.line_of_sight(&ScreenCoordinate::new(screen.x, view_height - screen.y)) else {
+            let Some((near, _)) = view.line_of_sight(&screen) else {
                 return 1.0;
             };
             let [x, y] = to_tile(near.x, near.y);
@@ -495,7 +649,7 @@ impl<'a> TileGround<'a> {
             let (radius, n) = (q.length(), q.normalize());
             let location =
                 LatLng::saturating(n.y.asin().to_degrees(), n.x.atan2(n.z).to_degrees(), WrapMode::Unwrapped);
-            let p = TileCoordinate::from_lat_lng(0.0, &location).p;
+            let p = view.world().world_from_lat_lng(&location);
             // In the world copy of the point.
             let x = p.x + (point_x - p.x).round();
             (to_tile(x, p.y), (radius - 1.0) * VerticalPerspectiveProjection::GLOBE_RADIUS_METERS)
@@ -537,8 +691,8 @@ impl<'a> TileGround<'a> {
         // Partly hidden, averaged with the screen point 0.01 clip units
         // above, where the line of sight meets the nearest ground the frame
         // drew; 1 where that point is outside the view or meets none.
-        let above = ScreenCoordinate::new(screen.x, view_height - screen.y + 0.005 * view_height);
-        let hit = if above.y <= view_height { view.ground_under(&above, self.ground) } else { None };
+        let above = ScreenCoordinate::new(screen.x, screen.y - 0.005 * view_height);
+        let hit = if above.y >= 0.0 { view.ground_at_pixel(&above, self.ground) } else { None };
         let above = match hit {
             Some(hit) => {
                 // On the globe, in the world copy of the point.
@@ -553,6 +707,10 @@ impl<'a> TileGround<'a> {
 }
 
 impl Elevation for TerrainElevation {
+    fn world(&self) -> WorldMapping {
+        self.world.clone()
+    }
+
     fn at(&self, location: LatLng) -> Option<f64> {
         let (tile, uv) = self.tile_at_location(location)?;
         Some(self.height_of(tile, uv))
@@ -576,7 +734,7 @@ impl Elevation for TerrainElevation {
         if !(valid.min.y..=valid.max.y).contains(&world.y) {
             return None;
         }
-        let (tile, uv) = self.drawn_tile_at(world, true)?;
+        let (tile, uv) = self.drawn_tile_at(world, !self.full_globe)?;
         Some(self.height_of(tile, uv))
     }
 
@@ -589,7 +747,7 @@ impl Elevation for TerrainElevation {
         }
         // The drawn tile's DEM, where the clearance's tiles have none.
         self.finest_height(world).or_else(|| {
-            let (tile, uv) = self.drawn_tile_at(world, true)?;
+            let (tile, uv) = self.drawn_tile_at(world, !self.full_globe)?;
             tile.dem.as_ref().map(|dem| self.height(dem, uv))
         })
     }
@@ -621,6 +779,7 @@ mod tests {
             dem_tiles: Vec::new(),
             ranges: ElevationRanges::default(),
             world: WorldMapping::default(),
+            full_globe: false,
         };
         let ground = TerrainElevation::new(&cover, None, DemUnpack::of(RasterEncoding::Terrarium), 1.0);
         for copy in [i16::MAX, i16::MIN] {
@@ -644,6 +803,7 @@ mod tests {
             dem_tiles: Vec::new(),
             ranges: ElevationRanges::default(),
             world: WorldMapping::default(),
+            full_globe: false,
         };
         let ground = TerrainElevation::new(&cover, None, DemUnpack::of(RasterEncoding::Terrarium), 1.0);
         let point = DVec2::new(0.5, 0.5);
@@ -664,12 +824,13 @@ mod tests {
             dem_tiles: Vec::new(),
             ranges: ElevationRanges::default(),
             world: WorldMapping::default(),
+            full_globe: false,
         };
         let mut ground = TerrainElevation::new(&cover, None, DemUnpack::of(RasterEncoding::Terrarium), 1.0);
-        // Terrarium heights everywhere in a DEM of 4 pixels a side.
+        // Terrarium heights everywhere in a DEM of 4 pixels a side (with a 2-pixel border).
         let dem = |[red, green]: [u8; 2]| {
-            let texels = [red, green, 0, 255].repeat(6 * 6);
-            (Arc::new(PremultipliedImage::from_vec(mln_style::size::Size::new(6, 6), texels)), 4)
+            let texels = [red, green, 0, 255].repeat(8 * 8);
+            (Arc::new(PremultipliedImage::from_vec(mln_style::size::Size::new(8, 8), texels)), 4)
         };
         ground.clearance.insert(CanonicalTileID::new(1, 0, 0), dem([131, 232]));
         ground.clearance.insert(CanonicalTileID::new(2, 0, 0), dem([135, 208]));
@@ -697,6 +858,7 @@ mod tests {
             dem_tiles: Vec::new(),
             ranges: ElevationRanges::default(),
             world: WorldMapping::default(),
+            full_globe: false,
         };
         let ground = TerrainElevation::new(&cover, None, DemUnpack::of(RasterEncoding::Terrarium), 1.0);
         let z32_center = UnwrappedTileID::with_wrap(0, CanonicalTileID::new(32, 1u32 << 31, 1u32 << 31));
@@ -723,6 +885,7 @@ mod tests {
             dem_tiles: Vec::new(),
             ranges: ElevationRanges::default(),
             world: WorldMapping::default(),
+            full_globe: false,
         };
         let target = UnwrappedTileID::with_wrap(0, CanonicalTileID::new(2, 0, 0));
         let bounds = ([0, 0], [8192, 8192]);
@@ -747,5 +910,101 @@ mod tests {
         assert_eq!(g1.tile_stamp(target, bounds), g2.tile_stamp(target, bounds), "unrelated tile keeps stamp");
         assert_ne!(g1.tile_stamp(target, bounds), g3.tile_stamp(target, bounds), "adjacent tile on edge changes stamp");
         assert_ne!(g1.tile_stamp(target, bounds), g4.tile_stamp(target, bounds), "exaggeration changes stamp");
+    }
+
+    /// On the full globe, a tile's buffer that crosses the antimeridian depends
+    /// on the wrap-0 terrain tile on the far side of the seam.
+    #[test]
+    fn tile_stamp_on_full_globe_matches_across_antimeridian() {
+        let tile = |z, x, y| TerrainTile { id: OverscaledTileID::new(z, 0, CanonicalTileID::new(z, x, y)), dem: None };
+        let cover_of = |tiles| TerrainCover {
+            source_id: "dem".to_owned(),
+            tile_size: 512,
+            tiles,
+            center: None,
+            dem_tiles: Vec::new(),
+            ranges: ElevationRanges::default(),
+            world: WorldMapping::default(),
+            full_globe: true,
+        };
+        let target = UnwrappedTileID::with_wrap(0, CanonicalTileID::new(2, 0, 0));
+        let buffered = ([-64, 0], [8192, 8192]);
+        let g1 =
+            TerrainElevation::new(&cover_of(vec![tile(2, 0, 0)]), None, DemUnpack::of(RasterEncoding::Terrarium), 1.0);
+        let g2 = TerrainElevation::new(
+            &cover_of(vec![tile(2, 0, 0), tile(2, 3, 0)]),
+            None,
+            DemUnpack::of(RasterEncoding::Terrarium),
+            1.0,
+        );
+        assert_ne!(
+            g1.tile_stamp(target, buffered),
+            g2.tile_stamp(target, buffered),
+            "tile across antimeridian overlaps west buffer"
+        );
+    }
+
+    /// `range_in_world_box` scans the DEM texels covering a partial overlap so
+    /// an interior peak is captured conservatively while distant peaks outside
+    /// the queried box do not inflate the elevation range.
+    #[test]
+    fn range_in_world_box_captures_interior_peak_and_excludes_distant_peak() {
+        use crate::tile::dem_data::DEMData;
+
+        let dim = 16usize;
+        let encode_terrarium = |meters: f32| -> [u8; 4] {
+            let v = (meters + 32768.0).clamp(0.0, 65535.99);
+            let r = (v / 256.0).floor() as u8;
+            let g = (v % 256.0).floor() as u8;
+            let b = ((v - v.floor()) * 256.0).floor() as u8;
+            [r, g, b, 255]
+        };
+        let mut pixels = vec![0u8; dim * dim * 4];
+        for y in 0..dim {
+            for x in 0..dim {
+                // Interior hill at (4, 4) = 500 m; distant peak at (14, 14) = 3000 m; valley = 100 m.
+                let h = if (x, y) == (4, 4) {
+                    500.0
+                } else if (x, y) == (14, 14) {
+                    3000.0
+                } else {
+                    100.0
+                };
+                let start = (y * dim + x) * 4;
+                pixels[start..start + 4].copy_from_slice(&encode_terrarium(h));
+            }
+        }
+        let image = PremultipliedImage::from_vec(mln_style::size::Size::new(dim as u32, dim as u32), pixels);
+        let dem = DEMData::new(&image, RasterEncoding::Terrarium).expect("valid DEM");
+        let id = OverscaledTileID::new(0, 0, CanonicalTileID::new(0, 0, 0));
+        let (min, max) = dem.range();
+        let drawn_dem = DrawnDem {
+            id: id.data_id(),
+            image: Arc::clone(dem.shared_image()),
+            image_id: dem.image_id(),
+            dim: dim as u32,
+            coords: DemCoords::OWN,
+            min,
+            max,
+        };
+        let ground = TerrainElevation::of_drawn(
+            vec![DrawnTile { id, dem: Some(drawn_dem), drawn: true }],
+            DemUnpack::of(RasterEncoding::Terrarium),
+            1.0,
+            WorldMapping::default(),
+            false,
+        );
+
+        // Query box over the northwest quadrant [0.0..0.5, 0.0..0.5] contains the
+        // 500 m interior hill (even though its edges and center are 100 m) and
+        // excludes the 3000 m distant peak at (14, 14).
+        let (lo, hi) = ground.range_in_world_box(0.0, 0.0, 0.5, 0.5).expect("overlaps tile");
+        assert!((lo - 100.0).abs() < 1.0, "expected valley floor ~100 m, got {lo}");
+        assert!((hi - 500.0).abs() < 1.0, "expected interior peak ~500 m, got {hi}");
+
+        // Full-tile query returns the complete range including the 3000 m peak.
+        let (full_lo, full_hi) = ground.range_in_world_box(0.0, 0.0, 1.0, 1.0).expect("overlaps tile");
+        assert!((full_lo - 100.0).abs() < 1.0, "expected full lo ~100 m, got {full_lo}");
+        assert!((full_hi - 3000.0).abs() < 1.0, "expected full hi ~3000 m, got {full_hi}");
     }
 }

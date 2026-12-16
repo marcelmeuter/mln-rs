@@ -7,9 +7,7 @@
 
 use mln_wire::Wire;
 
-// ---------------------------------------------------------------------------
 // Shared value types
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Wire)]
 pub struct WireColor {
@@ -224,6 +222,12 @@ pub struct WireViewInfo {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Wire)]
+pub struct WireGroundFrame {
+    pub east: WireVec2,
+    pub north: WireVec2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Wire)]
 pub struct WireProjectedPoint {
     pub clip_x: f64,
     pub clip_y: f64,
@@ -237,6 +241,7 @@ pub enum WireColorMode {
     Unblended,
     Additive,
     Disabled,
+    DestinationOver,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Wire)]
@@ -289,7 +294,6 @@ pub struct WireDrawOptions {
 pub enum WireTextureFormat {
     Rgba8Unorm,
     R8Unorm,
-    A8Unorm,
     R16Float,
     R32Float,
     Rgba16Float,
@@ -430,9 +434,7 @@ pub struct WireLoadedFeatureInfo {
     pub id: Option<WireFeatureId>,
 }
 
-// ---------------------------------------------------------------------------
 // Generic small request / reply envelopes
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq, Wire)]
 pub struct NameReq {
@@ -516,9 +518,7 @@ pub struct VertexStreamInfo {
     pub stride: u32,
 }
 
-// ---------------------------------------------------------------------------
 // GroundHeights
-// ---------------------------------------------------------------------------
 
 /// `HOST_OP_GROUND_HEIGHTS_APPLY` (`payload` holds packed `PointI16` centers).
 #[derive(Clone, Debug, PartialEq, Eq, Wire)]
@@ -530,9 +530,7 @@ pub struct GroundHeightsApplyReq {
     pub attribute_name: String,
 }
 
-// ---------------------------------------------------------------------------
 // EvaluatedLayer & EvaluateCx
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Wire)]
 pub enum EvaluatedPaintQuery {
@@ -582,9 +580,7 @@ pub struct EvalCompiledExprReq {
     pub fallback: CompiledExprValue,
 }
 
-// ---------------------------------------------------------------------------
 // View & Frame
-// ---------------------------------------------------------------------------
 
 /// `HOST_OP_VIEW_PROJECT_TILE_POINT`.
 #[derive(Clone, Copy, Debug, PartialEq, Wire)]
@@ -617,6 +613,7 @@ pub struct FrameMetaReply {
     pub info: WireFrameInfo,
     pub view_handle: u64,
     pub light: WireLightInfo,
+    pub shadow: Option<WireShadowFrame>,
 }
 
 /// `HOST_OP_FRAME_TILE_PROJECTION`.
@@ -641,9 +638,27 @@ pub struct GroundHeightF32Req {
     pub y: f32,
 }
 
-// ---------------------------------------------------------------------------
+/// Wire representation of per-frame shadow parameters and affine receiver.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Wire)]
+pub struct WireShadowFrame {
+    pub intensity: f32,
+    pub ground_darkening: f32,
+    pub normal_bias_m: f32,
+    pub depth_bias: f32,
+    pub slope_bias: f32,
+    pub texel_size: f32,
+    pub flat_z: [f32; 4],
+    pub globe_rows: [[f32; 4]; 3],
+}
+
+/// Wire representation of `mln_plugin::ShadowTileReceiver` (`HOST_OP_FRAME_SHADOW_TILE_RECEIVER`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Wire)]
+pub struct WireShadowTileReceiver {
+    pub flat: [f32; 4],
+    pub globe: [f32; 4],
+}
+
 // Tile & TileGeometry
-// ---------------------------------------------------------------------------
 
 /// `HOST_OP_TILE_INFO`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Wire)]
@@ -688,9 +703,7 @@ pub struct BinderStatsReq {
     pub paint_slot: u32,
 }
 
-// ---------------------------------------------------------------------------
 // UpdateCx & PrepareCx
-// ---------------------------------------------------------------------------
 
 /// `HOST_OP_UPDATE_CX_INFO`.
 #[derive(Clone, Debug, PartialEq, Eq, Wire)]
@@ -716,9 +729,7 @@ pub struct StyleImageReq {
     pub include_pixels: bool,
 }
 
-// ---------------------------------------------------------------------------
 // TileBuildCx & TileGeometryBuilder
-// ---------------------------------------------------------------------------
 
 /// `HOST_OP_TILE_BUILD_CX_INFO`.
 #[derive(Clone, Debug, PartialEq, Wire)]
@@ -768,9 +779,7 @@ pub struct AddVerticesReq {
     pub stride: u32,
 }
 
-// ---------------------------------------------------------------------------
 // Resources & Draws
-// ---------------------------------------------------------------------------
 
 /// `HOST_OP_RESOURCES_CREATE_VERTICES` (`payload` carries raw vertex bytes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Wire)]
@@ -851,6 +860,11 @@ pub struct TileDrawAt {
     pub projection: WireProjectionUbo,
 }
 
+/// Sentinel `target_handle` (`Some(SHADOW_DRAW_GROUP)`) selecting the
+/// depth-only shadow-caster draw group. Live offscreen target handles are
+/// always non-zero.
+pub const SHADOW_DRAW_GROUP: u64 = 0;
+
 /// `HOST_OP_DRAWS_PUSH` (`payload` carries concatenated block bytes described by
 /// `block_lengths`).
 #[derive(Clone, Debug, PartialEq, Wire)]
@@ -877,9 +891,7 @@ pub struct DrawsSetCompositeReq {
     pub composite: Option<WireComposite>,
 }
 
-// ---------------------------------------------------------------------------
 // Queries (HitCx & FrameQueryCx)
-// ---------------------------------------------------------------------------
 
 /// `HOST_OP_HIT_CX_INFO`.
 #[derive(Clone, Debug, PartialEq, Wire)]
@@ -964,9 +976,7 @@ pub struct GroundVisibilityReq {
     pub elevation_m: f64,
 }
 
-// ---------------------------------------------------------------------------
 // Style extensions (ExprCompileCx, StyleView & Routes)
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Wire)]
 pub enum CompiledExprKind {
@@ -1003,9 +1013,76 @@ pub struct RoutesRouteReq {
     pub target_name: String,
 }
 
-// ---------------------------------------------------------------------------
+/// Per-layer metadata returned by `HOST_OP_STYLE_VIEW_LAYER_INFOS`.
+#[derive(Clone, Debug, PartialEq, Wire)]
+pub struct StyleViewLayerInfo {
+    pub id: String,
+    pub layer_type: String,
+    pub source: Option<String>,
+    pub source_layer: Option<String>,
+    pub visible: bool,
+    pub min_zoom: f32,
+    pub max_zoom: f32,
+}
+
+/// How a feature transform behaves when its auxiliary source has zero features.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Wire)]
+pub enum WireEmptyAux {
+    #[default]
+    PassThrough,
+    Run,
+}
+
+/// Auxiliary source attachment inside `HOST_OP_TRANSFORM_PLAN_ATTACH`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Wire)]
+pub enum WireTransformAux {
+    #[default]
+    None,
+    Layer(String),
+    Source {
+        source: String,
+        source_layer: String,
+    },
+}
+
+/// `HOST_OP_TRANSFORM_PLAN_ATTACH` (`payload` carries raw `config` bytes).
+#[derive(Clone, Debug, PartialEq, Eq, Wire)]
+pub struct TransformPlanAttachReq {
+    pub target_layer: String,
+    pub aux: WireTransformAux,
+    pub empty_aux: WireEmptyAux,
+}
+
+/// `HOST_OP_TRANSFORM_CX_INFO` (`payload` carries raw `config` bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Wire)]
+pub struct TransformCxInfoReply {
+    pub tile_id: WireTileId,
+    pub zoom: f64,
+    pub feature_count: u32,
+    pub aux_feature_count: u32,
+}
+
+/// Reply for `HOST_OP_TRANSFORM_CX_LOAD_FEATURE` and
+/// `HOST_OP_TRANSFORM_CX_LOAD_AUX_FEATURE`.
+#[derive(Clone, Debug, PartialEq, Eq, Wire)]
+pub struct WireTransformFeatureInfo {
+    pub feature_index: u32,
+    pub feature_type: WireFeatureType,
+    pub ring_count: u32,
+    pub id: Option<WireFeatureId>,
+    pub bounds: Option<[i16; 4]>,
+}
+
+/// `HOST_OP_TRANSFORM_BUILDER_REPLACE_GEOMETRY` (`payload` carries packed
+/// little-endian `[i16; 2]` vertices across all rings in order).
+#[derive(Clone, Debug, PartialEq, Eq, Wire)]
+pub struct TransformBuilderReplaceGeometryReq {
+    pub feature_index: u32,
+    pub feature_type: WireFeatureType,
+    pub ring_lengths: Vec<u32>,
+}
+
 // Guest callback wire messages
-// ---------------------------------------------------------------------------
 
 /// `GUEST_OP_LAYER_DECODE_RESOURCE` (`payload` carries raw resource file bytes).
 #[derive(Clone, Debug, PartialEq, Eq, Wire)]
@@ -1080,13 +1157,11 @@ pub enum ExprEvalReply {
     Err(String),
 }
 
-// ---------------------------------------------------------------------------
 // Zero-allocation borrowed wire codecs for hot-path messages
 //
 // Each encoder/decoder below uses the exact same `mln_wire` byte layout as the
 // owned struct above, allowing callers to reuse scratch buffers and borrow
 // strings directly from the request slice.
-// ---------------------------------------------------------------------------
 
 /// Borrowed view of [`WireExprArg`] with identical `mln_wire` encoding.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1221,7 +1296,7 @@ pub fn decode_expr_eval_req_borrowed<'a, R>(
         }
         Ok(f(ExprEvalMeta { overload_index, camera, tile }, &stack_args[..arg_len]))
     } else {
-        let mut heap_args = Vec::with_capacity(arg_len.min(r.rest().len()));
+        let mut heap_args = Vec::with_capacity(arg_len);
         for _ in 0..arg_len {
             let Some(arg) = WireExprArgRef::read(&mut r) else {
                 return Err(crate::AbiError::WireDecode(crate::wire_error_str(r.error())));
@@ -1389,7 +1464,7 @@ pub fn decode_draws_push_borrowed<'p, R>(
         }
         Ok(f(target_handle, mesh_handle, tile, options, &stack_slices[..block_count]))
     } else {
-        let mut slices = Vec::with_capacity(block_count.min(r.rest().len()));
+        let mut slices = Vec::with_capacity(block_count);
         for _ in 0..block_count {
             let Some(len) = u32::read(&mut r) else {
                 return Err(crate::AbiError::WireDecode(crate::wire_error_str(r.error())));

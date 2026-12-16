@@ -1,10 +1,17 @@
-use mln_engine::layer::binders::LayerBinders;
-use mln_engine::layer::{Bucket as _, BucketGeometry, Upload, bucket_indexes};
+use std::sync::Arc;
+
+use mln_engine::layer::binders::{LayerBinders, PopulateContext};
+use mln_engine::layer::{Bucket as _, BucketGeometry, EvaluatedLayer, Upload, bucket_indexes};
+use mln_engine::text::atlas::ImagePositions;
 use mln_engine::tile::OverscaledTileID;
+use mln_style::conversion::{Convertible, Error as ConversionError};
 use mln_style::crs::WorldMapping;
 use mln_style::feature::Value;
 use mln_style::geometry::FeatureType;
-use mln_style::layers::line_layer_properties::LineLayoutProperties;
+use mln_style::layer::{LayerStyle, convert_layer};
+use mln_style::layers::Line;
+use mln_style::layers::line_layer_properties::{LineLayoutProperties, LinePaintProperties};
+use mln_style::property::evaluated::Evaluated;
 use mln_style::property::stage::PossiblyEvaluated;
 use mln_style::subdivision_granularity::SubdivisionGranularitySetting;
 use mln_style::tile_id::CanonicalTileID;
@@ -66,13 +73,9 @@ fn a_line_bucket_with_a_clipped_line_has_progress_for_every_vertex() {
 
 #[test]
 fn a_line_bucket_skips_lines_too_short_to_draw() {
-    for (kind, line) in [
-        (FeatureType::Point, &[(0, 0)][..]),
-        (FeatureType::LineString, &[(0, 0)]),
-        (FeatureType::Polygon, &[(0, 0), (1, 1)]),
-    ] {
-        assert!(!line_bucket(&[(kind, line)]).has_data(), "{kind:?} {line:?}");
-    }
+    assert!(!line_bucket(&[(FeatureType::Point, &[(0, 0)])]).has_data());
+    assert!(!line_bucket(&[(FeatureType::LineString, &[(0, 0)])]).has_data());
+    assert!(!line_bucket(&[(FeatureType::Polygon, &[(0, 0), (1, 1)])]).has_data());
     assert!(line_bucket(&[(FeatureType::LineString, &[(0, 0), (1, 1)])]).has_data());
 }
 
@@ -82,19 +85,14 @@ fn line_draws_build_from_the_counts_of_freed_indexes() {
     let index_count = bucket.triangles.len();
     with_resources(|res| {
         let mut geometry = BucketGeometry::default();
-        bucket.upload(&mut Upload::geometry(&mut geometry, &[], res));
+        bucket.upload(&mut Upload::geometry(&mut geometry, res));
 
-        // An earlier draw put the indexes in a buffer, which frees their CPU
-        // copy.
+        // Moving the indexes frees the bucket's CPU vector while keeping its
+        // count so a layer rebuilding its draws shares the stored handle.
+        assert!(bucket.triangles.is_moved() && bucket.triangles.data().is_empty());
+        assert_eq!(bucket.triangles.len(), index_count);
         let triangles = bucket_indexes(&geometry, &bucket.triangles).expect("moved");
-        let (_, kept, len) = res.test_upload_indexes(&triangles);
-        assert!(!kept);
-        assert_eq!(len, index_count);
-
-        // A layer that rebuilds its draws of the tile builds the segments
-        // from the counts.
-        let indexes = bucket_indexes(&geometry, &bucket.triangles).expect("moved");
-        assert_eq!(res.test_upload_indexes(&indexes).2, index_count);
+        assert_eq!(bucket_indexes(&geometry, &bucket.triangles), Some(triangles));
     });
 }
 
@@ -121,4 +119,58 @@ fn a_line_bucket_moves_its_rows_out_of_its_vertices_when_they_stop_fitting() {
     let rows: Vec<usize> = bucket.feature_rows.get_mut().iter().map(|vertex| vertex.row as usize).collect();
     assert_eq!(rows.len(), bucket.vertices.len());
     assert!(rows.iter().enumerate().all(|(vertex, &row)| row == vertex / 2));
+}
+
+/// The values of a line layer whose `line-offset` is its features' `offset`.
+fn layer_offset_by_feature() -> Arc<EvaluatedLayer<Line>> {
+    let json = serde_json::json!({
+        "type": "line", "id": "line", "source": "s", "paint": {"line-offset": ["get", "offset"]},
+    });
+    let mut error = ConversionError::default();
+    let layer = convert_layer(crate::registry().style(), &Convertible::from(&json), &mut error)
+        .unwrap_or_else(|| panic!("{}", error.message));
+    let style = LayerStyle::<Line>::recover_ref(&**layer.style()).expect("a line layer");
+    let evaluated = LinePaintProperties::<PossiblyEvaluated> {
+        line_offset: Evaluated::PerFeature {
+            expression: style.paint.line_offset.value.as_expression().expect("an expression").clone(),
+            default: LinePaintProperties::default_line_offset(),
+        },
+        ..LinePaintProperties::<PossiblyEvaluated>::default()
+    };
+    Arc::new(EvaluatedLayer::<Line>::with_paint(
+        LayerStyle::recover(layer.style()).unwrap(),
+        evaluated,
+        crate::registry().layer_type("line").expect("the line layer type"),
+    ))
+}
+
+#[test]
+fn a_query_reaches_the_lines_offset_farthest_either_way() {
+    let layer = layer_offset_by_feature();
+    let tile = OverscaledTileID::new(10, 0, CanonicalTileID::new(10, 0, 0));
+    let layout = LineLayoutProperties::<PossiblyEvaluated>::default();
+    let binders = LayerBinders::new(&[Arc::clone(&layer)], 10.0);
+    let mut bucket = LineBucket::new(layout, binders, tile, SubdivisionGranularitySetting::none());
+    let (canonical, world, positions) =
+        (CanonicalTileID::new(0, 0, 0), WorldMapping::default(), ImagePositions::default());
+    for (index, offset) in [-10.0, 2.0].into_iter().enumerate() {
+        let mut feature = TestFeature::new(FeatureType::LineString, &collection(&[&[(0, 0), (100, 0)]]));
+        feature.properties.insert("offset".to_owned(), Value::Double(offset));
+        add_feature(&mut bucket, &feature);
+        bucket.paint_property_binders.populate(
+            PopulateContext {
+                feature: &feature,
+                length: bucket.vertices.len(),
+                index,
+                pattern_positions: &positions,
+                pattern_dependencies: None,
+                canonical: &canonical,
+                world: &world,
+                formatted_section: &mln_style::expression::Value::Null,
+            },
+            None,
+        );
+    }
+    // These values have no width or translation: the radius is the offset's.
+    assert_eq!(bucket.query_radius(&layer), 10.0);
 }

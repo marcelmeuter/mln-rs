@@ -7,6 +7,13 @@
 //! to a shallow zoom up front, and deeper ones on request, from the nearest
 //! tile above that it kept the features of. [`cut_tile`] cuts one tile
 //! without an index.
+//!
+//! A tile of the index that holds a part of a polygon holds the polygon
+//! whole beside it, if it is under [`WHOLE_POLYGON_TILES`] tiles across and
+//! has no more points than a building's footprint
+//! ([`FeatureParts::whole_polygons`]): what a layer lays out over a whole
+//! polygon, such as a pitched roof, then comes out the same in each tile
+//! that the polygon reaches into.
 
 mod clip;
 mod convert;
@@ -16,8 +23,10 @@ mod simplify;
 
 use std::sync::Arc;
 
-use clip::clip as clip_axis;
+use clip::{NONE_WHOLE, clip as clip_axis};
 use geometry::{Bbox, Feature, X, Y};
+use mln_engine::tile::FeatureParts;
+use mln_engine::tile::cut::WHOLE_POLYGON_TILES;
 use mln_style::hash::HashMap;
 use output::Tile;
 use parking_lot::{Mutex, RwLock};
@@ -41,6 +50,17 @@ pub struct TileOptions {
 impl Default for TileOptions {
     fn default() -> Self {
         TileOptions { tolerance: 3.0, extent: 4096, buffer: 64, line_metrics: false }
+    }
+}
+
+impl TileOptions {
+    /// How many tiles across a polygon has to be for a tile that holds a
+    /// part of it not to hold the whole of it too: [`WHOLE_POLYGON_TILES`],
+    /// or fewer with a buffer so wide that a whole polygon reaching into it
+    /// could end past the coordinates a tile holds.
+    fn whole_polygon_tiles(&self) -> f64 {
+        let (extent, buffer) = (f64::from(self.extent), f64::from(self.buffer));
+        ((f64::from(i16::MAX) - buffer) / extent - 1.0).clamp(0.0, f64::from(WHOLE_POLYGON_TILES))
     }
 }
 
@@ -115,7 +135,7 @@ impl TileId {
 
 /// A tile that the index cut.
 struct Node {
-    features: Arc<TileFeatures>,
+    features: Arc<FeatureParts>,
     bbox: Bbox,
     /// The features it was cut from, while the tiles below it aren't cut.
     /// Cutting them holds the lock, so that they're cut once.
@@ -161,6 +181,12 @@ impl TileIndex {
     /// yet. Columns wrap around a world that wraps; in one that doesn't, a
     /// tile past the last column is empty.
     pub fn tile(&self, z: u8, x: u32, y: u32) -> Result<Arc<TileFeatures>, Error> {
+        self.parts(z, x, y).map(|parts| Arc::clone(&parts.features))
+    }
+
+    /// [`tile`](Self::tile), with the polygons whole that the tile holds a
+    /// part of.
+    pub fn parts(&self, z: u8, x: u32, y: u32) -> Result<Arc<FeatureParts>, Error> {
         if z > self.options.max_zoom {
             return Err(Error::ZoomPastMax(z));
         }
@@ -212,7 +238,8 @@ impl TileIndex {
         } else {
             options.tile.tolerance / (2f64.powi(i32::from(id.z)) * f64::from(options.tile.extent))
         };
-        let tile = Tile::new(features, id, options.tile.extent, tolerance, options.tile.line_metrics);
+        let whole_under = options.tile.whole_polygon_tiles() / 2f64.powi(i32::from(id.z));
+        let tile = Tile::new(features, id, options.tile.extent, tolerance, whole_under, options.tile.line_metrics);
         let mut bbox = Bbox::EMPTY;
         for feature in features {
             bbox.extend(feature.bbox);
@@ -225,7 +252,8 @@ impl TileIndex {
                 Some(target) => id.z < target.z && id.contains(target),
             };
         let source = if deeper && !cut_below { features.to_vec() } else { Vec::new() };
-        let node = Arc::new(Node { features: Arc::new(tile.features), bbox, source: Mutex::new(source) });
+        let parts = FeatureParts { features: Arc::new(tile.features), whole_polygons: tile.whole_polygons };
+        let node = Arc::new(Node { features: Arc::new(parts), bbox, source: Mutex::new(source) });
         // A request that finds the tile before the tiles below it are cut
         // waits for them.
         let cutting = cut_below.then(|| node.source.lock());
@@ -242,14 +270,16 @@ impl TileIndex {
         let line_metrics = self.options.tile.line_metrics;
         let z2 = 2f64.powi(i32::from(id.z));
         let p = 0.5 * f64::from(self.options.tile.buffer) / f64::from(self.options.tile.extent);
+        // The tiles below are half as wide.
+        let whole = 0.5 * self.options.tile.whole_polygon_tiles() / z2;
         for dx in 0..2 {
             let x = f64::from(id.x) + 0.5 * f64::from(dx);
-            let column =
-                clip_axis::<X>(features, (x - p) / z2, (x + 0.5 + p) / z2, bbox.min.x, bbox.max.x, line_metrics);
+            let (x1, x2) = ((x - p) / z2, (x + 0.5 + p) / z2);
+            let column = clip_axis::<X>(features, x1, x2, bbox.min.x, bbox.max.x, whole, line_metrics);
             for dy in 0..2 {
                 let y = f64::from(id.y) + 0.5 * f64::from(dy);
-                let quadrant =
-                    clip_axis::<Y>(&column, (y - p) / z2, (y + 0.5 + p) / z2, bbox.min.y, bbox.max.y, line_metrics);
+                let (y1, y2) = ((y - p) / z2, (y + 0.5 + p) / z2);
+                let quadrant = clip_axis::<Y>(&column, y1, y2, bbox.min.y, bbox.max.y, whole, line_metrics);
                 self.add(&quadrant, id.child(dx, dy), target);
             }
         }
@@ -258,8 +288,12 @@ impl TileIndex {
 
 /// Cuts tile `x`, `y` at zoom `z` from `features`, whose positions are their
 /// places in the world square, without an index. `wrap` also gives it what
-/// lies past the antimeridian, and `clip` cuts away what lies past its
-/// buffer.
+/// lies past the antimeridian. `clip` cuts away what lies past its buffer;
+/// without it, the tile also keeps what lies farther, up to the coordinates
+/// that its layers' vertices hold, which is about two tiles before its edges
+/// and one after them. A vertex past those would move onto them one axis at
+/// a time, and bend its line. The tile has no polygon whole beside a part of it, as an index's
+/// tiles do.
 #[must_use]
 pub fn cut_tile(
     features: &[mln_style::feature::Feature<f64>],
@@ -277,14 +311,23 @@ pub fn cut_tile(
     if wrap {
         features = clip::wrap(features, buffer, options.line_metrics);
     }
-    if clip || options.line_metrics {
-        let (x, y) = (f64::from(x), f64::from(y));
-        let column =
-            clip_axis::<X>(&features, (x - buffer) / z2, (x + 1.0 + buffer) / z2, -1.0, 2.0, options.line_metrics);
-        features = clip_axis::<Y>(&column, (y - buffer) / z2, (y + 1.0 + buffer) / z2, -1.0, 2.0, options.line_metrics)
-            .into_owned();
+    // How far before and after the tile's edges a vertex holds a coordinate,
+    // in tiles: half an `i16`'s range, as a vertex keeps a flag beside it. A
+    // buffer wider than that is cut there too.
+    let extent = f64::from(options.extent);
+    let (before, after) = (-f64::from(i16::MIN / 2) / extent, f64::from(i16::MAX / 2) / extent - 1.0);
+    let (before, after) =
+        if clip || options.line_metrics { (buffer.min(before), buffer.min(after)) } else { (before, after) };
+    let mut bbox = Bbox::EMPTY;
+    for feature in &features {
+        bbox.extend(feature.bbox);
     }
-    Tile::new(&features, TileId { z, x, y }, options.extent, tolerance, options.line_metrics).features
+    let line_metrics = options.line_metrics;
+    let (x1, x2) = ((f64::from(x) - before) / z2, (f64::from(x) + 1.0 + after) / z2);
+    let (y1, y2) = ((f64::from(y) - before) / z2, (f64::from(y) + 1.0 + after) / z2);
+    let column = clip_axis::<X>(&features, x1, x2, bbox.min.x, bbox.max.x, NONE_WHOLE, line_metrics);
+    let features = clip_axis::<Y>(&column, y1, y2, bbox.min.y, bbox.max.y, NONE_WHOLE, line_metrics);
+    Tile::new(&features, TileId { z, x, y }, options.extent, tolerance, NONE_WHOLE, line_metrics).features
 }
 
 #[cfg(test)]

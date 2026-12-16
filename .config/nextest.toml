@@ -32,51 +32,47 @@ package(mln-rs-vulkan)
 """
 threads-required = "num-test-threads"
 
-# Submits 10,000 WebGPU frames in a tight loop; running it alone keeps it from
-# saturating Apple's paravirtualized VM GPU alongside concurrent Vulkan, Metal,
-# and OpenGL tests.
-[[profile.default.overrides]]
-platform = 'cfg(target_os = "macos")'
-filter = "test(=devices::no_frame_renders_into_a_texture_that_the_host_holds)"
-threads-required = "num-test-threads"
-
-# Multi-layer shared-target ANGLE/Metal readbacks, IOSurface exported-ring
-# teardown, and abandon-at-exit Metal sessions trigger
+# Multi-layer shared-target ANGLE/Metal readbacks, offscreen-target readbacks
+# through the C API, IOSurface exported-ring teardown, and abandon-at-exit Metal
+# sessions trigger
 # kIOGPUCommandBufferCallbackErrorHang on Apple's paravirtualized macOS VM GPU
 # when run concurrently with other GPU tests.
 [[profile.default.overrides]]
 platform = 'cfg(target_os = "macos")'
 filter = """
-test(=shared_targets::layers_of_several_types_drawn_into_a_target_and_read_back_draw_as_on_the_map)
+test(=backend::shared_targets::layers_of_several_types_drawn_into_a_target_and_read_back_draw_as_on_the_map)
 | (package(mln-rs-c) & (
     test(=binding_support::tests::a_finalized_acquired_frame_is_discarded_before_or_after_its_session)
     | test(=binding_support::tests::abandon_at_exit_keeps_a_rendered_sessions_graphics)
+    | test(=render_session::tests::an_offscreen_target_renders_reads_back_and_detaches)
 ))
 """
 threads-required = "num-test-threads"
 
 # The tests that depend on the backend: the packages whose tests render with the one that
-# MLN_RENDER_BACKEND names, or make devices of each backend under its validation. CI's backend
-# jobs (`mise run ci:test --backend-only <backend>`) narrow this further to the selected
-# backend's crate plus `mln-rs-runtime` and `mln-rs-render-test` (tools/ci/backend-filter.sh),
-# so each backend job does not re-run unrelated GPU backend crates or `mln-rs-c`'s
-# backend-independent unit tests; a target's backend jobs (`mise run ci:target --backend-only`)
-# apply the same filter to the target profile. The
-# render suite through the worker codec doesn't depend on the backend.
+# MLN_RENDER_BACKEND names, or make devices of each backend under its validation, leaving out
+# `mln-rs-runtime`'s `actor` tests (which draw nothing) and `mln-rs::integration`'s backend-agnostic
+# tests (keeping only `backend::`). CI's backend jobs (`mise run ci:test --backend-only <backend>`)
+# narrow this further to the selected backend's crate (tools/ci/backend-filter.sh), so each backend
+# job does not re-run unrelated GPU backend crates or `mln-rs-c`'s backend-independent unit tests;
+# a target's backend jobs (`mise run ci:target --backend-only`) apply the same filter to the target
+# profile. The render suites through the worker codec don't depend on the backend.
 [profile.backend]
 default-filter = """
 (
-    package(mln-rs-render-test) | package(mln-rs-runtime) | test(=render_tests)
+    package(mln-rs-render-test) | (binary_id(mln-rs::integration) & test(/^backend::/))
+    | (binary_id(mln-rs-runtime::integration) & not test(/^actor::/))
+    | test(=render_tests)
     | package(mln-rs-c) | package(mln-rs-gl) | package(mln-rs-vulkan) | package(mln-rs-mtl)
     | package(mln-rs-d3d12) | package(mln-rs-webgpu)
-) & not test(=render_tests::render_tests_through_the_codec)
+) & not test(/(^|::)render_tests_through_the_codec$/)
 """
 
 # The tests that a target's device runs (`mise run ci:target`, tools/device-farm):
-# every test but the render suite through the worker codec, which runs on Linux
+# every test but the render suites through the worker codec, which run on Linux
 # x64 only, and mln_style's derive tests.
 [profile.target]
-default-filter = "not test(=render_tests::render_tests_through_the_codec) & not binary_id(mln-rs-style::property_set_derive)"
+default-filter = "not test(/(^|::)render_tests_through_the_codec$/) & not binary_id(mln-rs-style::property_set_derive)"
 
 # Android's and OpenHarmony's devices run each test from a copy of its package,
 # without the host's binaries: not the tests of proc-macro crates, which are
@@ -88,7 +84,7 @@ default-filter = "not test(=render_tests::render_tests_through_the_codec) & not 
 platform = 'cfg(any(target_os = "android", target_env = "ohos"))'
 default-filter = """
 platform(target)
-& not test(=render_tests::render_tests_through_the_codec)
+& not test(/(^|::)render_tests_through_the_codec$/)
 & not binary_id(mln-rs-style::property_set_derive)
 & not (package(mln-rs-render-test) & test(/^jobs::/))
 """

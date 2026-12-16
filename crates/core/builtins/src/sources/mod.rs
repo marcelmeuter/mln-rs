@@ -3,11 +3,12 @@
 //! [`geojson`], [`image`]) says how its sources' descriptions load, what
 //! they report and what they supply the renderer.
 
+pub mod custom;
 pub mod geojson;
 pub mod image;
 pub mod tileset;
 
-pub use geojson::{ClusterQueries, GeoJSONData, GeoJsonSource};
+pub use geojson::{ClusterQueries, GeoJSONData, GeoJsonSource, Page};
 pub use image::ImageSource;
 use mln_engine::RegistryBuilder;
 use mln_style::expression::functions::RegisterError;

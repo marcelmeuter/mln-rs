@@ -14,7 +14,8 @@ Options:
   --filter <regex>           Run only the tests whose id the regex matches
   --jobs <n>                 Run the tests in n worker processes
                              (default 1: in this process; 0: one per CPU)
-  --timeout <seconds>        Error a test that runs longer (default 60; 0: no limit)
+  --timeout <seconds>        Error a test that runs longer (default 60 times
+                             $MLN_TEST_TIMEOUT_SCALE, or 60; 0: no limit)
   --tile-worker-codec <n>    Run each map's tile workers in n workers behind the
                              worker codec, as the browser build does (default 0)
   --self-check               Compare each test's expected image with itself
@@ -57,12 +58,21 @@ impl Arguments {
             output: output.into(),
             filter: None,
             jobs: 1,
-            timeout: Some(Duration::from_secs(60)),
+            timeout: Some(default_timeout(std::env::var("MLN_TEST_TIMEOUT_SCALE").ok().as_deref())),
             tile_worker_codec: 0,
             self_check: false,
             worker_program: None,
         }
     }
+}
+
+/// A test's limit without `--timeout`: 60 s times `scale`, the value of
+/// `MLN_TEST_TIMEOUT_SCALE`, which CI sets where the target is slow, such as a
+/// software renderer, as the C ABI suite reads it: a whole number from 1 to
+/// 100, or else 1.
+pub(crate) fn default_timeout(scale: Option<&str>) -> Duration {
+    let scale = scale.and_then(|scale| scale.parse::<u64>().ok()).filter(|scale| (1..=100).contains(scale));
+    Duration::from_secs(60 * scale.unwrap_or(1))
 }
 
 /// What the command line asks for.

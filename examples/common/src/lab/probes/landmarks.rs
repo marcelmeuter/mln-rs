@@ -1,19 +1,17 @@
-//! Showcase: "3D Landmarks" (`mln-rs-gltf` + Open Landmarks API).
+//! Showcase: "3D Landmarks" (`mln-rs-gltf` + `mln-rs-clip` + Open Landmarks API).
 //!
 //! Fetches the live Open Landmarks catalogue from `open-landmarks.benmaps.fr`,
 //! overlays its binary glTF 2.0 (`.glb`) models onto Liberty using
-//! `org.maplibre.gltf`, and carves out Liberty's overlapping `building-3d`
-//! extrusions with `["distance", ...]` filters built from each landmark's
-//! `replacementFootprint`.
+//! `org.maplibre.gltf`, and clips Liberty's overlapping `building` and
+//! `building-3d` footprints in place with `org.maplibre.clip`.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use mln_clip::{CLIP_LAYERS_MEMBER, CLIP_MODE_MEMBER, LAYER_TYPE as CLIP_LAYER_TYPE};
 use mln_engine::camera::{AnimationOptions, CameraOptions, CameraUpdate, CameraUpdateMode, GesturePhase};
 use mln_gltf::LAYER_TYPE as GLTF_LAYER_TYPE;
-use mln_style::error::Error;
 use mln_style::geo::LatLng;
-use mln_style::{Edit, Style};
 use serde::Deserialize;
 
 use crate::lab::{
@@ -23,20 +21,22 @@ use crate::lab::{
 
 const OPEN_LANDMARKS_ORIGIN: &str = "https://open-landmarks.benmaps.fr";
 const SOURCE_ID: &str = "lab-landmarks-source";
+const CLIP_SOURCE_ID: &str = "lab-landmarks-clip-source";
 const LAYER_LOW_MAJOR: &str = "lab-landmarks-low-major";
 const LAYER_DETAIL_MAJOR: &str = "lab-landmarks-detail-major";
 const LAYER_LOW_STD: &str = "lab-landmarks-low";
 const LAYER_DETAIL_STD: &str = "lab-landmarks-detail";
 const ALL_LAYERS: [&str; 4] = [LAYER_LOW_MAJOR, LAYER_DETAIL_MAJOR, LAYER_LOW_STD, LAYER_DETAIL_STD];
 
-/// Liberty's building layers that we carve out (and restore on exit).
-const LIBERTY_BUILDING_3D: &str = "building-3d";
-/// Clone of Liberty's `building-3d` for zooms 14–15 in Auto mode, carving only
-/// landmarks already visible below z15 so standard-tier base buildings remain.
-const LIBERTY_BUILDING_3D_Z14: &str = "lab-landmarks-building-3d-z14";
-const LIBERTY_BUILDING_2D: &str = "building";
-const LIBERTY_BUILDING_3D_DEFAULT_FILTER: &str = r#"["!",["has","hide_3d"]]"#;
+const LAYER_CLIP_ALL: &str = "lab-landmarks-clip";
+const LAYER_CLIP_MAJOR: &str = "lab-landmarks-clip-major";
+const LAYER_CLIP_STD: &str = "lab-landmarks-clip-standard";
+const ALL_CLIP_LAYERS: [&str; 3] = [LAYER_CLIP_ALL, LAYER_CLIP_MAJOR, LAYER_CLIP_STD];
 
+/// The catalogue style the showcase runs on.
+const BASE_STYLE: &str = "liberty";
+/// Liberty's building layers clipped under landmark footprints.
+const LIBERTY_BUILDING_LAYERS: &[&str] = &["building", "building-3d"];
 /// Layers right above Liberty's `building-3d` so labels stay legible over 3D landmarks.
 const INSERT_BEFORE_CANDIDATES: &[&str] = &["boundary_3", "waterway_line_label", "poi_r20"];
 
@@ -44,13 +44,6 @@ const INSERT_BEFORE_CANDIDATES: &[&str] = &["boundary_3", "waterway_line_label",
 /// `org.maplibre.gltf` maps (+X, +Y, +Z) at heading 0 to (West, Up, North), so
 /// 180 degrees aligns (+X, +Y, +Z) cleanly to (East, Up, South).
 const OPEN_LANDMARKS_HEADING_DEG: f64 = 180.0;
-
-/// Inward inset (meters) applied to carve-out footprints so neighboring
-/// buildings that only share a wall aren't dropped by `distance == 0`.
-const FOOTPRINT_INSET_M: f64 = 0.5;
-/// Ramer-Douglas-Peucker simplification tolerance (meters) for carve-out rings.
-const FOOTPRINT_SIMPLIFY_M: f64 = 0.8;
-const METERS_PER_DEG_LAT: f64 = 111_320.0;
 
 struct Preset {
     id: &'static str,
@@ -173,7 +166,8 @@ struct LandmarkAsset {
     low_url: String,
     detail_url: String,
     attribution: String,
-    /// Prepared carve-out polygons (each polygon is a list of closed `[lon, lat]` rings).
+    /// Footprint polygons clipped out of Liberty's building layers (each polygon
+    /// is a list of closed `[lon, lat]` rings).
     footprints: Vec<Vec<Vec<[f64; 2]>>>,
 }
 
@@ -182,10 +176,7 @@ struct LoadedChannel {
     attribution: String,
     assets: Vec<LandmarkAsset>,
     source_json: String,
-    /// `MultiPolygon` GeoJSON of all landmark footprints (z15+ in Auto, z13+ in Low/Detail).
-    footprints_all_json: Option<String>,
-    /// `MultiPolygon` GeoJSON of major-tier footprints (`minZoom < 14.5`) visible below z15.
-    footprints_major_json: Option<String>,
+    clip_source_json: String,
 }
 
 #[derive(Deserialize)]
@@ -266,6 +257,9 @@ pub(crate) struct LandmarksProbe {
     channel: String,
     detail_mode: String,
     carve_out: bool,
+    shadow_intensity: f64,
+    sun_azimuth: f64,
+    sun_polar: f64,
     active_place: Option<String>,
     cache: BTreeMap<String, LoadedChannel>,
     pending: Option<PendingFetch>,
@@ -275,9 +269,12 @@ pub(crate) struct LandmarksProbe {
 impl Default for LandmarksProbe {
     fn default() -> Self {
         Self {
-            channel: "preview".to_owned(),
+            channel: "latest".to_owned(),
             detail_mode: "auto".to_owned(),
             carve_out: true,
+            shadow_intensity: 0.75,
+            sun_azimuth: 225.0,
+            sun_polar: 52.0,
             active_place: Some("eiffel".to_owned()),
             cache: BTreeMap::new(),
             pending: None,
@@ -287,6 +284,27 @@ impl Default for LandmarksProbe {
 }
 
 impl LandmarksProbe {
+    fn light_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "anchor": "map",
+            "color": "#ffffff",
+            "intensity": 0.5,
+            "position": [1.5, self.sun_azimuth, self.sun_polar],
+            "shadow-intensity": self.shadow_intensity
+        })
+    }
+
+    fn apply_light(&self, cx: &mut ProbeCx<'_>) {
+        cx.set_root_property("light", &self.light_json().to_string());
+    }
+
+    fn reset_light(cx: &mut ProbeCx<'_>) {
+        cx.set_root_property(
+            "light",
+            r##"{"anchor":"viewport","color":"#ffffff","intensity":0.5,"position":[1.15,210,30],"shadow-intensity":0}"##,
+        );
+    }
+
     fn active_data(&self) -> Option<&LoadedChannel> {
         self.cache.get(&self.channel)
     }
@@ -309,48 +327,56 @@ impl LandmarksProbe {
         });
     }
 
-    fn clear_overlay(cx: &ProbeCx<'_>) {
+    fn clear_overlay(cx: &mut ProbeCx<'_>) {
         for layer in ALL_LAYERS {
             cx.remove_layer(layer);
         }
+        for layer in ALL_CLIP_LAYERS {
+            cx.remove_layer(layer);
+        }
         cx.remove_source(SOURCE_ID);
+        cx.remove_source(CLIP_SOURCE_ID);
     }
 
-    fn restore_liberty_filters(cx: &ProbeCx<'_>) {
-        cx.edit_style(restore_liberty_cutouts_in_style);
-    }
-
-    fn apply_carve_outs(&self, cx: &ProbeCx<'_>) {
-        let Some(data) = self.active_data() else {
-            Self::restore_liberty_filters(cx);
-            return;
-        };
-        if !self.carve_out {
-            Self::restore_liberty_filters(cx);
+    fn apply_carve_outs(&self, cx: &mut ProbeCx<'_>) {
+        for layer in ALL_CLIP_LAYERS {
+            cx.remove_layer(layer);
+        }
+        if !self.carve_out || self.active_data().is_none() {
             return;
         }
-        let split_z14 = self.detail_mode == "auto";
-        let footprints_all = data.footprints_all_json.clone();
-        let footprints_major = data.footprints_major_json.clone();
+        let detail_mode = self.detail_mode.clone();
         cx.edit_style(move |style| {
-            apply_liberty_cutouts_in_style(style, split_z14, footprints_all.as_deref(), footprints_major.as_deref())
+            if style.source(CLIP_SOURCE_ID).is_none() {
+                return Ok(());
+            }
+            let targets: Vec<&str> =
+                LIBERTY_BUILDING_LAYERS.iter().copied().filter(|id| style.layer(id).is_some()).collect();
+            if targets.is_empty() {
+                return Ok(());
+            }
+            for layer_json in clip_layer_specs(&detail_mode, &targets) {
+                style.add_layer_json(&layer_json, None)?;
+            }
+            Ok(())
         });
     }
 
-    fn attach(&self, cx: &ProbeCx<'_>) {
+    fn attach(&self, cx: &mut ProbeCx<'_>) {
         Self::clear_overlay(cx);
         let Some(data) = self.active_data() else {
             return;
         };
 
         cx.add_source_json(SOURCE_ID, &data.source_json);
+        cx.add_source_json(CLIP_SOURCE_ID, &data.clip_source_json);
         for layer_json in self.layer_specs() {
             cx.add_layer_json_before_first(&layer_json, INSERT_BEFORE_CANDIDATES);
         }
         self.apply_carve_outs(cx);
     }
 
-    fn attach_layers_only(&self, cx: &ProbeCx<'_>) {
+    fn attach_layers_only(&self, cx: &mut ProbeCx<'_>) {
         for layer in ALL_LAYERS {
             cx.remove_layer(layer);
         }
@@ -368,10 +394,10 @@ impl LandmarksProbe {
             "low" => vec![gltf_layer_json(LAYER_LOW_STD, "low_url", 13.0, None, None)],
             "detail" => vec![gltf_layer_json(LAYER_DETAIL_STD, "detail_url", 13.0, None, None)],
             _ => vec![
-                gltf_layer_json(LAYER_LOW_MAJOR, "low_url", 13.0, Some(16.0), Some("major")),
-                gltf_layer_json(LAYER_DETAIL_MAJOR, "detail_url", 16.0, None, Some("major")),
-                gltf_layer_json(LAYER_LOW_STD, "low_url", 15.0, Some(17.0), Some("standard")),
-                gltf_layer_json(LAYER_DETAIL_STD, "detail_url", 17.0, None, Some("standard")),
+                gltf_layer_json(LAYER_LOW_MAJOR, "low_url", 13.0, Some(15.0), Some("major")),
+                gltf_layer_json(LAYER_DETAIL_MAJOR, "detail_url", 15.0, None, Some("major")),
+                gltf_layer_json(LAYER_LOW_STD, "low_url", 14.0, Some(15.0), Some("standard")),
+                gltf_layer_json(LAYER_DETAIL_STD, "detail_url", 15.0, None, Some("standard")),
             ],
         }
     }
@@ -431,8 +457,24 @@ impl Probe for LandmarksProbe {
 
     fn controls(&self, _host: &HostState) -> Vec<Control> {
         let items = PRESETS.iter().map(|p| PlaceItem::new(p.id, p.name, p.subtitle)).collect();
+        let shadow_display = if self.shadow_intensity <= 0.005 {
+            "Off".to_owned()
+        } else {
+            format!("{}%", (self.shadow_intensity * 100.0).round() as i32)
+        };
         vec![
             Control::places("places", "Jump to landmark", items, self.active_place.clone()),
+            Control::slider_display(
+                "shadow_intensity",
+                "Shadows",
+                self.shadow_intensity,
+                0.0,
+                1.0,
+                0.05,
+                shadow_display,
+            ),
+            Control::slider("sun_azimuth", "Sun angle", self.sun_azimuth, 0.0, 360.0, 5.0, "°"),
+            Control::slider("sun_polar", "Sun tilt", self.sun_polar, 10.0, 80.0, 5.0, "°"),
             Control::switch("carve-out", "Carve out base buildings", self.carve_out),
             Control::segmented(
                 "channel",
@@ -455,21 +497,19 @@ impl Probe for LandmarksProbe {
     }
 
     fn activate(&mut self, cx: &mut ProbeCx<'_>) {
-        cx.emit(LabEffect::LoadCatalogStyle("liberty"));
+        cx.emit(LabEffect::LoadCatalogStyle(BASE_STYLE));
+        self.apply_light(cx);
         self.ensure_channel_loaded(cx);
-        if self.active_data().is_some() {
-            self.attach(cx);
-        }
+        self.attach(cx);
         let target =
             self.active_place.as_deref().and_then(|id| PRESETS.iter().find(|p| p.id == id)).unwrap_or(&PRESETS[0]);
         Self::fly_to_preset(target, cx);
     }
 
     fn on_style_loaded(&mut self, cx: &mut ProbeCx<'_>) {
+        self.apply_light(cx);
         self.ensure_channel_loaded(cx);
-        if self.active_data().is_some() {
-            self.attach(cx);
-        }
+        self.attach(cx);
     }
 
     fn on_control(&mut self, id: &str, value: ControlValue, cx: &mut ProbeCx<'_>) {
@@ -486,6 +526,18 @@ impl Probe for LandmarksProbe {
                     }
                     Self::fly_to_preset(preset, cx);
                 }
+            }
+            ("shadow_intensity", ControlValue::Number(v)) => {
+                self.shadow_intensity = v.clamp(0.0, 1.0);
+                self.apply_light(cx);
+            }
+            ("sun_azimuth", ControlValue::Number(v)) => {
+                self.sun_azimuth = v.rem_euclid(360.0);
+                self.apply_light(cx);
+            }
+            ("sun_polar", ControlValue::Number(v)) => {
+                self.sun_polar = v.clamp(10.0, 80.0);
+                self.apply_light(cx);
             }
             ("carve-out", ControlValue::Bool(on)) => {
                 self.carve_out = on;
@@ -615,7 +667,7 @@ impl Probe for LandmarksProbe {
     fn deactivate(&mut self, cx: &mut ProbeCx<'_>) {
         self.pending = None;
         Self::clear_overlay(cx);
-        Self::restore_liberty_filters(cx);
+        Self::reset_light(cx);
     }
 }
 
@@ -641,6 +693,10 @@ fn classify_city(lon: f64, lat: f64) -> &'static str {
     }
 }
 
+fn asset_tier(min_zoom: f64) -> &'static str {
+    if min_zoom < 14.5 { "major" } else { "standard" }
+}
+
 fn parse_assets_channel(body: &str, catalogue_attribution: &str) -> Result<LoadedChannel, String> {
     let response: AssetsResponse = serde_json::from_str(body).map_err(|e| format!("invalid assets payload: {e}"))?;
     let mut assets = Vec::with_capacity(response.assets.len());
@@ -651,7 +707,7 @@ fn parse_assets_channel(body: &str, catalogue_attribution: &str) -> Result<Loade
         }
         let height_m = raw.bounds_blender_m.map_or(0, |[min, max]| (max[2] - min[2]).max(0.0).round() as u32);
         let footprint_src = raw.bridge_replacement.and_then(|br| br.building_footprint).or(raw.replacement_footprint);
-        let footprints = footprint_src.map(prepare_footprint_polygons).unwrap_or_default();
+        let footprints = footprint_src.map(clean_footprint_polygons).unwrap_or_default();
         assets.push(LandmarkAsset {
             id: raw.id,
             name: raw.name,
@@ -679,7 +735,6 @@ fn parse_assets_channel(body: &str, catalogue_attribution: &str) -> Result<Loade
         .iter()
         .enumerate()
         .map(|(idx, a)| {
-            let tier = if a.min_zoom < 14.5 { "major" } else { "standard" };
             serde_json::json!({
                 "type": "Feature",
                 "id": idx + 1,
@@ -688,7 +743,7 @@ fn parse_assets_channel(body: &str, catalogue_attribution: &str) -> Result<Loade
                     "id": a.id,
                     "name": a.name,
                     "city": a.city,
-                    "tier": tier,
+                    "tier": asset_tier(a.min_zoom),
                     "min_zoom": a.min_zoom,
                     "detail_zoom": a.detail_zoom,
                     "height_m": a.height_m,
@@ -708,90 +763,178 @@ fn parse_assets_channel(body: &str, catalogue_attribution: &str) -> Result<Loade
     })
     .to_string();
 
-    let all_polys: Vec<&Vec<Vec<[f64; 2]>>> = assets.iter().flat_map(|a| a.footprints.iter()).collect();
-    let major_polys: Vec<&Vec<Vec<[f64; 2]>>> =
-        assets.iter().filter(|a| a.min_zoom < 14.5).flat_map(|a| a.footprints.iter()).collect();
+    let clip_features: Vec<serde_json::Value> = assets
+        .iter()
+        .filter(|a| !a.footprints.is_empty())
+        .map(|a| {
+            let geometry = if a.footprints.len() == 1 {
+                serde_json::json!({ "type": "Polygon", "coordinates": &a.footprints[0] })
+            } else {
+                serde_json::json!({ "type": "MultiPolygon", "coordinates": &a.footprints })
+            };
+            serde_json::json!({
+                "type": "Feature",
+                "geometry": geometry,
+                "properties": {
+                    "id": a.id,
+                    "tier": asset_tier(a.min_zoom),
+                }
+            })
+        })
+        .collect();
 
-    let footprints_all_json = (!all_polys.is_empty()).then(|| multipolygon_json(&all_polys));
-    let footprints_major_json = (!major_polys.is_empty()).then(|| multipolygon_json(&major_polys));
-
-    Ok(LoadedChannel { attribution, assets, source_json, footprints_all_json, footprints_major_json })
-}
-
-fn restore_liberty_cutouts_in_style(style: &mut Style) -> Result<(), Error> {
-    if style.layer(LIBERTY_BUILDING_3D_Z14).is_some() {
-        let _ = style.apply(Edit::RemoveLayer(LIBERTY_BUILDING_3D_Z14.to_owned()));
-    }
-    if style.layer(LIBERTY_BUILDING_3D).is_some() {
-        style.set_layer_property_json(LIBERTY_BUILDING_3D, "minzoom", "14")?;
-        style.set_layer_property_json(LIBERTY_BUILDING_3D, "filter", LIBERTY_BUILDING_3D_DEFAULT_FILTER)?;
-    }
-    if style.layer(LIBERTY_BUILDING_2D).is_some() {
-        style.set_layer_property_json(LIBERTY_BUILDING_2D, "filter", "null")?;
-    }
-    Ok(())
-}
-
-fn apply_liberty_cutouts_in_style(
-    style: &mut Style,
-    split_z14: bool,
-    footprints_all: Option<&str>,
-    footprints_major: Option<&str>,
-) -> Result<(), Error> {
-    if style.layer(LIBERTY_BUILDING_3D_Z14).is_some() {
-        let _ = style.apply(Edit::RemoveLayer(LIBERTY_BUILDING_3D_Z14.to_owned()));
-    }
-
-    let filter_all =
-        footprints_all.map_or_else(|| LIBERTY_BUILDING_3D_DEFAULT_FILTER.to_owned(), build_building_3d_filter);
-    let filter_major =
-        footprints_major.map_or_else(|| LIBERTY_BUILDING_3D_DEFAULT_FILTER.to_owned(), build_building_3d_filter);
-
-    if let Some(raw_3d) = style.layer_json(LIBERTY_BUILDING_3D) {
-        if split_z14 {
-            if let Ok(mut obj) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw_3d)
-                && let Ok(filter_val) = serde_json::from_str::<serde_json::Value>(&filter_major)
-            {
-                obj.insert("id".to_owned(), serde_json::json!(LIBERTY_BUILDING_3D_Z14));
-                obj.insert("minzoom".to_owned(), serde_json::json!(14));
-                obj.insert("maxzoom".to_owned(), serde_json::json!(15));
-                obj.insert("filter".to_owned(), filter_val);
-                let z14_json = serde_json::Value::Object(obj).to_string();
-                style.add_layer_json(&z14_json, Some(LIBERTY_BUILDING_3D))?;
-            }
-            style.set_layer_property_json(LIBERTY_BUILDING_3D, "minzoom", "15")?;
-        } else {
-            style.set_layer_property_json(LIBERTY_BUILDING_3D, "minzoom", "14")?;
-        }
-        style.set_layer_property_json(LIBERTY_BUILDING_3D, "filter", &filter_all)?;
-    }
-
-    if style.layer(LIBERTY_BUILDING_2D).is_some() {
-        let footprints_2d = if split_z14 { footprints_major } else { footprints_all };
-        if let Some(footprints) = footprints_2d {
-            let filter_2d = build_building_2d_filter(footprints);
-            style.set_layer_property_json(LIBERTY_BUILDING_2D, "filter", &filter_2d)?;
-        } else {
-            style.set_layer_property_json(LIBERTY_BUILDING_2D, "filter", "null")?;
-        }
-    }
-    Ok(())
-}
-
-fn multipolygon_json(polygons: &[&Vec<Vec<[f64; 2]>>]) -> String {
-    serde_json::json!({
-        "type": "MultiPolygon",
-        "coordinates": polygons,
+    let clip_source_json = serde_json::json!({
+        "type": "geojson",
+        "tolerance": 0,
+        "data": { "type": "FeatureCollection", "features": clip_features }
     })
-    .to_string()
+    .to_string();
+
+    Ok(LoadedChannel { attribution, assets, source_json, clip_source_json })
 }
 
-pub(crate) fn build_building_3d_filter(footprints_json: &str) -> String {
-    format!(r#"["all",["!",["has","hide_3d"]],[">",["distance",{footprints_json}],0]]"#)
+/// Tiny outward buffer applied to clip footprints so z14 vector-tile
+/// quantization and simplification differences along curved building outlines
+/// don't leave tall, razor-thin extrusion slivers behind.
+const CLIP_MARGIN_M: f64 = 1.5;
+
+/// Validates, closes, and slightly expands rings of a raw GeoJSON `Polygon` or
+/// `MultiPolygon` footprint so malformed entries don't break GeoJSON tiling and
+/// vector-tile quantization jitter along curved edges is cleanly absorbed.
+fn clean_footprint_polygons(raw: RawFootprint) -> Vec<Vec<Vec<[f64; 2]>>> {
+    let raw_polys = match raw {
+        RawFootprint::Polygon(rings) => vec![rings],
+        RawFootprint::MultiPolygon(polys) => polys,
+    };
+    let mut out = Vec::with_capacity(raw_polys.len());
+    for rings in raw_polys {
+        let Some(exterior) = rings.first().and_then(|r| clean_ring(r)) else {
+            continue;
+        };
+        let mut cleaned = Vec::with_capacity(rings.len());
+        cleaned.push(offset_ring(&exterior, CLIP_MARGIN_M));
+        for hole in rings.iter().skip(1) {
+            if let Some(hole) = clean_ring(hole) {
+                cleaned.push(offset_ring(&hole, -CLIP_MARGIN_M));
+            }
+        }
+        out.push(cleaned);
+    }
+    out
 }
 
-pub(crate) fn build_building_2d_filter(footprints_json: &str) -> String {
-    format!(r#"[">",["distance",{footprints_json}],0]"#)
+/// Offsets a closed `[lon, lat]` ring outward by `margin_m` meters (or inward
+/// when negative) with miter clamping. Falls back to the original ring if
+/// degenerate.
+fn offset_ring(ring: &[[f64; 2]], margin_m: f64) -> Vec<[f64; 2]> {
+    if margin_m == 0.0 || ring.len() < 4 {
+        return ring.to_vec();
+    }
+    // Strip closing vertex and deduplicate consecutive identical points.
+    let mut open: Vec<[f64; 2]> = Vec::with_capacity(ring.len());
+    for &p in &ring[..ring.len() - 1] {
+        if open.last() != Some(&p) {
+            open.push(p);
+        }
+    }
+    if open.len() < 3 {
+        return ring.to_vec();
+    }
+    let ref_lon = open.iter().map(|p| p[0]).sum::<f64>() / open.len() as f64;
+    let ref_lat = open.iter().map(|p| p[1]).sum::<f64>() / open.len() as f64;
+    let m_per_lat = 111_320.0;
+    let m_per_lon = (111_320.0 * ref_lat.to_radians().cos()).max(1.0);
+
+    let pts: Vec<[f64; 2]> =
+        open.iter().map(|&[lon, lat]| [(lon - ref_lon) * m_per_lon, (lat - ref_lat) * m_per_lat]).collect();
+    let n = pts.len();
+    let mut area2 = 0.0;
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        area2 += a[0] * b[1] - b[0] * a[1];
+    }
+    if area2.abs() < 1e-6 {
+        return ring.to_vec();
+    }
+    // For CCW rings (area2 > 0), the right-hand normal (+dy, -dx) points outward.
+    let sign = if area2 > 0.0 { 1.0 } else { -1.0 };
+
+    let edge_normal = |a: [f64; 2], b: [f64; 2]| -> Option<[f64; 2]> {
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len = dx.hypot(dy);
+        if len < 1e-6 {
+            return None;
+        }
+        Some([sign * dy / len, -sign * dx / len])
+    };
+
+    let mut shifted = Vec::with_capacity(n + 1);
+    for i in 0..n {
+        let prev = pts[(i + n - 1) % n];
+        let curr = pts[i];
+        let next = pts[(i + 1) % n];
+        let offset = match (edge_normal(prev, curr), edge_normal(curr, next)) {
+            (Some(n0), Some(n1)) => {
+                let bx = n0[0] + n1[0];
+                let by = n0[1] + n1[1];
+                let blen = bx.hypot(by);
+                if blen < 1e-6 {
+                    [n0[0] * margin_m, n0[1] * margin_m]
+                } else {
+                    let ux = bx / blen;
+                    let uy = by / blen;
+                    let cos_half = (ux * n0[0] + uy * n0[1]).max(0.5);
+                    let scale = margin_m / cos_half;
+                    [ux * scale, uy * scale]
+                }
+            }
+            (Some(n0), None) => [n0[0] * margin_m, n0[1] * margin_m],
+            (None, Some(n1)) => [n1[0] * margin_m, n1[1] * margin_m],
+            (None, None) => [0.0, 0.0],
+        };
+        shifted.push([ref_lon + (curr[0] + offset[0]) / m_per_lon, ref_lat + (curr[1] + offset[1]) / m_per_lat]);
+    }
+    if let Some(&first) = shifted.first() {
+        shifted.push(first);
+    }
+    shifted
+}
+
+fn clean_ring(ring: &[[f64; 2]]) -> Option<Vec<[f64; 2]>> {
+    let mut pts: Vec<[f64; 2]> = ring.iter().copied().filter(|p| p[0].is_finite() && p[1].is_finite()).collect();
+    if pts.len() < 3 {
+        return None;
+    }
+    if pts.first() != pts.last() {
+        pts.push(pts[0]);
+    }
+    (pts.len() >= 4).then_some(pts)
+}
+
+fn clip_layer_specs(detail_mode: &str, target_layers: &[&str]) -> Vec<String> {
+    match detail_mode {
+        "low" | "detail" => vec![clip_layer_json(LAYER_CLIP_ALL, target_layers, 13.0, None)],
+        _ => vec![
+            clip_layer_json(LAYER_CLIP_MAJOR, target_layers, 13.0, Some("major")),
+            clip_layer_json(LAYER_CLIP_STD, target_layers, 14.0, Some("standard")),
+        ],
+    }
+}
+
+fn clip_layer_json(id: &str, target_layers: &[&str], minzoom: f64, tier: Option<&str>) -> String {
+    let mut obj = serde_json::Map::new();
+    obj.insert("id".to_owned(), serde_json::json!(id));
+    obj.insert("type".to_owned(), serde_json::json!(CLIP_LAYER_TYPE));
+    obj.insert("source".to_owned(), serde_json::json!(CLIP_SOURCE_ID));
+    obj.insert("minzoom".to_owned(), serde_json::json!(minzoom));
+    if let Some(tier) = tier {
+        obj.insert("filter".to_owned(), serde_json::json!(["==", ["get", "tier"], tier]));
+    }
+    obj.insert(CLIP_LAYERS_MEMBER.to_owned(), serde_json::json!(target_layers));
+    obj.insert(CLIP_MODE_MEMBER.to_owned(), serde_json::json!("exclude"));
+    serde_json::Value::Object(obj).to_string()
 }
 
 fn gltf_layer_json(id: &str, url_prop: &str, minzoom: f64, maxzoom: Option<f64>, tier: Option<&str>) -> String {
@@ -822,223 +965,6 @@ fn gltf_layer_json(id: &str, url_prop: &str, minzoom: f64, maxzoom: Option<f64>,
         }),
     );
     serde_json::Value::Object(obj).to_string()
-}
-
-/// Converts a raw GeoJSON `Polygon` or `MultiPolygon` into slightly inset and
-/// simplified polygon rings suitable for `["distance", ...]` carve-out filters.
-fn prepare_footprint_polygons(raw: RawFootprint) -> Vec<Vec<Vec<[f64; 2]>>> {
-    let raw_polys = match raw {
-        RawFootprint::Polygon(rings) => vec![rings],
-        RawFootprint::MultiPolygon(polys) => polys,
-    };
-    let mut out = Vec::with_capacity(raw_polys.len());
-    for rings in raw_polys {
-        let Some(exterior_raw) = rings.first() else {
-            continue;
-        };
-        let Some(exterior) = prepare_ring(exterior_raw, true) else {
-            continue;
-        };
-        let mut prepared_rings = Vec::with_capacity(rings.len());
-        prepared_rings.push(exterior);
-        for hole_raw in rings.iter().skip(1) {
-            if let Some(hole) = prepare_ring(hole_raw, false) {
-                prepared_rings.push(hole);
-            }
-        }
-        out.push(prepared_rings);
-    }
-    out
-}
-
-/// Insets a ring into the polygon interior (inward for exterior rings, outward
-/// for holes) by [`FOOTPRINT_INSET_M`] when safe, then simplifies it with RDP.
-fn prepare_ring(ring: &[[f64; 2]], is_exterior: bool) -> Option<Vec<[f64; 2]>> {
-    // Strip consecutive duplicates and the closing point.
-    let mut pts: Vec<[f64; 2]> = Vec::with_capacity(ring.len());
-    for &p in ring {
-        if !p[0].is_finite() || !p[1].is_finite() {
-            continue;
-        }
-        if pts.last().is_none_or(|&prev| (prev[0] - p[0]).abs() > 1e-11 || (prev[1] - p[1]).abs() > 1e-11) {
-            pts.push(p);
-        }
-    }
-    if pts.len() >= 2 {
-        let first = pts[0];
-        let last = *pts.last()?;
-        if (first[0] - last[0]).abs() <= 1e-11 && (first[1] - last[1]).abs() <= 1e-11 {
-            pts.pop();
-        }
-    }
-    if pts.len() < 3 {
-        return None;
-    }
-
-    let n = pts.len() as f64;
-    let lon0 = pts.iter().map(|p| p[0]).sum::<f64>() / n;
-    let lat0 = pts.iter().map(|p| p[1]).sum::<f64>() / n;
-    let m_per_deg_lon = (METERS_PER_DEG_LAT * lat0.to_radians().cos()).max(1.0);
-
-    let local: Vec<[f64; 2]> =
-        pts.iter().map(|p| [(p[0] - lon0) * m_per_deg_lon, (p[1] - lat0) * METERS_PER_DEG_LAT]).collect();
-
-    let orig_area = signed_area(&local);
-    if orig_area.abs() < 1.0 {
-        return None;
-    }
-
-    // Simplify first so tiny jagged edges don't create noisy miter normals.
-    let simplified = simplify_closed_ring(&local, FOOTPRINT_SIMPLIFY_M);
-    if simplified.len() < 3 {
-        return None;
-    }
-    let simp_area = signed_area(&simplified);
-    if simp_area.abs() < 1.0 {
-        return None;
-    }
-
-    // Offset toward the polygon interior: inward for exterior rings, outward for holes.
-    let offset_dist = if is_exterior { FOOTPRINT_INSET_M } else { -FOOTPRINT_INSET_M };
-    let final_local = inset_ring(&simplified, offset_dist)
-        .filter(|candidate| {
-            let area = signed_area(candidate);
-            area.signum() == simp_area.signum() && area.abs() >= simp_area.abs() * 0.25
-        })
-        .unwrap_or(simplified);
-
-    let mut geo: Vec<[f64; 2]> =
-        final_local.into_iter().map(|[x, y]| [lon0 + x / m_per_deg_lon, lat0 + y / METERS_PER_DEG_LAT]).collect();
-    if geo.len() < 3 {
-        return None;
-    }
-    geo.push(geo[0]);
-    Some(geo)
-}
-
-fn signed_area(ring: &[[f64; 2]]) -> f64 {
-    let n = ring.len();
-    if n < 3 {
-        return 0.0;
-    }
-    let mut sum = 0.0;
-    for i in 0..n {
-        let a = ring[i];
-        let b = ring[(i + 1) % n];
-        sum += a[0] * b[1] - b[0] * a[1];
-    }
-    0.5 * sum
-}
-
-fn inset_ring(ring: &[[f64; 2]], inward_dist: f64) -> Option<Vec<[f64; 2]>> {
-    let n = ring.len();
-    if n < 3 {
-        return None;
-    }
-    // Positive signed area = CCW; left normal (-dy, dx) points inward for CCW.
-    let ccw_sign = if signed_area(ring) >= 0.0 { 1.0 } else { -1.0 };
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let prev = ring[(i + n - 1) % n];
-        let curr = ring[i];
-        let next = ring[(i + 1) % n];
-
-        let e1 = [curr[0] - prev[0], curr[1] - prev[1]];
-        let e2 = [next[0] - curr[0], next[1] - curr[1]];
-        let len1 = e1[0].hypot(e1[1]);
-        let len2 = e2[0].hypot(e2[1]);
-        if len1 < 1e-6 || len2 < 1e-6 {
-            out.push(curr);
-            continue;
-        }
-        let n1 = [-e1[1] / len1 * ccw_sign, e1[0] / len1 * ccw_sign];
-        let n2 = [-e2[1] / len2 * ccw_sign, e2[0] / len2 * ccw_sign];
-
-        let bx = n1[0] + n2[0];
-        let by = n1[1] + n2[1];
-        let blen = bx.hypot(by);
-        if blen < 1e-6 {
-            out.push([curr[0] + n1[0] * inward_dist, curr[1] + n1[1] * inward_dist]);
-            continue;
-        }
-        let bisector = [bx / blen, by / blen];
-        let denom = (bisector[0] * n1[0] + bisector[1] * n1[1]).max(0.5);
-        let scale = (inward_dist / denom).clamp(-inward_dist.abs() * 1.5, inward_dist.abs() * 1.5);
-        out.push([curr[0] + bisector[0] * scale, curr[1] + bisector[1] * scale]);
-    }
-    Some(out)
-}
-
-fn simplify_closed_ring(ring: &[[f64; 2]], tolerance: f64) -> Vec<[f64; 2]> {
-    if ring.len() <= 4 {
-        return ring.to_vec();
-    }
-    // Split at the vertex farthest from vertex 0 so RDP handles the closed loop cleanly.
-    let mut split = 1usize;
-    let mut max_d2 = -1.0;
-    for (i, p) in ring.iter().enumerate().skip(1) {
-        let dx = p[0] - ring[0][0];
-        let dy = p[1] - ring[0][1];
-        let d2 = dx * dx + dy * dy;
-        if d2 > max_d2 {
-            max_d2 = d2;
-            split = i;
-        }
-    }
-    let tol2 = tolerance * tolerance;
-    let mut first_half = rdp(&ring[..=split], tol2);
-    let mut second_chain = Vec::with_capacity(ring.len() - split + 1);
-    second_chain.extend_from_slice(&ring[split..]);
-    second_chain.push(ring[0]);
-    let second_half = rdp(&second_chain, tol2);
-
-    // Join both simplified chains without duplicating endpoints `split` and `0`.
-    first_half.pop();
-    first_half.extend_from_slice(&second_half[..second_half.len().saturating_sub(1)]);
-    if first_half.len() < 3 { ring.to_vec() } else { first_half }
-}
-
-fn rdp(points: &[[f64; 2]], tol2: f64) -> Vec<[f64; 2]> {
-    if points.len() <= 2 {
-        return points.to_vec();
-    }
-    let start = points[0];
-    let end = points[points.len() - 1];
-    let mut max_idx = 0;
-    let mut max_d2 = -1.0;
-    for (i, &p) in points.iter().enumerate().skip(1).take(points.len() - 2) {
-        let d2 = point_to_segment_dist2(p, start, end);
-        if d2 > max_d2 {
-            max_d2 = d2;
-            max_idx = i;
-        }
-    }
-    if max_d2 > tol2 {
-        let mut left = rdp(&points[..=max_idx], tol2);
-        let right = rdp(&points[max_idx..], tol2);
-        left.pop();
-        left.extend(right);
-        left
-    } else {
-        vec![start, end]
-    }
-}
-
-fn point_to_segment_dist2(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
-    let dx = b[0] - a[0];
-    let dy = b[1] - a[1];
-    let len2 = dx * dx + dy * dy;
-    if len2 < 1e-12 {
-        let px = p[0] - a[0];
-        let py = p[1] - a[1];
-        return px * px + py * py;
-    }
-    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0);
-    let proj_x = a[0] + t * dx;
-    let proj_y = a[1] + t * dy;
-    let ex = p[0] - proj_x;
-    let ey = p[1] - proj_y;
-    ex * ex + ey * ey
 }
 
 #[cfg(test)]
@@ -1104,7 +1030,7 @@ mod tests {
     }"#;
 
     #[test]
-    fn parses_assets_uses_bridge_building_footprint_and_builds_valid_style_edits() {
+    fn parses_assets_and_builds_liberty_layers_with_clip() {
         let loaded = parse_assets_channel(SAMPLE_ASSETS_JSON, "Open Landmarks; © OpenStreetMap contributors")
             .expect("assets parse");
         assert_eq!(loaded.assets.len(), 2);
@@ -1113,18 +1039,19 @@ mod tests {
         assert_eq!(loaded.assets[0].low_url, "https://open-landmarks.benmaps.fr/models/eiffel-tower/abc/low.glb");
         // Bridge uses the two tower bases from bridgeReplacement.buildingFootprint, not the wide strait box.
         assert_eq!(loaded.assets[1].footprints.len(), 2);
-        assert!(loaded.footprints_all_json.is_some());
-        assert!(loaded.footprints_major_json.is_some());
 
-        // Verify the source, glTF layers, and zoom-gated building-3d cutouts parse against the Lab registry.
         let reg = crate::registry();
-        let style_reg = reg.style();
-        let source_val: serde_json::Value = serde_json::from_str(&loaded.source_json).expect("source json");
+        let source: serde_json::Value = serde_json::from_str(&loaded.source_json).expect("source json");
+        let clip_source: serde_json::Value = serde_json::from_str(&loaded.clip_source_json).expect("clip source json");
+        assert_eq!(clip_source["tolerance"], 0);
+        assert_eq!(clip_source["data"]["features"].as_array().unwrap().len(), 2);
+
         let base = serde_json::json!({
             "version": 8,
             "sources": {
-                "openmaptiles": { "type": "vector", "tiles": ["https://example.com/{z}/{x}/{y}.pbf"] },
-                SOURCE_ID: source_val
+                "openmaptiles": { "type": "vector", "tiles": ["https://example.com/{z}/{x}/{y}.mvt"] },
+                SOURCE_ID: source,
+                CLIP_SOURCE_ID: clip_source
             },
             "layers": [
                 {
@@ -1132,8 +1059,7 @@ mod tests {
                     "type": "fill",
                     "source": "openmaptiles",
                     "source-layer": "building",
-                    "minzoom": 13,
-                    "maxzoom": 14
+                    "minzoom": 13
                 },
                 {
                     "id": "building-3d",
@@ -1146,58 +1072,31 @@ mod tests {
             ]
         })
         .to_string();
-        let mut style = Style::from_json(style_reg, &base).expect("base style parses");
+        let mut style = mln_style::Style::from_json(reg.style(), &base).expect("base style parses");
         let probe = LandmarksProbe::default();
         for layer_json in probe.layer_specs() {
-            style.add_layer_json(&layer_json, None).expect("gltf layer parses");
+            style.add_layer_json(&layer_json, None).expect("glTF layer parses");
         }
-
-        // Auto mode splits building-3d into z14-15 (major-only cutouts) and z15+ (all cutouts).
-        apply_liberty_cutouts_in_style(
-            &mut style,
-            true,
-            loaded.footprints_all_json.as_deref(),
-            loaded.footprints_major_json.as_deref(),
-        )
-        .expect("auto cutouts apply");
-        let z14 = style.layer(LIBERTY_BUILDING_3D_Z14).expect("z14 building-3d clone added");
-        assert_eq!(z14.min_zoom(), 14.0);
-        assert_eq!(z14.max_zoom(), 15.0);
-        assert_eq!(style.layer(LIBERTY_BUILDING_3D).expect("building-3d").min_zoom(), 15.0);
-
-        // Low/Detail mode removes the z14 split and restores building-3d to minzoom 14.
-        apply_liberty_cutouts_in_style(
-            &mut style,
-            false,
-            loaded.footprints_all_json.as_deref(),
-            loaded.footprints_major_json.as_deref(),
-        )
-        .expect("low/detail cutouts apply");
-        assert!(style.layer(LIBERTY_BUILDING_3D_Z14).is_none());
-        assert_eq!(style.layer(LIBERTY_BUILDING_3D).expect("building-3d").min_zoom(), 14.0);
-
-        // Restore resets building-3d and building back to Liberty defaults.
-        restore_liberty_cutouts_in_style(&mut style).expect("cutouts restore");
-        assert!(style.layer(LIBERTY_BUILDING_3D_Z14).is_none());
-        assert_eq!(style.layer(LIBERTY_BUILDING_3D).expect("building-3d").min_zoom(), 14.0);
-        assert_eq!(style.layer_property_json(LIBERTY_BUILDING_2D, "filter").expect("building filter"), None);
+        for clip_json in clip_layer_specs(&probe.detail_mode, LIBERTY_BUILDING_LAYERS) {
+            style.add_layer_json(&clip_json, None).expect("clip layer parses");
+        }
+        assert!(style.layer(LAYER_CLIP_MAJOR).is_some());
+        assert!(style.layer(LAYER_CLIP_STD).is_some());
     }
 
     #[test]
-    fn inset_shrinks_exterior_ring_without_inverting_thin_shapes() {
-        // 100 m x 100 m square around the equator shrinks inward by ~0.5 m on each side.
-        let d = 50.0 / METERS_PER_DEG_LAT;
-        let square = vec![[-d, -d], [d, -d], [d, d], [-d, d], [-d, -d]];
-        let prepared = prepare_ring(&square, true).expect("square prepares");
-        assert_eq!(prepared.first(), prepared.last());
-        let max_x = prepared.iter().map(|p| p[0].abs()).fold(0.0f64, f64::max);
-        assert!(max_x < d && max_x > d * 0.95, "expected slight inward inset: max_x={max_x}, d={d}");
+    fn offset_ring_expands_outward_regardless_of_winding() {
+        let ccw = [[2.2940, 48.8580], [2.2950, 48.8580], [2.2950, 48.8585], [2.2940, 48.8585], [2.2940, 48.8580]];
+        let mut cw = ccw;
+        cw.reverse();
 
-        // A 0.6 m wide sliver must not invert or disappear when inset by 0.5 m.
-        let w = 0.3 / METERS_PER_DEG_LAT;
-        let h = 20.0 / METERS_PER_DEG_LAT;
-        let sliver = vec![[-w, -h], [w, -h], [w, h], [-w, h], [-w, -h]];
-        let prepared_sliver = prepare_ring(&sliver, true).expect("sliver falls back safely");
-        assert!(prepared_sliver.len() >= 4);
+        for ring in [&ccw, &cw] {
+            let expanded = offset_ring(ring, CLIP_MARGIN_M);
+            assert_eq!(expanded.first(), expanded.last());
+            assert!(expanded.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min) < 2.2940);
+            assert!(expanded.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max) > 2.2950);
+            assert!(expanded.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min) < 48.8580);
+            assert!(expanded.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max) > 48.8585);
+        }
     }
 }

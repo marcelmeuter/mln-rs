@@ -219,12 +219,8 @@ mod tests {
 
     #[test]
     fn label_names_the_tile_its_zoom_and_its_world_copy() {
-        for (tile, text) in [
-            (TileId::from_canonical(3, 2, 1), "3/2/1"),
-            (TileId { overscaled_z: 16, ..TileId::from_canonical(14, 8802, 5374) }, "14/8802/5374 z16"),
-            (TileId::with_wrap(-1, TileId::from_canonical(0, 0, 0).canonical()), "0/0/0 w-1"),
-        ] {
-            assert_eq!(label(tile), text);
-        }
+        assert_eq!(label(TileId::from_canonical(3, 2, 1)), "3/2/1");
+        assert_eq!(label(TileId { overscaled_z: 16, ..TileId::from_canonical(14, 8802, 5374) }), "14/8802/5374 z16");
+        assert_eq!(label(TileId::with_wrap(-1, TileId::from_canonical(0, 0, 0).canonical())), "0/0/0 w-1");
     }
 }

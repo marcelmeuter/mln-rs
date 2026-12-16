@@ -208,7 +208,7 @@ FragmentStage vertex vertexMain(thread const VertexStage vertx [[stage_in]] MLN_
     // This is a minimum blur distance that serves as a faux-antialiasing for
     // the circle. since blur is a ratio of the circle's size and the intent is
     // to keep the blur at roughly 1px, the two are inversely related.
-    const half antialiasblur = 1.0 / DEVICE_PIXEL_RATIO / (radius + stroke_width);
+    const half antialiasblur = 1.0 / paintParams.pixel_ratio / (radius + stroke_width);
 
     return {
         .position       = (props.pitch_with_map || (position.z >= 0.0 && position.z <= position.w))

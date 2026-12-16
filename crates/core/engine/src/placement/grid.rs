@@ -16,9 +16,15 @@ impl Aabb {
         Aabb { min, max }
     }
 
-    /// Whether the boxes overlap or touch.
+    /// Whether the box is reversed on an axis, its `min` past its `max`, as
+    /// negative padding makes. It holds no point.
+    fn is_empty(&self) -> bool {
+        self.min.cmpgt(self.max).any()
+    }
+
+    /// Whether the boxes overlap or touch. An empty box overlaps none.
     fn intersects(&self, other: &Aabb) -> bool {
-        self.min.cmple(other.max).all() && other.min.cmple(self.max).all()
+        !self.is_empty() && !other.is_empty() && self.min.cmple(other.max).all() && other.min.cmple(self.max).all()
     }
 }
 
@@ -40,7 +46,7 @@ impl Shape {
     }
 
     /// Whether the shapes overlap. Boxes that touch overlap; circles that
-    /// touch don't.
+    /// touch don't. An empty box overlaps nothing.
     #[must_use]
     pub(crate) fn intersects(&self, other: &Shape) -> bool {
         match (self, other) {
@@ -51,6 +57,9 @@ impl Shape {
             }
             (Shape::Box(aabb), &Shape::Circle { center, radius })
             | (&Shape::Circle { center, radius }, Shape::Box(aabb)) => {
+                if aabb.is_empty() {
+                    return false;
+                }
                 let half_size = (aabb.max - aabb.min) / 2.0;
                 let distance = (center - (aabb.min + half_size)).abs();
                 if distance.cmpgt(half_size + radius).any() {
@@ -259,12 +268,26 @@ mod tests {
         grid.query(&shape).map(|(value, _)| *value).collect()
     }
 
+    /// Whether it spans cells or sits in one, a reversed box overlaps
+    /// nothing, on every path a query takes.
     #[test]
-    fn a_reversed_box_is_in_no_cell() {
+    fn a_reversed_box_overlaps_nothing() {
         let mut grid = Grid::new(Vec2::splat(100.0), 10.0);
         grid.insert(0, aabb(60.0, 10.0, 20.0, 30.0));
-        assert!(!grid.any(&aabb(30.0, 15.0, 40.0, 25.0), |_| true));
-        assert_eq!(query(&grid, aabb(60.0, 10.0, 20.0, 30.0)), Vec::<i16>::new());
+        grid.insert(1, aabb(25.0, 55.0, 21.0, 59.0));
+        grid.insert(2, aabb(80.0, 80.0, 90.0, 90.0));
+        for shape in [
+            aabb(30.0, 15.0, 40.0, 25.0),
+            aabb(60.0, 10.0, 20.0, 30.0),
+            aabb(10.0, 0.0, 70.0, 40.0),
+            aabb(20.0, 50.0, 30.0, 60.0),
+            circle(23.0, 57.0, 5.0),
+        ] {
+            assert!(!grid.any(&shape, |_| true), "{shape:?}");
+        }
+        assert_eq!(query(&grid, aabb(-1.0, -1.0, 101.0, 101.0)), [2]);
+        // A reversed query box finds nothing either.
+        assert_eq!(query(&grid, aabb(90.0, 80.0, 80.0, 90.0)), [0i16; 0]);
     }
 
     #[test]

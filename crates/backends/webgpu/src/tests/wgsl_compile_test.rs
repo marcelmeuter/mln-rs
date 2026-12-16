@@ -11,8 +11,7 @@ use mln_gfx::cull_face_mode::CullFaceMode;
 use mln_gfx::depth_mode::DepthMode;
 use mln_gfx::gfx_types::DrawModeType;
 use mln_gfx::gpu::{DepthState, FixedState, StencilState, VertexAttribute, VertexBufferLayout, VertexStep};
-use mln_gfx::shaders::program::Program;
-use mln_gfx::shaders::program_parameters::ProgramParameters;
+use mln_gfx::shaders::program::{BufferKind, Program, Stage};
 use mln_gfx::shaders::source::WgslSource;
 use mln_gfx::stencil_mode::StencilMode;
 
@@ -80,7 +79,6 @@ fn every_program_compiles() {
     let device = device.device();
     let index_table = IndexTable::new(device);
     let mut failed = Vec::new();
-    let parameters = ProgramParameters::new(1.0);
     let state = FixedState {
         primitive: DrawModeType::Triangles,
         cull: CullFaceMode::disabled(),
@@ -91,12 +89,14 @@ fn every_program_compiles() {
     };
     for (program, source) in programs() {
         for &variant in projection_variants(program) {
-            let plain =
-                [&[][..], program.properties].map(|uniforms| program.variant_key(&parameters, uniforms, variant));
-            let defined = program.variant_defines().into_iter().map(|define| plain[0].with_define(define));
+            let plain = [&[][..], program.properties].map(|uniforms| program.variant_key(uniforms, variant));
+            let defined = program
+                .variant_defines()
+                .into_iter()
+                .map(|define| plain[0].clone().with_define(program.define(define)));
             let tile_clip = (!variant.is_globe()
                 && [source.vertex, source.fragment].into_iter().flatten().any(|text| text.contains("TILE_CLIP")))
-            .then(|| plain.clone().into_iter().map(|key| key.with_define("TILE_CLIP")))
+            .then(|| plain.clone().into_iter().map(|key| key.with_define(program.define("TILE_CLIP"))))
             .into_iter()
             .flatten();
             for key in plain.clone().into_iter().chain(defined).chain(tile_clip) {
@@ -110,18 +110,22 @@ fn every_program_compiles() {
                             program.name
                         );
                         assert!(
-                            compiled.vertex_storage_buffers() <= VERTEX_STAGE_STORAGE_BUFFERS,
+                            key.buffers()
+                                .filter(|buffer| Stage::Vertex.reads(buffer.stages)
+                                    && matches!(buffer.kind, BufferKind::Storage { .. } | BufferKind::Vertices(_)))
+                                .count()
+                                <= VERTEX_STAGE_STORAGE_BUFFERS as usize,
                             "{}'s vertex stage reads more than VERTEX_STAGE_STORAGE_BUFFERS storage buffers",
                             program.name
                         );
                         let color = Some(wgpu::TextureFormat::Rgba8Unorm);
                         let depth = Some(wgpu::TextureFormat::Depth24PlusStencil8);
                         if let Err(error) = compiled.render_pipeline(&vertex_layouts(program), &state, color, depth) {
-                            failed.push(format!("{} ({variant:?}, {:?}): {error}", program.name, key.defines()));
+                            failed.push(format!("{} ({variant:?}, {:?}): {error}", program.name, key.define_values()));
                         }
                     }
                     Err(error) => {
-                        failed.push(format!("{} ({variant:?}, {:?}): {error}", program.name, key.defines()));
+                        failed.push(format!("{} ({variant:?}, {:?}): {error}", program.name, key.define_values()));
                     }
                 }
             }

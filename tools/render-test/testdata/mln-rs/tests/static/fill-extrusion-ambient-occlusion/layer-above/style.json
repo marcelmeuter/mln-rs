@@ -1,0 +1,240 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 256,
+      "height": 256,
+      "description": "A fill layer above the extrusions draws over the darkened ground, and isn't darkened."
+    }
+  },
+  "sources": {
+    "geojson": {
+      "type": "geojson",
+      "data": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {
+              "base": 0,
+              "height": 22
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -0.0002336,
+                    -5.39e-05
+                  ],
+                  [
+                    -0.0001258,
+                    -5.39e-05
+                  ],
+                  [
+                    -0.0001258,
+                    3.59e-05
+                  ],
+                  [
+                    -1.8e-05,
+                    3.59e-05
+                  ],
+                  [
+                    -1.8e-05,
+                    0.0001797
+                  ],
+                  [
+                    -0.0002336,
+                    0.0001797
+                  ],
+                  [
+                    -0.0002336,
+                    -5.39e-05
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "base": 0,
+              "height": 7
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    1.8e-05,
+                    0.0
+                  ],
+                  [
+                    0.0001976,
+                    0.0
+                  ],
+                  [
+                    0.0001976,
+                    0.0001437
+                  ],
+                  [
+                    1.8e-05,
+                    0.0001437
+                  ],
+                  [
+                    1.8e-05,
+                    0.0
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "base": 12,
+              "height": 18
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -0.0002336,
+                    -0.0002336
+                  ],
+                  [
+                    -0.0001078,
+                    -0.0002336
+                  ],
+                  [
+                    -0.0001078,
+                    -0.0001258
+                  ],
+                  [
+                    -0.0002336,
+                    -0.0001258
+                  ],
+                  [
+                    -0.0002336,
+                    -0.0002336
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "base": 0,
+              "height": 1
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    3.59e-05,
+                    -0.0002156
+                  ],
+                  [
+                    0.0002156,
+                    -0.0002156
+                  ],
+                  [
+                    0.0002156,
+                    -0.0001078
+                  ],
+                  [
+                    3.59e-05,
+                    -0.0001078
+                  ],
+                  [
+                    3.59e-05,
+                    -0.0002156
+                  ]
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "strip": {
+      "type": "geojson",
+      "data": {
+        "type": "Feature",
+        "properties": {},
+        "geometry": {
+          "type": "Polygon",
+          "coordinates": [
+            [
+              [
+                -0.0003593,
+                -8.08e-05
+              ],
+              [
+                0.0003593,
+                -8.08e-05
+              ],
+              [
+                0.0003593,
+                -4.49e-05
+              ],
+              [
+                -0.0003593,
+                -4.49e-05
+              ],
+              [
+                -0.0003593,
+                -8.08e-05
+              ]
+            ]
+          ]
+        }
+      }
+    }
+  },
+  "center": [
+    0,
+    0
+  ],
+  "pitch": 50,
+  "bearing": -20,
+  "zoom": 18,
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "#e6e9ec"
+      }
+    },
+    {
+      "id": "extrusion",
+      "type": "fill-extrusion",
+      "source": "geojson",
+      "paint": {
+        "fill-extrusion-base": [
+          "get",
+          "base"
+        ],
+        "fill-extrusion-height": [
+          "get",
+          "height"
+        ],
+        "fill-extrusion-color": "#f4f1ea",
+        "fill-extrusion-ambient-occlusion-wall-intensity": 0.8,
+        "fill-extrusion-ambient-occlusion-ground-intensity": 0.8
+      }
+    },
+    {
+      "id": "strip",
+      "type": "fill",
+      "source": "strip",
+      "paint": {
+        "fill-color": "#f0c040"
+      }
+    }
+  ]
+}

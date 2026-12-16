@@ -2,17 +2,16 @@
 //! `LayerInstance::lend` + `AfterGpu`) built purely on the C Plugin ABI
 //! (`mln_plugin` + `libmaplibre_native_c`).
 
-mod common;
-
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 
-use common::{CMapHost, RegistryBuilder};
 use mln_plugin::{
     AfterGpu, Draws, EvaluateCx, EvaluatedLayer, Evaluation, GpuEnd, LayerDesc, LayerInput, LayerInstance, LayerPlugin,
     LendAt, LendEncoder, LendParameters, LendPass, LendStage, PrepareCx, RenderBackend, RenderPasses, Result,
     TerrainMode, TileOrder,
 };
+
+use crate::common::{CMapHost, RegistryBuilder};
 
 #[derive(Debug)]
 struct LendEvent {
@@ -218,8 +217,7 @@ fn lend_plugin_layer_receives_before_passes_and_pass_and_runs_after_gpu() {
     let record = LendRecord::new();
     let (event_tx, event_rx) = mpsc::channel();
 
-    let mut builder = RegistryBuilder::new().expect("RegistryBuilder::new");
-    builder.register_builtins().expect("register_builtins");
+    let mut builder = RegistryBuilder::with_builtins().expect("RegistryBuilder::new");
     builder.register_layer(LendTestPlugin { record: Arc::clone(&record), event_tx }).expect("register_layer");
     let registry = builder.build().expect("build registry");
 

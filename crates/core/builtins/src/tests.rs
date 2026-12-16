@@ -18,18 +18,21 @@ fn the_builtins_and_a_source_type_register_once() {
 }
 
 #[test]
-fn builtins_register_the_identity_projection() {
+fn builtins_register_the_builtin_projections() {
     let mut builder = RegistryBuilder::new();
     register_builtins(&mut builder).unwrap();
     for registry in [builder.build(), registry()] {
+        assert!(registry.style().projection("mercator").is_some());
+        assert!(registry.style().projection("vertical-perspective").is_some());
         let identity = registry.style().projection("identity").expect("identity");
-        assert_eq!(identity.tile_matrix_set(), Crs::identity().tile_matrix_set);
+        assert_eq!(identity.world().tile_matrix_set(), Crs::identity().tile_matrix_set);
     }
 }
 
 #[test]
 fn builtins_register_five_source_types() {
-    let names: Vec<_> = registry().style().source_types().map(|source_type| source_type.info().name).collect();
+    let names: Vec<_> =
+        registry().style().source_types().map(|source_type| source_type.info().name.into_owned()).collect();
     assert_eq!(names, ["geojson", "image", "raster", "raster-dem", "vector"]);
 }
 
@@ -53,7 +56,8 @@ fn each_layer_type_registers_on_its_own() {
         register(&mut builder).unwrap();
         assert_eq!(register(&mut builder), Err(RegisterError::Duplicate(name.to_owned())), "{name}");
         let registry = builder.build();
-        let names: Vec<_> = registry.style().layer_types().map(|layer_type| layer_type.info().name).collect();
+        let names: Vec<_> =
+            registry.style().layer_types().map(|layer_type| layer_type.info().name.into_owned()).collect();
         assert_eq!(names, [name]);
     }
 }

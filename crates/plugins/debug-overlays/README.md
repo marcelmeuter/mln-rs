@@ -14,8 +14,8 @@ overlays over a map:
   `["org.maplibre.tile-debug-color", alpha]`), hashes each tile's canonical
   `(z, x, y)` into a deterministic color.
 
-An app adds them to the registry it starts its runtime with
-(`mln_rs::Runtime::with_registry`):
+An app adds them to the registry it starts its context with
+(`mln_rs::Context::with_registry`):
 
 ```rust,ignore
 let mut builder = mln_rs::mln_engine::RegistryBuilder::new();

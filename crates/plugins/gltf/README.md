@@ -11,8 +11,8 @@ uploaded GPU buffers and textures are shared per loaded model and evicted when
 no tile references them, and repeated features sharing a model render with GPU
 instancing across every backend.
 
-An app registers the plugin on the registry it starts its runtime with
-(`mln_rs::Runtime::with_registry`):
+An app registers the plugin on the registry it starts its context with
+(`mln_rs::Context::with_registry`):
 
 ```rust,ignore
 let mut builder = mln_rs::mln_engine::RegistryBuilder::new();

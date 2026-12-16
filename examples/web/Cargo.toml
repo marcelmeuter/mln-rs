@@ -26,8 +26,8 @@ crate-type = ["cdylib", "rlib"]
 # without WebGPU. `mise run web:build` builds both; the page loads one of the
 # two. Each carries only its backend and its shaders.
 default = ["webgpu"]
-webgpu = ["mln_runtime/webgpu", "dep:mln_webgpu"]
-webgl = ["mln_runtime/gl", "dep:mln_gl"]
+webgpu = ["mln_engine/webgpu", "dep:mln_webgpu"]
+webgl = ["mln_engine/gl", "dep:mln_gl"]
 # Test-only hooks for `mise run web:check` (examples/web/check/check.mjs):
 # GPU conformance checks (src/gpu_check.rs) and `panic_for_check`.
 gpu-check = ["dep:mln_builtins", "mln_builtins/gpu-conformance", "dep:mln_gfx"]
@@ -41,17 +41,15 @@ mln_engine = { workspace = true, features = ["mlt"] }
 mln_example_common = { package = "mln-rs-example-common", path = "../common" }
 mln_gfx = { workspace = true, optional = true }
 mln_gl = { workspace = true, optional = true }
-mln_runtime.workspace = true
 mln_style.workspace = true
 mln_webgpu = { workspace = true, optional = true }
-parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 tracing-log.workspace = true
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
-web-sys = { workspace = true, features = ["MessagePort"] }
+web-sys = { workspace = true, features = ["console"] }
 
 [lints]
 workspace = true

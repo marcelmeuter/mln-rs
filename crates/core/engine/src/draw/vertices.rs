@@ -172,6 +172,7 @@ impl Vertices {
     }
 
     /// The bytes of the vertices while they are in wasm memory.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn bytes(&self) -> &[u8] {
         self.data.bytes().unwrap_or_default()

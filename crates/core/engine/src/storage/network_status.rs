@@ -3,10 +3,14 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
+use std::time::Duration;
 
 use mln_style::collections::VecMap;
-use parking_lot::Mutex;
+use mln_style::time::Instant;
+use parking_lot::{Condvar, Mutex, MutexGuard};
 
+use crate::exec::{panic, thread};
+use crate::log_target;
 use crate::storage::network_monitor::{self, MonitorCallback, PlatformMonitor};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,21 +135,68 @@ impl Drop for Subscription {
 
 type StartMonitorFn = Box<dyn Fn(MonitorCallback) -> Option<Box<dyn PlatformMonitor>> + Send + Sync>;
 
+/// How long the OS monitor keeps running after its last consumer lets go, so
+/// that a consumer that comes back soon reuses it instead of having the
+/// operating system register a new one.
+#[cfg(not(target_family = "wasm"))]
+const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// The browser's monitor is two event listeners, and its one thread can't wait
+/// out a timeout, so it stops as soon as its last consumer lets go.
+#[cfg(target_family = "wasm")]
+const IDLE_TIMEOUT: Duration = Duration::ZERO;
+
+/// Where a [`NetworkController`] reads the time for its idle timeout.
+enum Clock {
+    System,
+    /// A test's clock, which moves only when the test advances it.
+    #[cfg(test)]
+    Held(Arc<tests::HeldClock>),
+}
+
+impl Clock {
+    fn now(&self) -> Instant {
+        match self {
+            Clock::System => Instant::now(),
+            #[cfg(test)]
+            Clock::Held(clock) => clock.read(),
+        }
+    }
+
+    /// Waits for `condvar` to wake `state`'s holder, or until `deadline`.
+    fn wait_until(&self, condvar: &Condvar, state: &mut MutexGuard<'_, MonitorState>, now: Instant, deadline: Instant) {
+        match self {
+            Clock::System => {
+                let _ = condvar.wait_for(state, deadline.saturating_duration_since(now));
+            }
+            // The test wakes the waiter when it advances the clock.
+            #[cfg(test)]
+            Clock::Held(_) => condvar.wait(state),
+        }
+    }
+}
+
 struct MonitorState {
     mode: NetworkMode,
     users: usize,
     generation: u64,
     monitor: Option<Box<dyn PlatformMonitor>>,
     observed: Option<Status>,
+    /// When a monitor without consumers stops; `None` keeps it running.
+    idle_until: Option<Instant>,
+    /// Whether a thread waits for `idle_until` to stop the monitor.
+    reaping: bool,
 }
 
 /// Coordinates [`NetworkMode`] and a lazily started, reference-counted OS
 /// network reachability monitor driving a shared [`NetworkStatus`].
 ///
-/// The OS monitor runs only while [`NetworkMode::Automatic`] is active **and**
-/// at least one [`NetworkGuard`] from [`acquire`](Self::acquire) is alive.
-/// Dropping the last guard or leaving automatic mode stops the OS monitor
-/// outside the state lock so OS callbacks cannot deadlock during teardown.
+/// The OS monitor starts when [`NetworkMode::Automatic`] is active **and** a
+/// [`NetworkGuard`] from [`acquire`](Self::acquire) is alive. After the last
+/// guard drops, it keeps running for a few seconds, so that consumers that
+/// come and go reuse it, and then a short-lived thread stops it; dropping a
+/// guard never waits for the OS. Leaving automatic mode stops it at once. The
+/// OS monitor stops outside the state lock so OS callbacks cannot deadlock
+/// during teardown.
 pub struct NetworkController {
     status: Arc<NetworkStatus>,
     /// Serializes monitor start/stop transitions. OS callbacks never acquire
@@ -155,6 +206,10 @@ pub struct NetworkController {
     /// Short-lived lock protecting mode, refcount, generation, and observed
     /// status. Never held while starting or dropping a [`PlatformMonitor`].
     state: Mutex<MonitorState>,
+    /// Wakes the thread waiting to stop an idle monitor when `state` changes.
+    idle: Condvar,
+    idle_timeout: Duration,
+    clock: Clock,
     start_monitor: StartMonitorFn,
 }
 
@@ -185,10 +240,10 @@ impl NetworkController {
     /// the current platform's OS network monitor.
     #[must_use]
     pub fn new() -> Arc<Self> {
-        Self::with_starter(Box::new(network_monitor::start))
+        Self::with_starter(Box::new(network_monitor::start), IDLE_TIMEOUT, Clock::System)
     }
 
-    fn with_starter(start_monitor: StartMonitorFn) -> Arc<Self> {
+    fn with_starter(start_monitor: StartMonitorFn, idle_timeout: Duration, clock: Clock) -> Arc<Self> {
         Arc::new(Self {
             status: Arc::new(NetworkStatus::new()),
             lifecycle: Mutex::new(()),
@@ -198,7 +253,12 @@ impl NetworkController {
                 generation: 0,
                 monitor: None,
                 observed: None,
+                idle_until: None,
+                reaping: false,
             }),
+            idle: Condvar::new(),
+            idle_timeout,
+            clock,
             start_monitor,
         })
     }
@@ -220,6 +280,15 @@ impl NetworkController {
     #[must_use]
     pub fn mode(&self) -> NetworkMode {
         self.state.lock().mode
+    }
+
+    /// The [`mode`](Self::mode) and the
+    /// [`effective_status`](Self::effective_status) together, as one
+    /// [`set_mode`](Self::set_mode) left them.
+    #[must_use]
+    pub fn mode_and_status(&self) -> (NetworkMode, Status) {
+        let state = self.state.lock();
+        (state.mode, self.status.get())
     }
 
     /// Sets the [`NetworkMode`].
@@ -264,6 +333,8 @@ impl NetworkController {
             }
         };
 
+        // A thread waiting to stop an idle monitor has nothing left to stop.
+        self.idle.notify_all();
         // Stop any previous monitor outside `state` so its callbacks can exit.
         drop(old_monitor);
 
@@ -277,17 +348,23 @@ impl NetworkController {
     #[must_use]
     pub fn acquire(self: &Arc<Self>) -> NetworkGuard {
         let _lifecycle = self.lifecycle.lock();
-        let start_gen = {
+        let (dead_monitor, start_gen) = {
             let mut state = self.state.lock();
+            let dead = self.retire_if_dead(&mut state);
             state.users += 1;
-            if state.users == 1 && state.mode == NetworkMode::Automatic && state.monitor.is_none() {
+            if state.users == 1 && state.reaping {
+                // The idle monitor serves this consumer; its reaper can go.
+                self.idle.notify_all();
+            }
+            if (state.users == 1 || dead.is_some()) && state.mode == NetworkMode::Automatic && state.monitor.is_none() {
                 state.generation = state.generation.wrapping_add(1);
                 state.observed = None;
-                Some(state.generation)
+                (dead, Some(state.generation))
             } else {
-                None
+                (dead, None)
             }
         };
+        drop(dead_monitor);
 
         if let Some(generation) = start_gen {
             self.start_monitor_for(generation);
@@ -305,42 +382,113 @@ impl NetworkController {
     )]
     pub(crate) fn refresh_monitor(self: &Arc<Self>) {
         let _lifecycle = self.lifecycle.lock();
-        let start_gen = {
+        let (dead_monitor, start_gen) = {
             let mut state = self.state.lock();
+            let dead = self.retire_if_dead(&mut state);
             if state.mode == NetworkMode::Automatic && state.users > 0 && state.monitor.is_none() {
                 state.generation = state.generation.wrapping_add(1);
                 state.observed = None;
-                Some(state.generation)
+                (dead, Some(state.generation))
             } else {
-                None
+                (dead, None)
             }
         };
+        drop(dead_monitor);
 
         if let Some(generation) = start_gen {
             self.start_monitor_for(generation);
         }
     }
 
-    fn release_guard(&self) {
+    fn release_guard(self: &Arc<Self>) {
         let _lifecycle = self.lifecycle.lock();
+        let mut reap = false;
         let old_monitor = {
             let mut state = self.state.lock();
             state.users = state.users.saturating_sub(1);
-            if state.users == 0 {
-                state.generation = state.generation.wrapping_add(1);
-                state.observed = None;
-                let old = state.monitor.take();
-                // Without active consumers in automatic mode, reset the
-                // effective status to online; explicit overrides stay intact.
-                if state.mode == NetworkMode::Automatic {
-                    self.status.set(Status::Online);
-                }
-                old
+            if state.users > 0 || state.monitor.is_none() {
+                None
+            } else if self.idle_timeout.is_zero() || state.monitor.as_ref().is_some_and(|monitor| !monitor.is_alive()) {
+                self.retire(&mut state)
             } else {
+                // Keep the monitor for a consumer that comes back soon.
+                state.idle_until = self.clock.now().checked_add(self.idle_timeout);
+                if state.reaping {
+                    self.idle.notify_all();
+                } else if state.idle_until.is_some() {
+                    state.reaping = true;
+                    reap = true;
+                }
                 None
             }
         };
         drop(old_monitor);
+
+        if reap {
+            let controller = Arc::clone(self);
+            if let Err(error) = thread::spawn("NetworkMonitorIdle", move || controller.reap_when_idle()) {
+                tracing::warn!(
+                    target: log_target::GENERAL,
+                    error = %error,
+                    "Could not spawn the idle network monitor's thread; stopping the monitor now"
+                );
+                let old_monitor = {
+                    let mut state = self.state.lock();
+                    state.reaping = false;
+                    if state.users == 0 { self.retire(&mut state) } else { None }
+                };
+                drop(old_monitor);
+            }
+        }
+    }
+
+    /// Takes the running monitor out of service, for the caller to stop
+    /// outside `state`. Without one in automatic mode, the status falls back
+    /// to online; explicit modes keep theirs.
+    fn retire(&self, state: &mut MonitorState) -> Option<Box<dyn PlatformMonitor>> {
+        state.generation = state.generation.wrapping_add(1);
+        state.observed = None;
+        if state.mode == NetworkMode::Automatic {
+            self.status.set(Status::Online);
+        }
+        state.monitor.take()
+    }
+
+    /// Takes a monitor that died out of service, so that it isn't reused.
+    fn retire_if_dead(&self, state: &mut MonitorState) -> Option<Box<dyn PlatformMonitor>> {
+        if state.monitor.as_ref().is_some_and(|monitor| !monitor.is_alive()) { self.retire(state) } else { None }
+    }
+
+    /// Waits until the idle monitor's time is up, then stops it, unless a
+    /// consumer came back, automatic mode ended, or the monitor stopped.
+    fn reap_when_idle(&self) {
+        let result = panic::catch(|| {
+            let old_monitor = {
+                let mut state = self.state.lock();
+                loop {
+                    if state.users > 0 || state.mode != NetworkMode::Automatic || state.monitor.is_none() {
+                        state.reaping = false;
+                        return;
+                    }
+                    let Some(deadline) = state.idle_until else {
+                        state.reaping = false;
+                        return;
+                    };
+                    let now = self.clock.now();
+                    if now >= deadline {
+                        break;
+                    }
+                    self.clock.wait_until(&self.idle, &mut state, now, deadline);
+                }
+                state.reaping = false;
+                self.retire(&mut state)
+            };
+            drop(old_monitor);
+        });
+        if let Err(message) = result {
+            tracing::error!(target: log_target::GENERAL, error = %message, "Idle network monitor's thread panicked");
+            self.state.lock().reaping = false;
+        }
     }
 
     /// Starts the platform monitor outside `state.lock()`. Must be called while
@@ -419,6 +567,8 @@ impl Drop for NetworkGuard {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
+    use std::thread::ThreadId;
 
     use super::*;
 
@@ -473,10 +623,17 @@ mod tests {
 
     struct FakeMonitor {
         stopped: Arc<AtomicUsize>,
+        /// The thread each monitor stops on.
+        stopped_on: mpsc::Sender<ThreadId>,
+        alive: Arc<AtomicBool>,
         on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
     }
 
-    impl PlatformMonitor for FakeMonitor {}
+    impl PlatformMonitor for FakeMonitor {
+        fn is_alive(&self) -> bool {
+            self.alive.load(Ordering::SeqCst)
+        }
+    }
 
     impl Drop for FakeMonitor {
         fn drop(&mut self) {
@@ -484,6 +641,7 @@ mod tests {
                 on_drop();
             }
             self.stopped.fetch_add(1, Ordering::SeqCst);
+            let _ = self.stopped_on.send(std::thread::current().id());
         }
     }
 
@@ -492,35 +650,97 @@ mod tests {
         stops: Arc<AtomicUsize>,
         callbacks: Arc<Mutex<Vec<MonitorCallback>>>,
         available: Arc<AtomicBool>,
+        stopped_on: mpsc::Receiver<ThreadId>,
+        /// Whether each monitor started is alive, in the order they started.
+        alive: Arc<Mutex<Vec<Arc<AtomicBool>>>>,
+    }
+
+    /// A clock that moves only when a test advances it, and that counts its
+    /// reads so the test can tell when a waiter has seen the new time.
+    pub(super) struct HeldClock {
+        time: Mutex<(Instant, u64)>,
+        read: Condvar,
+    }
+
+    impl HeldClock {
+        fn new() -> Arc<Self> {
+            Arc::new(Self { time: Mutex::new((Instant::now(), 0)), read: Condvar::new() })
+        }
+
+        pub(super) fn read(&self) -> Instant {
+            let mut time = self.time.lock();
+            time.1 += 1;
+            self.read.notify_all();
+            time.0
+        }
+
+        /// Moves the clock on by `by`, wakes `controller`'s idle monitor's
+        /// thread, and waits for that thread to read the new time.
+        fn advance(&self, controller: &NetworkController, by: Duration) {
+            let reads = {
+                // Under the controller's state lock, which the thread holds from
+                // reading the clock until it waits, so it can't miss the wake.
+                let _state = controller.state.lock();
+                let mut time = self.time.lock();
+                time.0 += by;
+                controller.idle.notify_all();
+                time.1
+            };
+            let mut time = self.time.lock();
+            while time.1 == reads {
+                self.read.wait(&mut time);
+            }
+        }
     }
 
     impl FakeHarness {
+        /// A controller whose monitors stop as soon as the last guard drops.
         fn new() -> (Self, Arc<NetworkController>) {
+            Self::timed(Duration::ZERO, Clock::System)
+        }
+
+        fn timed(idle_timeout: Duration, clock: Clock) -> (Self, Arc<NetworkController>) {
             let starts = Arc::new(AtomicUsize::new(0));
             let stops = Arc::new(AtomicUsize::new(0));
             let callbacks = Arc::new(Mutex::new(Vec::<MonitorCallback>::new()));
             let available = Arc::new(AtomicBool::new(true));
+            let (sender, stopped_on) = mpsc::channel();
+            let alive = Arc::new(Mutex::new(Vec::<Arc<AtomicBool>>::new()));
 
             let s = Arc::clone(&starts);
+            let monitors_alive = Arc::clone(&alive);
             let st = Arc::clone(&stops);
             let cbs = Arc::clone(&callbacks);
             let avail = Arc::clone(&available);
 
-            let controller = NetworkController::with_starter(Box::new(move |cb| {
-                s.fetch_add(1, Ordering::SeqCst);
-                if !avail.load(Ordering::SeqCst) {
-                    return None;
-                }
-                cbs.lock().push(Arc::clone(&cb));
-                let cb_on_drop = cb;
-                Some(Box::new(FakeMonitor {
-                    stopped: Arc::clone(&st),
-                    // Verify that invoking a callback during Drop does not deadlock.
-                    on_drop: Some(Box::new(move || cb_on_drop(Status::Offline, true))),
-                }))
-            }));
+            let controller = NetworkController::with_starter(
+                Box::new(move |cb| {
+                    s.fetch_add(1, Ordering::SeqCst);
+                    if !avail.load(Ordering::SeqCst) {
+                        return None;
+                    }
+                    cbs.lock().push(Arc::clone(&cb));
+                    let cb_on_drop = cb;
+                    let monitor_alive = Arc::new(AtomicBool::new(true));
+                    monitors_alive.lock().push(Arc::clone(&monitor_alive));
+                    Some(Box::new(FakeMonitor {
+                        stopped: Arc::clone(&st),
+                        stopped_on: sender.clone(),
+                        alive: monitor_alive,
+                        // Verify that invoking a callback during Drop does not deadlock.
+                        on_drop: Some(Box::new(move || cb_on_drop(Status::Offline, true))),
+                    }))
+                }),
+                idle_timeout,
+                clock,
+            );
 
-            (Self { starts, stops, callbacks, available }, controller)
+            (Self { starts, stops, callbacks, available, stopped_on, alive }, controller)
+        }
+
+        /// Ends the `index`th monitor's watch, as a worker that failed would.
+        fn kill(&self, index: usize) {
+            self.alive.lock()[index].store(false, Ordering::SeqCst);
         }
 
         fn emit(&self, index: usize, status: Status, path_changed: bool) {
@@ -628,11 +848,15 @@ mod tests {
     fn failed_startup_restores_online_fallback_after_offline_observation() {
         let stale_cb = Arc::new(Mutex::new(None::<MonitorCallback>));
         let stale_cb_start = Arc::clone(&stale_cb);
-        let controller = NetworkController::with_starter(Box::new(move |callback: MonitorCallback| {
-            callback(Status::Offline, false);
-            *stale_cb_start.lock() = Some(callback);
-            None
-        }));
+        let controller = NetworkController::with_starter(
+            Box::new(move |callback: MonitorCallback| {
+                callback(Status::Offline, false);
+                *stale_cb_start.lock() = Some(callback);
+                None
+            }),
+            Duration::ZERO,
+            Clock::System,
+        );
 
         let _guard = controller.acquire();
         assert_eq!(controller.effective_status(), Status::Online);
@@ -642,6 +866,84 @@ mod tests {
             callback(Status::Offline, false);
         }
         assert_eq!(controller.effective_status(), Status::Online);
+    }
+
+    #[test]
+    fn a_consumer_that_comes_back_while_the_monitor_idles_reuses_it() {
+        // How long the monitor idles before the consumer comes back, if the
+        // test moves the clock at all.
+        for (idle_timeout, idle_for) in [(Duration::from_secs(5), Some(Duration::from_secs(4))), (Duration::MAX, None)]
+        {
+            let clock = HeldClock::new();
+            let (harness, controller) = FakeHarness::timed(idle_timeout, Clock::Held(Arc::clone(&clock)));
+            let guard = controller.acquire();
+            harness.emit(0, Status::Offline, false);
+            drop(guard);
+            if let Some(idle_for) = idle_for {
+                clock.advance(&controller, idle_for);
+            }
+
+            // The idle monitor still drives the status, and the next consumer
+            // reuses it.
+            assert_eq!(harness.stops.load(Ordering::SeqCst), 0);
+            assert_eq!(controller.effective_status(), Status::Offline);
+            let guard = controller.acquire();
+            assert_eq!(harness.starts.load(Ordering::SeqCst), 1);
+            harness.emit(0, Status::Online, false);
+            assert_eq!(controller.effective_status(), Status::Online);
+            drop(guard);
+
+            // Leaving automatic mode stops the idle monitor at once.
+            controller.set_mode(NetworkMode::Offline);
+            assert_eq!(harness.stops.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn a_monitor_that_died_is_replaced_instead_of_reused() {
+        let clock = HeldClock::new();
+        let (harness, controller) = FakeHarness::timed(Duration::from_secs(5), Clock::Held(clock));
+        let first = controller.acquire();
+
+        // The next consumer replaces a monitor that died in service.
+        harness.kill(0);
+        let second = controller.acquire();
+        assert_eq!(harness.starts.load(Ordering::SeqCst), 2);
+        assert_eq!(harness.stops.load(Ordering::SeqCst), 1);
+
+        // A monitor that died doesn't idle for the next consumer, which starts
+        // a new one.
+        harness.kill(1);
+        drop(first);
+        drop(second);
+        assert_eq!(harness.stops.load(Ordering::SeqCst), 2);
+        let _third = controller.acquire();
+        assert_eq!(harness.starts.load(Ordering::SeqCst), 3);
+        harness.emit(2, Status::Offline, false);
+        assert_eq!(controller.effective_status(), Status::Offline);
+    }
+
+    #[test]
+    fn an_idle_monitor_stops_off_the_callers_thread_once_its_time_is_up() {
+        let clock = HeldClock::new();
+        let idle_timeout = Duration::from_secs(5);
+        let (harness, controller) = FakeHarness::timed(idle_timeout, Clock::Held(Arc::clone(&clock)));
+        drop(controller.acquire());
+
+        // Just before its time is up, the monitor keeps running.
+        clock.advance(&controller, idle_timeout.checked_sub(Duration::from_nanos(1)).unwrap());
+        assert!(controller.state.lock().monitor.is_some());
+        assert_eq!(harness.stops.load(Ordering::SeqCst), 0);
+
+        // Then it stops, on the thread that waited for it.
+        clock.advance(&controller, Duration::from_nanos(1));
+        assert_ne!(harness.stopped_on.recv().unwrap(), std::thread::current().id());
+        assert_eq!(controller.effective_status(), Status::Online);
+        assert_eq!(harness.starts.load(Ordering::SeqCst), 1);
+
+        // The next consumer starts a new one.
+        let _guard = controller.acquire();
+        assert_eq!(harness.starts.load(Ordering::SeqCst), 2);
     }
 
     #[test]

@@ -146,7 +146,7 @@ impl OpenNowProbe {
         .to_string()
     }
 
-    fn attach(cx: &ProbeCx<'_>) {
+    fn attach(cx: &mut ProbeCx<'_>) {
         cx.remove_layer(LABEL_LAYER);
         cx.remove_layer(CIRCLE_LAYER);
         cx.remove_source(SOURCE_ID);

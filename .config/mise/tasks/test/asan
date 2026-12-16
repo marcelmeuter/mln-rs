@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-#MISE description="Run the runtime, Vulkan and C library tests under AddressSanitizer, over and over for a while"
+#MISE description="Run the integration, runtime, Vulkan and C library tests under AddressSanitizer, over and over for a while"
 #MISE depends=["install-nightly"]
 #USAGE arg "[minutes]" default="20" help="How long to keep starting rounds, in minutes"
 # AddressSanitizer stops a test at the first read or write of freed or
 # out-of-bounds memory. rustc's sanitizers are unstable, so the pinned nightly
 # (MLN_NIGHTLY) builds the tests, and std with them (-Zbuild-std). Each test
-# binary of mln-rs-runtime, mln-rs-vulkan and mln-rs-c runs as `cargo test`
-# runs it, its tests in parallel, then the next, and rounds of them start until
-# `minutes` have passed: a race between threads can fail one run in a hundred.
-# The first failure stops it. The tests render with the backend
+# binary of mln-rs, mln-rs-runtime, mln-rs-vulkan and mln-rs-c runs as
+# `cargo test` runs it, its tests in parallel, then the next, and rounds of
+# them start until `minutes` have passed: a race between threads can fail one
+# run in a hundred.
+# Each runs in its package's directory with the CARGO_MANIFEST_DIR that Cargo
+# would set, which the tests find their fixtures through. The first failure
+# stops it. The tests render with the backend
 # MLN_RENDER_BACKEND names; CI's sanitizers workflow runs them on the Vulkan
 # backend on lavapipe, under Vulkan's validation layer. Leaks aren't checked,
 # since an abandoned render session keeps its graphics objects until the
@@ -20,7 +23,7 @@ rustup component add --toolchain "$MLN_NIGHTLY" rust-src
 host="$(rustc "+$MLN_NIGHTLY" -vV | sed -n 's/^host: //p')"
 export RUSTFLAGS=-Zsanitizer=address CARGO_BUILD_WARNINGS=warn CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/asan"
 export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=0}"
-built="$(dev_shell cargo "+$MLN_NIGHTLY" test -Zbuild-std --target "$host" -p mln-rs-runtime -p mln-rs-vulkan -p mln-rs-c --lib --tests --no-run --message-format=json \
+built="$(dev_shell cargo "+$MLN_NIGHTLY" test -Zbuild-std --target "$host" -p mln-rs -p mln-rs-runtime -p mln-rs-vulkan -p mln-rs-c --lib --tests --no-run --message-format=json \
     | jq -r 'select(.profile.test and .executable) | [(.manifest_path | rtrimstr("/Cargo.toml")), .executable] | @tsv')"
 dirs=()
 executables=()
@@ -32,7 +35,7 @@ end=$((SECONDS + usage_minutes * 60))
 round=1
 while true; do
     for i in "${!executables[@]}"; do
-        if ! output="$(cd "${dirs[$i]}" && dev_shell "${executables[$i]}" -q 2>&1)"; then
+        if ! output="$(cd "${dirs[$i]}" && CARGO_MANIFEST_DIR="${dirs[$i]}" dev_shell "${executables[$i]}" -q 2>&1)"; then
             printf '%s\n' "$output"
             echo "${executables[$i]##*/} failed in round $round" >&2
             exit 1

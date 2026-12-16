@@ -39,7 +39,7 @@ static void an_accepted_completion_runs_and_releases_exactly_once(void) {
   atomic_init(&probe.status, MLN_STATUS_INVALID_STATE);
   mln_completion completion = probed_completion(&probe);
 
-  const mln_map_options options = mln_test_map_options();
+  const mln_map_create_options options = mln_test_map_options();
   mln_map map = MLN_HANDLE_NULL;
   MLN_TEST_OK(
     mln_runtime_create_map(runtime, &options, &map, &completion, NULL)
@@ -55,7 +55,7 @@ static void an_accepted_completion_runs_and_releases_exactly_once(void) {
 static void a_rejected_submission_leaves_callback_state_with_the_caller(void) {
   callback_probe probe = {0};
   mln_completion completion = probed_completion(&probe);
-  const mln_map_options options = mln_test_map_options();
+  const mln_map_create_options options = mln_test_map_options();
   mln_map map = MLN_HANDLE_NULL;
 
   MLN_TEST_INVALID(
@@ -89,16 +89,14 @@ static void discarded_commands_publish_state_and_events_before_a_later_query(
   camera.animation.end_handler = mln_test_transition_end_handler(&end);
   camera.camera.fields = MLN_CAMERA_OPTION_ZOOM;
   camera.camera.zoom = 4;
-  const mln_map_tile_options tile = {
+  const mln_map_options tile = {
     .size = sizeof(tile),
-    .fields = MLN_MAP_TILE_OPTION_PREFETCH_ZOOM_DELTA,
+    .fields = MLN_MAP_OPTION_PREFETCH_ZOOM_DELTA,
     .prefetch_zoom_delta = 2
   };
-  MLN_TEST_OK(mln_map_begin_command_group(map, NULL, NULL));
   MLN_TEST_OK(mln_map_resize(map, extent, NULL, NULL));
-  MLN_TEST_OK(mln_map_set_tile_options(map, &tile, NULL, NULL));
+  MLN_TEST_OK(mln_map_set_options(map, &tile, NULL, NULL));
   MLN_TEST_OK(mln_map_update_camera(map, &camera, NULL, NULL));
-  MLN_TEST_OK(mln_map_end_command_group(map, NULL, NULL));
   MLN_TEST_OK(mln_map_request_repaint(map, NULL, NULL));
   MLN_TEST_OK(mln_test_map_fence(map));
 
@@ -122,13 +120,21 @@ static void discarded_commands_publish_state_and_events_before_a_later_query(
 static void a_later_command_completion_fences_discarded_commands(void) {
   mln_runtime runtime = mln_test_create_runtime();
   mln_map map = mln_test_create_map(runtime);
-  const mln_map_tile_options tile = {
+  const mln_map_options tile = {
     .size = sizeof(tile),
-    .fields = MLN_MAP_TILE_OPTION_PREFETCH_ZOOM_DELTA,
+    .fields = MLN_MAP_OPTION_PREFETCH_ZOOM_DELTA,
     .prefetch_zoom_delta = 2
   };
-  MLN_TEST_OK(mln_map_set_event_mask(map, 0, NULL, NULL));
-  MLN_TEST_OK(mln_map_set_tile_options(map, &tile, NULL, NULL));
+  MLN_TEST_OK(mln_map_set_options(
+    map,
+    &(mln_map_options){
+      .size = sizeof(mln_map_options),
+      .fields = MLN_MAP_OPTION_EVENT_MASK,
+      .event_mask = 0
+    },
+    NULL, NULL
+  ));
+  MLN_TEST_OK(mln_map_set_options(map, &tile, NULL, NULL));
   MLN_TEST_AWAIT_OK(mln_map_request_repaint(map, &completion.descriptor, NULL));
   mln_map_snapshot snapshot = {.size = sizeof(snapshot)};
   MLN_TEST_OK(mln_map_get_snapshot(map, &snapshot, NULL));
@@ -142,7 +148,15 @@ static void discarded_commands_keep_synchronous_validation(void) {
   mln_runtime runtime = mln_test_create_runtime();
   mln_map map = mln_test_create_map(runtime);
   mln_diagnostic diagnostic = {.size = sizeof(diagnostic)};
-  MLN_TEST_INVALID(mln_map_set_event_mask(map, UINT64_MAX, NULL, &diagnostic));
+  MLN_TEST_INVALID(mln_map_set_options(
+    map,
+    &(mln_map_options){
+      .size = sizeof(mln_map_options),
+      .fields = MLN_MAP_OPTION_EVENT_MASK,
+      .event_mask = UINT64_MAX
+    },
+    NULL, &diagnostic
+  ));
   TEST_ASSERT_NOT_NULL(strstr(diagnostic.message, "mask"));
   MLN_TEST_INVALID(mln_map_resize(map, (mln_logical_extent){0}, NULL, NULL));
   mln_completion undersized = {.size = sizeof(mln_completion) - 1};
@@ -174,20 +188,20 @@ static void a_session_barrier_fences_a_discarded_resize(void) {
   mln_test_render_prepare_map(map);
   mln_test_render_fixture fixture = {0};
   TEST_ASSERT_TRUE(mln_test_render_fixture_create_offscreen(map, &fixture));
-  mln_render_session_snapshot before = {.size = sizeof(before)};
-  MLN_TEST_OK(mln_render_session_get_snapshot(fixture.session, &before, NULL));
+  mln_render_snapshot before = {.size = sizeof(before)};
+  MLN_TEST_OK(mln_map_get_render_snapshot(fixture.map, &before, NULL));
   const mln_logical_size extent = {.width = 96, .height = 80};
-  MLN_TEST_OK(mln_render_session_resize(
-    fixture.session, mln_test_session_extent(fixture.session, extent), NULL,
+  MLN_TEST_OK(mln_map_resize(
+    fixture.map, mln_test_render_extent(fixture.map, extent), NULL,
     NULL
   ));
   MLN_TEST_RENDER_AWAIT(
     MLN_STATUS_OK, &fixture,
-    mln_render_session_barrier(fixture.session, &completion.descriptor, NULL)
+    mln_map_render_barrier(fixture.map, &completion.descriptor, NULL)
   );
-  mln_render_session_snapshot snapshot = {.size = sizeof(snapshot)};
+  mln_render_snapshot snapshot = {.size = sizeof(snapshot)};
   MLN_TEST_OK(
-    mln_render_session_get_snapshot(fixture.session, &snapshot, NULL)
+    mln_map_get_render_snapshot(fixture.map, &snapshot, NULL)
   );
   TEST_ASSERT_EQUAL_UINT32(96, snapshot.extent.width);
   TEST_ASSERT_EQUAL_UINT32(80, snapshot.extent.height);

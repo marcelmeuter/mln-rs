@@ -282,6 +282,7 @@ static mln_gpu_device host_device(
         },
       .enabled_extensions = extensions,
       .enabled_extension_count = extension_count,
+      .enabled_features = context->vulkan_device_features,
     },
   };
   if (attach_queue_lock != NULL) {
@@ -325,11 +326,11 @@ static mln_gpu_device host_device(
 }
 
 #if defined(MLN_FFI_TEST_BACKEND_METAL)
-typedef mln_metal_borrowed_texture borrowed_entry;
+typedef void* borrowed_entry;
 #elif defined(MLN_FFI_TEST_BACKEND_VULKAN)
 typedef mln_vulkan_borrowed_texture borrowed_entry;
 #else
-typedef mln_open_gl_borrowed_texture borrowed_entry;
+typedef uint32_t borrowed_entry;
 #endif
 
 // Describes `textures` as a borrowed ring target of their size, for the
@@ -346,14 +347,14 @@ static bool describe_ring(
       return false;
     }
 #if defined(MLN_FFI_TEST_BACKEND_METAL)
-    entries[index] = (borrowed_entry){.texture = info.metal_texture};
+    entries[index] = info.metal_texture;
 #elif defined(MLN_FFI_TEST_BACKEND_VULKAN)
     entries[index] = (borrowed_entry){
       .image = info.vulkan_image,
       .image_view = info.vulkan_image_view,
     };
 #else
-    entries[index] = (borrowed_entry){.texture = info.opengl_texture};
+    entries[index] = info.opengl_texture;
 #endif
   }
   // Every texture of the ring shares the last one's format and size.
@@ -542,8 +543,7 @@ mln_gpu_device mln_test_create_presenting_device(void) {
 }
 
 bool mln_test_backend_attach_borrowed(
-  mln_map map, const mln_render_session_attach_options* options,
-  void** out_state, mln_render_session* out_session,
+  mln_map map, const mln_render_attach_options* options, void** out_state,
   const mln_completion* completion, mln_status* out_status
 ) {
   const size_t depth = mln_test_render_ring_depth();
@@ -604,21 +604,20 @@ bool mln_test_backend_attach_borrowed(
     return false;
   }
   *out_state = state;
-  mln_render_session_attach_options attach = *options;
+  mln_render_attach_options attach = *options;
   attach.producer_sync_kinds |= attach_sync_kinds;
-  *out_status = mln_map_attach(
-    map, &target, device, &attach, out_session, completion, MLN_TEST_DIAGNOSTIC
+  *out_status = mln_map_attach_target(
+    map, &target, device, &attach, completion, MLN_TEST_DIAGNOSTIC
   );
-  // The session holds the device.
-  if (device != shared_device) mln_gpu_device_release(device);
+  // The map holds the device.
+  if (device != shared_device) mln_handle_dispose(device, NULL);
   return true;
 }
 
-// The session holds the device, so the fixture releases it once the attach
+// The map holds the device, so the fixture releases it once the attach
 // call returns.
 static bool attach_surface(
-  mln_map map, const mln_render_session_attach_options* options,
-  void** out_state, mln_render_session* out_session,
+  mln_map map, const mln_render_attach_options* options, void** out_state,
   const mln_completion* completion, mln_status* out_status
 ) {
   host_state* state = host_state_create();
@@ -647,10 +646,10 @@ static bool attach_surface(
 #else
   const mln_gpu_device device = mln_test_create_presenting_device();
 #endif
-  *out_status = mln_map_attach(
-    map, &target, device, options, out_session, completion, MLN_TEST_DIAGNOSTIC
+  *out_status = mln_map_attach_target(
+    map, &target, device, options, completion, MLN_TEST_DIAGNOSTIC
   );
-  mln_gpu_device_release(device);
+  mln_handle_dispose(device, NULL);
   return true;
 }
 
@@ -755,7 +754,7 @@ void mln_test_render_fixture_destroy_textures(
 }
 
 mln_status mln_test_render_fixture_start_surface_attach(
-  mln_map map, const mln_render_session_attach_options* options,
+  mln_map map, const mln_render_attach_options* options,
   const mln_completion* completion, mln_test_render_fixture* fixture
 ) {
   return mln_test_render_fixture_start_attach_with(
@@ -820,31 +819,34 @@ uint64_t mln_test_frame_texture_handle(
     return 0;
   }
   *out_slot = info.slot;
+  mln_acquired_frame_texture record = {.size = sizeof(record)};
 #if defined(MLN_FFI_TEST_BACKEND_METAL)
-  mln_metal_texture_frame record = {.size = sizeof(record)};
   if (
-    mln_acquired_frame_get_metal_texture(frame, &record, NULL) != MLN_STATUS_OK
+    mln_acquired_frame_get_texture(
+      frame, MLN_ACQUIRED_FRAME_TEXTURE_KIND_METAL, &record, NULL
+    ) != MLN_STATUS_OK
   ) {
     return 0;
   }
-  return (uint64_t)(uintptr_t)record.texture;
+  return (uint64_t)(uintptr_t)record.data.metal.texture;
 #elif defined(MLN_FFI_TEST_BACKEND_VULKAN)
-  mln_vulkan_texture_frame record = {.size = sizeof(record)};
   if (
-    mln_acquired_frame_get_vulkan_texture(frame, &record, NULL) != MLN_STATUS_OK
+    mln_acquired_frame_get_texture(
+      frame, MLN_ACQUIRED_FRAME_TEXTURE_KIND_VULKAN, &record, NULL
+    ) != MLN_STATUS_OK
   ) {
     return 0;
   }
-  return record.image;
+  return record.data.vulkan.image;
 #else
-  mln_open_gl_texture_frame record = {.size = sizeof(record)};
   if (
-    mln_acquired_frame_get_open_gl_texture(frame, &record, NULL) !=
-    MLN_STATUS_OK
+    mln_acquired_frame_get_texture(
+      frame, MLN_ACQUIRED_FRAME_TEXTURE_KIND_OPEN_GL, &record, NULL
+    ) != MLN_STATUS_OK
   ) {
     return 0;
   }
-  return record.texture;
+  return record.data.open_gl.texture;
 #endif
 }
 
@@ -972,8 +974,8 @@ mln_status mln_test_render_fixture_set_textures(
   ) {
     return MLN_STATUS_NATIVE_ERROR;
   }
-  return mln_render_session_set_target(
-    fixture->session, &target, completion, MLN_TEST_DIAGNOSTIC
+  return mln_map_set_target(
+    fixture->map, &target, completion, MLN_TEST_DIAGNOSTIC
   );
 }
 
@@ -985,7 +987,7 @@ mln_status mln_test_render_fixture_set_surface(
   if (!describe_surface(fixture->backend_state, surface, &target)) {
     return MLN_STATUS_NATIVE_ERROR;
   }
-  return mln_render_session_set_target(
-    fixture->session, &target, completion, MLN_TEST_DIAGNOSTIC
+  return mln_map_set_target(
+    fixture->map, &target, completion, MLN_TEST_DIAGNOSTIC
   );
 }

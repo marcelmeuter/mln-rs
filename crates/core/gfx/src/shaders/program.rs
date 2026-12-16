@@ -13,7 +13,6 @@ use crate::shaders::bindings::{
 };
 use crate::shaders::block::{Block, UniformBlock};
 use crate::shaders::layer_ubo::{GlobalPaintParamsUBO, ProjectionUBO};
-use crate::shaders::program_parameters::ProgramParameters;
 use crate::shaders::source::Sources;
 
 /// A program: the buffers, attributes, textures and paint properties its
@@ -48,8 +47,10 @@ pub struct Program {
     pub paint_params: Option<Stages>,
     /// How its vertex stage reads the draw's projection.
     pub projection: Projection,
-    /// Whether the vertex stage applies `projection.depth_offset` as a
-    /// clip-space 2D layer depth on non-globe projections (`applyLayerDepth`).
+    /// Whether the vertex stage honors `projection.depth_offset` in
+    /// `applyLayerDepth` on non-globe projections (positive for a fixed `[0, 1]`
+    /// viewport sublayer depth, negative to flatten clip Z to `0.0` under a
+    /// per-layer viewport depth range).
     pub clip_layer_depth: bool,
     /// The attributes that step once a vertex.
     pub attributes: &'static [Attribute],
@@ -59,7 +60,12 @@ pub struct Program {
     pub textures: &'static [ProgramTexture],
     /// The paint properties it reads: those whose `HAS_UNIFORM_u_<name>`
     /// its source tests, and no others, since a variant defines only these.
+    /// At most [`PropertySet::CAPACITY`].
     pub properties: &'static [Property],
+    /// The defines a draw may add to its key ([`define`](Program::define)):
+    /// those of its [`Variants::Defined`] items, and those its sources test
+    /// alone. At most [`Define::CAPACITY`].
+    pub defines: &'static [&'static str],
     /// The text its shaders compile from, in each language it has.
     pub sources: Sources,
 }
@@ -291,6 +297,17 @@ impl ProgramBuffer {
         }
     }
 
+    /// Bytes needed for one block, one storage element including its padding,
+    /// or one word of a vertex buffer.
+    #[must_use]
+    pub const fn min_size(&self) -> usize {
+        match self.kind {
+            BufferKind::Uniform(block) | BufferKind::DrawUniform(block) => block.size,
+            BufferKind::Storage { stride, .. } => stride,
+            BufferKind::Vertices(word) => word.size(),
+        }
+    }
+
     /// The bytes between its elements; `None` for a buffer of one block or
     /// of vertices.
     #[must_use]
@@ -376,6 +393,8 @@ pub enum TextureRead {
     Unfiltered,
     /// Texel by texel, without a sampler.
     Texels,
+    /// A depth texture read with a hardware comparison sampler.
+    DepthCompare,
 }
 
 impl ProgramTexture {
@@ -402,13 +421,20 @@ impl ProgramTexture {
         ProgramTexture { name, read: TextureRead::Texels, stages, variants: Variants::All }
     }
 
+    /// The depth texture `name`, which `stages` sample with a hardware
+    /// comparison sampler.
+    #[must_use]
+    pub const fn depth_compare(name: &'static str, stages: Stages) -> ProgramTexture {
+        ProgramTexture { name, read: TextureRead::DepthCompare, stages, variants: Variants::All }
+    }
+
     /// It, read only in `variants`.
     #[must_use]
     pub const fn only_in(self, variants: Variants) -> ProgramTexture {
         ProgramTexture { variants, ..self }
     }
 
-    /// Whether a shader may filter it.
+    /// Whether a shader may filter it as a color texture.
     #[must_use]
     pub const fn filterable(&self) -> bool {
         matches!(self.read, TextureRead::Filtered)
@@ -418,6 +444,13 @@ impl ProgramTexture {
     #[must_use]
     pub const fn sampled(&self) -> bool {
         !matches!(self.read, TextureRead::Texels)
+    }
+
+    /// Whether its shaders read it as a depth texture with a comparison
+    /// sampler.
+    #[must_use]
+    pub const fn is_depth_compare(&self) -> bool {
+        matches!(self.read, TextureRead::DepthCompare)
     }
 
     /// Whether it is [`UNUSED`](Self::UNUSED).
@@ -442,10 +475,61 @@ impl Property {
     }
 }
 
+/// The properties of a program that a variant reads from their uniforms,
+/// by their index in [`properties`](Program::properties).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PropertySet(u16);
+
+impl PropertySet {
+    /// The most properties a program has.
+    pub const CAPACITY: usize = u16::BITS as usize;
+
+    /// The properties of `program` that `read` picks.
+    #[must_use]
+    pub fn of(program: &Program, mut read: impl FnMut(&Property) -> bool) -> PropertySet {
+        let mut bits = 0;
+        for (index, property) in program.properties.iter().enumerate().take(PropertySet::CAPACITY) {
+            if read(property) {
+                bits |= 1 << index;
+            }
+        }
+        PropertySet(bits)
+    }
+
+    /// Whether it has the property at `index`.
+    #[must_use]
+    pub fn contains(self, index: usize) -> bool {
+        index < PropertySet::CAPACITY && self.0 & (1 << index) != 0
+    }
+}
+
 /// The define that compiles a program's globe variants.
 pub const GLOBE_DEFINE: &str = "PROJECTION_GLOBE";
 /// The define that compiles a program's variants that stand on terrain.
 pub const TERRAIN_DEFINE: &str = "TERRAIN";
+/// The define that compiles a program's 2D variants that apply the layer's depth ([`clip_layer_depth`](Program::clip_layer_depth)).
+pub const CLIP_LAYER_DEPTH_DEFINE: &str = "CLIP_LAYER_DEPTH";
+/// The defines the engine itself sets on shader variants.
+pub const ENGINE_DEFINES: &[&str] = &[GLOBE_DEFINE, TERRAIN_DEFINE, CLIP_LAYER_DEPTH_DEFINE];
+/// The start of the define that has a variant read the property named by the rest from its uniform.
+pub const UNIFORM_DEFINE_PREFIX: &str = "HAS_UNIFORM_u_";
+
+/// One of a program's [`defines`](Program::defines), which a draw adds to
+/// its key ([`ShaderKey::with_define`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Define {
+    name: &'static str,
+}
+
+impl Define {
+    /// The most defines a program declares.
+    pub const CAPACITY: usize = u8::BITS as usize;
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        self.name
+    }
+}
 
 impl Program {
     /// The location of the attribute `name`: its index in
@@ -486,9 +570,36 @@ impl Program {
         vertex.chain(instance).enumerate().map(|(location, (step, attribute))| (location, step, attribute))
     }
 
+    /// The define `name` of [`defines`](Program::defines). For a `const`,
+    /// whose build fails where the program doesn't declare it, as the call
+    /// does.
+    #[must_use]
+    pub const fn define(&self, name: &str) -> Define {
+        let mut index = 0;
+        while index < self.defines.len() && !same(self.defines[index], name) {
+            index += 1;
+        }
+        assert!(index < self.defines.len(), "the program declares no define of the name");
+        assert!(index < Define::CAPACITY, "the program declares more defines than a key holds");
+        Define { name: self.defines[index] }
+    }
+
+    /// The index of the define `name` in [`defines`](Program::defines).
+    #[must_use]
+    pub fn define_index(&self, name: &str) -> Option<usize> {
+        self.defines.iter().take(Define::CAPACITY).position(|&define| define == name)
+    }
+
+    /// The index of the property `name` in [`properties`](Program::properties).
+    #[must_use]
+    pub fn property_index(&self, name: &str) -> Option<usize> {
+        self.properties.iter().take(PropertySet::CAPACITY).position(|property| property.name == name)
+    }
+
     /// The defines of the variants that read some of its buffers,
     /// attributes or textures only where a draw adds the define
-    /// ([`Variants::Defined`]), each once.
+    /// ([`Variants::Defined`]), and those its sources test
+    /// ([`Sources::defines`]), each once.
     #[must_use]
     pub fn variant_defines(&self) -> Vec<&'static str> {
         let buffers = self.buffers.iter().map(|buffer| buffer.variants);
@@ -501,6 +612,7 @@ impl Program {
                 Variants::Defined(define) => Some(define),
                 Variants::All | Variants::Standing | Variants::PerVertex => None,
             })
+            .chain(self.sources.defines.iter().copied())
             .collect();
         defines.sort_unstable();
         defines.dedup();
@@ -519,6 +631,13 @@ impl Program {
             );
             i += 1;
         }
+    }
+
+    /// Whether the program declares a depth-compare texture at `slot`.
+    #[must_use]
+    pub const fn is_depth_compare(&self, slot: TextureSlot) -> bool {
+        let index = slot.index();
+        index < self.textures.len() && self.textures[index].is_depth_compare()
     }
 
     /// The slot of the texture `name`, its index in
@@ -604,7 +723,7 @@ impl Program {
                 let uniforms: Vec<String> = self
                     .properties
                     .iter()
-                    .map(|property| format!("!defined(HAS_UNIFORM_u_{})", property.name))
+                    .map(|property| format!("!defined({UNIFORM_DEFINE_PREFIX}{})", property.name))
                     .collect();
                 Some(format!("#if {}", uniforms.join(" || ")))
             }
@@ -617,7 +736,8 @@ impl Program {
     /// property, `!defined(HAS_UNIFORM_u_<name>)`.
     #[must_use]
     pub fn attribute_condition(&self, attribute: &Attribute) -> Option<String> {
-        let property = self.is_property(attribute).then(|| format!("#if !defined(HAS_UNIFORM_u_{})", attribute.name));
+        let property =
+            self.is_property(attribute).then(|| format!("#if !defined({UNIFORM_DEFINE_PREFIX}{})", attribute.name));
         match (self.variant_condition(attribute.variants), property) {
             (None, None) => None,
             (Some(condition), None) | (None, Some(condition)) => Some(condition),
@@ -625,27 +745,21 @@ impl Program {
         }
     }
 
-    /// The key of the variant compiled with `parameters` that reads
-    /// `uniforms`, properties of the program, from their uniforms, for
-    /// `variant`'s projection. It has the parameters' defines
-    /// (`DEVICE_PIXEL_RATIO=<ratio>`), a `HAS_UNIFORM_u_<name>` define for
-    /// each of `uniforms`, and the globe's and terrain's defines of its
-    /// variant.
+    /// The key of the variant that reads `uniforms`, properties of the
+    /// program, from their uniforms, for `variant`'s projection: a
+    /// `HAS_UNIFORM_u_<name>` define for each of `uniforms`, and the globe's
+    /// and terrain's defines of its variant. The pixel ratio isn't part of
+    /// it: shaders read it from the paint parameters, so one variant draws
+    /// at every ratio.
     #[must_use]
     pub fn variant_key<'a>(
         &'static self,
-        parameters: &ProgramParameters,
         uniforms: impl IntoIterator<Item = &'a Property>,
         variant: ProjectionVariant,
     ) -> ShaderKey {
-        let parameters = parameters
-            .defines()
-            .iter()
-            .map(|(name, value)| if value.is_empty() { name.clone() } else { format!("{name}={value}") });
-        let uniforms = uniforms.into_iter().map(|property| format!("HAS_UNIFORM_u_{}", property.name));
-        let globe = variant.is_globe().then(|| GLOBE_DEFINE.to_owned());
-        let terrain = variant.stands().then(|| TERRAIN_DEFINE.to_owned());
-        ShaderKey::new(self, parameters.chain(uniforms).chain(globe).chain(terrain))
+        let names: Vec<&str> = uniforms.into_iter().map(|property| property.name).collect();
+        let uniforms = PropertySet::of(self, |property| names.contains(&property.name));
+        ShaderKey::variant(self, variant, uniforms)
     }
 }
 
@@ -750,8 +864,29 @@ mod tests {
         instance_attributes: &[],
         textures: &[],
         properties: &[Property::new("opacity"), Property::new("elevation")],
+        defines: &["ELEVATION_COLOR"],
         sources: Sources::NONE,
     };
+
+    #[test]
+    fn variant_defines_are_those_of_the_items_and_of_the_sources() {
+        assert_eq!(TEST_PROGRAM.variant_defines(), ["ELEVATION_COLOR"]);
+        let sources = Sources::NONE.defines(&["WALL_OCCLUSION", "ELEVATION_COLOR"]);
+        let program = Program {
+            name: "TestProgram",
+            buffers: &[],
+            paint_params: None,
+            projection: Projection::None,
+            clip_layer_depth: false,
+            attributes: TEST_PROGRAM.attributes,
+            instance_attributes: &[],
+            textures: &[],
+            properties: &[],
+            defines: &["ELEVATION_COLOR", "WALL_OCCLUSION"],
+            sources,
+        };
+        assert_eq!(program.variant_defines(), ["ELEVATION_COLOR", "WALL_OCCLUSION"]);
+    }
 
     #[test]
     fn stage_and_stages_membership_agree() {

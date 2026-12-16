@@ -9,9 +9,9 @@ use mln_style::range::Range;
 use mln_style::tile_id::CanonicalTileID;
 
 use crate::camera::View;
-use crate::tile::OverscaledTileID;
 use crate::tile::dem::DemCoords;
 use crate::tile::dem_data::DEMData;
+use crate::tile::{DataTileID, OverscaledTileID};
 use crate::tile_store::contents::Contents;
 use crate::tile_store::dem::DemContents;
 use crate::tile_store::source_tiles::SourceTiles;
@@ -153,7 +153,7 @@ impl ElevationRanges {
             return None;
         }
         let zoom = dem_zoom(tile.z, self.dem_zooms)?;
-        let tile = OverscaledTileID::from(tile);
+        let tile = DataTileID::new(tile.z, tile);
         let &(min, max) =
             (self.dem_zooms.min..=zoom).rev().find_map(|z| self.dem_tiles.get(&tile.scaled_to(z).canonical))?;
         Some((f64::from(min) * self.exaggeration, f64::from(max) * self.exaggeration))
@@ -179,7 +179,7 @@ pub(crate) struct TerrainTile {
     pub(crate) id: OverscaledTileID,
     /// The DEM tile it reads, and where in it; `None` draws it flat. While
     /// its own DEM tile loads, it reads the deepest ancestor that has.
-    pub(crate) dem: Option<(OverscaledTileID, DemCoords)>,
+    pub(crate) dem: Option<(DataTileID, DemCoords)>,
 }
 
 impl TerrainTile {
@@ -190,14 +190,15 @@ impl TerrainTile {
 
     /// The DEM tiles the tile loads, in `dem_zooms`: the one it reads, and
     /// a coarser one whose range culls it while that loads.
-    fn dem_reads(&self, dem_zooms: Range<u8>) -> impl Iterator<Item = OverscaledTileID> {
+    fn dem_reads(&self, dem_zooms: Range<u8>) -> impl Iterator<Item = DataTileID> {
         let z = self.id.canonical.z;
         let read = dem_zoom(z, dem_zooms);
         // Not `clamp`, which panics on a DEM whose lowest zoom is above its
         // highest; that one has no `read`.
         let culling = z.min(CULLING_DEM_MAX_ZOOM).min(dem_zooms.max).max(dem_zooms.min);
         let culling = read.filter(|&read| culling < read).map(|_| culling);
-        [read, culling].into_iter().flatten().map(move |zoom| self.id.scaled_to(zoom))
+        let data_id = self.id.data_id();
+        [read, culling].into_iter().flatten().map(move |zoom| data_id.scaled_to(zoom))
     }
 
     /// Binds the DEM the tile draws with, of the DEM tiles of `dem` (of the
@@ -208,7 +209,7 @@ impl TerrainTile {
         let (Some(dem), Some(own)) = (dem, dem_zoom(self.id.canonical.z, dem_zooms)) else {
             return;
         };
-        let bound = loaded_dem(dem, self.id.scaled_to(own), dem_zooms.min);
+        let bound = loaded_dem(dem, self.id.data_id().scaled_to(own), dem_zooms.min);
         self.dem = bound.map(|id| (id, self.dem_coords(id.canonical.z)));
     }
 
@@ -227,7 +228,7 @@ impl TerrainTile {
 
 /// Of the DEM tile `id` of `dem` and its ancestors down to `min_zoom`, the
 /// deepest that has data.
-fn loaded_dem(dem: &SourceTiles, id: OverscaledTileID, min_zoom: u8) -> Option<OverscaledTileID> {
+fn loaded_dem(dem: &SourceTiles, id: DataTileID, min_zoom: u8) -> Option<DataTileID> {
     (min_zoom..=id.canonical.z).rev().map(|z| id.scaled_to(z)).find(|id| dem.tile(id).and_then(dem_data).is_some())
 }
 
@@ -248,12 +249,16 @@ pub(crate) struct TerrainCover {
     /// The DEM tiles the source keeps loaded for the tiles and the center,
     /// whether or not a layer draws them, nearest the center first, each
     /// once.
-    pub(crate) dem_tiles: Vec<OverscaledTileID>,
+    pub(crate) dem_tiles: Vec<DataTileID>,
     /// The ranges that cull the tiles, and every source's tiles; the next
     /// update's cover takes them over.
     pub(crate) ranges: ElevationRanges,
     /// How the view's lng/lat maps to the world square the tiles are in.
     pub(crate) world: WorldMapping,
+    /// Whether the cover is on the full globe (`projection_transition >= 1`),
+    /// where every tile lives at wrap 0 and all world copies wrap onto the same
+    /// sphere.
+    pub(crate) full_globe: bool,
 }
 
 impl TerrainCover {
@@ -291,7 +296,8 @@ impl TerrainCover {
             .collect();
         let tile_size = terrain_tile_size(dem_tile_size);
         let world = view.world().clone();
-        TerrainCover { source_id: source_id.to_owned(), tile_size, tiles, center, dem_tiles, ranges, world }
+        let full_globe = view.projection_transition() >= 1.0;
+        TerrainCover { source_id: source_id.to_owned(), tile_size, tiles, center, dem_tiles, ranges, world, full_globe }
     }
 
     /// Binds each tile's DEM from the tiles of `dem`, the terrain's source.
@@ -316,7 +322,10 @@ pub(crate) fn cover_tiles(view: &View, dem_tile_size: u16, ranges: &ElevationRan
     let tile_size = terrain_tile_size(dem_tile_size);
     let zoom = view.zoom();
     let z = cover_zoom(view, dem_tile_size);
-    let mut parameters = TileCoverParameters::new(view.clone());
+    let mut parameters = TileCoverParameters::new(view);
+    // The surface is as fine as each tile's size on screen calls for,
+    // whatever detail the map keeps of its sources.
+    parameters.zoom_tolerance = 0.0;
     parameters.requested_zoom = Some(zoom + (constants::TILE_SIZE_D / f64::from(tile_size)).log2());
     terrain_tile_cover(&parameters, z, TERRAIN_ZOOM_RANGE, None, ranges)
 }
@@ -374,5 +383,26 @@ mod tests {
         for (tile, range) in cases {
             assert_eq!(range, ranges.range(tile), "{tile:?}");
         }
+    }
+
+    #[test]
+    fn dem_tiles_deduplicate_across_world_copies() {
+        use mln_style::geo::LatLng;
+        use mln_style::size::Size;
+
+        use crate::camera::transform::Transform;
+        use crate::camera::{CameraOptions, ConstrainMode};
+
+        let mut transform = Transform::new(ConstrainMode::HeightOnly);
+        transform.resize(Size::new(1024, 512)).unwrap();
+        transform.jump_to(&CameraOptions {
+            center: Some(LatLng::new(0.0, 179.0).unwrap()),
+            zoom: Some(0.5),
+            ..Default::default()
+        });
+        let cover = TerrainCover::new(transform.view(), "dem", 256, Range::new(0, 14), ElevationRanges::default());
+        assert!(cover.tiles.len() > 1, "expected multiple world copies of 0/0/0, got {:?}", cover.tiles);
+        assert!(cover.tiles.iter().all(|tile| tile.id.canonical == CanonicalTileID::new(0, 0, 0)));
+        assert_eq!(cover.dem_tiles, vec![DataTileID::from_zxy(0, 0, 0)]);
     }
 }

@@ -11,12 +11,32 @@ use jni::sys::{JNI_OK, jint, jsize};
 
 /// The Java VM: the one that Android initialization recorded as `jni`'s
 /// (`mln_android_init()`, or `mln_engine::storage`'s and `mln_engine::text::system_fonts`' `init`),
-/// or else the process's own, such as an app's that didn't initialize the
-/// library, or that of a test that runs in a Java VM's process. `None` in a
-/// process without one.
+/// or that the Android test host gave a test (`JNI_OnLoad`), or else the
+/// process's own, from API 31, such as an app's that didn't initialize the
+/// library. `None` in a process without one.
 #[must_use]
 pub fn java_vm() -> Option<JavaVM> {
     JavaVM::singleton().ok().or_else(process_java_vm)
+}
+
+/// Records the Java VM as `jni`'s for a test that the Android test host
+/// (tools/android-test-host) runs in a Java VM's process, as Android
+/// initialization records an app's. The test host calls it once it loaded the
+/// test, as Android calls an app's native library's `JNI_OnLoad`. Below API
+/// 31, [`java_vm`] finds the process's VM no other way.
+///
+/// Only in the target-android environment's builds, which set the
+/// `mln_android_test_host` cfg: in a library that an app links, it could
+/// clash with the app's own `JNI_OnLoad`.
+#[cfg(mln_android_test_host)]
+#[unsafe(no_mangle)]
+extern "system" fn JNI_OnLoad(vm: *mut jni::sys::JavaVM, _reserved: *mut c_void) -> jint {
+    if vm.is_null() {
+        return jni::sys::JNI_ERR;
+    }
+    // SAFETY: the process's live VM, which it keeps until it exits.
+    unsafe { JavaVM::from_raw(vm) };
+    jni::sys::JNI_VERSION_1_6
 }
 
 /// The process's Java VM, through `JNI_GetCreatedJavaVMs`, which

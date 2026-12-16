@@ -18,13 +18,18 @@ use mln_style::{
 use smallvec::SmallVec;
 
 use super::{RenderOrchestrator, SourceContents, layer_source_id};
+use crate::layer::feature_transform::SourceTransforms;
 use crate::layer::layer_drawing::ChangedBuckets;
 use crate::layer::render_layer::{FrameSourceTiles, LayerUpdateParameters, RenderLayer};
 use crate::map::MapMode;
+use crate::render::events::Repaint;
 use crate::render::frame::Frame;
+use crate::render::paint_parameters::TransformParameters;
 use crate::render::update_parameters::{HostExpressionEpochs, UpdateParameters};
 use crate::source::render_source::{self, RenderSource, RenderTileParameters, TileOrder};
+use crate::tile::DataTileID;
 use crate::tile_store::tile_parameters::TileParameters;
+use crate::worker::job::SourceKey;
 use crate::{Registry, log_target};
 
 /// The keys whose values differ between two global state snapshots. Values
@@ -65,7 +70,7 @@ fn is_visible_at(layer: &dyn RenderLayer, zoom: f64) -> bool {
 /// type that the registry lacks breaks the contract that a map and its
 /// renderer register alike; the layer isn't drawn.
 fn create_render_layer(registry: &Registry, style: &Arc<dyn ErasedLayerStyle>) -> Option<Box<dyn RenderLayer>> {
-    let name = style.info().name;
+    let name = style.type_name();
     let render_layer = registry.layer_type(name).and_then(|layer_type| layer_type.create_render_layer(style));
     debug_assert!(render_layer.is_some(), "the renderer's registry has no layer type '{name}'");
     if render_layer.is_none() {
@@ -120,7 +125,39 @@ impl RenderOrchestrator {
     /// sources', recording the buckets it changes in `changed_buckets`, and
     /// computes their tiles' matrices for the frame. A source that a layer
     /// of the frame draws in [`TileOrder::ByY`] sorts its tiles so.
-    pub(super) fn update_render_tiles(&mut self, frame: &Frame, changed_buckets: &mut ChangedBuckets) {
+    /// Lowest content elevation in meters (0 or negative) across `frame`'s
+    /// visible layers and their active tiles' buckets, used to extend the far
+    /// plane below ground.
+    pub(super) fn min_content_elevation(&self, frame: &Frame) -> f32 {
+        let mut min = 0.0_f32;
+        for &index in &frame.layers {
+            let layer = &*self.layers[index as usize];
+            let evaluation = layer.base().evaluation;
+            if evaluation.min_elevation < min {
+                min = evaluation.min_elevation;
+            }
+            if layer.base().elevation_bounds.0 < min {
+                min = layer.base().elevation_bounds.0;
+            }
+            if evaluation.min_elevation_from_buckets
+                && let Some(source) = layer_source_id(layer).and_then(|id| self.source_tiles(id))
+            {
+                let style = &*layer.base().style;
+                let layer_id = style.base().id.as_str();
+                for contents in source.cover().filter_map(|tile| tile.contents()) {
+                    if let Some(bucket) = contents.bucket(style) {
+                        let elevation = bucket.min_elevation(layer_id);
+                        if elevation < min {
+                            min = elevation;
+                        }
+                    }
+                }
+            }
+        }
+        min
+    }
+
+    pub(super) fn update_render_tiles(&mut self, frame: &mut Frame, changed_buckets: &mut ChangedBuckets) {
         let mut sorted_by_y: SmallVec<[&str; 4]> = SmallVec::new();
         for &index in &frame.layers {
             let layer = &*self.layers[index as usize];
@@ -136,17 +173,31 @@ impl RenderOrchestrator {
         // between values that differ by feature mix, once a source has any.
         let layers = &self.layers;
         let mut paint: Option<crate::tile_store::contents::TransitionPaint<'_>> = None;
+        for render_source in self.render_sources.values() {
+            if render_source.is_enabled()
+                && let Some((tiles, _)) = render_source.tiles().and_then(|key| self.tile_store.source_mut(key))
+            {
+                tiles.coalesce_feature_state(changed_buckets);
+                if tiles.transitions_pending() {
+                    let paint = paint.get_or_insert_with(|| {
+                        layers.iter().map(|layer| (layer.id(), layer.base().evaluated_properties.paint())).collect()
+                    });
+                    tiles.step_transitions(paint, changed_buckets);
+                }
+            }
+        }
+
+        let min_elevation = self.min_content_elevation(frame);
+        if min_elevation < 0.0 {
+            let tile_projections = std::mem::take(&mut frame.transform.tile_projections);
+            let view = frame.transform.view.with_min_content_elevation(f64::from(min_elevation));
+            frame.transform = TransformParameters::new(&view);
+            frame.transform.tile_projections = tile_projections;
+            self.view = view;
+        }
+
         for (name, render_source) in &mut self.render_sources {
             if render_source.is_enabled() {
-                if let Some((tiles, _)) = render_source.tiles().and_then(|key| self.tile_store.source_mut(key)) {
-                    tiles.coalesce_feature_state(changed_buckets);
-                    if tiles.transitions_pending() {
-                        let paint = paint.get_or_insert_with(|| {
-                            layers.iter().map(|layer| (layer.id(), layer.base().evaluated_properties.paint())).collect()
-                        });
-                        tiles.step_transitions(paint, changed_buckets);
-                    }
-                }
                 render_source.update_render_tiles(
                     &mut self.tile_store,
                     &RenderTileParameters {
@@ -166,23 +217,29 @@ impl RenderOrchestrator {
         let mut contents = SourceContents::default();
         self.found_tiles.clear();
         self.placements.begin_frame();
+        let (tile_sources, images, atlas) = self.tile_store.split_for_update();
         for &index in &frame.layers {
             let index = index as usize;
             let source = layer_source_id(&*self.layers[index]).and_then(|id| self.render_sources.get_key_value(id));
             let render_layer = &mut self.layers[index];
-            let source = source.map(|(id, source)| (id.as_str(), &**source));
-            let source_contents = contents.of(source, &self.tile_store);
+            let source = source.map(|(id, source)| (id.as_str(), source));
+            let source_contents = contents.of(source, tile_sources);
             let source = source.map(|(_, source)| source);
+            let occluders = source.map_or(&[][..], |source| source.clip_occluders(tile_sources));
             render_layer.update(&mut LayerUpdateParameters {
                 view: &frame.transform.view,
                 update_parameters,
                 source,
                 contents: source_contents,
-                images: self.tile_store.images(),
+                occluders,
+                images,
+                atlas,
+                placements: &self.placements,
                 found: &mut self.found_tiles,
             });
-            let tiles =
-                source.map(|source| FrameSourceTiles::new(source.render_tiles(), source_contents, &self.found_tiles));
+            let tiles = source.map(|source| {
+                FrameSourceTiles::new(source.render_tiles(), source_contents, &self.found_tiles, occluders)
+            });
             self.placements.collect(index, &**render_layer, tiles, source.and_then(RenderSource::tiles));
         }
     }
@@ -313,6 +370,7 @@ impl RenderOrchestrator {
             clock.evaluation.layer_changed = light_changed;
             clock.evaluation.has_crossfade = false;
             self.render_light.evaluate(&clock.evaluation);
+            self.draw_epochs.light = self.draw_epochs.light.wrapping_add(1);
         }
 
         let mut sky_changed = false;
@@ -355,8 +413,8 @@ impl RenderOrchestrator {
     }
 
     /// Adding or removing an image changes the layout of the tiles whose
-    /// dependencies name it, and updating one does when its size or SDF
-    /// flag changes. An update of the same size patches its atlas bins.
+    /// dependencies name it, and updating one does when more than its pixels
+    /// change. An update of the same size patches its atlas bins.
     pub(super) fn apply_image_diff(&mut self, image_diff: &ItemChanges<Arc<StyleImage>>, sprite_loaded: bool) {
         let images = self.tile_store.images_mut();
         images.begin_update();
@@ -386,66 +444,85 @@ impl RenderOrchestrator {
     }
 
     /// Makes, removes and restyles the render layers for the layers that
-    /// changed, and puts them in the style's order. Returns whether it made
-    /// every render layer again, for new shaders.
-    pub(super) fn apply_layer_changes(
-        &mut self,
-        layer_changes: &LayerChanges,
-        layers: &LayerList,
-        clock: &FrameClock,
-    ) -> bool {
-        // Make each render layer again from its layer, without the relayout
-        // that adding the layer would take.
-        let render_layers_remade = std::mem::take(&mut self.remake_render_layers);
-        if render_layers_remade {
-            for render_layer in &mut self.layers {
-                let style = Arc::clone(&render_layer.base().style);
-                let Some(mut new_layer) = create_render_layer(&self.registry, &style) else {
-                    continue;
-                };
-                new_layer.transition(&clock.added_layer_transition);
-                *render_layer = new_layer;
-            }
-        }
-
+    /// changed, and puts them in the style's order.
+    pub(super) fn apply_layer_changes(&mut self, layer_changes: &LayerChanges, layers: &LayerList, clock: &FrameClock) {
+        let new_layers = layers.as_slice();
         if layer_changes.order_changed {
-            let mut by_id: HashMap<String, Box<dyn RenderLayer>> =
-                self.layers.drain(..).map(|layer| (layer.id().to_owned(), layer)).collect();
+            let mut old_layers: Vec<Option<Box<dyn RenderLayer>>> = self.layers.drain(..).map(Some).collect();
+            let old_style_to_render = std::mem::take(&mut self.style_to_render);
+            self.render_to_style.clear();
 
-            // Remove render layers for removed layers.
-            for (id, _) in layer_changes.iter().filter(|(_, change)| change.removes()) {
-                by_id.remove(&**id);
-            }
+            let old_indices = layer_changes.old_indices();
+            debug_assert_eq!(old_indices.len(), new_layers.len());
 
-            // Create render layers for newly added layers.
-            for (id, _) in layer_changes.iter().filter(|(_, change)| change.adds()) {
-                let Some(layer) = layers.get(id) else { continue };
-                if let Some(mut render_layer) = create_render_layer(&self.registry, layer.style()) {
-                    render_layer.transition(&clock.added_layer_transition);
-                    // A layer added twice keeps its first render layer.
-                    by_id.entry(id.to_string()).or_insert(render_layer);
+            // Extract retained layers first, then drop removed/replaced render
+            // layers before constructing replacements with the same layer id.
+            let mut retained: Vec<Option<Box<dyn RenderLayer>>> = old_indices
+                .iter()
+                .map(|old_style_idx| {
+                    let old_style_idx = (*old_style_idx)?;
+                    let idx = if old_style_to_render.is_empty() {
+                        old_style_idx
+                    } else {
+                        old_style_to_render.get(old_style_idx).copied().flatten()?
+                    };
+                    old_layers.get_mut(idx).and_then(Option::take)
+                })
+                .collect();
+            drop(old_layers);
+
+            let mut next_layers = Vec::with_capacity(new_layers.len());
+            let mut render_to_style = Vec::new();
+            let mut style_to_render = Vec::new();
+
+            for (new_idx, layer) in new_layers.iter().enumerate() {
+                let render_layer = match retained.get_mut(new_idx).and_then(Option::take) {
+                    Some(render_layer) => Some(render_layer),
+                    None if old_indices.get(new_idx).copied().flatten().is_none() => {
+                        create_render_layer(&self.registry, layer.style()).map(|mut render_layer| {
+                            render_layer.transition(&clock.added_layer_transition);
+                            render_layer
+                        })
+                    }
+                    // Retained style layer whose type had no render layer.
+                    None => None,
+                };
+                if let Some(render_layer) = render_layer {
+                    let render_idx = next_layers.len();
+                    next_layers.push(render_layer);
+                    if !style_to_render.is_empty() {
+                        render_to_style.push(new_idx);
+                        style_to_render.push(Some(render_idx));
+                    }
+                } else {
+                    // A layer type without a render layer is skipped.
+                    if style_to_render.is_empty() {
+                        render_to_style = (0..next_layers.len()).collect();
+                        style_to_render = Vec::with_capacity(new_layers.len());
+                        style_to_render.extend((0..next_layers.len()).map(Some));
+                    }
+                    style_to_render.push(None);
                 }
             }
 
-            // A layer type without a render layer is skipped.
-            self.layers = layers.iter().filter_map(|layer| by_id.remove(layer.id())).collect();
-            self.layer_indexes =
-                self.layers.iter().enumerate().map(|(index, layer)| (layer.id().to_owned(), index)).collect();
+            self.layers = next_layers;
+            self.render_to_style = render_to_style;
+            self.style_to_render = style_to_render;
         }
 
         // Update render layers for changed layers.
-        for (id, _) in layer_changes.iter().filter(|(_, change)| change.restyles()) {
-            if let (Some(&index), Some(layer)) = (self.layer_indexes.get(&**id), layers.get(id)) {
-                let new_layer = layer.style();
-                let render_layer = &mut self.layers[index];
-                render_layer.restyle(&clock.transition, new_layer);
+        for &(new_idx, change) in layer_changes.changed() {
+            if !change.restyles() {
+                continue;
+            }
+            if let (Some(render_idx), Some(layer)) = (self.render_index_of(new_idx), new_layers.get(new_idx)) {
+                self.layers[render_idx].restyle(&clock.transition, layer.style());
             }
         }
 
-        if render_layers_remade || layer_changes.order_changed || !layer_changes.is_empty() {
+        if layer_changes.order_changed || !layer_changes.is_empty() {
             self.tile_store.glyphs().evict(&layer::font_stacks(layers.iter().map(Layer::style)));
         }
-        render_layers_remade
     }
 
     /// Transitions and evaluates the layers whose values may have changed:
@@ -455,16 +532,13 @@ impl RenderOrchestrator {
     /// scheduled repaint time. The tiles' buckets bring their data-driven
     /// values to the new ones as their sources update
     /// ([`Contents::layer_properties_updated`](crate::tile_store::contents::Contents::layer_properties_updated)).
-    pub(super) fn evaluate_layers(
-        &mut self,
-        layer_changes: &LayerChanges,
-        render_layers_remade: bool,
-        clock: &mut FrameClock,
-    ) {
+    pub(super) fn evaluate_layers(&mut self, layer_changes: &LayerChanges, clock: &mut FrameClock) {
         let zoom = self.zoom_history.last_zoom;
-        for layer in &mut self.layers {
-            let layer_added_or_changed = render_layers_remade
-                || layer_changes.get(layer.id()).is_some_and(|change| change != LayerChange::Removed);
+        let has_style_map = !self.style_to_render.is_empty();
+        let render_to_style = &self.render_to_style;
+        for (render_idx, layer) in self.layers.iter_mut().enumerate() {
+            let style_idx = if has_style_map { render_to_style[render_idx] } else { render_idx };
+            let layer_added_or_changed = layer_changes.change_at(style_idx).is_some();
             clock.evaluation.layer_changed = layer_added_or_changed;
             clock.evaluation.has_crossfade = layer.has_crossfade();
 
@@ -491,8 +565,11 @@ impl RenderOrchestrator {
             }
 
             let repaint_due = is_visible_at(layer.as_ref(), zoom)
-                && (layer.needs_repaint()
-                    || layer.repaint_at().is_some_and(|at| clock.evaluation.now.is_none_or(|now| now >= at)));
+                && match layer.repaint() {
+                    Repaint::Now => true,
+                    Repaint::At(at) => clock.evaluation.now.is_none_or(|now| now >= at),
+                    Repaint::Idle => false,
+                };
 
             if layer_added_or_changed
                 || zoom_changed_and_matters
@@ -554,28 +631,6 @@ impl RenderOrchestrator {
         clock: &FrameClock,
         frame: &mut Frame,
     ) -> Vec<bool> {
-        let tile_parameters = TileParameters {
-            pixel_ratio: update_parameters.pixel_ratio,
-            view: &update_parameters.view,
-            min_zoom: update_parameters.min_zoom,
-            max_zoom: update_parameters.max_zoom,
-            file_source: update_parameters.file_source.clone(),
-            mode: update_parameters.mode,
-            time: update_parameters.time_point,
-            prefetch_zoom_delta: update_parameters.prefetch_zoom_delta,
-            tile_lod_min_radius: update_parameters.tile_lod_min_radius,
-            tile_lod_scale: update_parameters.tile_lod_scale,
-            tile_lod_pitch_threshold: update_parameters.tile_lod_pitch_threshold,
-            tile_lod_zoom_shift: update_parameters.tile_lod_zoom_shift,
-            tile_lod_mode: update_parameters.tile_lod_mode,
-            subdivision_granularity: update_parameters.subdivision_granularity,
-            global_state: self.global_state.clone(),
-            font_faces: update_parameters.font_faces.clone(),
-            glyph_pbfs: !update_parameters.style.glyph_url().is_empty(),
-            placement_commits: self.placements.commits(),
-            terrain: self.terrain.cover(),
-        };
-
         if !self.sources_by_id.is_empty() {
             self.filtered_layers_for_source.reserve(layers.len());
         }
@@ -626,80 +681,285 @@ impl RenderOrchestrator {
             }
         }
 
-        // Each source with a render source in turn takes its layers.
-        for (style_source, indexes) in self.sources_by_id.iter().zip(&layers_by_source) {
-            let Some(source) = self.render_sources.get_mut(style_source.id()) else {
+        let has_transforms = !self.transform_plan.is_empty();
+
+        // Prepare auxiliary sources and target sources that read external
+        // auxiliary sources before Pass 1 so their zoom ranges are current for
+        // compatibility checks and auxiliary tile reads.
+        if has_transforms {
+            for style_source in &self.sources_by_id {
+                let id = style_source.id();
+                if (self.transform_plan.is_aux_source(id) || !self.transform_plan.aux_sources_for(id).is_empty())
+                    && let Some(source) = self.render_sources.get_mut(id)
+                {
+                    source.update_origin(&mut self.tile_store, style_source, update_parameters);
+                }
+            }
+        }
+
+        // Pass 1: update all sources that are not external auxiliary sources.
+        for (source_idx, source_layers) in layers_by_source.iter().enumerate() {
+            if has_transforms && self.transform_plan.is_aux_source(self.sources_by_id[source_idx].id()) {
                 continue;
-            };
-            let mut source_needs_rendering = false;
-            let mut source_needs_relayout = false;
-            for &index in indexes {
-                let layer = &self.layers[index];
-                let style = &layer.base().style;
-                let layer_is_visible = style.base().visibility != mln_style::types::VisibilityType::None;
-                let zoom_fits_layer = layer.supports_zoom(self.zoom_history.last_zoom);
-                // A global state change requires a relayout of this layer's
-                // source if one of the changed state properties is
-                // referenced by anything that is baked into the tile's
-                // buckets.
-                let global_state_requires_relayout = {
-                    if !clock.global_state_changed
-                        || !(style.layout_dependencies() | layer.base().evaluated_properties.evaluated_dependencies())
-                            .intersects(Dependency::GLOBAL_STATE)
-                    {
-                        false
-                    } else if clock.changed_global_state_keys.is_none() {
-                        true
-                    } else {
-                        let mut refs = VecSet::new();
-                        style.collect_layout_global_state_refs(&mut refs);
-                        layer.base().evaluated_properties.collect_evaluated_global_state_refs(&mut refs);
-                        mln_style::expression::global_state_refs_intersect(
-                            Some(&refs),
-                            clock.changed_global_state_keys.as_deref(),
-                        )
-                    }
+            }
+            self.update_one_source(
+                source_idx,
+                source_layers,
+                &[],
+                update_parameters,
+                layer_changes,
+                clock,
+                &mut will_render,
+            );
+        }
+
+        // Pass 2: collect auxiliary tile reads from the updated target covers
+        // for the external auxiliary sources that remain active at this zoom,
+        // and update each auxiliary source.
+        if has_transforms {
+            let mut aux_reads_by_key: HashMap<SourceKey, Vec<DataTileID>> = HashMap::default();
+            for style_source in &self.sources_by_id {
+                if self.transform_plan.aux_sources_for(style_source.id()).is_empty() {
+                    continue;
+                }
+                let Some(target_tiles) = self
+                    .render_sources
+                    .get(style_source.id())
+                    .and_then(RenderSource::tiles)
+                    .and_then(|key| self.tile_store.source(key))
+                else {
+                    continue;
                 };
-                let host_requires_relayout = {
-                    if !clock.host_changed
-                        || !(style.layout_dependencies() | layer.base().evaluated_properties.evaluated_dependencies())
-                            .intersects(Dependency::HOST)
-                    {
-                        false
-                    } else if clock.invalidated_host_functions.is_none() {
-                        true
-                    } else {
-                        let mut refs = VecSet::new();
-                        style.collect_layout_host_function_refs(&mut refs);
-                        layer.base().evaluated_properties.collect_evaluated_host_function_refs(&mut refs);
-                        host_function_refs_intersect(Some(&refs), clock.invalidated_host_functions.as_deref())
-                    }
+                let Some(target_style) = target_tiles.source_style_ref() else {
+                    continue;
                 };
-                source_needs_relayout = source_needs_relayout
-                    || layer_changes.get(layer.id()).is_some_and(LayerChange::relayouts)
-                    || global_state_requires_relayout
-                    || host_requires_relayout;
-                if layer_is_visible {
-                    self.filtered_layers_for_source.push(Arc::clone(&layer.base().evaluated_properties));
-                    if zoom_fits_layer {
-                        source_needs_rendering = true;
-                        will_render[index] = true;
+                for &aux_key in &target_style.transforms.external_aux {
+                    let Some(aux_cover) = self.tile_store.source(aux_key).and_then(|tiles| tiles.info.cover) else {
+                        continue;
+                    };
+                    let zoom_range = aux_cover.zoom_range;
+                    let reads = aux_reads_by_key.entry(aux_key).or_default();
+                    for tile in target_tiles.cover() {
+                        if tile.id.canonical.z < zoom_range.min {
+                            continue;
+                        }
+                        let aux_z = tile.id.canonical.z.min(zoom_range.max);
+                        let canonical = if aux_z == tile.id.canonical.z {
+                            tile.id.canonical
+                        } else {
+                            tile.id.canonical.scaled_to(aux_z)
+                        };
+                        reads.push(DataTileID::new(canonical.z, canonical));
                     }
                 }
             }
-            source.update(
-                &mut self.tile_store,
-                style_source.clone(),
-                &self.filtered_layers_for_source,
-                source_needs_rendering,
-                source_needs_relayout,
-                &tile_parameters,
-            );
-            self.filtered_layers_for_source.clear();
+
+            for (source_idx, source_layers) in layers_by_source.iter().enumerate() {
+                let source_id = self.sources_by_id[source_idx].id();
+                if !self.transform_plan.is_aux_source(source_id) {
+                    continue;
+                }
+                let mut reads = self
+                    .render_sources
+                    .get(source_id)
+                    .and_then(RenderSource::tiles)
+                    .and_then(|key| aux_reads_by_key.remove(&key))
+                    .unwrap_or_default();
+                reads.sort_unstable();
+                reads.dedup();
+                self.update_one_source(
+                    source_idx,
+                    source_layers,
+                    &reads,
+                    update_parameters,
+                    layer_changes,
+                    clock,
+                    &mut will_render,
+                );
+            }
         }
+
         self.layers_by_source = layers_by_source;
         frame.layers = (0..).zip(&will_render).filter_map(|(index, &draws)| draws.then_some(index)).collect();
         will_render
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "per-source update helper")]
+    fn update_one_source(
+        &mut self,
+        source_idx: usize,
+        indexes: &[usize],
+        aux_reads: &[DataTileID],
+        update_parameters: &UpdateParameters,
+        layer_changes: &LayerChanges,
+        clock: &FrameClock,
+        will_render: &mut [bool],
+    ) {
+        let tile_parameters = TileParameters {
+            pixel_ratio: update_parameters.pixel_ratio,
+            view: &update_parameters.view,
+            min_zoom: update_parameters.min_zoom,
+            max_zoom: update_parameters.max_zoom,
+            file_source: update_parameters.file_source.clone(),
+            mode: update_parameters.mode,
+            time: update_parameters.time_point,
+            prefetch_zoom_delta: update_parameters.prefetch_zoom_delta,
+            tile_lod_zoom_tolerance: update_parameters.tile_lod_zoom_tolerance,
+            tile_lod_zoom_shift: update_parameters.tile_lod_zoom_shift,
+            subdivision_granularity: update_parameters.subdivision_granularity,
+            global_state: self.global_state.clone(),
+            font_faces: update_parameters.font_faces.clone(),
+            glyph_url: update_parameters.style.glyph_url(),
+            placement_commits: self.placements.commits(),
+            terrain: self.terrain.cover(),
+        };
+        let style_source = self.sources_by_id[source_idx].clone();
+        let Some(source_key) = self.render_sources.get(style_source.id()).map(RenderSource::tiles) else {
+            return;
+        };
+        let mut source_needs_rendering = false;
+        let mut source_needs_relayout = false;
+        let mut source_min_elevation = 0.0_f32;
+        let source_tiles = source_key.and_then(|key| self.tile_store.source(key));
+        for &index in indexes {
+            let layer = &self.layers[index];
+            if !layer.renders_source() {
+                continue;
+            }
+            let style = &layer.base().style;
+            let layer_is_visible = style.base().visibility != mln_style::types::VisibilityType::None;
+            let zoom_fits_layer = layer.supports_zoom(self.zoom_history.last_zoom);
+            // A global state change requires a relayout of this layer's
+            // source if one of the changed state properties is
+            // referenced by anything that is baked into the tile's
+            // buckets.
+            let global_state_requires_relayout = {
+                if !clock.global_state_changed
+                    || !(style.layout_dependencies() | layer.base().evaluated_properties.evaluated_dependencies())
+                        .intersects(Dependency::GLOBAL_STATE)
+                {
+                    false
+                } else if clock.changed_global_state_keys.is_none() {
+                    true
+                } else {
+                    let mut refs = VecSet::new();
+                    style.collect_layout_global_state_refs(&mut refs);
+                    layer.base().evaluated_properties.collect_evaluated_global_state_refs(&mut refs);
+                    mln_style::expression::global_state_refs_intersect(
+                        Some(&refs),
+                        clock.changed_global_state_keys.as_deref(),
+                    )
+                }
+            };
+            let host_requires_relayout = {
+                if !clock.host_changed
+                    || !(style.layout_dependencies() | layer.base().evaluated_properties.evaluated_dependencies())
+                        .intersects(Dependency::HOST)
+                {
+                    false
+                } else if clock.invalidated_host_functions.is_none() {
+                    true
+                } else {
+                    let mut refs = VecSet::new();
+                    style.collect_layout_host_function_refs(&mut refs);
+                    layer.base().evaluated_properties.collect_evaluated_host_function_refs(&mut refs);
+                    host_function_refs_intersect(Some(&refs), clock.invalidated_host_functions.as_deref())
+                }
+            };
+            let style_idx = self.style_index_of(index);
+            source_needs_relayout = source_needs_relayout
+                || layer_changes.change_at(style_idx).is_some_and(LayerChange::relayouts)
+                || global_state_requires_relayout
+                || host_requires_relayout;
+            if layer_is_visible {
+                self.filtered_layers_for_source.push(Arc::clone(&layer.base().evaluated_properties));
+                if zoom_fits_layer {
+                    source_needs_rendering = true;
+                    will_render[index] = true;
+                    let evaluation = layer.base().evaluation;
+                    if evaluation.min_elevation < source_min_elevation {
+                        source_min_elevation = evaluation.min_elevation;
+                    }
+                    if evaluation.min_elevation_from_buckets
+                        && let Some(tiles) = source_tiles
+                    {
+                        let layer_id = style.base().id.as_str();
+                        for contents in tiles.cover().filter_map(|tile| tile.contents()) {
+                            if let Some(bucket) = contents.bucket(&**style) {
+                                let elevation = bucket.min_elevation(layer_id);
+                                if elevation < source_min_elevation {
+                                    source_min_elevation = elevation;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !self.transform_plan.is_empty()
+            && self.transform_plan.aux_filter_needs_relayout(
+                &self.filtered_layers_for_source,
+                clock.global_state_changed,
+                clock.changed_global_state_keys.as_deref(),
+                clock.host_changed,
+                clock.invalidated_host_functions.as_deref(),
+            )
+        {
+            source_needs_relayout = true;
+        }
+        let source_transforms = if self.transform_plan.is_empty() {
+            SourceTransforms::default()
+        } else {
+            let target_max_zoom = self
+                .render_sources
+                .get(style_source.id())
+                .and_then(|src| src.cover(&self.tile_store))
+                .map(|cover| cover.zoom_range.max);
+            let render_sources = &self.render_sources;
+            let tile_store = &self.tile_store;
+            let zoom = self.zoom_history.last_zoom;
+            source_key.map_or_else(SourceTransforms::default, |key| {
+                self.transform_plan.for_source(
+                    style_source.id(),
+                    key,
+                    target_max_zoom,
+                    zoom,
+                    &self.filtered_layers_for_source,
+                    |id| {
+                        let src = render_sources.get(id)?;
+                        Some((src.tiles()?, src.cover(tile_store).map(|cover| cover.zoom_range.min)))
+                    },
+                )
+            })
+        };
+        if let Some(source) = self.render_sources.get_mut(style_source.id()) {
+            if source_min_elevation < 0.0 {
+                let extended = update_parameters.view.with_min_content_elevation(f64::from(source_min_elevation));
+                let params = tile_parameters.with_view(&extended);
+                source.update_with_transforms(
+                    &mut self.tile_store,
+                    style_source,
+                    &self.filtered_layers_for_source,
+                    &source_transforms,
+                    aux_reads,
+                    source_needs_rendering,
+                    source_needs_relayout,
+                    &params,
+                );
+            } else {
+                source.update_with_transforms(
+                    &mut self.tile_store,
+                    style_source,
+                    &self.filtered_layers_for_source,
+                    &source_transforms,
+                    aux_reads,
+                    source_needs_rendering,
+                    source_needs_relayout,
+                    &tile_parameters,
+                );
+            }
+        }
+        self.filtered_layers_for_source.clear();
     }
 
     /// The frame's placement step: places across tiles for a continuous
@@ -712,18 +972,16 @@ impl RenderOrchestrator {
             self.layers.get(index as usize).is_some_and(|layer| layer.base().evaluation.reads_collision_shapes)
         });
         self.placements.record_tested(reads_collision_shapes);
-        let placed =
-            self.placements.place(update_parameters, self.terrain.ground(), &mut self.tile_store, fading_tiles);
+        let placed = self.placements.place(update_parameters, self.terrain.ground(), &self.tile_store, fading_tiles);
         frame.collision_shapes = self.placements.tested();
         frame.placement_changed = placed.changed;
         frame.symbol_fade_change = placed.fade;
         if update_parameters.mode == MapMode::Continuous {
-            let layer_repaint_at = self.layer_repaint_at();
-            frame.repaint_at = match (placed.repaint_at, layer_repaint_at) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
+            frame.repaint = if self.has_transitions(update_parameters.time_point) {
+                Repaint::Now
+            } else {
+                placed.repaint_at.map_or(Repaint::Idle, Repaint::At).merge(self.layer_repaint())
             };
-            frame.needs_repaint = self.has_transitions(update_parameters.time_point);
         }
         placed.changed
     }
@@ -731,13 +989,14 @@ impl RenderOrchestrator {
     /// The earliest scheduled repaint requested by a visible layer at the
     /// current zoom whose last evaluation didn't already ask for an immediate
     /// repaint.
-    fn layer_repaint_at(&self) -> Option<Instant> {
+    fn layer_repaint(&self) -> Repaint {
         let zoom = self.zoom_history.last_zoom;
         self.layers
             .iter()
-            .filter(|layer| is_visible_at(layer.as_ref(), zoom) && !layer.needs_repaint())
-            .filter_map(|layer| layer.repaint_at())
-            .min()
+            .filter(|layer| is_visible_at(layer.as_ref(), zoom))
+            .map(|layer| layer.repaint())
+            .filter(|repaint| matches!(repaint, Repaint::At(_)))
+            .fold(Repaint::Idle, Repaint::merge)
     }
 
     pub(crate) fn has_transitions(&self, time_point: Option<Instant>) -> bool {
@@ -750,11 +1009,9 @@ impl RenderOrchestrator {
         }
 
         let zoom = self.zoom_history.last_zoom;
-        if self
-            .layers
-            .iter()
-            .any(|layer| layer.has_transition() || (is_visible_at(layer.as_ref(), zoom) && layer.needs_repaint()))
-        {
+        if self.layers.iter().any(|layer| {
+            layer.has_transition() || (is_visible_at(layer.as_ref(), zoom) && layer.repaint() == Repaint::Now)
+        }) {
             return true;
         }
 

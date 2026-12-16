@@ -3,7 +3,8 @@
 //! [`clip_mask_and_background`] draws a clipping mask into the stencil
 //! buffer as an ordinary draw, then the background shader tested against
 //! it. The mask covers the left half, so the background colors only that
-//! half. [`stored_stencil`] draws the mask in one pass and the background
+//! half; [`prepared_shaders`] draws it with shaders compiled ahead.
+//! [`stored_stencil`] draws the mask in one pass and the background
 //! in the next, and [`stencil_cleared_in_pass`] clears the stencil inside
 //! a pass, on a backend that clears it there. [`invalid_calls`] checks the
 //! calls that every backend rejects, and
@@ -21,10 +22,12 @@
 //! the mips of a texture drawn into, minified, and [`mipmapped_writes`]
 //! those of a texture written. The other cases draw one color
 //! over the whole target, as [`transparent_replace`] does to check that
-//! `Replace` doesn't blend. On wasm, `host_writes` checks writes from JS
+//! `Replace` doesn't blend, and [`max_blend`] twice, to check that `Max`
+//! keeps the greater. On wasm, `host_writes` checks writes from JS
 //! arrays, and `memory_growth` writes and a read while the instance's
 //! memory grows. [`terrain_heights`] reads back the heights that the terrain's
-//! height rule reads on the GPU, against the CPU's.
+//! height rule reads on the GPU, against the CPU's, and [`depth_compare`]
+//! verifies hardware comparison sampling of a `Depth16Unorm` depth map.
 //!
 //! [`checks`] lists the checks that take a backend alone, and
 //! [`assert_checks_pass`] runs them with a backend's own. [`logs`] catches
@@ -73,15 +76,18 @@ pub type Check<G> = fn(&mut G) -> Result<(), GpuError>;
 /// that rasterize on the CPU (`Caps::cpu_rasterizer`), which Metal never
 /// does, so it has no MSL; each other backend runs it as its own.
 #[must_use]
-pub fn checks<G: Gpu>() -> [(&'static str, Check<G>); 17] {
+pub fn checks<G: Gpu>() -> [(&'static str, Check<G>); 20] {
     [
         ("clip_mask_and_background", clip_mask_and_background),
+        ("prepared_shaders", prepared_shaders),
         ("stored_stencil", stored_stencil),
         ("stencil_cleared_in_pass", stencil_cleared_in_pass),
         ("invalid_calls", invalid_calls),
         ("transparent_replace", transparent_replace),
+        ("max_blend", max_blend),
         ("topologies", topologies),
         ("depth_only", depth_only),
+        ("depth_compare", depth_compare),
         ("written_vertex_texels", written_vertex_texels),
         ("drawn_vertex_texels", drawn_vertex_texels),
         ("terrain_heights", terrain_heights),
@@ -218,6 +224,65 @@ fn fixed(color: ColorMode, stencil: StencilState) -> FixedState {
 ///
 /// Where a check doesn't hold.
 pub fn clip_mask_and_background(gpu: &mut impl Gpu) -> Result<(), GpuError> {
+    let frame = draw_clipped(gpu)?;
+    let unbound = gpu.create_bindings(&BindingsDesc {
+        label: "mask's",
+        shader: frame.background_shader,
+        entries: &frame.mask_entries,
+    });
+    assert!(matches!(unbound, Err(GpuError::Invalid(_))), "bindings without the shader's buffers");
+    Ok(())
+}
+
+/// Draws [`clip_mask_and_background`]'s frame with shaders and pipelines
+/// prepared ahead ([`Gpu::prepare_shader`], [`Gpu::prepare_pipeline`]):
+/// the mask's, whose jobs ran on another thread, and the background's,
+/// whose jobs were dropped unrun. Each draws as one compiled at once.
+/// Returns the error of a call that should succeed.
+///
+/// # Panics
+///
+/// Where a check doesn't hold.
+pub fn prepared_shaders(gpu: &mut impl Gpu) -> Result<(), GpuError> {
+    if let Some(job) = gpu.prepare_shader(&ShaderKey::new(&CLIPPING_MASK)) {
+        assert!(gpu.prepares_shaders(), "prepare_shader returned a job while prepares_shaders is false");
+        std::thread::spawn(job).join().map_err(|_| GpuError::Invalid("the mask's job panicked".to_owned()))?;
+    }
+    drop(gpu.prepare_shader(&ShaderKey::new(&BACKGROUND)));
+    draw_clipped_with(gpu, Prepare::Pipelines).map(drop)
+}
+
+/// Whether [`clipped_frame`] prepares its pipelines before it makes them:
+/// the mask's, whose job runs on another thread, and the background's,
+/// whose job it drops.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Prepare {
+    Nothing,
+    Pipelines,
+}
+
+/// Prepares the pipeline of `desc` as `prepare` says, running its job on
+/// another thread if `run`, and makes it.
+fn pipeline(gpu: &mut impl Gpu, desc: &PipelineDesc<'_>, prepare: Prepare, run: bool) -> Result<PipelineId, GpuError> {
+    if prepare == Prepare::Pipelines
+        && let Some(job) = gpu.prepare_pipeline(desc)
+    {
+        assert!(gpu.prepares_pipelines(), "prepare_pipeline returned a job while prepares_pipelines is false");
+        if run {
+            std::thread::spawn(job).join().map_err(|_| GpuError::Invalid("a pipeline's job panicked".to_owned()))?;
+        }
+    }
+    gpu.create_pipeline(desc)
+}
+
+/// Draws [`clip_mask_and_background`]'s frame into textures of its own and
+/// checks it, and returns it.
+fn draw_clipped(gpu: &mut impl Gpu) -> Result<ClippedFrame, GpuError> {
+    draw_clipped_with(gpu, Prepare::Nothing)
+}
+
+/// [`draw_clipped`], its pipelines prepared as `prepare` says.
+fn draw_clipped_with(gpu: &mut impl Gpu, prepare: Prepare) -> Result<ClippedFrame, GpuError> {
     let color = gpu.create_texture(&TextureDesc {
         label: "color",
         size: SIZE,
@@ -232,17 +297,10 @@ pub fn clip_mask_and_background(gpu: &mut impl Gpu) -> Result<(), GpuError> {
         usage: TextureUsage { render_target: true, ..TextureUsage::default() },
         mipmapped: false,
     })?;
-    let frame = clipped_frame(gpu)?;
+    let frame = clipped_frame_with(gpu, prepare)?;
     frame.draw(gpu, frame_pass(color, depth_stencil), true)?;
     check_clipped(&read(gpu, color)?);
-
-    let unbound = gpu.create_bindings(&BindingsDesc {
-        label: "mask's",
-        shader: frame.background_shader,
-        entries: &frame.mask_entries,
-    });
-    assert!(matches!(unbound, Err(GpuError::Invalid(_))), "bindings without the shader's buffers");
-    Ok(())
+    Ok(frame)
 }
 
 /// Checks what a pass does with its depth and stencil as it ends: one that
@@ -349,29 +407,39 @@ impl ClippedFrame {
 /// an [`Rgba8Unorm`](TextureFormat) color texture and a
 /// [`Depth24PlusStencil8`](TextureFormat) one, of [`SIZE`].
 fn clipped_frame(gpu: &mut impl Gpu) -> Result<ClippedFrame, GpuError> {
+    clipped_frame_with(gpu, Prepare::Nothing)
+}
+
+/// [`clipped_frame`], its pipelines prepared as `prepare` says.
+fn clipped_frame_with(gpu: &mut impl Gpu, prepare: Prepare) -> Result<ClippedFrame, GpuError> {
     let targets = TargetFormats {
         color: Some(TextureFormat::Rgba8Unorm),
         depth_stencil: Some(TextureFormat::Depth24PlusStencil8),
     };
     let (quad, indices) = quad(gpu)?;
 
-    let mask_shader = gpu.create_shader(&ShaderKey::new(&CLIPPING_MASK, []))?;
+    let mask_shader = gpu.create_shader(&ShaderKey::new(&CLIPPING_MASK))?;
     let mask_layouts = [position_layout(&CLIPPING_MASK)];
-    let mask_pipeline = gpu.create_pipeline(&PipelineDesc {
-        shader: mask_shader,
-        vertex_buffers: &mask_layouts,
-        state: fixed(
-            ColorMode::disabled(),
-            StencilState {
-                test: Test::Always,
-                write_mask: 0xFF,
-                fail: StencilOpType::Keep,
-                depth_fail: StencilOpType::Keep,
-                pass: StencilOpType::Replace,
-            },
-        ),
-        targets,
-    })?;
+    let mask_pipeline = pipeline(
+        gpu,
+        &PipelineDesc {
+            shader: mask_shader,
+            vertex_buffers: &mask_layouts,
+            state: fixed(
+                ColorMode::disabled(),
+                StencilState {
+                    test: Test::Always,
+                    write_mask: 0xFF,
+                    fail: StencilOpType::Keep,
+                    depth_fail: StencilOpType::Keep,
+                    pass: StencilOpType::Replace,
+                },
+            ),
+            targets,
+        },
+        prepare,
+        true,
+    )?;
     let clip = ProjectionUBO { matrix: tile_matrix(0.0), ..ProjectionUBO::default() };
     let clip_buffer = buffer(gpu, BufferUsage::Uniform, bytemuck::bytes_of(&clip))?;
     let mask_entries = vec![whole(PROJECTION_ID, clip_buffer, bytemuck::bytes_of(&clip))];
@@ -383,24 +451,29 @@ fn clipped_frame(gpu: &mut impl Gpu) -> Result<ClippedFrame, GpuError> {
         index_buffer: indices,
     })?;
 
-    let background_shader = gpu.create_shader(&ShaderKey::new(&BACKGROUND, []))?;
+    let background_shader = gpu.create_shader(&ShaderKey::new(&BACKGROUND))?;
     let background_layouts = [position_layout(&BACKGROUND)];
-    let background_pipeline = gpu.create_pipeline(&PipelineDesc {
-        shader: background_shader,
-        vertex_buffers: &background_layouts,
-        state: fixed(
-            ColorMode::unblended(),
-            StencilState::from(&StencilMode {
-                test: Test::Equal { mask: 0xFF },
-                ref_: 0,
-                mask: 0,
-                fail: StencilOpType::Keep,
-                depth_fail: StencilOpType::Keep,
-                pass: StencilOpType::Keep,
-            }),
-        ),
-        targets,
-    })?;
+    let background_pipeline = pipeline(
+        gpu,
+        &PipelineDesc {
+            shader: background_shader,
+            vertex_buffers: &background_layouts,
+            state: fixed(
+                ColorMode::unblended(),
+                StencilState::from(&StencilMode {
+                    test: Test::Equal { mask: 0xFF },
+                    ref_: 0,
+                    mask: 0,
+                    fail: StencilOpType::Keep,
+                    depth_fail: StencilOpType::Keep,
+                    pass: StencilOpType::Keep,
+                }),
+            ),
+            targets,
+        },
+        prepare,
+        false,
+    )?;
     let projections =
         [ProjectionUBO::default(), ProjectionUBO { matrix: tile_matrix(1.0), ..ProjectionUBO::default() }];
     let drawables = [<BackgroundDrawableUnionUBO as bytemuck::Zeroable>::zeroed(); 2];

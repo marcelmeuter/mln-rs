@@ -1,0 +1,50 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 512,
+      "height": 512,
+      "description": "Hipped roofs over the buildings of vector tiles of zoom 14, in tiles of zoom 18 that are cut from them. A building across the edge of a tile has one roof, laid out over its whole footprint, not a roof over each tile's part of it."
+    }
+  },
+  "sources": {
+    "maplibre": {
+      "type": "vector",
+      "maxzoom": 14,
+      "tiles": [
+        "local://tiles/{z}-{x}-{y}.mvt"
+      ]
+    }
+  },
+  "center": [
+    -84.2542,
+    39.2748
+  ],
+  "zoom": 18,
+  "pitch": 50,
+  "bearing": 15,
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "#e8e4dc"
+      }
+    },
+    {
+      "id": "extrusion",
+      "type": "fill-extrusion",
+      "source": "maplibre",
+      "source-layer": "building",
+      "paint": {
+        "fill-extrusion-height": 8,
+        "fill-extrusion-roof-height": 4,
+        "fill-extrusion-color": "#d9cfc0",
+        "fill-extrusion-roof-color": "#b4533a"
+      },
+      "layout": {
+        "fill-extrusion-roof-shape": "hipped"
+      }
+    }
+  ]
+}

@@ -22,8 +22,8 @@ static void options_reject_unknown_event_mask_bits(void) {
   const uint64_t unknown = UINT64_C(1) << 40U;
 
   mln_runtime runtime = mln_test_create_runtime();
-  mln_map_options map_options = mln_test_map_options();
-  map_options.fields |= MLN_MAP_OPTION_EVENT_MASK;
+  mln_map_create_options map_options = mln_test_map_options();
+  map_options.fields |= MLN_MAP_CREATE_OPTION_EVENT_MASK;
   map_options.event_mask = MLN_RUNTIME_EVENT_FLAG_ALL | unknown;
   mln_map bad_map = MLN_HANDLE_NULL;
   MLN_TEST_INVALID(mln_test_map_create_status(runtime, &map_options, &bad_map));
@@ -41,14 +41,14 @@ static void options_reject_unknown_event_mask_bits(void) {
 // unread. A present mask of zero selects none.
 static void options_without_an_event_mask_select_every_event(void) {
   mln_runtime runtime = mln_test_create_runtime();
-  mln_map_options map_options = mln_test_map_options();
+  mln_map_create_options map_options = mln_test_map_options();
   map_options.event_mask = UINT64_C(1) << 40U;
   mln_map every = mln_test_create_map_with_options(runtime, &map_options);
   uint64_t mask = 0;
   MLN_TEST_OK(mln_test_map_get_event_mask(every, &mask));
   TEST_ASSERT_EQUAL_UINT64(MLN_RUNTIME_EVENT_FLAG_ALL, mask);
 
-  map_options.fields = MLN_MAP_OPTION_EVENT_MASK;
+  map_options.fields = MLN_MAP_CREATE_OPTION_EVENT_MASK;
   map_options.event_mask = MLN_RUNTIME_EVENT_FLAG_NONE;
   mln_map none = mln_test_create_map_with_options(runtime, &map_options);
   MLN_TEST_OK(mln_test_map_get_event_mask(none, &mask));
@@ -216,8 +216,8 @@ static void events_and_their_completion_share_fifo_order(void) {
     .user_data = &order,
     .queue = mln_test_event_queue(runtime),
   };
-  MLN_TEST_OK(mln_map_set_style_json(
-    map, mln_test_background_style_json, &completion, NULL
+  MLN_TEST_OK(mln_map_set_style(
+    map, MLN_TEST_JSON_TEXT(mln_test_background_style_json), &completion, NULL
   ));
   TEST_ASSERT_TRUE(mln_test_await(
     dispatch_until_completion, &order, mln_test_deadline_default(),
@@ -284,7 +284,7 @@ static void callback_event_state_retires_after_its_last_event(void) {
   ));
   mln_test_load_style_and_wait(map, mln_test_background_style_json);
   MLN_TEST_AWAIT_OK(
-    mln_runtime_clear_event_handler(runtime, &completion.descriptor, NULL)
+    mln_runtime_set_event_handler(runtime, NULL, &completion.descriptor, NULL)
   );
   TEST_ASSERT_EQUAL_size_t(1, received.calls);
   TEST_ASSERT_EQUAL_size_t(1, received.releases);

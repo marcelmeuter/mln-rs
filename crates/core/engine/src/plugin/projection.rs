@@ -160,7 +160,7 @@ mod tests {
         assert_eq!(dup.status, Status::AlreadyExists);
 
         let registry = builder.build();
-        let world = registry.style().projection("acme:floor-feet").expect("registered");
+        let world = registry.style().projection("acme:floor-feet").expect("registered").world();
         assert_eq!(world.name(), "acme:floor-feet");
         assert!(!world.wraps());
         assert_abs_diff_eq!(world.meters_per_unit(), 0.3048, epsilon = 1e-12);

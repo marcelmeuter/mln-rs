@@ -12,8 +12,9 @@ mod program;
 mod projection;
 
 pub(crate) use expression::register_expression_plugin;
-pub(crate) use extension::{build_member_plugin, build_router_plugin};
-pub use layer::build_layer_type;
+pub(crate) use extension::{build_feature_transform_plugin, build_member_plugin, build_router_plugin};
+pub use layer::{ValidatedLayerDesc, build_layer_type, validate_layer_desc};
+pub use program::{create_program_static, resolve_attribute_name, resolve_uniform_block, to_attribute_format};
 pub(crate) use projection::register_projection_plugin;
 
 /// How many textures a plugin's program can sample: fewer than the

@@ -53,22 +53,22 @@ static void ring_without_target(void* call) {
 }
 static void ring_without_texture(void* call) {
   mln_test_target_call* edited = call;
-  edited->textures.opengl[0].texture = 0;
+  edited->textures.opengl[0] = 0;
   edited->descriptor.target.data.open_gl_borrowed_textures.textures =
     edited->textures.opengl;
 }
 static void webgl_ring_without_texture(void* call) {
   mln_test_target_call* edited = call;
-  edited->textures.webgl[0].texture = 0;
+  edited->textures.webgl[0] = 0;
   edited->descriptor.target.data.web_gl_borrowed_textures.textures =
     edited->textures.webgl;
 }
 static void webgl_ring_with_duplicate_depth_texture(void* call) {
   mln_test_target_call* edited = call;
-  edited->textures.webgl[0].texture = 1;
-  edited->textures.webgl[1].texture = 2;
-  edited->textures.webgl[2].texture = 3;
-  edited->textures.webgl[3].texture = 3;
+  edited->textures.webgl[0] = 1;
+  edited->textures.webgl[1] = 2;
+  edited->textures.webgl[2] = 3;
+  edited->textures.webgl[3] = 3;
   edited->descriptor.target.data.web_gl_borrowed_textures.textures =
     edited->textures.webgl;
   edited->descriptor.target.data.web_gl_borrowed_textures.texture_count = 2;
@@ -85,7 +85,7 @@ static void surface_without_surface(void* call) {
 // A replacement that names two textures for a session's ring of one.
 static void ring_with_another_depth(void* call) {
   mln_test_target_call* edited = call;
-  edited->textures.opengl[1].texture = 2;
+  edited->textures.opengl[1] = 2;
   edited->descriptor.target.data.open_gl_borrowed_textures.textures =
     edited->textures.opengl;
   edited->descriptor.target.data.open_gl_borrowed_textures.texture_count = 2;
@@ -94,7 +94,7 @@ static void ring_with_another_depth(void* call) {
 
 // A ring of one texture, whose entry is in the call's storage.
 static void describe_ring(mln_test_target_call* call) {
-  call->textures.opengl[0] = (mln_open_gl_borrowed_texture){.texture = 1};
+  call->textures.opengl[0] = 1;
   call->descriptor.target = (mln_render_target){
     .size = sizeof(mln_render_target),
     .kind = MLN_RENDER_TARGET_KIND_OPEN_GL_BORROWED_TEXTURES,
@@ -112,7 +112,7 @@ static void describe_ring(mln_test_target_call* call) {
 }
 
 static void describe_webgl_ring(mln_test_target_call* call) {
-  call->textures.webgl[0] = (mln_web_gl_borrowed_texture){.texture = 1};
+  call->textures.webgl[0] = 1;
   call->descriptor.target = (mln_render_target){
     .size = sizeof(mln_render_target),
     .kind = MLN_RENDER_TARGET_KIND_WEB_GL_BORROWED_TEXTURES,
@@ -189,7 +189,7 @@ static void opengl_set_target_rejects_malformed_replacements(void) {
   mln_map map = mln_test_create_map(runtime);
   mln_test_target_call call =
     mln_test_target_call_default(map, MLN_RENDER_DRIVER_CORE_WORKER);
-  call.session = mln_test_create_disposed_session(map);
+  call.map = mln_test_create_disposed_map(runtime);
   describe_ring(&call);
   static const mln_test_validation_case ring_rows[] = {
     MLN_TEST_BORROWED_CASES(open_gl_borrowed_textures),
@@ -208,7 +208,7 @@ static void opengl_set_target_rejects_malformed_replacements(void) {
     ),
     mln_test_graphics_last_error()
   );
-  call.session = fixture.session;
+  call.map = fixture.map;
   static const mln_test_validation_case session_rows[] = {
     {"more textures than the session's ring has slots", ring_with_another_depth,
      MLN_STATUS_INVALID_ARGUMENT, "ring depth"},
@@ -261,7 +261,8 @@ static void wrap_open_gl_rejects_malformed_contexts(void) {
 // one that renders with Vulkan and OpenGL does. A context of a provider that
 // the build lacks doesn't wrap.
 static void only_the_builds_providers_wrap(void) {
-  const uint32_t supported = mln_open_gl_supported_context_provider_mask();
+  const uint32_t supported =
+    mln_test_library_capabilities().open_gl_context_providers;
   TEST_ASSERT_EQUAL_HEX32(PRESET_PROVIDERS, supported & PRESET_PROVIDERS);
   TEST_ASSERT_EQUAL_HEX32(
     0, supported & ~(uint32_t)(MLN_OPEN_GL_CONTEXT_PROVIDER_FLAG_WGL |

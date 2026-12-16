@@ -17,8 +17,8 @@
 //! 1. What it draws from, its [`Layer::Input`]: a geometry source's tiles,
 //!    whose features a [`Layout`] lays out into a [`Bucket`] per tile on a
 //!    tile worker ([`Features`]); a raster or image source's tiles, each
-//!    tile's image ([`RasterTiles`](crate::source::RasterTiles), [`RasterTile`]); a raster-dem source's
-//!    tiles, each tile's elevations ([`DemTiles`](crate::source::DemTiles), [`DemContents`]); or
+//!    tile's image ([`RasterTiles`], [`RasterTile`]); a raster-dem source's
+//!    tiles, each tile's elevations ([`DemTiles`], [`DemContents`]); or
 //!    nothing, for a layer without a source ([`NoTiles`]). The registration
 //!    doesn't compile for an input of another kind of source than the style
 //!    half names.
@@ -100,6 +100,7 @@
 
 pub mod bucket;
 pub mod dynamic;
+pub mod feature_transform;
 pub mod layer_resource;
 
 /// The binders of a layer type's data-driven paint values: what a bucket
@@ -109,7 +110,8 @@ pub mod binders {
     pub use crate::layer::paint_property_binder::{
         BinderValue, CrossFadedPaintPropertyBinder, InterleavedVertexBuffer, InterleavedVertexData, LayerBinders,
         PaintAttributes, PaintBinders, PaintPropertyBinder, PaintPropertyBinderBase, PatternDependency,
-        PatternLayerMap, Repaint, RepaintTile, RowFeatures, RowsTransition, bind_paint_property, paint_attributes,
+        PatternLayerMap, PopulateContext, Repaint, RepaintTile, RowFeatures, RowsTransition, bind_paint_property,
+        paint_attributes,
     };
 }
 pub(crate) mod bucket_geometry;
@@ -132,20 +134,28 @@ pub use crate::layer::bucket::{Bucket, Upload};
 pub use crate::layer::bucket_geometry::{
     BucketGeometry, GeometryVec, bucket_indexes, bucket_vertices, derived_vertices, paint_vertices,
 };
+#[doc(hidden)]
+pub use crate::layer::feature_transform::{
+    AuxRef, EmptyAuxBehavior, FeatureTransformer, TransformContext, TransformEdits, TransformFeatureMeta,
+    TransformPlanner,
+};
 pub use crate::layer::layer_drawing::BucketChanges;
 pub use crate::layer::layer_type::EvaluatedLayer;
 pub use crate::layer::layout::{BuildCx, Layout, LayoutCx, layers_by_id};
 pub use crate::layer::render_layer::{
-    DynamicPlacementParams, EvaluateCx, Evaluation, FrameQuery, Layer, LayerValues, OnTerrain, PrepareCx, TileCx,
-    UpdateCx,
+    DynamicPlacementParams, EvaluateCx, Evaluation, FrameQuery, Layer, LayerValues, OnTerrain, PrepareCx, ShadersCx,
+    TileCx, UpdateCx,
 };
-pub use crate::layer::tile_input::{Features, ImageId, LayerBucket, NoTiles, RasterTile, TileData, TileInput};
+pub use crate::layer::tile_input::{
+    DemTiles, Features, ImageId, LayerBucket, NoTiles, RasterTile, RasterTiles, TileData, TileInput,
+};
 pub use crate::query::feature_index::{Hit, QueryRegion};
 #[doc(hidden)]
 pub use crate::render::shared_targets::{Router, Routes};
-pub use crate::render::terrain::SurfaceLight;
+pub use crate::render::terrain::SurfaceShading;
 pub use crate::render::tile::{FrameTile, TileFade};
 pub use crate::source::render_image_source::{ImageQuad, RasterLayoutVertex};
 pub use crate::source::render_source::TileOrder;
 pub use crate::tile_store::dem::DemContents;
 pub use crate::tile_store::raster::RasterImage;
+pub use crate::tile_store::tile_mask::TileMask;

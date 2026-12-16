@@ -152,27 +152,6 @@ impl Aabb {
         if self.min.z == self.max.z { 4 } else { 8 }
     }
 
-    /// The quadrant `idx` of the box on its XY-plane: 0 is the minimum x and
-    /// y, 1 the maximum x, 2 the maximum y and 3 both maxima.
-    #[must_use]
-    pub(crate) fn quadrant(&self, idx: usize) -> Aabb {
-        debug_assert!(idx < 4);
-        let center = (self.min + self.max) * 0.5;
-        let mut min = self.min;
-        let mut max = self.max;
-        if idx & 1 == 0 {
-            max.x = center.x;
-        } else {
-            min.x = center.x;
-        }
-        if idx & 2 == 0 {
-            max.y = center.y;
-        } else {
-            min.y = center.y;
-        }
-        Aabb::new(min, max)
-    }
-
     #[must_use]
     pub(crate) fn intersects(&self, aabb: &Aabb) -> bool {
         self.min.cmple(aabb.max).all() && aabb.min.cmple(self.max).all()
@@ -261,9 +240,8 @@ impl Frustum {
 
     /// The frustum that `inv_proj` takes clip space's cube to, with x and y
     /// in the tile units of `zoom` and z left in the units `inv_proj` gives
-    /// it, meters for a map's projection matrix. Boxes
-    /// tested against it with [`intersects_box`](Self::intersects_box) take
-    /// the same units.
+    /// it, meters for a map's projection matrix. Boxes tested against it
+    /// take the same units.
     #[must_use]
     pub(crate) fn from_inv_proj_matrix_metres(inv_proj: &DMat4, world_size: f64, zoom: f64) -> Frustum {
         let scale = 2.0f64.powf(zoom);
@@ -381,40 +359,6 @@ impl Frustum {
             }
         }
 
-        IntersectionResult::Intersects
-    }
-
-    /// A conservative intersection test of a box of any height: the box is
-    /// separate if all of it is behind one plane, or outside the frustum's
-    /// bounds along an axis. It may report an intersection where there is
-    /// none. A box that only touches a plane from outside intersects it.
-    #[must_use]
-    pub(crate) fn intersects_box(&self, aabb: &Aabb) -> IntersectionResult {
-        let mut fully_inside = true;
-        for plane in &self.planes {
-            // The plane's distance to the box's corners nearest and farthest
-            // along its normal, from the plane's offset, summed x, y, then z.
-            let mut distance_min = plane.w;
-            let mut distance_max = plane.w;
-            for axis in 0..3 {
-                let (near, far) =
-                    if plane[axis] > 0.0 { (aabb.min[axis], aabb.max[axis]) } else { (aabb.max[axis], aabb.min[axis]) };
-                distance_min += plane[axis] * near;
-                distance_max += plane[axis] * far;
-            }
-            if distance_max < 0.0 {
-                return IntersectionResult::Separate;
-            }
-            if distance_min < 0.0 {
-                fully_inside = false;
-            }
-        }
-        if fully_inside {
-            return IntersectionResult::Contains;
-        }
-        if !self.bounds.intersects(aabb) {
-            return IntersectionResult::Separate;
-        }
         IntersectionResult::Intersects
     }
 

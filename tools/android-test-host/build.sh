@@ -12,6 +12,7 @@ out=$2
 here=$(cd "$(dirname "$0")" && pwd)
 case $abi in
     arm64-v8a) cc=${CC_aarch64_linux_android:?} ;;
+    armeabi-v7a) cc=${CC_armv7_linux_androideabi:?} ;;
     x86_64) cc=${CC_x86_64_linux_android:?} ;;
     *)
         echo "build.sh: no test host for $abi" >&2

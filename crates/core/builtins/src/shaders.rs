@@ -61,6 +61,8 @@ pub static PROGRAMS: &[&Program] = &[
     &fill_extrusion::programs::FILL_EXTRUSION_PATTERN_INSTANCED_ROW_BUFFER,
     &fill_extrusion::programs::FILL_EXTRUSION_PATTERN_WALL,
     &fill_extrusion::programs::FILL_EXTRUSION_PATTERN_WALL_ROW_BUFFER,
+    &fill_extrusion::programs::FILL_EXTRUSION_GROUND_OCCLUSION,
+    &fill_extrusion::programs::FILL_EXTRUSION_GROUND_OCCLUSION_ROW_BUFFER,
     &heatmap::programs::HEATMAP,
     &heatmap::programs::HEATMAP_GRID,
     &heatmap::programs::HEATMAP_ROW_BUFFER,
@@ -68,6 +70,7 @@ pub static PROGRAMS: &[&Program] = &[
     &heatmap::programs::HEATMAP_TEXTURE,
     &hillshade::programs::HILLSHADE,
     &hillshade::programs::HILLSHADE_PREPARE,
+    &hillshade::programs::TERRAIN_HILLSHADE,
     &color_relief::programs::COLOR_RELIEF,
     &symbol::programs::SYMBOL_ICON,
     &symbol::programs::SYMBOL_ICON_ROW_BUFFER,
@@ -138,7 +141,7 @@ pub fn projection_variants(program: &Program) -> &'static [ProjectionVariant] {
 mod tests {
     use std::collections::BTreeSet;
 
-    use mln_gfx::shaders::program::{BufferKind, TERRAIN_DEFINE};
+    use mln_gfx::shaders::program::{BufferKind, ENGINE_DEFINES, TERRAIN_DEFINE, UNIFORM_DEFINE_PREFIX};
 
     use super::*;
 
@@ -266,6 +269,10 @@ mod tests {
             // Every program has WGSL and GLSL, and most MSL or GL ES too; a
             // fill outline drawn as lines that reads its rows from a storage
             // buffer has neither, since Metal draws its outlines as quads.
+            for define in program.variant_defines() {
+                assert!(program.defines.contains(&define), "{}: {define} is not one of its defines", program.name);
+            }
+
             let targets = target_defines(program);
             assert!(targets.len() >= 2, "{} has fewer than 2 shader targets", program.name);
             let (first_backend, first_defines) = &targets[0];
@@ -281,12 +288,23 @@ mod tests {
                 );
 
                 let uniform_defines: BTreeSet<String> =
-                    defines.iter().filter(|d| d.starts_with("HAS_UNIFORM_u_")).cloned().collect();
+                    defines.iter().filter(|d| d.starts_with(UNIFORM_DEFINE_PREFIX)).cloned().collect();
                 assert_eq!(
                     uniform_defines, declared_properties,
                     "{} ({backend}): HAS_UNIFORM_u_* defines do not match declared properties",
                     program.name
                 );
+
+                for define in defines {
+                    if define.starts_with(UNIFORM_DEFINE_PREFIX) || ENGINE_DEFINES.contains(&define.as_str()) {
+                        continue;
+                    }
+                    assert!(
+                        program.defines.contains(&define.as_str()),
+                        "{} ({backend}): shader tests undeclared define {define}",
+                        program.name
+                    );
+                }
 
                 for variant_define in program.variant_defines() {
                     assert!(

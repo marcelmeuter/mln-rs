@@ -26,7 +26,11 @@ struct LinuxMonitor {
     worker: Option<JoinHandle<()>>,
 }
 
-impl PlatformMonitor for LinuxMonitor {}
+impl PlatformMonitor for LinuxMonitor {
+    fn is_alive(&self) -> bool {
+        self.worker.as_ref().is_some_and(|worker| !worker.is_finished())
+    }
+}
 
 impl Drop for LinuxMonitor {
     fn drop(&mut self) {
@@ -43,12 +47,13 @@ pub(super) fn start(callback: MonitorCallback) -> Option<Box<dyn PlatformMonitor
     let event_sock = open_multicast_socket()?;
     let wake_fd = open_eventfd()?;
 
-    if let Some(online) = has_default_route() {
-        callback(if online { Status::Online } else { Status::Offline }, false);
-    }
-
     let wake_fd_raw = wake_fd.as_raw_fd();
+    // The worker probes the initial state, so that starting the monitor
+    // doesn't wait for the routing table.
     let worker = match thread::spawn("NetworkMonitor", move || {
+        if let Some(online) = has_default_route() {
+            callback(if online { Status::Online } else { Status::Offline }, false);
+        }
         run_loop(&event_sock, wake_fd_raw, &callback);
     }) {
         Ok(handle) => handle,

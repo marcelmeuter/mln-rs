@@ -204,11 +204,13 @@ void main() {
     }
 #endif
     vec2 posOffset = a_offset * max(a_minFontScale, fontScale) / 32.0 + a_pxoffset / 16.0;
-    gl_Position = MLN_ELEM(drawableVector).coord_matrix * vec4(projected_pos.xy / projected_pos.w + rotation_matrix * posOffset * projectionScaling, z, 1.0);
+    // Write `gl_Position` once: Intel HD 4000/4600 ANGLE drivers miscompile
+    // multiple assignments to `gl_Position`.
+    vec4 pos = MLN_ELEM(drawableVector).coord_matrix * vec4(projected_pos.xy / projected_pos.w + rotation_matrix * posOffset * projectionScaling, z, 1.0);
     if (pitch_with_map != 0) {
-        gl_Position = projectTileWithElevation(gl_Position.xy, gl_Position.z);
+        pos = projectTileWithElevation(pos.xy, pos.z);
     }
-    gl_Position = applyLayerDepth(gl_Position);
+    gl_Position = applyLayerDepth(pos);
 
     vec2 tex_origin = vec2(a_tex_origin);
     vec2 texsize = MLN_ELEM(drawableVector).texsize;
@@ -421,11 +423,14 @@ void main() {
     }
 #endif
     vec2 pos_rot = a_offset / 32.0 * fontScale + a_pxoffset;
-    gl_Position = MLN_ELEM(drawableVector).coord_matrix * vec4(projected_pos.xy / projected_pos.w + rotation_matrix * pos_rot * projectionScaling, z, 1.0);
+    // Write `gl_Position` once: Intel HD 4000/4600 ANGLE drivers miscompile
+    // multiple assignments to `gl_Position`.
+    vec4 pos = MLN_ELEM(drawableVector).coord_matrix * vec4(projected_pos.xy / projected_pos.w + rotation_matrix * pos_rot * projectionScaling, z, 1.0);
     if (pitch_with_map != 0) {
-        gl_Position = projectTileWithElevation(gl_Position.xy, gl_Position.z);
+        pos = projectTileWithElevation(pos.xy, pos.z);
     }
-    gl_Position = applyLayerDepth(gl_Position);
+    pos = applyLayerDepth(pos);
+    gl_Position = pos;
 
     vec2 tex_origin = vec2(a_tex_origin);
     vec2 texsize = MLN_ELEM(drawableVector).texsize;
@@ -441,7 +446,7 @@ void main() {
                                         ROW_HALOWIDTH, MLN_ELEM(drawableVector).halo_width_t);
     lowp float halo_blur = paint_float(is_text_prop != 0 ? props.text_halo_blur : props.icon_halo_blur, row,
                                        ROW_HALOBLUR, MLN_ELEM(drawableVector).halo_blur_t);
-    float EDGE_GAMMA = 0.105 / DEVICE_PIXEL_RATIO;
+    float EDGE_GAMMA = 0.105 / paintParams.pixel_ratio;
 #ifdef MLN_GL
     uint instance = uint(gl_InstanceID);
 #else
@@ -449,7 +454,7 @@ void main() {
 #endif
     v_is_halo = MLN_ELEM(drawableVector).draws_halo != 0 && instance == 0u ? 1 : 0;
     float haloBlurGamma = v_is_halo != 0 ? halo_blur * 1.19 / SDF_PX : 0.0;
-    v_gamma_scaled = (haloBlurGamma + EDGE_GAMMA) / (fontScale * MLN_ELEM(drawableVector).gamma_scale) * gl_Position.w;
+    v_gamma_scaled = (haloBlurGamma + EDGE_GAMMA) / (fontScale * MLN_ELEM(drawableVector).gamma_scale) * pos.w;
     v_halo_edge = (6.0 - halo_width / fontScale) / SDF_PX;
 
 #ifdef PER_FEATURE_COLOR
@@ -504,7 +509,8 @@ void main() {
     // A halo's inner edge sits a gamma outside the fill's.
     lowp float fillInnerEdge = (256.0 - 64.0) / 256.0;
     lowp float innerEdge = is_halo != 0 ? fillInnerEdge + gammaScaled : fillInnerEdge;
-    lowp float dist = texture(u_texture, atlas_pos(v_tex_origin, v_tex)).a;
+    lowp vec4 texel = texture(u_texture, atlas_pos(v_tex_origin, v_tex));
+    lowp float dist = is_text != 0 ? texel.r : texel.a;
     highp float alpha = smoothstep(innerEdge - gammaScaled, innerEdge + gammaScaled, dist);
     if (is_halo != 0) {
         // When drawing halos, if the fill is translucent we want
@@ -697,11 +703,14 @@ void main() {
     }
 #endif
     vec2 pos_rot = a_offset / 32.0 * fontScale;
-    gl_Position = MLN_ELEM(drawableVector).coord_matrix * vec4(projected_pos.xy / projected_pos.w + rotation_matrix * pos_rot * projectionScaling, z, 1.0);
+    // Write `gl_Position` once: Intel HD 4000/4600 ANGLE drivers miscompile
+    // multiple assignments to `gl_Position`.
+    vec4 pos = MLN_ELEM(drawableVector).coord_matrix * vec4(projected_pos.xy / projected_pos.w + rotation_matrix * pos_rot * projectionScaling, z, 1.0);
     if (pitch_with_map != 0) {
-        gl_Position = projectTileWithElevation(gl_Position.xy, gl_Position.z);
+        pos = projectTileWithElevation(pos.xy, pos.z);
     }
-    gl_Position = applyLayerDepth(gl_Position);
+    pos = applyLayerDepth(pos);
+    gl_Position = pos;
 
     bool is_icon = (is_sdf == ICON);
     v_is_icon = int(is_icon);
@@ -721,7 +730,7 @@ void main() {
                                         ROW_HALOWIDTH, MLN_ELEM(drawableVector).halo_width_t);
     lowp float halo_blur = paint_float(is_text_prop != 0 ? props.text_halo_blur : props.icon_halo_blur, row,
                                        ROW_HALOBLUR, MLN_ELEM(drawableVector).halo_blur_t);
-    float EDGE_GAMMA = 0.105 / DEVICE_PIXEL_RATIO;
+    float EDGE_GAMMA = 0.105 / paintParams.pixel_ratio;
 #ifdef MLN_GL
     uint instance = uint(gl_InstanceID);
 #else
@@ -729,7 +738,7 @@ void main() {
 #endif
     v_is_halo = MLN_ELEM(drawableVector).draws_halo != 0 && instance == 0u ? 1 : 0;
     float haloBlurGamma = v_is_halo != 0 ? halo_blur * 1.19 / SDF_PX : 0.0;
-    v_gamma_scaled = (haloBlurGamma + EDGE_GAMMA) / (fontScale * MLN_ELEM(drawableVector).gamma_scale) * gl_Position.w;
+    v_gamma_scaled = (haloBlurGamma + EDGE_GAMMA) / (fontScale * MLN_ELEM(drawableVector).gamma_scale) * pos.w;
     v_halo_edge = (6.0 - halo_width / fontScale) / SDF_PX;
 
 #ifdef PER_FEATURE_COLOR
@@ -793,7 +802,7 @@ void main() {
     // A halo's inner edge sits a gamma outside the fill's.
     lowp float fillInnerEdge = (256.0 - 64.0) / 256.0;
     lowp float innerEdge = is_halo != 0 ? fillInnerEdge + gammaScaled : fillInnerEdge;
-    lowp float dist = texture(u_texture, pos).a;
+    lowp float dist = texture(u_texture, pos).r;
     highp float alpha = smoothstep(innerEdge - gammaScaled, innerEdge + gammaScaled, dist);
     if (is_halo != 0) {
         // When drawing halos, if the fill is translucent we want

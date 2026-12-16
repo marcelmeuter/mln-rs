@@ -23,20 +23,18 @@
 //! error, as for the other transports. Dropping a request disconnects its
 //! connection, which ends a transfer in flight.
 
-use std::sync::{Arc, mpsc};
-use std::thread::JoinHandle;
-use std::time::Duration;
+use std::sync::Arc;
 
 use jni::errors::Error as JniError;
 use jni::objects::{Global, JByteArray, JObject, JString, JThrowable, JValue, JValueOwned};
 use jni::{Env, JavaVM, jni_sig, jni_str};
-use parking_lot::Mutex;
 
-use crate::storage::chrono::rfc1123;
-use crate::storage::http_file_source::{
-    HttpTransport, Transfer, TransferRequest, accept_header, range_header, same_origin, user_agent_header,
+use crate::storage::http_transport::{
+    BlockingHttpPool, HttpTransport, RawResponse, TransferRequest, build_request_headers, range_ignored,
+    range_not_supported_error, same_origin,
 };
 use crate::storage::redirect::{has_http_scheme, redirect_url};
+use crate::storage::resource::Resource;
 use crate::storage::response::{Reason, ResourceError};
 
 /// How long connecting, and each read, may wait before the transfer fails:
@@ -50,94 +48,49 @@ const MAXIMUM_REDIRECTS: u32 = 10;
 /// The size of the Java array that a body is read through.
 const BUFFER_SIZE: i32 = 64 * 1024;
 
-/// The transport: requests wait in a queue for the next free one of its
-/// worker threads, which runs the transfer.
+/// The transport: requests run on a demand-grown [`BlockingHttpPool`].
 ///
 /// Dropping it ends the workers once their current transfers return: a
-/// dropped request disconnects its connection, which ends its transfer. It
-/// waits up to `STOP_TIMEOUT` for them, and a worker still in a transfer
-/// after that ends alone once it returns.
+/// dropped request disconnects its connection, which ends its transfer.
 pub(crate) struct Transport {
-    requests: Option<mpsc::Sender<TransferRequest>>,
-    workers: Vec<JoinHandle<()>>,
-    /// Disconnects once every worker has returned.
-    ended: Mutex<mpsc::Receiver<()>>,
+    pool: BlockingHttpPool,
 }
-
-/// How long dropping a [`Transport`] waits for its workers, as the ureq
-/// transport does: long enough for a transfer that a disconnect ends, short
-/// enough not to hold up a host that drops its runtime behind a stalled
-/// name lookup or connect.
-const STOP_TIMEOUT: Duration = Duration::from_secs(1);
 
 impl Transport {
-    /// Starts as many workers as the online file source's default maximum
-    /// of concurrent requests.
+    /// Creates a transport whose worker pool grows on demand up to the online
+    /// file source's default maximum of concurrent requests.
     pub(crate) fn new(user_agent: &Arc<str>) -> Self {
-        let (requests, receiver) = mpsc::channel::<TransferRequest>();
-        let (running, ended) = mpsc::channel::<()>();
-        let receiver = Arc::new(Mutex::new(receiver));
-        let workers = (0..crate::storage::constants::DEFAULT_MAXIMUM_CONCURRENT_REQUESTS)
-            .filter_map(|i| {
-                let receiver = Arc::clone(&receiver);
-                let running = running.clone();
-                let user_agent = Arc::clone(user_agent);
-                crate::exec::thread::spawn(format!("HTTPFileSource {i}"), move || {
-                    // Tells the transport that the worker returned, when it drops.
-                    let _running = running;
-                    worker(&receiver, &user_agent);
-                })
-                .ok()
-            })
-            .collect();
-        Transport { requests: Some(requests), workers, ended: Mutex::new(ended) }
-    }
-}
-
-impl Drop for Transport {
-    fn drop(&mut self) {
-        self.requests = None;
-        if matches!(self.ended.get_mut().recv_timeout(STOP_TIMEOUT), Err(mpsc::RecvTimeoutError::Disconnected)) {
-            for worker in self.workers.drain(..) {
-                let _ = worker.join();
-            }
-        }
+        let user_agent = Arc::clone(user_agent);
+        let pool = BlockingHttpPool::new(
+            crate::storage::constants::DEFAULT_MAXIMUM_CONCURRENT_REQUESTS as usize,
+            move |request| {
+                let transfer = match mln_style::android::java_vm() {
+                    Some(vm) => transfer(&vm, &request, &user_agent),
+                    None => {
+                        Err(Box::new(ResourceError::new(Reason::Other, "HTTP requests need Android initialization")))
+                    }
+                };
+                request.finish(transfer);
+            },
+        );
+        Transport { pool }
     }
 }
 
 impl HttpTransport for Transport {
     fn start(&self, request: TransferRequest) {
-        if let Some(requests) = &self.requests {
-            let _ = requests.send(request);
-        }
-    }
-}
-
-fn worker(requests: &Mutex<mpsc::Receiver<TransferRequest>>, user_agent: &str) {
-    loop {
-        let request = requests.lock().recv();
-        let Ok(request) = request else {
-            return; // the transport is gone
-        };
-        if request.is_cancelled() {
-            continue;
-        }
-        let transfer = match mln_style::android::java_vm() {
-            Some(vm) => transfer(&vm, &request, user_agent),
-            None => Err(Box::new(ResourceError::new(Reason::Other, "HTTP requests need Android initialization"))),
-        };
-        request.finish(transfer);
+        self.pool.start(request);
     }
 }
 
 /// What one request of a redirect chain got.
 enum Exchange {
-    Done(Transfer),
+    Done(RawResponse),
     Redirect(String),
 }
 
 /// Fetches `request`'s resource, following its redirects.
-fn transfer(vm: &JavaVM, request: &TransferRequest, user_agent: &str) -> Result<Transfer, Box<ResourceError>> {
+fn transfer(vm: &JavaVM, request: &TransferRequest, user_agent: &str) -> Result<RawResponse, Box<ResourceError>> {
     let mut url = request.resource().url.clone();
     let mut headers = request.headers();
     for _ in 0..=MAXIMUM_REDIRECTS {
@@ -177,7 +130,7 @@ fn exchange(
     if request.is_cancelled() {
         return Err(Box::new(ResourceError::new(Reason::Other, "Cancelled")));
     }
-    respond(env, &connection, url).map_err(|error| Box::new(failure(env, &error)))
+    respond(env, &connection, request.resource(), url)
 }
 
 /// A connection for `url`, with the request headers, that hasn't connected.
@@ -210,35 +163,33 @@ fn open<'local>(
         env.delete_local_ref(value);
         Ok(())
     };
-    let resource = request.resource();
-    if let Some(range) = range_header(resource) {
-        set_header("Range", &range)?;
-        set_header("Accept-Encoding", "identity")?;
-    }
-    // If there's already a response, set the correct etags/modified headers to
-    // make sure we are getting a 304 response if possible. This avoids
-    // redownloading unchanged data.
-    if let Some(prior_etag) = &resource.prior_etag {
-        set_header("If-None-Match", prior_etag)?;
-    } else if let Some(prior_modified) = resource.prior_modified {
-        set_header("If-Modified-Since", &rfc1123(prior_modified))?;
-    }
-    if let Some(accept) = accept_header(resource, headers) {
-        set_header("Accept", accept)?;
-    }
-    if let Some(user_agent) = user_agent_header(user_agent, headers) {
-        set_header("User-Agent", user_agent)?;
-    }
-    for (name, value) in headers {
-        set_header(name, value)?;
+    for (name, value) in build_request_headers(request.resource(), headers, Some(user_agent)) {
+        set_header(&name, &value)?;
     }
     Ok(connection)
 }
 
-/// Connects, and reads the response of `url`'s `connection`.
-fn respond(env: &mut Env<'_>, connection: &JObject<'_>, url: &str) -> Result<Exchange, JniError> {
-    let status = env.call_method(connection, jni_str!("getResponseCode"), jni_sig!("()I"), &[])?.i()?;
-    let headers = response_headers(env, connection)?;
+/// Connects, and reads the response of `url`'s `connection`. Leaves no Java
+/// exception pending.
+fn respond(
+    env: &mut Env<'_>,
+    connection: &JObject<'_>,
+    resource: &Resource,
+    url: &str,
+) -> Result<Exchange, Box<ResourceError>> {
+    let status = env
+        .call_method(connection, jni_str!("getResponseCode"), jni_sig!("()I"), &[])
+        .and_then(JValueOwned::i)
+        .map_err(|error| Box::new(failure(env, &error)))?;
+    if range_ignored(resource, i64::from(status)) {
+        // Disconnect instead of closing the stream so the stack doesn't drain
+        // a large unread body to reuse the connection.
+        if env.call_method(connection, jni_str!("disconnect"), jni_sig!("()V"), &[]).is_err() {
+            env.exception_clear();
+        }
+        return Err(Box::new(range_not_supported_error()));
+    }
+    let headers = response_headers(env, connection).map_err(|error| Box::new(failure(env, &error)))?;
     if matches!(status, 301 | 302 | 303 | 307 | 308)
         && let Some(next) = headers
             .iter()
@@ -254,7 +205,7 @@ fn respond(env: &mut Env<'_>, connection: &JObject<'_>, url: &str) -> Result<Exc
         discard_body(env, connection, status);
         Ok(Vec::new())
     };
-    Ok(Exchange::Done(Transfer { status: i64::from(status), headers, body, stale: false }))
+    Ok(Exchange::Done(RawResponse { status: i64::from(status), headers, body, stale: false }))
 }
 
 /// The response headers of `connection`, in order.

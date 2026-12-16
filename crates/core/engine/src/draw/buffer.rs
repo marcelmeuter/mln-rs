@@ -76,16 +76,17 @@ pub(crate) fn allocated_size(usage: BufferUsage, size: usize) -> usize {
 /// Adds `sign` buffers of `usage` taking `allocated` bytes each to the live
 /// buffers of `stats`.
 pub(crate) fn count(stats: &mut RenderingStats, usage: BufferUsage, allocated: usize, sign: i32) {
-    let bytes = sign * allocated as i32;
+    let bytes = sign.unsigned_abs() as usize * allocated;
+    let add = |mem: &mut usize| *mem = if sign < 0 { mem.saturating_sub(bytes) } else { mem.saturating_add(bytes) };
     stats.num_buffers += sign;
-    stats.mem_buffers += bytes;
+    add(&mut stats.mem_buffers);
     let (num, mem) = match usage {
         BufferUsage::Vertex => (&mut stats.num_vertex_buffers, &mut stats.mem_vertex_buffers),
         BufferUsage::Index => (&mut stats.num_index_buffers, &mut stats.mem_index_buffers),
         BufferUsage::Uniform | BufferUsage::Storage => (&mut stats.num_uniform_buffers, &mut stats.mem_uniform_buffers),
     };
     *num += sign;
-    *mem += bytes;
+    add(mem);
 }
 
 /// Counts a write of `bytes` to a buffer of `usage` in `stats`. Every
@@ -98,15 +99,29 @@ pub(crate) fn count_write(stats: &mut RenderingStats, usage: BufferUsage, bytes:
     let update_bytes = match usage {
         BufferUsage::Uniform | BufferUsage::Storage => {
             stats.num_uniform_updates += 1;
-            stats.uniform_update_bytes = stats.uniform_update_bytes.wrapping_add(bytes);
+            stats.uniform_update_bytes += bytes as u64;
             return;
         }
         _ if !update => return,
         BufferUsage::Vertex => &mut stats.vertex_update_bytes,
         BufferUsage::Index => &mut stats.index_update_bytes,
     };
-    *update_bytes = update_bytes.wrapping_add(bytes);
+    *update_bytes += bytes as u64;
     stats.buffer_updates += 1;
     stats.buffer_obj_updates += 1;
-    stats.buffer_update_bytes = stats.buffer_update_bytes.wrapping_add(bytes);
+    stats.buffer_update_bytes += bytes as u64;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A context that renders for hours writes more uniform buffers than an
+    // `i32` counts.
+    #[test]
+    fn writes_keep_counting_past_i32_max() {
+        let mut stats = RenderingStats { num_uniform_updates: 0x7fff_ffff, ..RenderingStats::default() };
+        count_write(&mut stats, BufferUsage::Uniform, 4, false);
+        assert!(stats.num_uniform_updates > 0x7fff_ffff);
+    }
 }

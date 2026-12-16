@@ -1,53 +1,44 @@
-// A Web Worker running tile workers: its own instance of the page's module,
-// with its own memory. worker.ts and worker-webgl.ts start it, each on its
-// build of the module. The page gives it the module and a control port to
-// the map's Web Worker, and the instance starts at once. The map's runtime
-// then connects each of its render sessions over the control port, with a
-// port of the session's own, which the instance serves (mln_runtime::web's
-// tile_worker): requests are the session's bytes, and the replies go back in
-// batches, each its bytes and its payloads (pixels, vertices, indices), all
-// transferred. The worker reports each batch's size over the control port,
-// which the map's Web Worker counts.
+// A nested Web Worker running tile workers: its own instance of the page's
+// module, with its own memory. worker.ts and worker-webgl.ts start it, each on
+// its build of the module. Sessions multiplex directly over `Worker.postMessage`
+// (no transferred `MessagePort`s), so WebKit Networking process restarts cannot
+// close the channel.
 //
 // A panic aborts the instance (wasm32-unknown-unknown can't unwind), and
-// nothing may call into it after that. The worker then sends {fatal:
-// message} over the control port and the sessions' ports instead of
-// replies, with the message the panic hook left in `mlnPanic` (src/lib.rs),
-// and the map stops. The page's message may carry `panic`, a message to
-// panic with once the instance starts (`panic_for_check`), for
-// check/check.mjs.
+// nothing may call into it after that. The worker then sends `{fatal: message}`
+// instead of replies, with the message the panic hook left in `mlnPanic`
+// (src/lib.rs), and the map stops.
 
 import type {
   Bindings,
   CheckBindings,
   FromTileWorker,
-  StartTileWorker,
-  TileWorkerConnect,
-  TileWorkerReport,
+  ToTileWorker,
 } from "./protocol.ts";
 
 /** Runs tile workers in this Web Worker, on a build of the module. */
 export function serve({
   default: init,
   mlnWebServeTileWorker,
+  mlnWebTileWorkerMessage,
   mlnWebSetOpeningHoursClock,
   panic_for_check,
-}: Bindings<"mlnWebServeTileWorker" | "mlnWebSetOpeningHoursClock"> &
+}: Bindings<
+  | "mlnWebServeTileWorker"
+  | "mlnWebTileWorkerMessage"
+  | "mlnWebSetOpeningHoursClock"
+> &
   CheckBindings) {
-  let control: MessagePort | null = null;
-  const ports: MessagePort[] = [];
-  // Once the instance panicked, the panic's message.
+  let ready: Promise<void> | null = null;
+  let initialized = false;
   let dead: string | null = null;
-
-  const report = (message: TileWorkerReport) => control?.postMessage(message);
-  const tell = (port: MessagePort, message: string) =>
-    port.postMessage({ fatal: message } satisfies FromTileWorker);
+  const pending: ToTileWorker[] = [];
 
   function fatal(error: unknown) {
     if (dead !== null) return;
     dead = self.mlnPanic ?? String(error);
-    report({ fatal: dead });
-    for (const port of ports) tell(port, dead);
+    pending.length = 0;
+    postMessage({ fatal: dead } satisfies FromTileWorker);
   }
 
   function call(f: () => void) {
@@ -64,42 +55,49 @@ export function serve({
   addEventListener("error", (event) => fatal(event.error ?? event.message));
   addEventListener("unhandledrejection", (event) => fatal(event.reason));
 
-  // A session's port, whose batches of replies the control port counts.
-  function connect(port: MessagePort, dataCacheBytes: number) {
-    if (dead !== null) {
-      tell(port, dead);
-      return;
-    }
-    ports.push(port);
-    const post = port.postMessage.bind(port);
-    port.postMessage = ((message: unknown, transfer: Transferable[]) => {
-      if (Array.isArray(message)) report({ replies: message.length });
-      post(message, transfer);
-    }) as typeof port.postMessage;
-    call(() => mlnWebServeTileWorker(port, dataCacheBytes));
-  }
-
-  onmessage = async ({ data }: MessageEvent<StartTileWorker>) => {
-    control = data.control;
-    await init({ module_or_path: data.module });
-    if (data.panic) {
-      const panic = data.panic;
+  function handleMessage(data: ToTileWorker) {
+    if (dead !== null) return;
+    if (Array.isArray(data) || "ping" in data) {
+      call(() => mlnWebTileWorkerMessage(data));
+    } else if ("session" in data) {
+      call(() => mlnWebServeTileWorker(data.session, data.dataCacheBytes));
+    } else if (data.type === "syncClock") {
+      call(() => mlnWebSetOpeningHoursClock(data.unixSeconds));
+      if (dead === null) {
+        postMessage({
+          type: "clockAck",
+          seq: data.seq,
+        } satisfies FromTileWorker);
+      }
+    } else if (data.type === "panic") {
+      const message = data.message;
       call(() => {
         if (!panic_for_check) {
           throw new Error("panic_for_check requires a gpu-check build");
         }
-        panic_for_check(panic);
+        panic_for_check(message);
       });
     }
-    // The control port keeps the connections that arrive before the
-    // instance starts.
-    data.control.onmessage = ({ data }: MessageEvent<TileWorkerConnect>) => {
-      if ("type" in data) {
-        call(() => mlnWebSetOpeningHoursClock(data.unixSeconds));
-        report({ clockAck: data.seq });
-      } else {
-        connect(data.port, data.dataCacheBytes);
-      }
-    };
+  }
+
+  onmessage = ({ data }: MessageEvent<ToTileWorker>) => {
+    if (dead !== null) {
+      postMessage({ fatal: dead } satisfies FromTileWorker);
+      return;
+    }
+    if (initialized) {
+      handleMessage(data);
+      return;
+    }
+    pending.push(data);
+    if (ready === null && !Array.isArray(data) && "module" in data) {
+      ready = init({ module_or_path: data.module })
+        .then(() => {
+          if (dead !== null) return;
+          initialized = true;
+          for (const queued of pending.splice(0)) handleMessage(queued);
+        })
+        .catch(fatal);
+    }
   };
 }

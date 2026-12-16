@@ -173,16 +173,10 @@ pub(crate) unsafe extern "C" fn mln_style_expression_create(
     })
 }
 
-/// `mln_style_expression_release()`.
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn mln_style_expression_release(expression: mln_style_expression) {
-    crate::export::catch_and_log(|| drop(release(expression)));
-}
-
-/// Releases `expression`, as `mln_style_expression_release()` does.
-pub(crate) fn release(expression: mln_style_expression) -> Result<(), Error> {
+/// Disposes of `expression`, as `mln_handle_dispose()` does.
+pub(crate) fn dispose(expression: mln_style_expression) -> Result<(), Error> {
     // An evaluation that is running finishes with its own reference.
-    EXPRESSIONS.remove(expression).map(drop)
+    EXPRESSIONS.retire(expression).map(drop)
 }
 
 /// `mln_style_expression_get_info()`.
@@ -422,7 +416,7 @@ mod tests {
             );
             assert_eq!(status, MLN_STATUS_OK);
         }
-        mln_style_expression_release(expression);
+        crate::base::tests::dispose(expression);
         String::from_utf8(result[..length].iter().map(|byte| byte.to_ne_bytes()[0]).collect()).unwrap()
     }
 
@@ -537,6 +531,6 @@ mod tests {
         );
         let default_result = String::from_utf8(out[..length].iter().map(|b| b.to_ne_bytes()[0]).collect()).unwrap();
         assert_eq!(default_result, "0.0");
-        mln_style_expression_release(expression);
+        crate::base::tests::dispose(expression);
     }
 }

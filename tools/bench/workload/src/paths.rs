@@ -64,11 +64,24 @@ pub enum Path {
     /// [`Snapshot::labels_style`], whose POI labels choose among anchors. It
     /// ends where it starts.
     Labels,
+    /// Downtown San Francisco's buildings at zoom 16, extruded: the camera
+    /// turns a full circle in place over Union Square, tilting from 60
+    /// degrees, the map's default limit, to 77 and back, where the view
+    /// reaches across the city to the horizon. It ends where it starts.
+    Buildings,
+    /// The path of [`Path::Buildings`] with the style on the globe
+    /// ([`Snapshot::street_style_in`]), which at this zoom draws the map
+    /// flat.
+    BuildingsGlobe,
+    /// The path of [`Path::Buildings`] with the style in the vertical
+    /// perspective projection ([`Snapshot::street_style_in`]), which draws
+    /// the map on the sphere at every zoom.
+    BuildingsVerticalPerspective,
 }
 
 impl Path {
     /// Every path.
-    pub const ALL: [Path; 9] = [
+    pub const ALL: [Path; 12] = [
         Path::Street,
         Path::Overzoom,
         Path::Globe,
@@ -78,6 +91,9 @@ impl Path {
         Path::Terrain,
         Path::Terrain3d,
         Path::Labels,
+        Path::Buildings,
+        Path::BuildingsGlobe,
+        Path::BuildingsVerticalPerspective,
     ];
 
     /// The path named `name`, such as `street`.
@@ -100,6 +116,9 @@ impl Path {
             Path::Terrain => "terrain",
             Path::Terrain3d => "terrain-3d",
             Path::Labels => "labels",
+            Path::Buildings => "buildings",
+            Path::BuildingsGlobe => "buildings-globe",
+            Path::BuildingsVerticalPerspective => "buildings-vertical-perspective",
         }
     }
 
@@ -107,7 +126,9 @@ impl Path {
     #[must_use]
     pub fn style(self, snapshot: &Snapshot) -> String {
         match self {
-            Path::Street | Path::Overzoom => snapshot.style(Tiles::Street),
+            Path::Street | Path::Overzoom | Path::Buildings => snapshot.style(Tiles::Street),
+            Path::BuildingsGlobe => snapshot.street_style_in("globe"),
+            Path::BuildingsVerticalPerspective => snapshot.street_style_in("vertical-perspective"),
             Path::Globe => snapshot.globe_style(),
             Path::Identity => snapshot.identity_style(),
             Path::Antimeridian => snapshot.style(Tiles::World),
@@ -129,6 +150,7 @@ impl Path {
                 let (x, y) = tile_at(12, snapshot.area_center(Tiles::Street));
                 tile_center(12, x, y)
             }
+            Path::Buildings | Path::BuildingsGlobe | Path::BuildingsVerticalPerspective => union_square(),
             Path::Globe
             | Path::Identity
             | Path::Antimeridian
@@ -205,11 +227,17 @@ impl Path {
                     }
                 }
                 Path::Labels => CameraOptions {
-                    // Union Square.
-                    center: Some(LatLng::new(37.7880, -122.4075).expect("a center")),
+                    center: Some(union_square()),
                     zoom: Some(16.0),
                     bearing: Some(360.0 * t),
                     pitch: Some(60.0),
+                    ..Default::default()
+                },
+                Path::Buildings | Path::BuildingsGlobe | Path::BuildingsVerticalPerspective => CameraOptions {
+                    center: Some(corner),
+                    zoom: Some(16.0),
+                    bearing: Some(360.0 * t),
+                    pitch: Some(60.0 + 17.0 * (std::f64::consts::PI * t).sin()),
                     ..Default::default()
                 },
                 Path::Antimeridian => {
@@ -224,6 +252,15 @@ impl Path {
             }
         }
     }
+}
+
+/// The most a path tilts the camera, in degrees, past the map's default
+/// limit of 60.
+pub const MAX_PITCH: f64 = 77.0;
+
+/// Union Square, in downtown San Francisco.
+fn union_square() -> LatLng {
+    LatLng::new(37.7880, -122.4075).expect("Union Square")
 }
 
 /// The center of the 512-pixel tile `z`/`x`/`y` of Web Mercator.

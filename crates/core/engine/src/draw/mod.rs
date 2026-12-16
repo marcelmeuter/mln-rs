@@ -40,6 +40,8 @@ pub(crate) mod context;
 pub(crate) mod draws;
 pub(crate) mod dynamic_texture;
 pub(crate) mod dynamic_texture_atlas;
+#[cfg(any(test, feature = "testing"))]
+pub(crate) mod fake_gpu;
 pub(crate) mod identity;
 pub(crate) mod indexes;
 pub(crate) mod objects;
@@ -84,7 +86,8 @@ pub fn refresh_paint_attributes(
 pub const POS: Attribute = Attribute::new("pos", AttributeDataType::Short2);
 
 pub use crate::draw::after_gpu::{AfterGpu, GpuEnd, SendAfterGpu};
-pub use crate::draw::draws::{Depth, Draw, Draws, Group, LayerFrame, LendAt, Lent};
+pub use crate::draw::draws::{Depth, Draw, Draws, Group, LayerFrame, LendAt, Lent, SubLayer};
+pub use crate::draw::dynamic_texture_atlas::PatternLease;
 pub use crate::draw::objects::{Mesh, MeshDesc, Textures};
 pub use crate::draw::range::DrawRange;
 pub use crate::draw::resources::Resources;
@@ -120,26 +123,45 @@ pub mod ground {
     };
 
     /// The GLSL snippets of the ground: `ground_visibility!()`, which a
-    /// program that hides behind the ground declares, and
-    /// `hillshade_shading!()`, the hillshade's shading of its slopes, which
-    /// the terrain's surface shades a lit hillshade's drapes with.
+    /// program that hides behind the ground declares.
     pub mod glsl {
-        pub use crate::{
-            terrain_glsl_ground_visibility as ground_visibility, terrain_glsl_hillshade_shading as hillshade_shading,
-        };
+        pub use crate::terrain_glsl_ground_visibility as ground_visibility;
     }
 
     /// [`glsl`]'s snippets in MSL.
     pub mod msl {
-        pub use crate::{
-            terrain_msl_ground_visibility as ground_visibility, terrain_msl_hillshade_shading as hillshade_shading,
-        };
+        pub use crate::terrain_msl_ground_visibility as ground_visibility;
     }
 
     /// [`glsl`]'s snippets in WGSL.
     pub mod wgsl {
-        pub use crate::{
-            terrain_wgsl_ground_visibility as ground_visibility, terrain_wgsl_hillshade_shading as hillshade_shading,
-        };
+        pub use crate::terrain_wgsl_ground_visibility as ground_visibility;
+    }
+}
+
+/// Directional shadow mapping: the frame's shadow map ([`shadow::FrameShadow`]),
+/// scalar parameters ([`shadow::ShadowParams`]), shared light direction helpers, the
+/// [`shadow::SHADOW_MAP`] texture slot and [`shadow::SHADOWS_DEFINE`] variant flag, plus
+/// portable shader snippets for projecting and sampling the shadow map.
+pub mod shadow {
+    pub use crate::render::shadow::{
+        FrameShadow, SHADOW_MAP, SHADOWS_DEFINE, ShadowFrameReceiver, ShadowParams, ShadowTileReceiver,
+        globe_light_position, light_position,
+    };
+
+    /// GLSL shadow projection and sampling snippets (`shadow_project!()` and
+    /// `shadow_sample!()`).
+    pub mod glsl {
+        pub use crate::{shadow_glsl_project as shadow_project, shadow_glsl_sample as shadow_sample};
+    }
+
+    /// MSL shadow projection and sampling snippets.
+    pub mod msl {
+        pub use crate::{shadow_msl_project as shadow_project, shadow_msl_sample as shadow_sample};
+    }
+
+    /// WGSL shadow projection and sampling snippets.
+    pub mod wgsl {
+        pub use crate::{shadow_wgsl_project as shadow_project, shadow_wgsl_sample as shadow_sample};
     }
 }

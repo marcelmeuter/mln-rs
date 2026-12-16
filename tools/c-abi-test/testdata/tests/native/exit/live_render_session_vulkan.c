@@ -62,8 +62,7 @@ static void session_releases_queue_lock(void* user_data) {
 static mln_status attach(
   mln_map map, const mln_test_graphics_context* context,
   const mln_test_graphics_texture_info* texture,
-  const mln_render_session_attach_options* options,
-  mln_render_session* out_session, const mln_completion* completion
+  const mln_render_attach_options* options, const mln_completion* completion
 ) {
   // Each session's device wraps the host's with the lock.
   const mln_gpu_device_descriptor host = {
@@ -86,6 +85,7 @@ static mln_status attach(
         .user_data = &queue_lock,
         .release_user_data = session_releases_queue_lock,
       },
+      .enabled_features = context->vulkan_device_features,
     },
   };
   mln_gpu_device device = MLN_HANDLE_NULL;
@@ -108,11 +108,11 @@ static mln_status attach(
       .final_layout = texture->vulkan_final_layout,
     },
   };
-  const mln_status status = mln_map_attach(
-    map, &target, device, options, out_session, completion, NULL
+  const mln_status status = mln_map_attach_target(
+    map, &target, device, options, completion, NULL
   );
   // The session holds the device, and with it the lock.
-  mln_gpu_device_release(device);
+  mln_handle_dispose(device, NULL);
   return status;
 }
 

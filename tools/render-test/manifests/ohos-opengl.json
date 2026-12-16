@@ -7,5 +7,9 @@
     "../allowed-opengl.json",
     "../allowed-ohos-llvmpipe.json"
   ],
-  "ignores": ["../ignores/all.json", "../ignores/ohos-llvmpipe.json"]
+  "ignores": [
+    "../ignores/all.json",
+    "../ignores/no-anisotropy.json",
+    "../ignores/ohos-llvmpipe.json"
+  ]
 }

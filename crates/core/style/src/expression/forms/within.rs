@@ -245,8 +245,9 @@ fn feature_within_polygons(
     let mut poly_bbox = i64::EMPTY_BBOX;
     let polygons = tile_polygons_in_world(polygon_geo_set, canonical, world, &mut poly_bbox);
     let wraps = world.wraps();
-    // An empty multi-polygon contains nothing.
-    if polygons.is_empty() {
+    // Polygons without a position, such as an empty multi-polygon or a
+    // polygon whose rings are empty, contain nothing.
+    if polygons.is_empty() || poly_bbox == i64::EMPTY_BBOX {
         return false;
     }
     // A geometry that can't be decoded is within nothing.
@@ -503,16 +504,25 @@ mod tests {
         assert_eq!(is_within(3641, 7281), Ok(Value::Bool(false)));
     }
 
-    /// An empty multi-polygon parses, and contains nothing.
+    /// Polygons without a position parse, and contain nothing, even a point
+    /// in a tile's buffer.
     #[test]
-    fn nothing_is_within_an_empty_multi_polygon() {
-        let document = serde_json::json!(["within", {"type": "MultiPolygon", "coordinates": []}]);
+    fn nothing_is_within_polygons_without_a_position() {
         let mut ctx = ParsingContext::new(&Functions::with_builtins());
-        let within = ctx.parse_expression(&Convertible::from(&document), None).expect("parses");
-        let feature = PointFeature(vec![vec![Point::new(10, 10)]].into());
-        let canonical = CanonicalTileID::new(3, 3, 3);
-        let params = EvaluationContext::from_feature(Some(&feature)).with_canonical_tile_id(Some(&canonical));
-        assert_eq!(within.evaluate(&params), Ok(Value::Bool(false)));
+        for document in [
+            serde_json::json!(["within", {"type": "MultiPolygon", "coordinates": []}]),
+            serde_json::json!(["within", {"type": "Polygon", "coordinates": [[]]}]),
+        ] {
+            let within = ctx.parse_expression(&Convertible::from(&document), None).expect("parses");
+            for (canonical, point) in [
+                (CanonicalTileID::new(3, 3, 3), Point::new(10, 10)),
+                (CanonicalTileID::new(3, 0, 3), Point::new(-5, 10)),
+            ] {
+                let feature = PointFeature(vec![vec![point]].into());
+                let params = EvaluationContext::from_feature(Some(&feature)).with_canonical_tile_id(Some(&canonical));
+                assert_eq!(within.evaluate(&params), Ok(Value::Bool(false)), "{document} at {point:?} of {canonical}");
+            }
+        }
     }
 
     /// A polygon keeps its place past Mercator's latitude limit: a point on

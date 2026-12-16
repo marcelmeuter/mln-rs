@@ -2,7 +2,6 @@ use super::*;
 use crate::StyleRegistry;
 use crate::source::convert_source;
 use crate::tests::util::parse_json;
-use crate::tileset::{RasterEncoding, VectorEncoding};
 
 /// The options of the tileset source that the style JSON `json` converts to.
 fn options(json: &str) -> Result<TilesetSourceOptions, String> {
@@ -71,6 +70,8 @@ fn an_invalid_member_fails_the_source() {
         (r#"{"type": "raster-dem", "url": "u", "encoding": "terarium"}"#, "invalid encoding"),
         (r#"{"type": "raster", "url": "u", "minzoom": "low"}"#, "invalid minzoom"),
         (r#"{"type": "raster", "url": "u", "tileSize": -1}"#, "invalid tileSize"),
+        (r#"{"type": "raster", "url": "u", "tileSize": 0.5}"#, "invalid tileSize"),
+        (r#"{"type": "raster-dem", "url": "u", "tileSize": 0}"#, "invalid tileSize"),
         (r#"{"type": "vector", "url": "u", "sparse": "yes"}"#, "invalid sparse"),
         (r#"{"type": "vector", "url": "u", "promoteId": 1}"#, "invalid promoteId"),
         (r#"{"type": "vector", "url": "u", "promoteId": {"roads": 1}}"#, "invalid promoteId"),

@@ -28,11 +28,11 @@ const BOX_SAMPLE_STEPS: usize = 16;
 /// How many samples a side of a lng/lat box has, its corners included.
 const BOX_SAMPLE_SIDE: usize = BOX_SAMPLE_STEPS + 1;
 
-/// Positions for one call of a converter, inline for a single one, so that
-/// converting one position allocates nothing.
-type CrsPoints = SmallVec<[CrsPoint; 1]>;
-type Coords = SmallVec<[CrsLatLng; 1]>;
-type Copies = SmallVec<[f64; 1]>;
+/// Positions for one call of a converter, inline for small batches (such as
+/// the five samples of a single ground frame) so they allocate nothing.
+type CrsPoints = SmallVec<[CrsPoint; 8]>;
+type Coords = SmallVec<[CrsLatLng; 8]>;
+type Copies = SmallVec<[f64; 8]>;
 
 /// A rectangle in the world square, its sides along the axes.
 #[derive(Clone, Copy, Debug, PartialEq)]

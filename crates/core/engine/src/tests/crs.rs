@@ -72,6 +72,18 @@ pub(crate) fn identity() -> WorldMapping {
     mapping(Crs::identity())
 }
 
+/// The CRS `name` that passes longitude and latitude through as the identity
+/// does, measured on the Earth's sphere, with a degree's meters on it as its
+/// unit, as EPSG:4326 declares them.
+pub(crate) fn equirectangular(name: &str) -> Crs {
+    Crs {
+        name: name.to_owned(),
+        meters_per_unit: PI * mln_style::crs::MEAN_EARTH_RADIUS_M / 180.0,
+        distance_metric: mln_style::crs::DistanceMetric::EARTH,
+        ..Crs::identity()
+    }
+}
+
 /// A north polar stereographic projection of a sphere, with a tile matrix set
 /// the size of EPSG:3413's.
 pub(crate) fn north_polar_stereographic(name: &str) -> Crs {

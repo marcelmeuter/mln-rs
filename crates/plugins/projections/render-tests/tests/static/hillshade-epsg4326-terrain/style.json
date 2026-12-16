@@ -1,0 +1,41 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 256,
+      "height": 256,
+      "description": "Over terrain in EPSG:4326 at 60° N, the surface shades a viewport-lit hillshade's slopes by the projection's ground, as the hillshade-epsg4326 test does without terrain: a cone as steep in every direction in meters shades as steep on its east and west flanks as on its north and south ones."
+    }
+  },
+  "projection": {
+    "type": "EPSG:4326"
+  },
+  "center": [10.546875, 59.765625],
+  "zoom": 8,
+  "sources": {
+    "dem": {
+      "type": "raster-dem",
+      "tiles": ["local://tiles/cone-epsg4326/{z}/{x}/{y}.png"],
+      "tileSize": 512,
+      "minzoom": 8,
+      "maxzoom": 8
+    }
+  },
+  "terrain": {
+    "source": "dem"
+  },
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "white"
+      }
+    },
+    {
+      "id": "hillshade",
+      "type": "hillshade",
+      "source": "dem"
+    }
+  ]
+}

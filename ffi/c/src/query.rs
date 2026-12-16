@@ -3,7 +3,8 @@
 
 use std::sync::Arc;
 
-use ::mln_runtime::{RenderSession, RenderedQueryGeometry, RenderedQueryOptions, SourceQueryOptions};
+use ::mln_runtime::{RenderedQueryGeometry, RenderedQueryOptions, SourceQueryOptions};
+use mln_builtins::sources::Page;
 use mln_engine::geo::ScreenCoordinate;
 use mln_style::expression::Functions;
 use mln_style::filter::Filter;
@@ -14,13 +15,14 @@ use crate::completion::CompletionValue;
 use crate::error::Error;
 use crate::generated::abi::{KNOWN_RENDERED_FEATURE_QUERY_OPTION_FIELDS, KNOWN_SOURCE_FEATURE_QUERY_OPTION_FIELDS};
 use crate::generated::types::{
-    MLN_RENDERED_FEATURE_QUERY_OPTION_LAYER_IDS, MLN_RENDERED_QUERY_GEOMETRY_TYPE_BOX,
-    MLN_RENDERED_QUERY_GEOMETRY_TYPE_LINE_STRING, MLN_RENDERED_QUERY_GEOMETRY_TYPE_POINT,
-    MLN_SOURCE_FEATURE_QUERY_OPTION_SOURCE_LAYER_IDS, mln_buffer_view, mln_completion, mln_diagnostic,
-    mln_render_session, mln_rendered_feature, mln_rendered_feature_query_options, mln_rendered_query_geometry,
-    mln_screen_point, mln_source_feature, mln_source_feature_query_options, mln_status,
+    MLN_CLUSTER_FEATURE_KIND_CHILDREN, MLN_CLUSTER_FEATURE_KIND_LEAVES, MLN_RENDERED_FEATURE_QUERY_OPTION_LAYER_IDS,
+    MLN_RENDERED_QUERY_GEOMETRY_TYPE_BOX, MLN_RENDERED_QUERY_GEOMETRY_TYPE_LINE_STRING,
+    MLN_RENDERED_QUERY_GEOMETRY_TYPE_POINT, MLN_SOURCE_FEATURE_QUERY_OPTION_SOURCE_LAYER_IDS, mln_buffer_view,
+    mln_cluster_feature_selection, mln_completion, mln_diagnostic, mln_map, mln_rendered_feature,
+    mln_rendered_feature_query_options, mln_rendered_query_geometry, mln_screen_point, mln_source_feature,
+    mln_source_feature_query_options, mln_status,
 };
-use crate::{buffer, parse_thread, render_session};
+use crate::{buffer, map, parse_thread};
 
 fn point(point: mln_screen_point) -> ScreenCoordinate {
     ScreenCoordinate::new(point.x, point.y)
@@ -265,58 +267,58 @@ fn feature_collection(features: &[mln_style::feature::Feature<f64>]) -> LentText
     LentText::new(&collection.to_string())
 }
 
-/// `mln_render_session_query_rendered_features()`.
+/// `mln_map_query_rendered_features()`.
 ///
 /// # Safety
 ///
 /// Each pointer is null or valid for the header's use of it.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_render_session_query_rendered_features(
-    session: mln_render_session,
+pub(crate) unsafe extern "C" fn mln_map_query_rendered_features(
+    map: mln_map,
     geometry: *const mln_rendered_query_geometry,
     options: *const mln_rendered_feature_query_options,
     completion: *const mln_completion,
     out_diagnostic: *mut mln_diagnostic,
 ) -> mln_status {
     export!(out_diagnostic, {
-        let functions = Arc::clone(render_session::resolve(session)?.map.registry().functions());
+        let functions = Arc::clone(map::resolve(map)?.map.registry().functions());
         // SAFETY: the caller's contract.
         let (geometry, options) = unsafe { (self::geometry(geometry)?, rendered_options(options, &functions)?) };
         // SAFETY: the caller's contract.
         unsafe {
-            render_session::operation(
-                session,
+            map::query(
+                map,
                 completion,
-                |session| session.query_rendered_features(geometry, options),
+                |session, reply| session.query_rendered_features(geometry, options, reply),
                 |features| RenderedFeatures::new(&features),
             )
         }
     })
 }
 
-/// `mln_render_session_query_source_features()`.
+/// `mln_map_query_source_features()`.
 ///
 /// # Safety
 ///
 /// Each pointer is null or valid for the header's use of it.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_render_session_query_source_features(
-    session: mln_render_session,
+pub(crate) unsafe extern "C" fn mln_map_query_source_features(
+    map: mln_map,
     source_id: mln_buffer_view,
     options: *const mln_source_feature_query_options,
     completion: *const mln_completion,
     out_diagnostic: *mut mln_diagnostic,
 ) -> mln_status {
     export!(out_diagnostic, {
-        let functions = Arc::clone(render_session::resolve(session)?.map.registry().functions());
+        let functions = Arc::clone(map::resolve(map)?.map.registry().functions());
         // SAFETY: the caller's contract.
         let (source_id, options) = unsafe { (self::source_id(source_id)?, source_options(options, &functions)?) };
         // SAFETY: the caller's contract.
         unsafe {
-            render_session::operation(
-                session,
+            map::query(
+                map,
                 completion,
-                |session| session.query_source_features(source_id, options),
+                |session, reply| session.query_source_features(source_id, options, reply),
                 |features| {
                     SourceFeatures(
                         features
@@ -330,16 +332,17 @@ pub(crate) unsafe extern "C" fn mln_render_session_query_source_features(
     })
 }
 
-/// `mln_render_session_get_cluster_children()`.
+/// `mln_map_get_cluster_features()`.
 ///
 /// # Safety
 ///
 /// Each pointer is null or valid for the header's use of it.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_render_session_get_cluster_children(
-    session: mln_render_session,
+pub(crate) unsafe extern "C" fn mln_map_get_cluster_features(
+    map: mln_map,
     source_id: mln_buffer_view,
     cluster_id: u32,
+    selection: *const mln_cluster_feature_selection,
     completion: *const mln_completion,
     out_diagnostic: *mut mln_diagnostic,
 ) -> mln_status {
@@ -347,55 +350,42 @@ pub(crate) unsafe extern "C" fn mln_render_session_get_cluster_children(
         // SAFETY: the caller's contract.
         let source_id = unsafe { self::source_id(source_id) }?;
         // SAFETY: the caller's contract.
+        let selection = unsafe { abi::read_sized(selection) }?;
+        let leaves = match selection.kind {
+            MLN_CLUSTER_FEATURE_KIND_CHILDREN => None,
+            // SAFETY: the kind names this member, which the caller's contract
+            // initializes.
+            MLN_CLUSTER_FEATURE_KIND_LEAVES => Some(unsafe { selection.data.leaves }),
+            kind => return Err(Error::invalid_argument(format!("cluster feature kind {kind} is invalid"))),
+        };
+        // SAFETY: the caller's contract.
         unsafe {
-            render_session::operation(
-                session,
+            map::query(
+                map,
                 completion,
-                |session| session.cluster_children(source_id, cluster_id),
+                move |session, reply| match leaves {
+                    None => session.cluster_children(source_id, cluster_id, reply),
+                    Some(page) => session.cluster_leaves(
+                        source_id,
+                        cluster_id,
+                        Page { limit: page.limit, offset: page.offset },
+                        reply,
+                    ),
+                },
                 |features| feature_collection(&features),
             )
         }
     })
 }
 
-/// `mln_render_session_get_cluster_leaves()`.
+/// `mln_map_get_cluster_expansion_zoom()`.
 ///
 /// # Safety
 ///
 /// Each pointer is null or valid for the header's use of it.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_render_session_get_cluster_leaves(
-    session: mln_render_session,
-    source_id: mln_buffer_view,
-    cluster_id: u32,
-    limit: u32,
-    offset: u32,
-    completion: *const mln_completion,
-    out_diagnostic: *mut mln_diagnostic,
-) -> mln_status {
-    export!(out_diagnostic, {
-        // SAFETY: the caller's contract.
-        let source_id = unsafe { self::source_id(source_id) }?;
-        // SAFETY: the caller's contract.
-        unsafe {
-            render_session::operation(
-                session,
-                completion,
-                |session| session.cluster_leaves(source_id, cluster_id, limit, offset),
-                |features| feature_collection(&features),
-            )
-        }
-    })
-}
-
-/// `mln_render_session_get_cluster_expansion_zoom()`.
-///
-/// # Safety
-///
-/// Each pointer is null or valid for the header's use of it.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_render_session_get_cluster_expansion_zoom(
-    session: mln_render_session,
+pub(crate) unsafe extern "C" fn mln_map_get_cluster_expansion_zoom(
+    map: mln_map,
     source_id: mln_buffer_view,
     cluster_id: u32,
     completion: *const mln_completion,
@@ -406,10 +396,10 @@ pub(crate) unsafe extern "C" fn mln_render_session_get_cluster_expansion_zoom(
         let source_id = unsafe { self::source_id(source_id) }?;
         // SAFETY: the caller's contract.
         unsafe {
-            render_session::operation(
-                session,
+            map::query(
+                map,
                 completion,
-                |session: &RenderSession| session.cluster_expansion_zoom(source_id, cluster_id),
+                |map: &::mln_runtime::Map, reply| map.cluster_expansion_zoom(source_id, cluster_id, reply),
                 u32::from,
             )
         }

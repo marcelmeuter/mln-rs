@@ -17,6 +17,7 @@ pub static CLIPPING_MASK: Program = Program {
     instance_attributes: &[],
     textures: &[],
     properties: &[],
+    defines: &[],
     sources: Sources::NONE
         .wgsl(&wgsl::CLIPPING_MASK)
         .msl(&msl::CLIPPING_MASK)
@@ -34,6 +35,7 @@ pub static GLOBE_DEPTH: Program = Program {
     instance_attributes: &[],
     textures: &[],
     properties: &[],
+    defines: &[],
     sources: Sources::NONE
         .wgsl(&wgsl::GLOBE_DEPTH)
         .msl(&msl::GLOBE_DEPTH)
@@ -51,6 +53,7 @@ pub static SKY: Program = Program {
     instance_attributes: &[],
     textures: &[],
     properties: &[],
+    defines: &[],
     sources: Sources::NONE.wgsl(&wgsl::SKY).msl(&msl::SKY).glsl(&glsl::SKY).glsl_es(&glsl::SKY_ES),
 };
 
@@ -64,6 +67,7 @@ pub static ATMOSPHERE: Program = Program {
     instance_attributes: &[],
     textures: &[],
     properties: &[],
+    defines: &[],
     sources: Sources::NONE
         .wgsl(&wgsl::ATMOSPHERE)
         .msl(&msl::ATMOSPHERE)
@@ -85,6 +89,7 @@ pub static LAYER_COMPOSITE: Program = Program {
         ProgramTexture::texels("backdrop", Stages::Fragment),
     ],
     properties: &[],
+    defines: &[],
     sources: Sources::NONE
         .wgsl(&wgsl::LAYER_COMPOSITE)
         .msl(&msl::LAYER_COMPOSITE)

@@ -11,6 +11,7 @@ use std::time::Duration;
 use approx::assert_abs_diff_eq;
 use glam::{DVec2, DVec3};
 use mln_style::constants::DEFAULT_TRANSITION_EASE;
+use mln_style::crs::MERCATOR;
 use mln_style::geo::{LatLng, LatLngBounds, WrapMode};
 use mln_style::size::Size;
 use mln_style::time::Instant;
@@ -20,12 +21,11 @@ use super::terrain_camera::{FRAME, Hill, frames, map_over, meters, pixel, start}
 use super::terrain_gestures::decay;
 use crate::camera::transform::{TerrainGround, Transform, TransformEvent};
 use crate::camera::{
-    AnimationOptions, CameraDelta, CameraLimits, CameraMomentum, CameraOptions, CameraUpdate, CameraUpdateMode,
-    ConstrainMode, Elevation, GesturePhase, MomentumGlide, View,
+    AnimationOptions, CameraDelta, CameraLimits, CameraMomentum, CameraOptions, CameraRelease, CameraSettingsOptions,
+    CameraUpdate, CameraUpdateMode, ConstrainMode, Elevation, GesturePhase, View,
 };
 use crate::exec::queue::Queue;
 use crate::geo::ScreenCoordinate;
-use crate::geo::projection::Projection;
 use crate::map::{CameraChangeSource, Map, MapEvent};
 
 /// An ease over a second, with an easing of its own so that it doesn't fly.
@@ -40,7 +40,7 @@ fn eased() -> AnimationOptions {
 /// The location `north` meters north of the start.
 fn north_of_start(north: f64) -> LatLng {
     let point = world(&start()) - DVec2::new(0.0, north / meters());
-    Projection::unproject(&mln_style::geometry::Point::new(point.x, point.y), 1.0 / 512.0, WrapMode::Unwrapped).unwrap()
+    MERCATOR.lat_lng_from_world(&mln_style::geometry::Point::new(point.x, point.y)).unwrap()
 }
 
 /// What a camera shows: its eye, and the ground drawn under three points of
@@ -57,7 +57,7 @@ impl Picture {
             .into_iter()
             .map(|(x, y)| {
                 let point = ScreenCoordinate::new(x, f64::from(view.size().height) - y);
-                let hit = view.ground_under(&point, ground).expect("ground under the point");
+                let hit = view.ground_at_pixel(&point, ground).expect("ground under the point");
                 (hit.world, hit.height, pixel(view, hit.world, hit.height))
             })
             .collect();
@@ -150,7 +150,7 @@ fn transform_over(ground: &Arc<dyn Elevation>, pitch: f64) -> (Transform, Instan
     let mut transform = Transform::new(ConstrainMode::HeightOnly);
     transform.resize(Size::new(512, 512)).unwrap();
     let mut limits = *transform.state().limits();
-    limits.max_pitch = 85f64.to_radians();
+    limits.max_pitch = crate::camera::PitchLimit::Fixed(85.0);
     transform.set_limits(limits).unwrap();
     transform.set_terrain(Some(TerrainGround { elevation: Some(Arc::clone(ground)), clamped: true }));
     let clock = crate::tests::hold_clock(&transform.frame_clock());
@@ -224,7 +224,7 @@ fn an_anchor_dropped_on_the_last_frame_ends_on_the_ground() {
     let ground = steep();
     let (mut transform, clock) = transform_over(&ground, 60.0);
     let view = transform.view();
-    let horizon = view.padding().center_in(view.size()).y - view.mercator_horizon();
+    let horizon = view.focal_point().y - view.mercator_horizon();
     transform.ease_to(
         &CameraOptions {
             pitch: Some(85.0),
@@ -250,12 +250,14 @@ fn an_anchor_dropped_on_the_last_frame_ends_on_the_ground() {
         .drain_events()
         .map(|event| match event {
             TransformEvent::CameraWillChange(_) => "will",
-            TransformEvent::CameraIsChanging => "changing",
+            TransformEvent::CameraIsChanging(_) => "changing",
             TransformEvent::CameraDidChange(_) => "did",
             TransformEvent::CommandEnded(_) => "ended",
+            TransformEvent::CameraNotch(_) => "notch",
+            TransformEvent::CameraMotionChanged(_) => "motion",
         })
         .collect();
-    assert_eq!(vec!["ended", "did"], events);
+    assert_eq!(vec!["ended", "did", "motion"], events);
     assert!(!transform.follow_terrain(), "at rest");
     assert_eq!(view, *transform.view());
 }
@@ -304,8 +306,7 @@ impl Elevation for Incline {
 /// Where `ground` draws under `point` (y down) of `view`: the ground there,
 /// and its height.
 fn ground_under(view: &View, ground: &dyn Elevation, point: ScreenCoordinate) -> (DVec2, f64) {
-    let y_up = ScreenCoordinate::new(point.x, f64::from(view.size().height) - point.y);
-    let hit = view.ground_under(&y_up, ground).expect("ground under the point");
+    let hit = view.ground_at_pixel(&point, ground).expect("ground under the point");
     (hit.world, hit.height)
 }
 
@@ -317,7 +318,7 @@ const ABOUT_A_PIXEL: f64 = 1.0;
 /// down) on `view`.
 fn assert_holds(view: &View, held: (DVec2, f64), point: ScreenCoordinate, what: &str) {
     let drawn = pixel(view, held.0, held.1);
-    let off = drawn.distance(DVec2::new(point.x, f64::from(view.size().height) - point.y));
+    let off = drawn.distance(DVec2::new(point.x, point.y));
     assert!(off < ABOUT_A_PIXEL, "{what}: the ground under the anchor moved {off} px");
 }
 
@@ -480,7 +481,7 @@ pub(super) fn picture_moved(before: &View, after: &View, ground: &dyn Elevation)
     for x in (0..=size.width).step_by(32) {
         for y in (0..=size.height).step_by(32) {
             let point = ScreenCoordinate::new(f64::from(x), f64::from(y));
-            if let Some(hit) = before.ground_under(&point, ground) {
+            if let Some(hit) = before.ground_at_pixel(&point, ground) {
                 moved = moved.max(pixel(before, hit.world, hit.height).distance(pixel(after, hit.world, hit.height)));
             }
         }
@@ -596,8 +597,8 @@ fn assert_within_screen_bounds(transform: &Transform, what: &str) {
     let view = transform.view();
     let center = view.center(WrapMode::Unwrapped);
     let mut camera = CameraOptions { center: Some(center), ..Default::default() };
-    let mut zoom = view.zoom();
-    transform.state().constrain_camera_and_zoom_to_bounds(&mut camera, &mut zoom);
+    let (_, zoom) = transform.state().plan_position(&mut camera, crate::camera::constraints::AxisRegimes::RESTING);
+    let zoom = zoom.as_f64();
     let constrained = camera.center.unwrap();
     let moved = (constrained.latitude() - center.latitude()).hypot(constrained.longitude() - center.longitude());
     assert!(moved < 1e-12 && zoom == view.zoom(), "{what}: the bounds move the camera to {constrained:?} at {zoom}");
@@ -663,12 +664,16 @@ fn a_second_gesture_during_a_command_holds_the_altitude_while_its_fingers_are_do
         let run_loop = Queue::<()>::new();
         let (mut map, clock) = map_over(Some(&ground), &run_loop);
         map.apply_camera_delta(&step(GesturePhase::Begin, Some((-60.0, 40.0)), None)).unwrap();
-        let momentum = CameraMomentum {
-            pan: Some(MomentumGlide { velocity: ScreenCoordinate::new(-600.0, 800.0), decay: decay(1, 1000.0) }),
+        map.set_camera_settings(&CameraSettingsOptions {
+            momentum: Some(CameraMomentum { pan: Some(decay(1, 1000.0)), ..CameraMomentum::NONE }),
             ..Default::default()
-        };
-        map.apply_camera_delta(&CameraDelta { momentum: Some(momentum), ..step(GesturePhase::End, None, None) })
-            .unwrap();
+        })
+        .unwrap();
+        map.apply_camera_delta(&CameraDelta {
+            release: Some(CameraRelease { pan: ScreenCoordinate::new(-600.0, 800.0), ..CameraRelease::default() }),
+            ..step(GesturePhase::End, None, None)
+        })
+        .unwrap();
         let started = clock + Duration::from_millis(96);
         super::set_time(&mut map, started);
         map.update_camera(&CameraUpdate {
@@ -760,4 +765,160 @@ fn terrain_that_goes_before_any_ground_takes_a_clamped_center_to_sea_level() {
     });
     assert!(gone && !transform.in_transition());
     assert_eq!(0.0, transform.view().center_altitude());
+}
+
+#[test]
+fn an_empty_jump_keeps_the_camera_to_restore_when_terrain_leaves() {
+    let mut transform = Transform::new(ConstrainMode::HeightOnly);
+    transform.resize(Size::new(512, 512)).unwrap();
+    transform.jump_to(&CameraOptions {
+        center: Some(start()),
+        zoom: Some(14.0),
+        pitch: Some(60.0),
+        ..Default::default()
+    });
+    let asked = transform.view().camera();
+    transform.set_terrain(Some(TerrainGround { elevation: Some(flat(Some(5000.0), 5000.0)), clamped: false }));
+    transform.follow_terrain();
+    assert!(transform.view().zoom() < 14.0);
+
+    transform.jump_to(&CameraOptions::default());
+    transform.set_terrain(None);
+    assert_eq!(transform.view().camera(), asked);
+}
+
+#[test]
+fn turning_and_refocusing_a_raised_camera_preserve_the_requested_zoom_and_pitch() {
+    let mut transform = Transform::new(ConstrainMode::HeightOnly);
+    transform.resize(Size::new(512, 512)).unwrap();
+    transform.jump_to(&CameraOptions {
+        center: Some(start()),
+        zoom: Some(14.0),
+        pitch: Some(60.0),
+        ..Default::default()
+    });
+    let mut asked = transform.view().camera();
+    transform.set_terrain(Some(TerrainGround { elevation: Some(flat(Some(5000.0), 5000.0)), clamped: false }));
+    transform.follow_terrain();
+    assert!(transform.view().zoom() < asked.zoom);
+    asked.bearing = 45.0;
+    asked.focus = crate::geo::Focus::new(0.5, 0.52);
+    transform.jump_to(&CameraOptions { bearing: Some(asked.bearing), ..Default::default() });
+    transform.jump_to(&CameraOptions { focus: Some(asked.focus), ..Default::default() });
+    transform.set_terrain(None);
+    assert_eq!(transform.view().camera(), asked);
+}
+
+#[test]
+fn an_immediate_gesture_obeys_the_same_bearing_lock_with_a_concurrent_terrain_track() {
+    let zoom_out = |terrain| {
+        let mut transform = Transform::new(ConstrainMode::HeightOnly);
+        transform.resize(Size::new(512, 512)).unwrap();
+        transform.jump_to(&CameraOptions { zoom: Some(7.0), bearing: Some(45.0), ..Default::default() });
+        if terrain {
+            transform.set_terrain(Some(TerrainGround { elevation: Some(flat(Some(0.0), 0.0)), clamped: true }));
+        }
+        // The destination has locked the bearing. A gesture takes over
+        // the zoom while the roll continues.
+        transform.ease_to(&CameraOptions { zoom: Some(5.0), roll: Some(15.0), ..Default::default() }, &eased());
+        transform
+            .apply_camera_delta(&CameraDelta { phase: GesturePhase::Update, scale: Some(0.25), ..Default::default() })
+            .unwrap();
+        assert!(transform.in_transition());
+        transform.view().camera()
+    };
+    let immediate = zoom_out(false);
+    assert_eq!(immediate.bearing, 0.0);
+    assert_eq!(immediate, zoom_out(true));
+}
+
+#[test]
+fn an_anchored_jump_keeps_its_pivot_during_an_unrelated_terrain_animation() {
+    let ground = flat(Some(1000.0), 1000.0);
+    let (mut immediate, _) = transform_over(&ground, 60.0);
+    let (mut scheduled, _) = transform_over(&ground, 60.0);
+    let jump = CameraOptions {
+        anchor: Some(ScreenCoordinate::new(384.0, 10.0)),
+        zoom: Some(13.0),
+        bearing: Some(25.0),
+        ..Default::default()
+    };
+    immediate.jump_to(&jump);
+    scheduled.ease_to(&CameraOptions { roll: Some(15.0), ..Default::default() }, &eased());
+    scheduled.jump_to(&jump);
+    assert!(scheduled.in_transition());
+    assert_eq!(immediate.view().camera(), scheduled.view().camera());
+}
+
+#[test]
+fn removing_terrain_restores_the_latest_command_even_before_the_next_frame() {
+    let mut transform = Transform::new(ConstrainMode::HeightOnly);
+    transform.resize(Size::new(512, 512)).unwrap();
+    transform.set_terrain(Some(TerrainGround { elevation: Some(flat(Some(5000.0), 5000.0)), clamped: false }));
+    for zoom in [14.0, 15.0] {
+        transform.jump_to(&CameraOptions {
+            center: Some(start()),
+            zoom: Some(zoom),
+            pitch: Some(45.0),
+            ..Default::default()
+        });
+        assert!(transform.view().zoom() < zoom);
+    }
+    transform.set_terrain(None);
+    assert_eq!(15.0, transform.view().zoom());
+    assert_abs_diff_eq!(45.0, transform.view().camera().pitch, epsilon = 1e-9);
+}
+
+#[test]
+fn a_center_jump_keeps_the_running_commands_altitude_timing() {
+    let ground = Incline::steady(0.0, 0.25);
+    let (mut transform, clock) = transform_over(&ground, 0.0);
+    transform.ease_to(&CameraOptions { zoom: Some(13.0), ..Default::default() }, &eased());
+    let halfway = clock + Duration::from_millis(500);
+    transform.frame_clock().hold(Some(halfway));
+    transform.update_transitions(Some(halfway));
+    let altitude = transform.view().center_altitude();
+    let destination = north_of_start(2000.0);
+    let target = ground.at(destination).unwrap();
+    assert!(target > altitude);
+
+    transform.jump_to(&CameraOptions { center: Some(destination), ..Default::default() });
+    assert_abs_diff_eq!(transform.view().center_altitude(), altitude, epsilon = 1e-6);
+    transform.update_transitions(Some(clock + Duration::from_millis(750)));
+    let rising = transform.view().center_altitude();
+    assert!(altitude < rising && rising < target);
+    transform.update_transitions(Some(clock + Duration::from_secs(1)));
+    assert_eq!(transform.view().zoom(), 13.0);
+    assert_abs_diff_eq!(transform.view().center_altitude(), target, epsilon = 1e-6);
+}
+
+#[test]
+fn changing_center_altitude_of_a_raised_camera_supersedes_the_terrain_raise() {
+    let mut transform = Transform::new(ConstrainMode::HeightOnly);
+    transform.resize(Size::new(512, 512)).unwrap();
+    let mut limits = *transform.state().limits();
+    limits.max_pitch = crate::camera::PitchLimit::Fixed(180.0);
+    transform.set_limits(limits).unwrap();
+    transform.set_terrain(Some(TerrainGround { elevation: None, clamped: true }));
+    transform.jump_to(&CameraOptions {
+        center: Some(start()),
+        zoom: Some(13.0),
+        pitch: Some(95.0),
+        center_altitude: Some(0.0),
+        ..Default::default()
+    });
+    transform.follow_terrain();
+    let raised = transform.view().camera();
+    assert_abs_diff_eq!(90.0, raised.pitch, epsilon = 1e-9);
+
+    transform.set_center_clamped_to_ground(false);
+    transform.set_terrain(Some(TerrainGround { elevation: None, clamped: false }));
+    transform.jump_to(&CameraOptions { center_altitude: Some(1500.0), ..Default::default() });
+    transform.follow_terrain();
+    assert_abs_diff_eq!(90.0, transform.view().camera().pitch, epsilon = 1e-9);
+    assert_abs_diff_eq!(raised.zoom, transform.view().zoom(), epsilon = 1e-9);
+    assert_eq!(1500.0, transform.view().center_altitude());
+
+    transform.set_terrain(None);
+    assert_abs_diff_eq!(90.0, transform.view().camera().pitch, epsilon = 1e-9);
 }

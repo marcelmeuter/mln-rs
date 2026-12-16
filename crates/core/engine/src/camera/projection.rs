@@ -4,7 +4,7 @@ use mln_style::geometry::Point;
 
 use crate::camera::vertical_perspective_projection::VerticalPerspectiveProjection;
 use crate::camera::view::View;
-use crate::geo::projection::Projection as WebMercator;
+use crate::geo::world_size;
 use crate::tile::UnwrappedTileID;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -47,7 +47,7 @@ pub struct ProjectedTilePoint {
 /// The tile-to-world matrix of a tile, the same on every projection.
 pub(crate) fn mercator_tile_matrix(tile_id: &UnwrappedTileID, scale: f64) -> DMat4 {
     let tile_scale: u64 = 1u64 << tile_id.canonical.z;
-    let s = WebMercator::world_size(scale) / tile_scale as f64;
+    let s = world_size(scale) / tile_scale as f64;
     let x = (i64::from(tile_id.canonical.x) + i64::from(tile_id.wrap) * tile_scale as i64) as f64 * s;
     let y = i64::from(tile_id.canonical.y) as f64 * s;
     let unit = s / f64::from(constants::EXTENT);

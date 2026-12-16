@@ -24,6 +24,8 @@
     "web/compare.ts",
     "web/workers.ts",
     "web/styles.ts",
+    "web/saved-styles.ts",
+    "web/url-state.ts",
     "web/protocol.ts",
     "web/wheel.ts",
     "web/ui/**/*.ts",

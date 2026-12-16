@@ -2,10 +2,10 @@
 //! and give way, and the plans they follow.
 
 use approx::assert_abs_diff_eq;
+use rstest::rstest;
 
 use super::*;
-use crate::camera::MomentumSnap;
-use crate::camera::transform::momentum::GlidePlan;
+use crate::camera::transform::physics::GlidePlan;
 
 #[test]
 fn momentum_slows_each_part_by_friction() {
@@ -18,7 +18,7 @@ fn momentum_slows_each_part_by_friction() {
     });
     let center = transform.view().center(WrapMode::Wrapped);
 
-    let mut momentum = CameraMomentum::default();
+    let mut momentum = MomentumPlan::default();
     momentum.zoom.glide = Some(glide(1.0, friction(Duration::from_millis(250), 0.01)));
     momentum.bearing.glide = Some(plain(-10.0));
     momentum.pitch.glide = Some(plain(5.0));
@@ -43,7 +43,6 @@ fn momentum_slows_each_part_by_friction() {
     assert_abs_diff_eq!(transform.view().center(WrapMode::Wrapped).longitude(), center.longitude(), epsilon = 1e-9);
     let ended = ended.get(&transform).expect("the momentum ended");
     assert_eq!(ended.outcome, TransitionOutcome::Completed);
-    assert_eq!(ended.velocity.zoom, 0.0);
     assert!(!transform.in_transition());
 }
 
@@ -75,7 +74,7 @@ fn momentum_pans_its_distance_on_screen() {
 fn momentum_pan_at_extreme_pitch_caps_vertical_speed() {
     let glide_world_px = |velocity: ScreenCoordinate| {
         let mut transform = sized(800, 600);
-        limit(&mut transform, |limits| limits.max_pitch = 85.0_f64.to_radians()).unwrap();
+        limit(&mut transform, |limits| limits.max_pitch = crate::camera::PitchLimit::Fixed(85.0)).unwrap();
         transform.jump_to(&CameraOptions {
             center: Some(ll(30.0, 20.0)),
             zoom: Some(12.0),
@@ -119,31 +118,34 @@ fn momentum_pans_the_globe_as_a_drag_does() {
     let end = transform.view().center(WrapMode::Wrapped);
     assert!(end.latitude() > start.latitude() + 1.0, "{}", end.latitude());
     assert_abs_diff_eq!(
-        3.0 + VerticalPerspectiveProjection::zoom_adjustment(start.latitude(), end.latitude()),
-        transform.view().zoom(),
+        ViewProjection::vertical_perspective()
+            .apparent_zoom(crate::camera::MercatorZoom::from_public(3.0), start.latitude())
+            .as_f64(),
+        transform.view().apparent_zoom().as_f64(),
         epsilon = 1e-9
     );
 }
 
 // Momentum zoom on the globe keeps to the latitude's minimum zoom, which is
 // below the map's toward the poles, as an ease does.
-#[test]
-fn momentum_zoom_keeps_the_globes_minimum_at_the_latitude() {
-    for zoom_velocity in [-3.0, 3.0] {
-        let mut transform = square_globe(ll(80.0, 0.0), -2.0);
-        let start = transform.view().zoom();
-        assert!(start < 0.0, "{start}");
-        let mut momentum = CameraMomentum::default();
-        momentum.zoom.glide = Some(plain(zoom_velocity));
-        let begin = start_clock(&mut transform);
-        transform.start_momentum(&momentum, &AnimationOptions::default());
-        transform.update_transitions(Some(begin + Duration::from_millis(16)));
-        let zoom = transform.view().zoom();
-        let min_zoom = transform.state().min_zoom_at_latitude(transform.view().center(WrapMode::Wrapped).latitude());
-        assert!(zoom >= min_zoom - 1e-9, "{zoom_velocity}: {zoom} below {min_zoom}");
-        assert!((zoom - start).abs() < 0.5, "{zoom_velocity}: jumped from {start} to {zoom}");
-        assert_eq!(zoom > start, zoom_velocity > 0.0, "{zoom_velocity}: {start} -> {zoom}");
-    }
+#[rstest]
+#[case::zoom_out(-3.0)]
+#[case::zoom_in(3.0)]
+fn momentum_zoom_keeps_the_globes_minimum_at_the_latitude(#[case] zoom_velocity: f64) {
+    let mut transform = square_globe(ll(80.0, 0.0), -2.0);
+    let start = transform.view().zoom();
+    assert!(start < 0.0, "{start}");
+    let mut momentum = MomentumPlan::default();
+    momentum.zoom.glide = Some(plain(zoom_velocity));
+    let begin = start_clock(&mut transform);
+    transform.start_momentum(&momentum, &AnimationOptions::default());
+    transform.update_transitions(Some(begin + Duration::from_millis(16)));
+    let zoom = transform.view().zoom();
+    let min_zoom =
+        transform.state().domain().zoom(transform.view().center(WrapMode::Wrapped).latitude(), false).rest_min;
+    assert!(zoom >= min_zoom - 1e-9, "{zoom_velocity}: {zoom} below {min_zoom}");
+    assert!((zoom - start).abs() < 0.5, "{zoom_velocity}: jumped from {start} to {zoom}");
+    assert_eq!(zoom > start, zoom_velocity > 0.0, "{zoom_velocity}: {start} -> {zoom}");
 }
 
 // An eased glide follows its curve, and its speed is the curve's slope. A
@@ -152,15 +154,16 @@ fn momentum_zoom_keeps_the_globes_minimum_at_the_latitude() {
 fn momentum_follows_an_eased_glide() {
     let mut transform = sized(1000, 1000);
     transform.jump_to(&CameraOptions { zoom: Some(8.0), ..Default::default() });
-    let mut momentum = CameraMomentum::default();
+    let mut momentum = MomentumPlan::default();
     momentum.zoom.glide = Some(glide(-2.0, even(2.0, Duration::from_secs(1))));
     let (animation, ended) = record_end();
     let start = start_clock(&mut transform);
     transform.start_momentum(&momentum, &animation);
     transform.update_transitions(Some(start + Duration::from_millis(250)));
     assert_abs_diff_eq!(transform.view().zoom(), 8.0 - 0.5, epsilon = 1e-6);
+    assert_abs_diff_eq!(transform.current_glide_velocity(None).zoom, -2.0, epsilon = 1e-6);
     transform.cancel_transitions();
-    assert_abs_diff_eq!(ended.get(&transform).expect("the momentum ended").velocity.zoom, -2.0, epsilon = 1e-6);
+    assert_eq!(ended.get(&transform).expect("the momentum ended").outcome, TransitionOutcome::Cancelled);
 
     let start = start_clock(&mut transform);
     transform.start_momentum(&momentum, &AnimationOptions::default());
@@ -171,7 +174,7 @@ fn momentum_follows_an_eased_glide() {
 
 #[test]
 fn momentum_keeps_its_anchor_in_place() {
-    let mut transform = sized(1000, 1000);
+    let mut transform = fixed_sized(1000, 1000);
     transform.jump_to(&CameraOptions {
         center: Some(ll(10.0, 20.0)),
         zoom: Some(8.0),
@@ -181,7 +184,7 @@ fn momentum_keeps_its_anchor_in_place() {
     });
     let anchor = sc(800.0, 300.0);
     let ground = transform.screen_coordinate_to_lat_lng(&anchor, WrapMode::Wrapped).unwrap();
-    let mut momentum = CameraMomentum::default();
+    let mut momentum = MomentumPlan::default();
     momentum.pitch.glide = Some(plain(20.0));
     momentum.pitch.anchor = Some(anchor);
     let start = start_clock(&mut transform);
@@ -200,7 +203,7 @@ fn momentum_keeps_its_anchor_in_place() {
 fn momentum_caps_its_distance() {
     let mut transform = sized(1000, 1000);
     transform.jump_to(&CameraOptions { zoom: Some(8.0), ..Default::default() });
-    let mut momentum = CameraMomentum::default();
+    let mut momentum = MomentumPlan::default();
     momentum.zoom.glide = Some(glide(50.0, MomentumDecay { max_distance: 2.5, ..MomentumDecay::DEFAULT }));
     let start = start_clock(&mut transform);
     transform.start_momentum(&momentum, &AnimationOptions::default());
@@ -210,7 +213,7 @@ fn momentum_caps_its_distance() {
 }
 
 #[test]
-fn momentum_reports_its_speed_when_cancelled() {
+fn momentum_tracks_its_current_glide_velocity() {
     let mut transform = sized(1000, 1000);
     let mut momentum = panning(sc(1000.0, 0.0), friction(Duration::from_secs(1), 1.0));
     momentum.zoom.glide = Some(glide(1.0, friction(Duration::from_secs(1), 0.01)));
@@ -218,13 +221,14 @@ fn momentum_reports_its_speed_when_cancelled() {
     let start = start_clock(&mut transform);
     transform.start_momentum(&momentum, &animation);
     transform.update_transitions(Some(start + Duration::from_secs(1)));
+    // After one half-life, each part moves at half its release speed.
+    let velocity = transform.current_glide_velocity(None);
+    assert_abs_diff_eq!(velocity.pan.x, 500.0, epsilon = 1e-9);
+    assert_eq!(velocity.pan.y, 0.0);
+    assert_abs_diff_eq!(velocity.zoom, 0.5, epsilon = 1e-9);
     transform.cancel_transitions();
     let ended = ended.get(&transform).expect("the momentum ended");
     assert_eq!(ended.outcome, TransitionOutcome::Cancelled);
-    // After one half-life, each part moves at half its release speed.
-    assert_abs_diff_eq!(ended.velocity.pan.x, 500.0, epsilon = 1e-9);
-    assert_eq!(ended.velocity.pan.y, 0.0);
-    assert_abs_diff_eq!(ended.velocity.zoom, 0.5, epsilon = 1e-9);
     assert!(!transform.in_transition());
 }
 
@@ -256,14 +260,18 @@ fn momentum_parts_give_way_to_commands() {
 
 #[test]
 fn momentum_settles_on_targets() {
-    let mut transform = sized(1000, 1000);
+    let mut transform = fixed_sized(1000, 1000);
     transform.jump_to(&CameraOptions { bearing: Some(84.0), ..Default::default() });
     let rate = friction_rate(Duration::from_millis(140));
     // Moves (v - 1) / k = 4 degrees, then settles on the nearest of every 90.
-    let mut momentum = CameraMomentum::default();
+    let mut momentum = MomentumPlan::default();
     momentum.bearing.glide = Some(plain(1.0 + 4.0 * rate));
-    momentum.bearing.snap =
-        Some(MomentumSnap { spacing: 90.0, tolerance: 7.0, duration: Duration::from_millis(200), offset: 0.0 });
+    momentum.bearing.snap = Some(Detent {
+        spacing: 90.0,
+        snap_tolerance: 7.0,
+        snap_duration: Duration::from_millis(200),
+        ..Detent::DISABLED
+    });
     let mut animation = AnimationOptions::default();
     let finished = EndLog::install(&mut animation);
     let start = start_clock(&mut transform);
@@ -279,9 +287,10 @@ fn momentum_settles_on_targets() {
     // Without motion, instant snaps settle at once: the bearing around the
     // circle, and the zoom on the nearest whole level. A value outside the
     // tolerance stays.
-    let instant =
-        |spacing: f64, tolerance: f64| Some(MomentumSnap { spacing, offset: 0.0, tolerance, duration: Duration::ZERO });
-    let mut snap_only = CameraMomentum::default();
+    let instant = |spacing: f64, snap_tolerance: f64| {
+        Some(Detent { spacing, snap_tolerance, snap_duration: Duration::ZERO, ..Detent::DISABLED })
+    };
+    let mut snap_only = MomentumPlan::default();
     snap_only.bearing.snap = instant(360.0, 7.0);
     snap_only.zoom.snap = instant(1.0, 0.5);
     snap_only.pitch.snap = instant(90.0, 7.0);
@@ -300,7 +309,7 @@ fn momentum_settles_on_targets() {
 
     // A spacing that doesn't divide the circle still finds the nearest
     // target around it: 270 is 1 degree from -89.
-    let mut uneven = CameraMomentum::default();
+    let mut uneven = MomentumPlan::default();
     uneven.bearing.snap = instant(270.0, 7.0);
     transform.jump_to(&CameraOptions { bearing: Some(-89.0), ..Default::default() });
     transform.start_momentum(&uneven, &animation);
@@ -310,9 +319,13 @@ fn momentum_settles_on_targets() {
 #[test]
 fn momentum_stops_a_part_that_limits_hold() {
     let mut transform = sized(1000, 1000);
-    limit(&mut transform, |limits| limits.max_zoom = 10.0).unwrap();
+    limit(&mut transform, |limits| {
+        limits.max_zoom = 10.0;
+        limits.elasticity = crate::camera::CameraElasticity::NONE;
+    })
+    .unwrap();
     transform.jump_to(&CameraOptions { zoom: Some(10.0), pitch: Some(0.0), ..Default::default() });
-    let mut momentum = CameraMomentum::default();
+    let mut momentum = MomentumPlan::default();
     momentum.zoom.glide = Some(glide(1.0, friction(Duration::from_millis(140), 0.01)));
     momentum.pitch.glide = Some(plain(-20.0));
     let (animation, ended) = record_end();
@@ -320,7 +333,7 @@ fn momentum_stops_a_part_that_limits_hold() {
     transform.start_momentum(&momentum, &animation);
     transform.update_transitions(Some(start + Duration::from_millis(20)));
     assert!(!transform.in_transition());
-    assert_eq!(ended.get(&transform).expect("the momentum ended").velocity.zoom, 0.0);
+    assert_eq!(ended.get(&transform).expect("the momentum ended").outcome, TransitionOutcome::Completed);
     assert_abs_diff_eq!(transform.view().zoom(), 10.0, epsilon = 1e-9);
 }
 
@@ -329,19 +342,19 @@ fn momentum_stops_a_part_that_limits_hold() {
 #[test]
 fn momentum_pitches_a_padded_map_to_the_limit() {
     let mut transform = sized(1000, 1000);
-    transform.jump_to(&CameraOptions {
-        zoom: Some(8.0),
-        pitch: Some(40.0),
-        padding: Some(insets(400.0, 0.0, 0.0, 0.0)),
-        ..Default::default()
-    });
-    let mut momentum = CameraMomentum::default();
+    transform.jump_to(&CameraOptions { zoom: Some(8.0), pitch: Some(40.0), ..Default::default() });
+    transform.set_padding(&insets(400.0, 0.0, 0.0, 0.0), PaddingKeep::Center);
+    let mut momentum = MomentumPlan::default();
     momentum.pitch.glide = Some(plain(200.0));
     let start = start_clock(&mut transform);
     transform.start_momentum(&momentum, &AnimationOptions::default());
     transform.update_transitions(Some(start + Duration::from_secs(3)));
     assert!(!transform.in_transition());
-    assert_abs_diff_eq!(transform.view().pitch(), transform.state().limits().max_pitch, epsilon = 1e-12);
+    assert_abs_diff_eq!(
+        transform.view().pitch(),
+        transform.state().domain().pitch(transform.view().ground_zoom()).rest_max,
+        epsilon = 1e-12
+    );
 }
 
 // A release too slow to glide, or a decay that can't, plans no glide; one
@@ -384,19 +397,22 @@ fn momentum_ignores_slow_releases_and_bad_decays() {
 
 // Android's fling, as its `OverScroller` plans it: the curve model with the
 // preset's numbers gives the same distance and duration.
+#[rstest]
+#[case::medium(1000.0, 194.314, 555.182)]
+#[case::slow(300.0, 24.024, 228.800)]
+#[case::fast(4000.0, 2156.95, 1540.68)]
+fn the_android_fling_preset_follows_androids_spline(#[case] speed: f64, #[case] distance: f64, #[case] ms: f64) {
+    let glide = GlidePlan::plan(speed, &MomentumDecay::ANDROID_FLING).unwrap();
+    assert_abs_diff_eq!(glide.distance, distance, epsilon = distance * 1e-4);
+    assert_abs_diff_eq!(glide.duration.as_secs_f64() * 1000.0, ms, epsilon = ms * 1e-4);
+    assert_eq!(glide.easing, Some(MomentumEasing::ANDROID_FLING));
+    // It starts at the release speed.
+    assert_abs_diff_eq!(glide.distance * glide.speed(Duration::ZERO), speed, epsilon = speed * 1e-3);
+}
+
 #[test]
-fn the_android_fling_preset_follows_androids_spline() {
+fn the_android_fling_preset_respects_speed_and_distance_limits() {
     let fling = MomentumDecay::ANDROID_FLING;
-    // A 1000 dp/s fling travels 194.3 dp over 555.2 ms, a 300 dp/s one
-    // 24.0 dp over 228.8 ms, and a 4000 dp/s one 2157 dp over 1541 ms.
-    for (speed, distance, ms) in [(1000.0, 194.314, 555.182), (300.0, 24.024, 228.800), (4000.0, 2156.95, 1540.68)] {
-        let glide = GlidePlan::plan(speed, &fling).unwrap();
-        assert_abs_diff_eq!(glide.distance, distance, epsilon = distance * 1e-4);
-        assert_abs_diff_eq!(glide.duration.as_secs_f64() * 1000.0, ms, epsilon = ms * 1e-4);
-        assert_eq!(glide.easing, Some(MomentumEasing::ANDROID_FLING));
-        // It starts at the release speed.
-        assert_abs_diff_eq!(glide.distance * glide.speed(Duration::ZERO), speed, epsilon = speed * 1e-3);
-    }
     assert!(GlidePlan::plan(40.0, &fling).is_none());
     // A release that would glide past the maximum distance glides it, at
     // the speed that does.
@@ -445,4 +461,127 @@ fn a_curve_pans_along_the_release() {
     assert_abs_diff_eq!(point.x, 500.0 + 300.0, epsilon = 1e-6);
     assert_abs_diff_eq!(point.y, 500.0 - 400.0, epsilon = 1e-6);
     assert!(!transform.in_transition());
+}
+
+#[test]
+fn polar_unbounded_pan_momentum_stays_at_mercator_pole() {
+    use mln_style::constants::LATITUDE_MAX;
+
+    // Starting beyond ±LATITUDE_MAX under ConstrainMode::None: a horizontal
+    // 1,000 px momentum step snaps latitude once to LATITUDE_MAX, never
+    // multiplying that correction across substeps into the opposite hemisphere.
+    let mut transform = sized(1000, 1000);
+    limit(&mut transform, |limits| limits.constrain_mode = ConstrainMode::None).unwrap();
+    transform.jump_to(&CameraOptions { center: Some(ll(89.0, 0.0)), zoom: Some(4.0), ..Default::default() });
+    let start = start_clock(&mut transform);
+    transform
+        .start_momentum(&panning(sc(1000.0, 0.0), even(1000.0, Duration::from_secs(1))), &AnimationOptions::default());
+    transform.update_transitions(Some(start + Duration::from_secs(1)));
+    let landed = transform.view().center(WrapMode::Unwrapped);
+    assert_abs_diff_eq!(landed.latitude(), LATITUDE_MAX, epsilon = 1e-6);
+    assert!(landed.longitude() < 0.0, "expected westward center shift for +x screen pan, got {landed:?}");
+
+    // Starting inside LATITUDE_MAX and panning north across it also clamps at
+    // LATITUDE_MAX instead of overshooting past the Mercator tile boundary.
+    let mut north = sized(1000, 1000);
+    limit(&mut north, |limits| limits.constrain_mode = ConstrainMode::None).unwrap();
+    north.jump_to(&CameraOptions { center: Some(ll(84.5, 0.0)), zoom: Some(4.0), ..Default::default() });
+    let start = start_clock(&mut north);
+    north.start_momentum(&panning(sc(0.0, 1000.0), even(1000.0, Duration::from_secs(1))), &AnimationOptions::default());
+    north.update_transitions(Some(start + Duration::from_secs(1)));
+    let landed_north = north.view().center(WrapMode::Unwrapped);
+    assert_abs_diff_eq!(landed_north.latitude(), LATITUDE_MAX, epsilon = 1e-6);
+}
+
+/// A resize during an anchored glide moves the picture as a resize at rest
+/// does, and the glide goes on around its anchor's location at the pixel the
+/// resize moved it to.
+#[test]
+fn a_resize_during_an_anchored_glide_holds_the_anchor_where_the_resize_moved_it() {
+    let mut transform = sized(1000, 800);
+    transform.jump_to(&CameraOptions { center: Some(ll(10.0, 20.0)), zoom: Some(8.0), ..Default::default() });
+    let anchor = sc(200.0, 600.0);
+    let held = transform.screen_coordinate_to_lat_lng(&anchor, WrapMode::Unwrapped).unwrap();
+    let mut momentum = MomentumPlan::default();
+    momentum.zoom.glide = Some(plain(2.0));
+    momentum.zoom.anchor = Some(anchor);
+    let start = start_clock(&mut transform);
+    transform.start_momentum(&momentum, &AnimationOptions::default());
+    transform.update_transitions(Some(start + Duration::from_millis(50)));
+    assert!(transform.in_transition());
+
+    transform.resize(Size::new(600, 500)).unwrap();
+    let moved = transform.lat_lng_to_screen_coordinate(&held);
+    let zoom = transform.view().zoom();
+    transform.update_transitions(Some(start + Duration::from_secs(3)));
+    assert!(transform.view().zoom() > zoom);
+    let pixel = transform.lat_lng_to_screen_coordinate(&held);
+    assert_abs_diff_eq!(pixel.x, moved.x, epsilon = 1e-6);
+    assert_abs_diff_eq!(pixel.y, moved.y, epsilon = 1e-6);
+}
+
+#[test]
+fn resolve_release_applies_min_speed_detent_gain_carry_and_axis_gating() {
+    use crate::camera::{CameraDelta, CameraVelocity, GesturePhase};
+    use crate::map::CameraParts;
+
+    let mut transform = sized(1000, 1000);
+    transform.jump_to(&CameraOptions { zoom: Some(8.0), bearing: Some(0.0), ..Default::default() });
+    // Mark bearing as driven during an active gesture so snap eligibility is active.
+    transform
+        .apply_camera_delta(&CameraDelta { bearing: Some(1.0), phase: GesturePhase::Begin, ..CameraDelta::default() })
+        .unwrap();
+
+    let caught = CameraVelocity { pan: sc(400.0, 0.0), zoom: 1.0, bearing: 80.0, pitch: 10.0 };
+
+    // Same-direction pan & bearing carry caught speed; opposite-direction does not.
+    let same = transform
+        .resolve_release(&CameraRelease { pan: sc(300.0, 0.0), bearing: 100.0, ..CameraRelease::default() }, caught);
+    assert_eq!(same.pan.unwrap().velocity, sc(700.0, 0.0));
+    assert_abs_diff_eq!(same.bearing.glide.unwrap().velocity, 180.0, epsilon = 1e-9);
+    assert_eq!(same.bearing.snap, Some(Detent::BEARING));
+
+    let opposite = transform
+        .resolve_release(&CameraRelease { pan: sc(-300.0, 0.0), bearing: -100.0, ..CameraRelease::default() }, caught);
+    assert_eq!(opposite.pan.unwrap().velocity, sc(-300.0, 0.0));
+    assert_abs_diff_eq!(opposite.bearing.glide.unwrap().velocity, -100.0, epsilon = 1e-9);
+
+    // Releases below min_speed do not glide or inherit caught velocity.
+    let slow = transform
+        .resolve_release(&CameraRelease { pan: sc(100.0, 0.0), bearing: 50.0, ..CameraRelease::default() }, caught);
+    assert!(slow.pan.is_none());
+    assert!(slow.bearing.glide.is_none());
+
+    // Inferred release scales bearing by the north detent gain (0.5 at ~0°)
+    // before checking min_speed (60°/s), so 80°/s drops to ~40°/s and is rejected.
+    let inferred =
+        transform.resolve_release(&CameraRelease { inferred: true, bearing: 80.0, ..CameraRelease::default() }, caught);
+    assert!(inferred.bearing.glide.is_none());
+    // Explicit platform flings (inferred: false) bypass detent gain.
+    let explicit = transform
+        .resolve_release(&CameraRelease { inferred: false, bearing: 80.0, ..CameraRelease::default() }, caught);
+    assert_abs_diff_eq!(explicit.bearing.glide.unwrap().velocity, 160.0, epsilon = 1e-9);
+
+    // Disabling an axis in `release.axes` suppresses both glide and snap.
+    let gated = transform.resolve_release(
+        &CameraRelease {
+            axes: CameraParts { pan: false, zoom: true, bearing: false, pitch: true },
+            pan: sc(500.0, 0.0),
+            bearing: 100.0,
+            ..CameraRelease::default()
+        },
+        caught,
+    );
+    assert!(gated.pan.is_none());
+    assert!(gated.bearing.glide.is_none());
+    assert!(gated.bearing.snap.is_none());
+}
+
+#[test]
+fn set_momentum_rejects_invalid_decay_and_preserves_existing() {
+    let mut transform = sized(1000, 1000);
+    let mut decay = MomentumDecay::ANDROID_FLING;
+    decay.max_speed = -1.0;
+    assert!(transform.set_momentum(&CameraMomentum { pan: Some(decay), ..CameraMomentum::DEFAULT }).is_err());
+    assert_eq!(transform.momentum(), CameraMomentum::DEFAULT);
 }

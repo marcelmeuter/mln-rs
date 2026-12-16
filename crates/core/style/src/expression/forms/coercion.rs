@@ -14,7 +14,7 @@ use crate::padding::Padding;
 use crate::string::to_string_double;
 use crate::types::{
     AnchorOffsetPair, ColorArray, NumberArray, ProjectionDefinition, SymbolAnchorType, VariableAnchorOffsetCollection,
-    projection_type_from_name,
+    is_interpolable_projection_name,
 };
 
 type CoerceFunction = fn(&Value) -> EvaluationResult;
@@ -180,16 +180,20 @@ fn to_projection_definition(value: &Value) -> EvaluationResult {
     let error =
         || Err(EvaluationError::new(format!("Could not parse projectionDefinition from value '{}'", stringify(value))));
     match value {
-        Value::ProjectionDefinition(projection) => Ok(Value::ProjectionDefinition(*projection)),
-        Value::String(name) => match projection_type_from_name(name) {
-            Some(ty) => Ok(Value::ProjectionDefinition(ProjectionDefinition::new(ty))),
-            None => error(),
-        },
+        Value::ProjectionDefinition(projection) => Ok(Value::ProjectionDefinition(projection.clone())),
+        Value::String(name) if is_interpolable_projection_name(name) => {
+            Ok(Value::ProjectionDefinition(ProjectionDefinition::new(name.as_str())))
+        }
         Value::Array(components) => {
             if let [Value::String(from), Value::String(to), Value::Number(transition)] = components.as_slice()
-                && let (Some(from), Some(to)) = (projection_type_from_name(from), projection_type_from_name(to))
+                && is_interpolable_projection_name(from)
+                && is_interpolable_projection_name(to)
             {
-                return Ok(Value::ProjectionDefinition(ProjectionDefinition::between(from, to, *transition)));
+                return Ok(Value::ProjectionDefinition(ProjectionDefinition::between(
+                    from.as_str(),
+                    to.as_str(),
+                    *transition,
+                )));
             }
             error()
         }

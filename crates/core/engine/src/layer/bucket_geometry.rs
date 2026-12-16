@@ -10,10 +10,6 @@
 // the same bucket reuse that buffer. Vertices that a layer makes of a
 // bucket's vector are kept there too, made before the vector moves.
 //
-// A copy of a vector keeps its key. The tiles of a tile's other world
-// copies hold copies of its buckets, and the upload of either takes what
-// the other already moved into the stores, freeing its own copy.
-//
 // In the browser, the arrays a bucket gets from a tile worker in another
 // wasm instance stay the JS arrays they arrived in (mln_wire::host_bytes)
 // and move to the store as they are, which uploads them from there.
@@ -243,13 +239,6 @@ pub struct BucketGeometry {
 }
 
 impl BucketGeometry {
-    /// Whether a bucket's upload stored its indexes, for layer tests.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn test_keeps_indexes(&self, vec: &GeometryVec<u16>) -> bool {
-        self.indexes.get(vec.key).is_some()
-    }
-
     /// The vertices that `vec`, a bucket's, moved into.
     fn vertices<V>(&self, vec: &GeometryVec<V>) -> Option<&VertexBuffer> {
         self.vertices.get(vec.key)
@@ -293,22 +282,6 @@ impl<T> Kept<T> {
         }
     }
 
-    /// Whether the list has an entry under `key`, taking the first of
-    /// `others`' where it has none.
-    fn has_or_takes<'a>(&mut self, key: SimpleIdentity, mut others: impl Iterator<Item = &'a Kept<T>>) -> bool
-    where
-        T: Clone + 'a,
-    {
-        if self.get(key).is_some() {
-            return true;
-        }
-        let Some(shared) = others.find_map(|other| other.get(key)) else {
-            return false;
-        };
-        self.insert(key, shared.clone());
-        true
-    }
-
     fn remove(&mut self, key: SimpleIdentity) {
         if let Ok(at) = self.0.binary_search_by_key(&key, |(key, _)| *key) {
             self.0.remove(at);
@@ -326,22 +299,14 @@ impl<T> Kept<T> {
 /// stores, and keeps its handles in its tile's [`BucketGeometry`].
 pub(crate) struct GeometryUpload<'a> {
     geometry: &'a mut BucketGeometry,
-    /// The geometry of the tile's other world copies, whose buckets the
-    /// tile's are copies of, or they of the tile's.
-    copies: &'a [&'a BucketGeometry],
     context: &'a mut Context,
 }
 
 impl<'a> GeometryUpload<'a> {
     /// The upload of buckets whose geometry `geometry` keeps, into
-    /// `context`'s stores, which takes what of it `copies`, the geometry of
-    /// the tile's other world copies, keep.
-    pub(crate) fn new(
-        geometry: &'a mut BucketGeometry,
-        copies: &'a [&'a BucketGeometry],
-        context: &'a mut Context,
-    ) -> Self {
-        GeometryUpload { geometry, copies, context }
+    /// `context`'s stores.
+    pub(crate) fn new(geometry: &'a mut BucketGeometry, context: &'a mut Context) -> Self {
+        GeometryUpload { geometry, context }
     }
 
     /// What the context's device allows.
@@ -350,13 +315,12 @@ impl<'a> GeometryUpload<'a> {
     }
 
     /// Moves the data of `vec`, a bucket's, into the store, unless it moved
-    /// before. Where a copy of it moved, this frees it and shares the
-    /// copy's.
+    /// before.
     pub(crate) fn move_vertices<V: bytemuck::Pod>(&mut self, vec: &mut GeometryVec<V>) {
         if vec.is_moved() {
             return;
         }
-        if self.geometry.vertices.has_or_takes(vec.key, self.copies.iter().map(|copy| &copy.vertices)) {
+        if self.geometry.vertices.get(vec.key).is_some() {
             vec.discard();
         } else {
             let vertices = vec.store_vertices(self.context);
@@ -371,7 +335,7 @@ impl<'a> GeometryUpload<'a> {
         if vec.is_moved() {
             return;
         }
-        if self.geometry.indexes.has_or_takes(vec.key, self.copies.iter().map(|copy| &copy.indexes)) {
+        if self.geometry.indexes.get(vec.key).is_some() {
             vec.discard();
         } else {
             let indexes = self.context.add_indexes(vec.indexes());
@@ -397,7 +361,7 @@ impl<'a> GeometryUpload<'a> {
             return;
         }
         let key = vec.key;
-        if self.geometry.row_textures.has_or_takes(key, self.copies.iter().map(|copy| &copy.row_textures)) {
+        if self.geometry.row_textures.get(key).is_some() {
             rows.shared_vertex_vector.discard();
         } else {
             let (texels, size) = row_texels(rows.shared_vertex_vector.take().into_vec());
@@ -418,14 +382,14 @@ impl<'a> GeometryUpload<'a> {
     }
 
     /// Keeps the vertices that `make` makes of the data of `vec`, a
-    /// bucket's, for [`derived_vertices`], unless it or a copy has some.
+    /// bucket's, for [`derived_vertices`], unless it already has some.
     /// Before the data moves.
     pub(crate) fn derive_vertices<V: bytemuck::Pod, D: bytemuck::Pod>(
         &mut self,
         vec: &GeometryVec<V>,
         make: impl FnOnce(&[V]) -> Vec<D>,
     ) {
-        if !self.geometry.derived.has_or_takes(vec.key, self.copies.iter().map(|copy| &copy.derived)) {
+        if self.geometry.derived.get(vec.key).is_none() {
             debug_assert!(!vec.is_moved(), "vertices derived from data that moved to the store");
             let derived = self.context.add_vertices(make(&vec.data()));
             self.geometry.derived.insert(vec.key, derived);

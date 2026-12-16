@@ -1,11 +1,11 @@
 //! Source types as values.
 //!
-//! A source type is a marker type that implements [`StyleSourceType`]. A
-//! style holds each of its sources as a [`Source`]: its id, the members every
-//! source has ([`SourceCommon`]) and its type's [`SourceData<T>`], shared as
-//! an `Arc<dyn ErasedSource>`. A [`StyleRegistry`](crate::StyleRegistry)
-//! holds the types as `&'static dyn ErasedStyleSourceType`, by name. An
-//! erased value gets back to its type only through [`SourceData::recover`].
+//! A source type is either a compile-time marker type implementing
+//! [`StyleSourceType`] or a runtime-named [`CustomStyleSourceType`]. A style
+//! holds each of its sources as a [`Source`]: its id, the members every source
+//! has ([`SourceCommon`]), and its type's data shared as `Arc<dyn ErasedSource>`.
+//! A [`StyleRegistry`](crate::StyleRegistry) holds every source type as
+//! `Arc<dyn ErasedStyleSourceType>`, by name.
 //!
 //! A source's description is what loading its options finds, such as the
 //! tileset of a TileJSON. This crate holds it without knowing its type, as an
@@ -14,19 +14,19 @@
 //! [`Edit::SetSourceDescription`](crate::Edit).
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::marker::PhantomData;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::conversion::{Convertible, Error};
+use crate::conversion::{Convertible, Error, value_to_json};
 use crate::expression::Functions;
 use crate::layer::SourceKind;
 use crate::{constants, log_target};
 
 mod convert;
-pub mod dynamic;
 mod list;
 
 pub use convert::convert_source;
@@ -35,15 +35,28 @@ pub use list::SourceList;
 /// What the engine needs to know about a source type besides its data. The
 /// name identifies the type: two registries that agree on a name agree on
 /// the type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceTypeInfo {
     /// The source type as style JSON names it, or as the API does for a type
     /// that style JSON can't create.
-    pub name: &'static str,
+    pub name: Cow<'static, str>,
     /// The kind of layer that the type's sources feed.
     pub layer_kind: SourceKind,
     /// Whether style JSON can create a source of the type.
     pub from_json: bool,
+}
+
+impl SourceTypeInfo {
+    /// Creates a `SourceTypeInfo` with a static name (usable in `const`).
+    #[must_use]
+    pub const fn borrowed(name: &'static str, layer_kind: SourceKind, from_json: bool) -> Self {
+        SourceTypeInfo { name: Cow::Borrowed(name), layer_kind, from_json }
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
 }
 
 /// A source's description, of the type its source type's loading half
@@ -66,7 +79,16 @@ pub trait StyleSourceType: Sized + Send + Sync + 'static {
         error.message = "invalid source type".to_owned();
         None
     }
+
+    /// Writes the style JSON members of a source of `options` to `out`,
+    /// besides its `type`, so that [`from_json`](Self::from_json) makes a
+    /// source of the same options from them. A type that style JSON can't
+    /// create writes nothing.
+    fn serialize(_options: &Self::Options, _out: &mut JsonObject) {}
 }
+
+/// A JSON object, as [`Source::serialize`] writes one.
+pub type JsonObject = serde_json::Map<String, serde_json::Value>;
 
 fn warn_if_overscale_factor_caps_prefetch_delta(overscale: Option<u8>, prefetch: Option<u8>) {
     let prefetch_delta = std::cmp::max(constants::DEFAULT_PREFETCH_ZOOM_DELTA, prefetch.unwrap_or(0));
@@ -143,7 +165,7 @@ impl<T: StyleSourceType> SourceData<T> {
 
 /// A source's data, whichever its type.
 pub trait ErasedSource: Any + Send + Sync {
-    fn source_type(&self) -> &'static dyn ErasedStyleSourceType;
+    fn source_type(&self) -> &dyn ErasedStyleSourceType;
 
     /// [`SourceData::load`].
     fn load(&self) -> u64;
@@ -153,11 +175,14 @@ pub trait ErasedSource: Any + Send + Sync {
 
     /// This data with `description` in place of its description.
     fn with_description(&self, description: Option<ErasedDescription>) -> Arc<dyn ErasedSource>;
+
+    /// Writes the source's style JSON members to `out`, `type` included.
+    fn serialize(&self, out: &mut JsonObject);
 }
 
 impl<T: StyleSourceType> ErasedSource for SourceData<T> {
-    fn source_type(&self) -> &'static dyn ErasedStyleSourceType {
-        style_source_entry::<T>()
+    fn source_type(&self) -> &dyn ErasedStyleSourceType {
+        SourceTypeEntry::<T>::INSTANCE
     }
 
     fn load(&self) -> u64 {
@@ -170,6 +195,144 @@ impl<T: StyleSourceType> ErasedSource for SourceData<T> {
 
     fn with_description(&self, description: Option<ErasedDescription>) -> Arc<dyn ErasedSource> {
         Arc::new(SourceData::<T> { options: self.options.clone(), description, load: self.load })
+    }
+
+    fn serialize(&self, out: &mut JsonObject) {
+        out.insert("type".to_owned(), T::INFO.name().into());
+        T::serialize(&self.options, out);
+    }
+}
+
+/// Parses a runtime-defined source's ID and JSON options into a description.
+pub type CustomSourceParser = Arc<dyn Fn(&str, &str) -> Result<ErasedDescription, String> + Send + Sync>;
+
+/// Why a runtime-defined source type failed validation.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CustomSourceError {
+    #[error("custom source type name must not be empty")]
+    EmptySourceName,
+}
+
+struct CustomStyleSourceInner {
+    info: SourceTypeInfo,
+    parser: Option<CustomSourceParser>,
+}
+
+/// A reference-counted runtime-defined style source type (no process-lifetime leaks).
+#[derive(Clone)]
+pub struct CustomStyleSourceType(Arc<CustomStyleSourceInner>);
+
+impl std::fmt::Debug for CustomStyleSourceType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CustomStyleSourceType")
+            .field("info", &self.0.info)
+            .field("has_parser", &self.0.parser.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl CustomStyleSourceType {
+    /// Validates `info` and constructs a runtime-defined style source type.
+    pub fn new(info: SourceTypeInfo, parser: Option<CustomSourceParser>) -> Result<Self, CustomSourceError> {
+        if info.name.is_empty() {
+            return Err(CustomSourceError::EmptySourceName);
+        }
+        Ok(CustomStyleSourceType(Arc::new(CustomStyleSourceInner { info, parser })))
+    }
+
+    #[must_use]
+    pub fn info(&self) -> &SourceTypeInfo {
+        &self.0.info
+    }
+
+    /// Creates a [`Source`] of this type from pre-validated options JSON.
+    #[must_use]
+    pub fn create_source(&self, id: &str, options_json: impl Into<Arc<str>>) -> Source {
+        Source::from_erased(id, Arc::new(CustomSourceData::new(self.clone(), options_json)))
+    }
+}
+
+/// The style data of a runtime-defined custom source: its options JSON and
+/// parsed description.
+#[derive(Clone)]
+pub struct CustomSourceData {
+    options_json: Arc<str>,
+    description: Option<ErasedDescription>,
+    source_type: CustomStyleSourceType,
+}
+
+impl CustomSourceData {
+    #[must_use]
+    pub fn new(source_type: CustomStyleSourceType, options_json: impl Into<Arc<str>>) -> Self {
+        CustomSourceData { options_json: options_json.into(), description: None, source_type }
+    }
+
+    /// Recovers `source`'s data as a [`CustomSourceData`], or `None` for another source type.
+    #[must_use]
+    pub fn recover(source: &Source) -> Option<&Self> {
+        let any: &dyn Any = source.data();
+        any.downcast_ref()
+    }
+
+    #[must_use]
+    pub fn options_json(&self) -> &str {
+        &self.options_json
+    }
+}
+
+impl ErasedSource for CustomSourceData {
+    fn source_type(&self) -> &dyn ErasedStyleSourceType {
+        &self.source_type
+    }
+
+    fn load(&self) -> u64 {
+        0
+    }
+
+    fn description(&self) -> Option<&ErasedDescription> {
+        self.description.as_ref()
+    }
+
+    fn with_description(&self, description: Option<ErasedDescription>) -> Arc<dyn ErasedSource> {
+        Arc::new(CustomSourceData {
+            options_json: Arc::clone(&self.options_json),
+            description,
+            source_type: self.source_type.clone(),
+        })
+    }
+
+    fn serialize(&self, out: &mut JsonObject) {
+        if let Ok(serde_json::Value::Object(options)) = serde_json::from_str(&self.options_json) {
+            out.extend(options);
+        }
+        out.entry("type").or_insert_with(|| self.source_type.info().name().into());
+    }
+}
+
+impl ErasedStyleSourceType for CustomStyleSourceType {
+    fn info(&self) -> SourceTypeInfo {
+        self.0.info.clone()
+    }
+
+    fn create_from_json(
+        &self,
+        id: &str,
+        value: &Convertible<'_>,
+        _functions: &Arc<Functions>,
+        error: &mut Error,
+    ) -> Option<Source> {
+        let json = value_to_json(&value.to_owned_value()).to_string();
+        let mut data = CustomSourceData::new(self.clone(), json);
+        if let Some(parser) = &self.0.parser {
+            match parser(id, data.options_json()) {
+                Ok(description) => data.description = Some(description),
+                Err(message) => {
+                    error.message = message;
+                    return None;
+                }
+            }
+        }
+        Some(Source::from_erased(id, Arc::new(data)))
     }
 }
 
@@ -251,7 +414,7 @@ impl Source {
     }
 
     #[must_use]
-    pub fn source_type(&self) -> &'static dyn ErasedStyleSourceType {
+    pub fn source_type(&self) -> &dyn ErasedStyleSourceType {
         self.data.source_type()
     }
 
@@ -266,6 +429,25 @@ impl Source {
         &*self.data
     }
 
+    /// The source as a
+    /// [source](https://maplibre.org/maplibre-style-spec/sources/) object of
+    /// style JSON. Adding it back gives a source of the same options, except
+    /// for data that the source holds rather than loads from a URL, such as
+    /// a GeoJSON source's GeoJSON or an image.
+    #[must_use]
+    pub fn serialize(&self) -> serde_json::Value {
+        let mut out = JsonObject::new();
+        self.data.serialize(&mut out);
+        // The source's own setting, which replaces any `volatile` its data
+        // keeps from the JSON it was made from.
+        if self.common.volatile {
+            out.insert("volatile".to_owned(), true.into());
+        } else {
+            out.shift_remove("volatile");
+        }
+        serde_json::Value::Object(out)
+    }
+
     /// Whether `a` and `b` are the same source: the same id, instance and
     /// common members, and data that's the same allocation.
     #[must_use]
@@ -274,14 +456,12 @@ impl Source {
     }
 }
 
-// Debug is not a supertrait, for the reason at
-// `impl Debug for dyn ErasedLayerStyle` (layer/type_.rs).
 impl std::fmt::Debug for Source {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Source")
             .field("id", &self.id)
             .field("instance", &self.instance)
-            .field("type", &self.info().name)
+            .field("type", &self.info().name())
             .field("common", &self.common)
             .finish_non_exhaustive()
     }
@@ -301,11 +481,10 @@ pub trait ErasedStyleSourceType: Send + Sync + 'static {
     ) -> Option<Source>;
 }
 
-/// The [`ErasedStyleSourceType`] of `T`, which [`style_source_entry`]
-/// returns.
+/// The [`ErasedStyleSourceType`] of `T`, which [`style_source_entry`] returns.
 pub struct SourceTypeEntry<T>(PhantomData<fn() -> T>);
 
-impl<T: 'static> SourceTypeEntry<T> {
+impl<T: StyleSourceType> SourceTypeEntry<T> {
     pub const INSTANCE: &'static Self = &SourceTypeEntry(PhantomData);
 }
 
@@ -325,10 +504,10 @@ impl<T: StyleSourceType> ErasedStyleSourceType for SourceTypeEntry<T> {
     }
 }
 
-/// The source type `T` as a value.
+/// The source type `T` as an `Arc<dyn ErasedStyleSourceType>`.
 #[must_use]
-pub const fn style_source_entry<T: StyleSourceType>() -> &'static dyn ErasedStyleSourceType {
-    SourceTypeEntry::<T>::INSTANCE
+pub fn style_source_entry<T: StyleSourceType>() -> Arc<dyn ErasedStyleSourceType> {
+    Arc::new(SourceTypeEntry::<T>(PhantomData))
 }
 
 #[cfg(test)]
@@ -336,22 +515,19 @@ mod tests {
     use tracing::Level;
 
     use super::*;
+    use crate::registry::StyleRegistry;
+    use crate::style::Style;
     use crate::tests::util::LogCapture;
 
     struct Plain;
 
     impl StyleSourceType for Plain {
-        const INFO: SourceTypeInfo =
-            SourceTypeInfo { name: "test:plain", layer_kind: SourceKind::Raster, from_json: false };
+        const INFO: SourceTypeInfo = SourceTypeInfo::borrowed("test:plain", SourceKind::Raster, false);
         type Options = ();
     }
 
-    /// A source whose overscale factor is below its prefetch delta, the
-    /// default delta or its own when that is larger, logs that the factor
-    /// caps it.
     #[test]
     fn an_overscale_factor_below_the_prefetch_delta_is_logged() {
-        // (max overscale factor, prefetch zoom delta, whether it warns)
         let cases = [
             (None, None, false),
             (Some(3), None, true),
@@ -372,5 +548,35 @@ mod tests {
             assert_eq!(usize::from(warns), log.count(Level::WARN, log_target::STYLE, &warning), "{case:?}");
             assert!(log.unchecked().is_empty(), "{case:?}: {:?}", log.unchecked());
         }
+    }
+
+    #[test]
+    fn custom_style_source_rejects_empty_name_and_parses_json() {
+        assert_eq!(
+            CustomStyleSourceType::new(SourceTypeInfo::borrowed("", SourceKind::Geometry, true), None).unwrap_err(),
+            CustomSourceError::EmptySourceName
+        );
+
+        let custom: Arc<dyn ErasedStyleSourceType> = Arc::new(
+            CustomStyleSourceType::new(
+                SourceTypeInfo {
+                    name: Cow::Owned("test:custom".to_owned()),
+                    layer_kind: SourceKind::Geometry,
+                    from_json: true,
+                },
+                None,
+            )
+            .unwrap(),
+        );
+        let registry = Arc::new(StyleRegistry::new(Functions::with_builtins(), [], [custom], [], []));
+        let json = r#"{"version":8,"sources":{"s":{"type":"test:custom","url":"x","volatile":true}},"layers":[]}"#;
+        let style = Style::from_json(&registry, json).unwrap();
+        let source = style.sources().get("s").expect("source parsed");
+        assert_eq!(source.info().name(), "test:custom");
+        assert!(source.common().volatile);
+        let data = CustomSourceData::recover(source).expect("custom data");
+        assert!(data.options_json().contains("\"url\":\"x\""));
+        assert_eq!(source.serialize()["type"], "test:custom");
+        assert_eq!(source.serialize()["volatile"], true);
     }
 }

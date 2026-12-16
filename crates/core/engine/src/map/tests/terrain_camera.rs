@@ -7,6 +7,7 @@ use std::time::Duration;
 use approx::assert_abs_diff_eq;
 use glam::{DVec2, DVec3, DVec4};
 use mln_style::constants::DEFAULT_TRANSITION_EASE;
+use mln_style::crs::MERCATOR;
 use mln_style::geo::{LatLng, WrapMode};
 use mln_style::size::Size;
 use mln_style::time::Instant;
@@ -16,8 +17,7 @@ use super::terrain_rest::picture_moved;
 use crate::camera::transform::{TerrainGround, Transform};
 use crate::camera::{AnimationOptions, CameraOptions, CameraUpdate, CameraUpdateMode, ConstrainMode, Elevation, View};
 use crate::exec::queue::Queue;
-use crate::geo::ScreenCoordinate;
-use crate::geo::projection::Projection;
+use crate::geo::{ScreenCoordinate, world_size};
 use crate::map::Map;
 
 /// How long each command in these tests runs, and a frame's length.
@@ -92,12 +92,12 @@ pub(super) fn frames(map: &mut Map, clock: Instant, until: Duration, mut each: i
 /// Where a point `height` meters up at the Web Mercator point `world`
 /// draws, in pixels.
 pub(super) fn pixel(view: &View, world: DVec2, height: f64) -> DVec2 {
-    let world_size = Projection::world_size(view.scale());
+    let world_size = world_size(view.scale());
     let clip = view.projection_matrix() * DVec4::new(world.x * world_size, world.y * world_size, height, 1.0);
     let size = view.size();
     DVec2::new(
         (clip.x / clip.w + 1.0) * f64::from(size.width) / 2.0,
-        (clip.y / clip.w + 1.0) * f64::from(size.height) / 2.0,
+        (1.0 - clip.y / clip.w) * f64::from(size.height) / 2.0,
     )
 }
 
@@ -240,7 +240,7 @@ fn an_anchored_ease_on_a_steep_slope_ends_at_rest() {
     let mut transform = Transform::new(ConstrainMode::HeightOnly);
     transform.resize(Size::new(512, 512)).unwrap();
     let mut limits = *transform.state().limits();
-    limits.max_pitch = 85f64.to_radians();
+    limits.max_pitch = crate::camera::PitchLimit::Fixed(85.0);
     transform.set_limits(limits).unwrap();
     transform.set_terrain(Some(TerrainGround { elevation: Some(Arc::clone(&ground)), clamped: true }));
     let clock = crate::tests::hold_clock(&transform.frame_clock());
@@ -266,7 +266,7 @@ fn an_anchored_ease_on_a_steep_slope_ends_at_rest() {
             &CameraOptions {
                 zoom: Some(transform.view().zoom() + 1.0),
                 pitch: Some(pitch),
-                bearing: Some(-mln_style::math::rad2deg(transform.view().angle()) - 20.0),
+                bearing: Some(mln_style::math::rad2deg(transform.view().bearing_rad()) - 20.0),
                 anchor: Some(ScreenCoordinate::new(anchor.0, anchor.1)),
                 ..Default::default()
             },
@@ -336,7 +336,7 @@ fn a_clamp_turned_on_again_mid_ease_heads_for_the_ground_from_where_it_is() {
         last = self::ground(map).0;
     });
     assert!(after < before, "{after} m in one frame once clamped again, {before} m at the start");
-    let camera = map.transform_state().camera_options(None);
+    let camera = map.transform_state().camera_options();
     let center = camera.center.unwrap();
     assert_abs_diff_eq!(destination().latitude(), center.latitude(), epsilon = 1e-9);
     assert_abs_diff_eq!(destination().longitude(), center.longitude(), epsilon = 1e-9);
@@ -366,7 +366,7 @@ impl Hill {
 /// Meters along the ground in a unit of Web Mercator at zoom 0, at the
 /// start, on the sphere heights scale on.
 pub(super) fn meters() -> f64 {
-    Projection::meters_per_pixel_at_latitude(start().latitude(), 0.0) * 512.0
+    MERCATOR.height_meters_per_world_unit(&start())
 }
 
 impl Elevation for Hill {
@@ -410,7 +410,7 @@ fn a_flight_on_the_globe_eases_onto_the_ground() {
     frames(&mut map, clock + Duration::from_millis(990), Duration::from_millis(10), |_, _| {});
 
     assert!(!map.snapshot().transition_in_progress);
-    let camera = map.transform_state().camera_options(None);
+    let camera = map.transform_state().camera_options();
     let center = camera.center.unwrap();
     assert_abs_diff_eq!(destination().latitude(), center.latitude(), epsilon = 1e-9);
     assert_abs_diff_eq!(destination().longitude(), center.longitude(), epsilon = 1e-9);
@@ -451,4 +451,45 @@ fn an_overshooting_ease_climbs_onto_the_ground_without_a_jump() {
     });
     assert_abs_diff_eq!(target, self::ground(&map).0, epsilon = 1e-6);
     assert!(largest < 60.0, "{largest} m in one frame");
+}
+
+/// Removing terrain restores the saved camera clamped against the current
+/// limits, so a bearing limit tightened while terrain held the camera north
+/// cannot be bypassed when terrain turns off.
+#[test]
+fn removing_terrain_clamps_restored_pose_against_current_limits() {
+    let run_loop = Queue::<()>::new();
+    let high = flat(Some(5_000.0), 5_000.0);
+    let mut map = pitchable(STYLE, &run_loop);
+    map.set_center_clamped_to_ground(false);
+    map.set_camera_settings(&crate::camera::CameraSettingsOptions {
+        max_pitch: Some(crate::camera::PitchLimit::Fixed(60.0)),
+        bearing: Some(crate::camera::BearingLimit::LockedBelow { min_zoom: 13.9, bearing: 0.0 }),
+        ..Default::default()
+    })
+    .unwrap();
+    // Start just above the 13.9 bearing-lock threshold at 45° bearing; a 5 km
+    // terrain surface raises the eye (lowering zoom below 13.9), which locks
+    // the visible camera north while caching the requested 45° pose.
+    map.jump_to(&CameraOptions {
+        center: Some(start()),
+        zoom: Some(14.0),
+        bearing: Some(45.0),
+        pitch: Some(60.0),
+        ..Default::default()
+    });
+    assert_abs_diff_eq!(map.snapshot().view.camera.bearing, 45.0, epsilon = 1e-6);
+    report(&mut map, ground_event(&high));
+    assert!(map.snapshot().view.camera.zoom < 13.9, "terrain eye-raising should lower zoom below 13.9");
+    assert_abs_diff_eq!(map.snapshot().view.camera.bearing, 0.0, epsilon = 1e-6);
+
+    // Tighten the lock before removing terrain and restoring the desired pose.
+    map.set_camera_settings(&crate::camera::CameraSettingsOptions {
+        bearing: Some(crate::camera::BearingLimit::NORTH_UP),
+        ..Default::default()
+    })
+    .unwrap();
+    map.edit_style(|style| style.set_root_property_json("terrain", "null")).unwrap();
+    map.process_events();
+    assert_abs_diff_eq!(map.snapshot().view.camera.bearing, 0.0, epsilon = 1e-6);
 }

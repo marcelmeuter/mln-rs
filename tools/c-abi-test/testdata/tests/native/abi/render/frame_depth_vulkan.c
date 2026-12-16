@@ -26,10 +26,10 @@ static const char block_style[] =
   "\"fill-extrusion-height\":30}}],"
   "\"transition\":{\"duration\":0,\"delay\":0}}";
 
-// The depth that `projection` gives the point of the camera's center at
+// The depth that `transform` gives the point of the camera's center at
 // `altitude` meters.
 static double depth_at_center(
-  const mln_frame_projection* projection, mln_lat_lng center, double altitude
+  const mln_frame_transform* transform, mln_lat_lng center, double altitude
 ) {
   const double pi = 3.14159265358979323846;
   const double latitude = center.latitude * pi / 180.0;
@@ -37,7 +37,7 @@ static double depth_at_center(
     (center.longitude + 180.0) / 360.0,
     (1.0 - log(tan(pi / 4.0 + latitude / 2.0)) / pi) / 2.0, altitude, 1.0
   };
-  const mln_mat4* matrix = &projection->matrix;
+  const mln_mat4* matrix = &transform->matrix;
   const mln_vec4* columns[4] = {&matrix->x, &matrix->y, &matrix->z, &matrix->w};
   double clip[4] = {0};
   for (int column = 0; column < 4; column += 1) {
@@ -68,12 +68,12 @@ static void a_rings_depth_images_hold_the_frames_depth(void) {
   };
   update.camera.fields = MLN_CAMERA_OPTION_CENTER | MLN_CAMERA_OPTION_ZOOM |
                          MLN_CAMERA_OPTION_BEARING | MLN_CAMERA_OPTION_ROLL |
-                         MLN_CAMERA_OPTION_PADDING;
+                         MLN_CAMERA_OPTION_FOCUS;
   update.camera.center = center;
   update.camera.zoom = 16.0;
   update.camera.bearing = 20.0;
   update.camera.roll = 10.0;
-  update.camera.padding = (mln_edge_insets){.top = 10.0, .left = 6.0};
+  update.camera.focus = (mln_focus){.x = 0.6, .y = 0.4};
   MLN_TEST_AWAIT_OK(
     mln_map_update_camera(map, &update, &completion.descriptor, NULL)
   );
@@ -82,8 +82,9 @@ static void a_rings_depth_images_hold_the_frames_depth(void) {
   mln_acquired_frame frame = mln_test_render_and_acquire(&fixture, 1);
   mln_render_frame_result result = {.size = sizeof(result)};
   MLN_TEST_OK(mln_acquired_frame_get_result(frame, &result, NULL));
-  mln_vulkan_texture_frame texture = {.size = sizeof(texture)};
-  MLN_TEST_OK(mln_acquired_frame_get_vulkan_texture(frame, &texture, NULL));
+  const mln_vulkan_texture_frame texture =
+    mln_test_frame_texture(frame, MLN_ACQUIRED_FRAME_TEXTURE_KIND_VULKAN)
+      .vulkan;
   mln_test_graphics_texture* depth =
     mln_test_render_fixture_depth_texture(
       &fixture, mln_test_frame_info(frame).slot
@@ -99,7 +100,7 @@ static void a_rings_depth_images_hold_the_frames_depth(void) {
   // The readback needs the session idle.
   MLN_TEST_RENDER_AWAIT(
     MLN_STATUS_OK, &fixture,
-    mln_render_session_barrier(fixture.session, &completion.descriptor, NULL)
+    mln_map_render_barrier(fixture.map, &completion.descriptor, NULL)
   );
 
   static float depths[side * side];
@@ -107,12 +108,12 @@ static void a_rings_depth_images_hold_the_frames_depth(void) {
     mln_test_graphics_depth_texture_read(depth, depths, side * side),
     mln_test_graphics_last_error()
   );
-  const mln_frame_projection* projection = &result.frame_projection;
+  const mln_frame_transform* transform = &result.frame_transform;
   TEST_ASSERT_EQUAL_UINT32(
-    MLN_CLIP_DEPTH_RANGE_ZERO_TO_ONE, projection->clip_depth_range
+    MLN_CLIP_DEPTH_RANGE_ZERO_TO_ONE, transform->clip_depth_range
   );
-  const double roof = depth_at_center(projection, center, height);
-  TEST_ASSERT_TRUE(roof > 0.0 && roof < projection->far_depth);
+  const double roof = depth_at_center(transform, center, height);
+  TEST_ASSERT_TRUE(roof > 0.0 && roof < transform->far_depth);
   for (size_t index = 0; index < side * side; index += 1) {
     TEST_ASSERT_DOUBLE_WITHIN(1e-4, roof, depths[index]);
   }
@@ -162,6 +163,7 @@ static void an_attach_rejects_depth_that_the_ring_cannot_take(void) {
         .get_instance_proc_addr = context.vulkan_get_instance_proc_addr,
         .get_device_proc_addr = context.vulkan_get_device_proc_addr,
       },
+      .enabled_features = context.vulkan_device_features,
     },
   };
   mln_gpu_device device = MLN_HANDLE_NULL;
@@ -200,36 +202,34 @@ static void an_attach_rejects_depth_that_the_ring_cannot_take(void) {
     .depth_format = depth_info.format,
     .depth_final_layout = depth_info.vulkan_final_layout,
   };
-  const mln_render_session_attach_options options = {
-    .size = sizeof(mln_render_session_attach_options),
+  const mln_render_attach_options options = {
+    .size = sizeof(mln_render_attach_options),
     .driver = MLN_RENDER_DRIVER_CORE_WORKER,
   };
   const mln_completion discard = mln_test_discard_completion();
-  mln_render_session session = MLN_HANDLE_NULL;
   // Two images, but one depth image.
   target.data.vulkan_borrowed_textures.texture_count = 2;
   TEST_ASSERT_EQUAL_INT32(
     MLN_STATUS_INVALID_ARGUMENT,
-    mln_map_attach(map, &target, device, &options, &session, &discard, NULL)
+    mln_map_attach_target(map, &target, device, &options, &discard, NULL)
   );
   // A depth format that is no depth and stencil format.
   target.data.vulkan_borrowed_textures.texture_count = 1;
   target.data.vulkan_borrowed_textures.depth_format = VK_FORMAT_D16_UNORM;
   TEST_ASSERT_EQUAL_INT32(
     MLN_STATUS_UNSUPPORTED,
-    mln_map_attach(map, &target, device, &options, &session, &discard, NULL)
+    mln_map_attach_target(map, &target, device, &options, &discard, NULL)
   );
   // A borrowed ring keeps depth in the host's images only.
   target.data.vulkan_borrowed_textures.depth_format = depth_info.format;
-  mln_render_session_attach_options keeping = options;
+  mln_render_attach_options keeping = options;
   keeping.keep_depth = true;
   TEST_ASSERT_EQUAL_INT32(
     MLN_STATUS_UNSUPPORTED,
-    mln_map_attach(map, &target, device, &keeping, &session, &discard, NULL)
+    mln_map_attach_target(map, &target, device, &keeping, &discard, NULL)
   );
-  TEST_ASSERT_EQUAL_UINT64(MLN_HANDLE_NULL, session);
 
-  mln_gpu_device_release(device);
+  mln_handle_dispose(device, NULL);
   mln_test_graphics_texture_destroy(depth);
   mln_test_graphics_texture_destroy(other_color);
   mln_test_graphics_texture_destroy(color);

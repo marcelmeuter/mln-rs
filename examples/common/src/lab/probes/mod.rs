@@ -7,6 +7,7 @@ mod landmarks;
 mod live_location;
 mod open_now;
 mod roof_gallery;
+mod starfield;
 mod street_names;
 mod true_width;
 mod weather;
@@ -20,6 +21,7 @@ pub(crate) fn all_probes() -> Vec<Box<dyn Probe>> {
         Box::new(landmarks::LandmarksProbe::default()),
         Box::new(live_location::LiveLocationProbe::default()),
         Box::new(weather::WeatherProbe::default()),
+        Box::new(starfield::StarfieldProbe::default()),
         Box::new(image_effects::ImageEffectsProbe::default()),
         Box::new(true_width::TrueWidthProbe::default()),
         Box::new(data_driven::DataDrivenProbe::default()),
@@ -82,6 +84,9 @@ mod tests {
         effects.look = "watercolor".to_owned();
         Style::from_json(style_reg, &effects.build_style_json()).expect("image-effects watercolor style parses");
 
+        let sky = starfield::StarfieldProbe::default();
+        Style::from_json(style_reg, &sky.build_style_json()).expect("night sky style parses");
+
         let gallery = roof_gallery::RoofGalleryProbe::default();
         Style::from_json(style_reg, &gallery.build_style_json()).expect("roof-gallery style parses");
 
@@ -110,12 +115,11 @@ mod tests {
         let puck = live_location::LiveLocationProbe::default();
         style.add_layer_json(&puck.puck_layer_json(), None).expect("location puck layer parses");
 
-        // `weather`: verifies all four presets parse against `org.maplibre.particle-overlay`.
-        let mut weather = weather::WeatherProbe::default();
-        for effect in ["rain", "snow", "embers", "leaves"] {
-            weather.effect = effect.to_owned();
-            let mut s = Style::from_json(style_reg, r#"{"version":8,"sources":{},"layers":[]}"#).expect("base style");
-            s.add_layer_json(&weather.layer_json(), None).unwrap_or_else(|e| panic!("weather '{effect}' parses: {e}"));
+        // `weather`: verifies every preset's layers parse against `org.maplibre.particle-overlay`
+        // and live together in one style.
+        let weather = weather::WeatherProbe::default();
+        for json in weather.layers_json() {
+            style.add_layer_json(&json, None).unwrap_or_else(|e| panic!("weather layer parses: {e}\n{json}"));
         }
     }
 
@@ -146,25 +150,24 @@ mod tests {
     fn live_location_ticks_smoothly_and_unlocks_on_pan() {
         use mln_engine::camera::CameraUpdateMode;
         use mln_engine::map::{CameraChange, CameraChangeMode, CameraChangeSource, CameraParts};
-        use mln_runtime::{MapOptions, Runtime, RuntimeOptions};
+        use mln_engine::{Context, ContextOptions, MapOptions};
 
         use crate::lab::{ControlKind, ControlValue, Lab, LabEffect};
 
-        let runtime = Runtime::new(&RuntimeOptions::default()).expect("runtime starts");
-        let (map, created) = runtime.create_map(MapOptions::default()).expect("create map");
-        created.wait().expect("map created");
+        let context = Context::with_registry(&ContextOptions::default(), registry()).expect("context starts");
+        let mut map = context.create_map(MapOptions::default()).expect("create map");
 
         let mut lab = Lab::new();
-        let _ = lab.select_probe(Some("live-location"), &map);
+        let _ = lab.select_probe(Some("live-location"), &mut map);
 
         // Entering Heading mode enables center-anchored zoom and eases onto the puck.
-        let effects = lab.set_control("follow", ControlValue::String("heading".to_owned()), &map);
+        let effects = lab.set_control("follow", ControlValue::String("heading".to_owned()), &mut map);
         assert!(effects.iter().any(|e| matches!(e, LabEffect::SetCenterAnchoredZoom(true))));
         assert!(effects.iter().any(|e| matches!(e, LabEffect::Camera(u) if u.mode == CameraUpdateMode::Ease)));
 
         // After the short recenter ease finishes, a single 16 ms frame steps smoothly with Jump.
-        let _ = lab.tick(300.0, &map);
-        let frame_effects = lab.tick(16.0, &map);
+        let _ = lab.tick(300.0, &mut map);
+        let frame_effects = lab.tick(16.0, &mut map);
         assert!(
             frame_effects.iter().any(|e| matches!(e, LabEffect::Camera(u) if u.mode == CameraUpdateMode::Jump)),
             "expected per-frame Jump camera update in Heading mode"
@@ -188,8 +191,9 @@ mod tests {
             mode: CameraChangeMode::Immediate,
             source: CameraChangeSource::Gesture,
             parts: CameraParts { zoom: true, ..CameraParts::default() },
+            ..CameraChange::default()
         };
-        let zoom_effects = lab.on_camera_change(zoom_change, &map);
+        let zoom_effects = lab.on_camera_change(zoom_change, &mut map);
         assert!(zoom_effects.is_empty());
         assert_eq!(follow_value(&lab), "heading");
 
@@ -198,8 +202,9 @@ mod tests {
             mode: CameraChangeMode::Immediate,
             source: CameraChangeSource::Gesture,
             parts: CameraParts { bearing: true, ..CameraParts::default() },
+            ..CameraChange::default()
         };
-        let _ = lab.on_camera_change(rotate_change, &map);
+        let _ = lab.on_camera_change(rotate_change, &mut map);
         assert_eq!(follow_value(&lab), "follow");
 
         // Pan gesture disengages Follow back to Free and restores focal-point zoom.
@@ -207,8 +212,9 @@ mod tests {
             mode: CameraChangeMode::Immediate,
             source: CameraChangeSource::Gesture,
             parts: CameraParts { pan: true, ..CameraParts::default() },
+            ..CameraChange::default()
         };
-        let pan_effects = lab.on_camera_change(pan_change, &map);
+        let pan_effects = lab.on_camera_change(pan_change, &mut map);
         assert!(pan_effects.iter().any(|e| matches!(e, LabEffect::SetCenterAnchoredZoom(false))));
         assert_eq!(follow_value(&lab), "free");
     }

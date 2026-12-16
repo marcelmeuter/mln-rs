@@ -145,16 +145,16 @@ static void events_and_their_completion_run_in_push_order(void) {
   const mln_completion styled = dispatched_completion(
     queue.handle, record_generation, &log, release_completion
   );
-  MLN_TEST_OK(
-    mln_map_set_style_json(map, mln_test_background_style_json, &styled, NULL)
-  );
+  MLN_TEST_OK(mln_map_set_style(
+    map, MLN_TEST_JSON_TEXT(mln_test_background_style_json), &styled, NULL
+  ));
   dispatch_until(queue.handle, &log, 'c');
   TEST_ASSERT_EQUAL_STRING("ECc", log.kinds);
   TEST_ASSERT_NOT_EQUAL_UINT64(0, log.generations[0]);
   TEST_ASSERT_EQUAL_UINT64(log.generations[0], log.generations[1]);
 
   MLN_TEST_AWAIT_OK(
-    mln_runtime_clear_event_handler(runtime, &completion.descriptor, NULL)
+    mln_runtime_set_event_handler(runtime, NULL, &completion.descriptor, NULL)
   );
   dispatch_until(queue.handle, &log, 'r');
   TEST_ASSERT_EQUAL_STRING("ECcr", log.kinds);
@@ -171,7 +171,14 @@ static void pass_request(
 ) {
   (void)request;
   record(user_data, 'P', 0);
-  (void)mln_resource_request_pass_through(handle, NULL);
+  (void)mln_resource_request_complete(
+    handle,
+    &(mln_resource_response){
+      .size = sizeof(mln_resource_response),
+      .status = MLN_RESOURCE_RESPONSE_STATUS_PASS_THROUGH
+    },
+    NULL
+  );
 }
 
 static void release_provider(void* user_data) { record(user_data, 'r', 0); }
@@ -200,7 +207,7 @@ static void releasing_the_queue_abandons_pending_calls_and_releases(void) {
     mln_test_await_loading_failure(runtime, map, message, sizeof(message))
   );
   TEST_ASSERT_NOT_NULL(strstr(message, "released without a response"));
-  MLN_TEST_OK(mln_test_clear_resource_provider(runtime));
+  MLN_TEST_OK(mln_test_set_resource_provider(runtime, NULL));
   TEST_ASSERT_EQUAL_size_t(0, log.count);
   TEST_ASSERT_EQUAL_INT(0, atomic_load(&log.off_thread));
 
@@ -238,7 +245,8 @@ static void reenter(void* user_data, const mln_completion_result* result) {
   mln_test_thread_join(thread);
   const mln_completion later =
     dispatched_completion(state->queue, record_later, state, NULL);
-  state->submitted = mln_map_cancel_camera_transitions(state->map, &later, NULL);
+  state->submitted =
+    mln_map_cancel_camera_transitions(state->map, NULL, &later, NULL);
   // A later completion on the map follows the queued one.
   state->fenced = mln_test_map_fence(state->map);
 }
@@ -253,7 +261,7 @@ static void a_dispatch_inside_a_call_is_busy(void) {
   state.map = mln_test_create_map(runtime);
   const mln_completion first =
     dispatched_completion(queue.handle, reenter, &state, NULL);
-  MLN_TEST_OK(mln_map_cancel_camera_transitions(state.map, &first, NULL));
+  MLN_TEST_OK(mln_map_cancel_camera_transitions(state.map, NULL, &first, NULL));
   MLN_TEST_OK(mln_test_map_fence(state.map));
 
   MLN_TEST_OK(mln_delivery_queue_dispatch(queue.handle, NULL));
@@ -275,7 +283,7 @@ static void release_the_queue(
 ) {
   reentry* state = user_data;
   record(&state->log, result->status == MLN_STATUS_OK ? 'A' : 'F', 0);
-  mln_delivery_queue_release(state->queue);
+  mln_handle_dispose(state->queue, NULL);
 }
 
 static void release_first(void* user_data) {
@@ -308,8 +316,8 @@ static void a_call_that_releases_the_queue_abandons_the_rest(void) {
   );
   const mln_completion second =
     dispatched_completion(queue.handle, record_second, &state, release_second);
-  MLN_TEST_OK(mln_map_cancel_camera_transitions(map, &first, NULL));
-  MLN_TEST_OK(mln_map_cancel_camera_transitions(map, &second, NULL));
+  MLN_TEST_OK(mln_map_cancel_camera_transitions(map, NULL, &first, NULL));
+  MLN_TEST_OK(mln_map_cancel_camera_transitions(map, NULL, &second, NULL));
   MLN_TEST_OK(mln_test_map_fence(map));
 
   MLN_TEST_OK(mln_delivery_queue_dispatch(queue.handle, NULL));
@@ -335,8 +343,8 @@ static void dispose_owners(
 ) {
   disposing_owner* owner = user_data;
   record(&owner->log, result->status == MLN_STATUS_OK ? 'C' : 'F', 0);
-  owner->map_disposed = mln_map_dispose(owner->map, NULL);
-  owner->runtime_disposed = mln_runtime_dispose(owner->runtime, NULL);
+  owner->map_disposed = mln_handle_dispose(owner->map, NULL);
+  owner->runtime_disposed = mln_handle_dispose(owner->runtime, NULL);
 }
 
 static void a_call_may_dispose_its_owners(void) {
@@ -356,13 +364,15 @@ static void a_call_may_dispose_its_owners(void) {
   };
   MLN_TEST_OK(mln_test_set_resource_provider(owner.runtime, &provider));
   owner.map = MLN_HANDLE_NULL;
-  const mln_map_options map_options = mln_test_map_options();
+  const mln_map_create_options map_options = mln_test_map_options();
   MLN_TEST_OK(
     mln_test_map_create_status(owner.runtime, &map_options, &owner.map)
   );
   const mln_completion completion =
     dispatched_completion(queue.handle, dispose_owners, &owner, NULL);
-  MLN_TEST_OK(mln_map_cancel_camera_transitions(owner.map, &completion, NULL));
+  MLN_TEST_OK(
+    mln_map_cancel_camera_transitions(owner.map, NULL, &completion, NULL)
+  );
 
   dispatch_until(queue.handle, &owner.log, 'r');
   MLN_TEST_OK(owner.map_disposed);
@@ -404,8 +414,8 @@ static void a_camera_end_handler_runs_its_end_then_its_release(void) {
   MLN_TEST_AWAIT_OK(
     mln_map_update_camera(map, &update, &completion.descriptor, NULL)
   );
-  MLN_TEST_AWAIT_OK(mln_map_cancel_camera_transitions_with_id(
-    map, 7, &completion.descriptor, NULL
+  MLN_TEST_AWAIT_OK(mln_map_cancel_camera_transitions(
+    map, &(const uint64_t){7}, &completion.descriptor, NULL
   ));
   dispatch_until(queue.handle, &log, 'r');
   TEST_ASSERT_EQUAL_STRING("Er", log.kinds);

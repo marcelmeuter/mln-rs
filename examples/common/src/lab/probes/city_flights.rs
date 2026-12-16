@@ -1,7 +1,7 @@
 //! Showcase: "City flights" (Camera API).
 //!
 //! Scenic flights between world landmarks with selectable camera motion
-//! (Fly, Ease, Jump) and live-synced camera angle sliders.
+//! (Fly, Ease, Jump).
 
 use std::time::Duration;
 
@@ -9,9 +9,7 @@ use mln_engine::camera::{AnimationOptions, CameraOptions, CameraUpdate, CameraUp
 use mln_engine::geo::EdgeInsets;
 use mln_style::geo::{LatLng, LatLngBounds};
 
-use crate::lab::{
-    CameraField, Control, ControlValue, HostState, LabEffect, PlaceItem, Probe, ProbeCx, ProbeMeta, SegmentOption,
-};
+use crate::lab::{Control, ControlValue, HostState, LabEffect, PlaceItem, Probe, ProbeCx, ProbeMeta, SegmentOption};
 
 pub(crate) struct CityFlightsProbe {
     motion: String,
@@ -25,15 +23,6 @@ impl Default for CityFlightsProbe {
 }
 
 impl CityFlightsProbe {
-    fn jump_camera(cx: &mut ProbeCx<'_>, options: CameraOptions) {
-        cx.camera(CameraUpdate {
-            mode: CameraUpdateMode::Jump,
-            camera: options,
-            animation: AnimationOptions::default(),
-            phase: GesturePhase::None,
-        });
-    }
-
     fn camera_mode(&self) -> (CameraUpdateMode, AnimationOptions, Option<u64>) {
         match self.motion.as_str() {
             "ease" => (CameraUpdateMode::Ease, AnimationOptions::new(Duration::from_millis(1200)), Some(1200)),
@@ -69,14 +58,13 @@ impl Probe for CityFlightsProbe {
             id: "city-flights",
             title: "City flights",
             icon: "compass",
-            description: "Fly between landmarks and adjust live camera angles.",
+            description: "Fly between world landmarks in different camera motions.",
             needs_tap: false,
             owns_style: false,
         }
     }
 
-    fn controls(&self, host: &HostState) -> Vec<Control> {
-        let cam = host.camera;
+    fn controls(&self, _host: &HostState) -> Vec<Control> {
         vec![
             Control::segmented(
                 "motion",
@@ -100,11 +88,6 @@ impl Probe for CityFlightsProbe {
                 ],
                 self.active_place.clone(),
             ),
-            Control::slider("pitch", "Tilt", cam.pitch, 0.0, 85.0, 1.0, "°").with_live(CameraField::Pitch),
-            Control::slider("bearing", "Bearing", cam.bearing, -180.0, 180.0, 1.0, "°").with_live(CameraField::Bearing),
-            Control::slider("roll", "Roll", cam.roll, -45.0, 45.0, 1.0, "°").with_live(CameraField::Roll),
-            Control::slider("fov", "Field of view", cam.fov, 20.0, 70.0, 1.0, "°").with_live(CameraField::Fov),
-            Control::switch("free-bearing", "Free bearing on globe", host.free_bearing),
         ]
     }
 
@@ -133,7 +116,7 @@ impl Probe for CityFlightsProbe {
                             let (mode, _, duration_ms) = self.camera_mode();
                             cx.emit(LabEffect::FitBounds {
                                 bounds: LatLngBounds::hull(sw, ne),
-                                padding: EdgeInsets::new(48.0, 48.0, 48.0, 48.0),
+                                margin: EdgeInsets::new(48.0, 48.0, 48.0, 48.0),
                                 mode,
                                 duration_ms,
                             });
@@ -141,21 +124,6 @@ impl Probe for CityFlightsProbe {
                     }
                     _ => {}
                 }
-            }
-            ("pitch", ControlValue::Number(v)) => {
-                Self::jump_camera(cx, CameraOptions { pitch: Some(v), ..Default::default() });
-            }
-            ("bearing", ControlValue::Number(v)) => {
-                Self::jump_camera(cx, CameraOptions { bearing: Some(v), ..Default::default() });
-            }
-            ("roll", ControlValue::Number(v)) => {
-                Self::jump_camera(cx, CameraOptions { roll: Some(v), ..Default::default() });
-            }
-            ("fov", ControlValue::Number(v)) => {
-                Self::jump_camera(cx, CameraOptions { fov: Some(v), ..Default::default() });
-            }
-            ("free-bearing", ControlValue::Bool(on)) => {
-                cx.emit(LabEffect::SetFreeBearing(on));
             }
             _ => {}
         }

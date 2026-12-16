@@ -80,7 +80,9 @@ fn drawn_triangles(vertices: &[FillLayoutVertex], indexes: &[u16], segments: &[S
         while i + 3 <= segment.index_offset + segment.index_length {
             let mut triangle: Triangle = [0; 6];
             for k in 0..3 {
-                let position = vertices[segment.vertex_offset + usize::from(indexes[i + k])].a1;
+                let index = usize::from(indexes[i + k]);
+                assert!(index < segment.vertex_length, "an index past its segment's vertices");
+                let position = vertices[segment.vertex_offset + index].a1;
                 triangle[k * 2] = position[0];
                 triangle[k * 2 + 1] = position[1];
             }
@@ -165,11 +167,12 @@ fn the_globe_subdivides_pretessellated_polygons() {
 }
 
 #[test]
-fn a_subdivided_polygon_beyond_the_index_limit_keeps_its_granularity() {
+fn a_subdivided_polygon_beyond_the_index_limit_splits_across_segments() {
     // A comb of 400 teeth hanging from a thin bar: 800 vertical edges each
     // crossing 127 cell rows need more vertices than a 16-bit index space
-    // holds, so the fill spreads them over several segments rather than
-    // coarsening them.
+    // holds, so the fill spreads them over several segments, each within its
+    // indexes, which together draw every triangle and outline of the
+    // polygon subdivided at the granularity it asks for, once.
     const TEETH: i16 = 400;
     const STEP: i16 = EXTENT_I16 / (TEETH * 2);
     const BAR: i16 = EXTENT_I16 - STEP;

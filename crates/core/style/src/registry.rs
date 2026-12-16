@@ -6,13 +6,13 @@ use std::sync::Arc;
 
 use crate::collections::VecMap;
 use crate::conversion::{Convertible, Error};
-use crate::crs::{Crs, WorldMapping};
+use crate::crs::WorldMapping;
 use crate::expression::{Dependency, Functions};
 use crate::feature::Value;
 use crate::layer::{ErasedStyleLayerType, Layer, SourceKind};
 use crate::log_target;
-use crate::member::{self, ErasedMember, Place};
-use crate::projection::Projection;
+use crate::member::{ErasedMember, Place};
+use crate::projection::{MapProjection, Projection};
 use crate::source::ErasedStyleSourceType;
 
 /// The expression functions, layer types, source types and extension
@@ -21,11 +21,11 @@ use crate::source::ErasedStyleSourceType;
 /// can name.
 pub struct StyleRegistry {
     functions: Arc<Functions>,
-    layer_types: VecMap<&'static str, &'static dyn ErasedStyleLayerType>,
-    source_types: VecMap<&'static str, &'static dyn ErasedStyleSourceType>,
+    layer_types: VecMap<Arc<str>, Arc<dyn ErasedStyleLayerType>>,
+    source_types: VecMap<Arc<str>, Arc<dyn ErasedStyleSourceType>>,
     root_members: VecMap<Arc<str>, Arc<dyn ErasedMember>>,
     layer_members: VecMap<Arc<str>, Arc<dyn ErasedMember>>,
-    projections: VecMap<String, WorldMapping>,
+    projections: VecMap<String, MapProjection>,
 }
 
 /// A member's JSON value, and its parsed value + expression dependencies where
@@ -34,25 +34,24 @@ pub(crate) type MemberValue = (Value, Option<(Arc<dyn std::any::Any + Send + Syn
 
 impl StyleRegistry {
     /// The registry of `functions`, `layer_types`, `source_types`, `members`
-    /// and `projections`, each projection with the one mapping that every
-    /// map drawn in it shares. A type or a projection is known by its name,
-    /// and a member by its place and name: of two of one name, the first
-    /// counts.
+    /// and `projections`, each projection with the one entry that every map
+    /// drawn in it shares. A type or a projection is known by its name, and a
+    /// member by its place and name: of two of one name, the first counts.
     #[must_use]
     pub fn new(
         functions: Arc<Functions>,
-        layer_types: impl IntoIterator<Item = &'static dyn ErasedStyleLayerType>,
-        source_types: impl IntoIterator<Item = &'static dyn ErasedStyleSourceType>,
+        layer_types: impl IntoIterator<Item = Arc<dyn ErasedStyleLayerType>>,
+        source_types: impl IntoIterator<Item = Arc<dyn ErasedStyleSourceType>>,
         members: impl IntoIterator<Item = Arc<dyn ErasedMember>>,
-        projections: impl IntoIterator<Item = Arc<Crs>>,
+        projections: impl IntoIterator<Item = MapProjection>,
     ) -> Self {
         let mut layers_by_name = VecMap::new();
         for layer_type in layer_types {
-            layers_by_name.entry(layer_type.info().name).or_insert(layer_type);
+            layers_by_name.entry(Arc::from(layer_type.name())).or_insert(layer_type);
         }
         let mut sources_by_name = VecMap::new();
         for source_type in source_types {
-            sources_by_name.entry(source_type.info().name).or_insert(source_type);
+            sources_by_name.entry(Arc::from(source_type.info().name())).or_insert(source_type);
         }
         let (mut root_members, mut layer_members) = (VecMap::new(), VecMap::new());
         for member in members {
@@ -63,8 +62,8 @@ impl StyleRegistry {
             by_name.entry(Arc::from(member.name())).or_insert(member);
         }
         let mut projections_by_name = VecMap::new();
-        for crs in projections {
-            projections_by_name.entry(crs.name.clone()).or_insert_with(|| WorldMapping::new(crs));
+        for projection in projections {
+            projections_by_name.entry(projection.name().to_owned()).or_insert(projection);
         }
         StyleRegistry {
             functions,
@@ -77,8 +76,9 @@ impl StyleRegistry {
     }
 
     /// The built-in expression functions, the style halves of the built-in
-    /// layer and source types, and the `identity` projection, for this
-    /// crate's tests, which can't reach `mln_builtins::registry`.
+    /// layer and source types, and the built-in projections (`mercator`,
+    /// `vertical-perspective`, `identity`), for this crate's tests, which can't
+    /// reach `mln_builtins::registry`.
     #[cfg(test)]
     pub(crate) fn with_builtins() -> Arc<Self> {
         use crate::layer::style_entry;
@@ -108,7 +108,7 @@ impl StyleRegistry {
             style_source_entry::<GeoJsonSourceType>(),
             style_source_entry::<ImageSourceType>(),
         ];
-        let projections = [Arc::new(Crs::identity())];
+        let projections = [MapProjection::mercator(), MapProjection::vertical_perspective(), MapProjection::identity()];
         Arc::new(StyleRegistry::new(Functions::with_builtins(), layer_types, source_types, [], projections))
     }
 
@@ -118,38 +118,42 @@ impl StyleRegistry {
     }
 
     #[must_use]
-    pub fn layer_type(&self, name: &str) -> Option<&'static dyn ErasedStyleLayerType> {
-        self.layer_types.get(name).copied()
+    pub fn layer_type(&self, name: &str) -> Option<Arc<dyn ErasedStyleLayerType>> {
+        self.layer_types.get(name).cloned()
     }
 
     /// The layer types, in name order.
-    pub fn layer_types(&self) -> impl Iterator<Item = &'static dyn ErasedStyleLayerType> + '_ {
-        self.layer_types.values().copied()
+    pub fn layer_types(&self) -> impl Iterator<Item = Arc<dyn ErasedStyleLayerType>> + '_ {
+        self.layer_types.values().cloned()
     }
 
     #[must_use]
-    pub fn source_type(&self, name: &str) -> Option<&'static dyn ErasedStyleSourceType> {
-        self.source_types.get(name).copied()
+    pub fn source_type(&self, name: &str) -> Option<&dyn ErasedStyleSourceType> {
+        self.source_types.get(name).map(|source_type| &**source_type)
     }
 
     /// The source types, in name order.
-    pub fn source_types(&self) -> impl Iterator<Item = &'static dyn ErasedStyleSourceType> + '_ {
-        self.source_types.values().copied()
+    pub fn source_types(&self) -> impl Iterator<Item = Arc<dyn ErasedStyleSourceType>> + '_ {
+        self.source_types.values().cloned()
     }
 
-    /// The mapping of the registered projection `name`, which a style's
-    /// `projection.type` can name.
+    /// The registered projection `name`, which a style's `projection.type` can
+    /// name.
     #[must_use]
-    pub fn projection(&self, name: &str) -> Option<&WorldMapping> {
+    pub fn projection(&self, name: &str) -> Option<&MapProjection> {
         self.projections.get(name)
     }
 
-    /// How lng/lat maps to the world square of a style drawn in
-    /// `projection`: the mapping of the registered projection it names, if
-    /// the registry has it, else Mercator's.
+    /// How lng/lat maps to the world square of a style drawn in `projection`:
+    /// the planar mapping of the projection it names, if the registry has it,
+    /// else Mercator's.
     #[must_use]
     pub fn world(&self, projection: &Projection) -> WorldMapping {
-        projection.registered_name().and_then(|name| self.projection(name)).cloned().unwrap_or_default()
+        projection
+            .plain_name()
+            .and_then(|name| self.projection(name))
+            .map(|projection| projection.world().clone())
+            .unwrap_or_default()
     }
 
     /// The extension member `name` at `place`, if the registry has it.
@@ -178,7 +182,7 @@ impl StyleRegistry {
         if value.is_undefined() {
             return Ok(None);
         }
-        let json = member::to_value(value);
+        let json = value.to_owned_value();
         let Some(member) = self.member(place, name) else {
             let at = match place {
                 Place::Root => "the style's root",

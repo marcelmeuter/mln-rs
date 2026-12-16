@@ -151,7 +151,8 @@ impl ExprOverloadDesc {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ExprCamera {
     pub zoom: f64,
-    /// Bearing in degrees clockwise from north.
+    /// Bearing in degrees clockwise from north, or from a registered
+    /// projection's y axis.
     pub bearing: f64,
     /// Pitch in degrees from nadir.
     pub pitch: f64,

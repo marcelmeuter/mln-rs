@@ -139,8 +139,6 @@ macro_rules! gradient_sdf_vertex {
             feature_rows!($rows),
             row_constants!(),
             r"
-// The key's DEVICE_PIXEL_RATIO, which the pipeline sets.
-override DEVICE_PIXEL_RATIO: f32 = 1.0;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -203,7 +201,7 @@ fn main(in: VertexInput) -> VertexOutput {
     let opacity = paint_float(props.opacity, row, ROW_OPACITY, drawable.opacity_t);
     let floorwidth = paint_float(props.floorwidth, row, ROW_FLOORWIDTH, drawable.floorwidth_t);
 
-    let pixel_ratio = max(DEVICE_PIXEL_RATIO, 1e-6);
+    let pixel_ratio = max(paintParams.pixel_ratio, 1e-6);
     let antialiasing = 0.5 / pixel_ratio;
 
     let halfwidth = width / 2.0;
@@ -281,8 +279,6 @@ fn main(in: VertexInput) -> VertexOutput {
 }
 
 const LINE_GRADIENT_SDF_FRAGMENT: &str = r"
-// The key's DEVICE_PIXEL_RATIO, which the pipeline sets.
-override DEVICE_PIXEL_RATIO: f32 = 1.0;
 
 struct FragmentInput {
     @location(0) v_width2: vec2<f32>,
@@ -345,7 +341,7 @@ fn main(in: FragmentInput) -> @location(0) vec4<f32> {
     let dist = length(in.v_normal) * in.v_width2.x;
 
     // Calculate the antialiasing fade factor
-    let pixel_ratio = max(DEVICE_PIXEL_RATIO, 1e-6);
+    let pixel_ratio = max(paintParams.pixel_ratio, 1e-6);
     let blur2 = (blur + 1.0 / pixel_ratio) * in.v_gamma_scale;
     let alpha = clamp(min(dist - (in.v_width2.y - blur2), in.v_width2.x - dist) / blur2, 0.0, 1.0);
 
@@ -396,8 +392,6 @@ macro_rules! gradient_vertex {
             feature_rows!($rows),
             row_constants!(),
             r"
-// The key's DEVICE_PIXEL_RATIO, which the pipeline sets.
-override DEVICE_PIXEL_RATIO: f32 = 1.0;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -430,7 +424,7 @@ fn main(in: VertexInput) -> VertexOutput {
             feature_row!(inline),
             r"
     // Constants
-    let pixel_ratio = max(DEVICE_PIXEL_RATIO, 1e-6);
+    let pixel_ratio = max(paintParams.pixel_ratio, 1e-6);
     let antialiasing = 0.5 / pixel_ratio;
 
     // Unpack vertex data
@@ -507,8 +501,6 @@ fn main(in: VertexInput) -> VertexOutput {
 }
 
 const LINE_GRADIENT_FRAGMENT: &str = r"
-// The key's DEVICE_PIXEL_RATIO, which the pipeline sets.
-override DEVICE_PIXEL_RATIO: f32 = 1.0;
 
 struct FragmentInput {
     @location(0) v_width2: vec2<f32>,
@@ -552,7 +544,7 @@ fn main(in: FragmentInput) -> @location(0) vec4<f32> {
     let dist = length(in.v_normal) * in.v_width2.x;
 
     // Calculate the antialiasing fade factor
-    let pixel_ratio = max(DEVICE_PIXEL_RATIO, 1e-6);
+    let pixel_ratio = max(paintParams.pixel_ratio, 1e-6);
     let blur2 = (blur + 1.0 / pixel_ratio) * in.v_gamma_scale;
     let alpha = clamp(min(dist - (in.v_width2.y - blur2), in.v_width2.x - dist) / blur2, 0.0, 1.0);
 
@@ -589,8 +581,6 @@ macro_rules! pattern_vertex {
             feature_rows!($rows),
             row_constants!(),
             r"
-// The key's DEVICE_PIXEL_RATIO, which the pipeline sets.
-override DEVICE_PIXEL_RATIO: f32 = 1.0;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -631,7 +621,7 @@ fn main(in: VertexInput) -> VertexOutput {
             feature_row!(),
             r"
     let ratio = max(drawable.ratio, 1e-6);
-    let antialiasing = 0.5 / DEVICE_PIXEL_RATIO;
+    let antialiasing = 0.5 / paintParams.pixel_ratio;
     let lineDistanceScale = 2.0;
 
     let a_extrude = vec2<f32>(f32(in.data.x), f32(in.data.y)) - 128.0;
@@ -711,8 +701,6 @@ fn main(in: VertexInput) -> VertexOutput {
 }
 
 const LINE_PATTERN_FRAGMENT: &str = r"
-// The key's DEVICE_PIXEL_RATIO, which the pipeline sets.
-override DEVICE_PIXEL_RATIO: f32 = 1.0;
 
 struct FragmentInput {
     @location(0) v_width2: vec2<f32>,
@@ -794,7 +782,7 @@ fn main(in: FragmentInput) -> @location(0) vec4<f32> {
     let aspect_b = display_size_b.y / floorwidth;
 
     let dist = length(in.v_normal) * in.v_width2.x;
-    let invPixelRatio = 1.0 / max(DEVICE_PIXEL_RATIO, 1e-6);
+    let invPixelRatio = 1.0 / max(paintParams.pixel_ratio, 1e-6);
     let blur2 = (blur + invPixelRatio) * in.v_gamma_scale;
     let alpha = clamp(min(dist - (in.v_width2.y - blur2), in.v_width2.x - dist) / blur2, 0.0, 1.0);
 
@@ -854,8 +842,6 @@ macro_rules! sdf_vertex {
             feature_rows!($rows),
             row_constants!(),
             r"
-// The key's DEVICE_PIXEL_RATIO, which the pipeline sets.
-override DEVICE_PIXEL_RATIO: f32 = 1.0;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -918,7 +904,7 @@ fn main(in: VertexInput) -> VertexOutput {
     let opacity = paint_float(props.opacity, row, ROW_OPACITY, drawable.opacity_t);
     let floorwidth = paint_float(props.floorwidth, row, ROW_FLOORWIDTH, drawable.floorwidth_t);
 
-    let pixel_ratio = max(DEVICE_PIXEL_RATIO, 1e-6);
+    let pixel_ratio = max(paintParams.pixel_ratio, 1e-6);
     let antialiasing = 0.5 / pixel_ratio;
 
     let halfwidth = width / 2.0;
@@ -998,8 +984,6 @@ fn main(in: VertexInput) -> VertexOutput {
 }
 
 const LINE_SDF_FRAGMENT: &str = r"
-// The key's DEVICE_PIXEL_RATIO, which the pipeline sets.
-override DEVICE_PIXEL_RATIO: f32 = 1.0;
 
 struct FragmentInput {
     @location(0) v_width2: vec2<f32>,
@@ -1069,7 +1053,7 @@ fn main(in: FragmentInput) -> @location(0) vec4<f32> {
     let dist = length(in.v_normal) * in.v_width2.x;
 
     // Calculate the antialiasing fade factor
-    let pixel_ratio = max(DEVICE_PIXEL_RATIO, 1e-6);
+    let pixel_ratio = max(paintParams.pixel_ratio, 1e-6);
     let blur2 = (blur + 1.0 / pixel_ratio) * in.v_gamma_scale;
     let alpha = clamp(min(dist - (in.v_width2.y - blur2), in.v_width2.x - dist) / blur2, 0.0, 1.0);
 
@@ -1112,8 +1096,6 @@ macro_rules! line_vertex {
             feature_rows!($rows),
             row_constants!(),
             r"
-// The key's DEVICE_PIXEL_RATIO, which the pipeline sets.
-override DEVICE_PIXEL_RATIO: f32 = 1.0;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -1148,7 +1130,7 @@ fn main(in: VertexInput) -> VertexOutput {
             feature_row!(inline),
             r"
     let ratio = max(drawable.ratio, 1e-6);
-    let pixel_ratio = DEVICE_PIXEL_RATIO;
+    let pixel_ratio = paintParams.pixel_ratio;
     let antialiasing = (1.0 / pixel_ratio) * 0.5;
 
     // Unpack vertex data
@@ -1226,8 +1208,6 @@ fn main(in: VertexInput) -> VertexOutput {
 }
 
 const LINE_FRAGMENT: &str = r"
-// The key's DEVICE_PIXEL_RATIO, which the pipeline sets.
-override DEVICE_PIXEL_RATIO: f32 = 1.0;
 
 struct FragmentInput {
     @location(0) v_width2: vec2<f32>,
@@ -1289,8 +1269,8 @@ fn main(in: FragmentInput) -> @location(0) vec4<f32> {
     let dist = length(in.v_normal) * in.v_width2.x;
 
     // Calculate the antialiasing fade factor
-    let antialiasing = 0.5 / DEVICE_PIXEL_RATIO;
-    let blur2 = (blur + (1.0 / DEVICE_PIXEL_RATIO)) * in.v_gamma_scale;
+    let antialiasing = 0.5 / paintParams.pixel_ratio;
+    let blur2 = (blur + (1.0 / paintParams.pixel_ratio)) * in.v_gamma_scale;
     let denom = max(blur2, 1e-6);
     let alpha = clamp(min(dist - (in.v_width2.y - blur2), in.v_width2.x - dist) / denom, 0.0, 1.0);
 

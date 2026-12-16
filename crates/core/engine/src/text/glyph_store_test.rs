@@ -6,7 +6,6 @@
 
 use std::cell::{RefCell, RefMut};
 use std::collections::{BTreeSet, VecDeque};
-use std::num::NonZeroU16;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -29,7 +28,7 @@ use crate::text::font_face_engine::{FontFaceEngine, FontFaceShaper};
 use crate::text::font_stack::FontStack;
 use crate::text::glyph::{
     FontData, FontFace, Glyph, GlyphDependencies, GlyphFont, GlyphID, GlyphIDs, GlyphMetrics, GlyphRange,
-    ShapeRequests, TextOrientation, glyph_range,
+    ShapeRequests, TextOrientation, face_type, glyph_range,
 };
 use crate::text::glyph_cache::GlyphCache;
 use crate::text::local_fonts::{FontChooser, LocalGlyphRasterizer, LocalGlyphs};
@@ -63,7 +62,7 @@ fn stub_glyph(glyph_id: GlyphID) -> Glyph {
 struct CjkRasterizer;
 
 impl LocalGlyphRasterizer for CjkRasterizer {
-    fn rasterize_glyph(&self, _font_stack: &FontStack, glyph_id: GlyphID) -> Option<Glyph> {
+    fn rasterize_glyph(&self, _font_stack: &FontStack, glyph_id: GlyphID, _language: Option<&str>) -> Option<Glyph> {
         glyph_id.char().is_some_and(i18n::allows_fixed_width_glyph_generation).then(|| stub_glyph(glyph_id))
     }
 }
@@ -72,7 +71,7 @@ impl LocalGlyphRasterizer for CjkRasterizer {
 struct KatakanaRasterizer;
 
 impl LocalGlyphRasterizer for KatakanaRasterizer {
-    fn rasterize_glyph(&self, _font_stack: &FontStack, glyph_id: GlyphID) -> Option<Glyph> {
+    fn rasterize_glyph(&self, _font_stack: &FontStack, glyph_id: GlyphID, _language: Option<&str>) -> Option<Glyph> {
         (glyph_id.code == 'テ' as u16).then(|| stub_glyph(glyph_id))
     }
 }
@@ -85,7 +84,7 @@ struct EveryRasterizer {
 }
 
 impl LocalGlyphRasterizer for EveryRasterizer {
-    fn rasterize_glyph(&self, _font_stack: &FontStack, glyph_id: GlyphID) -> Option<Glyph> {
+    fn rasterize_glyph(&self, _font_stack: &FontStack, glyph_id: GlyphID, _language: Option<&str>) -> Option<Glyph> {
         let glyph = stub_glyph(glyph_id);
         let metrics =
             GlyphMetrics { advance: self.advance, is_double_resolution: self.double_resolution, ..glyph.metrics };
@@ -395,15 +394,11 @@ fn pbf_range() -> GlyphRange {
 }
 
 fn data(bytes: Arc<Vec<u8>>) -> Response {
-    let mut response = Response::new();
-    response.data = Some(bytes);
-    response
+    Response::ok(bytes)
 }
 
 fn failure(reason: Reason) -> Response {
-    let mut response = Response::new();
-    response.error = Some(Box::new(ResourceError::new(reason, "Failed by the test case")));
-    response
+    Response::error(ResourceError::new(reason, "Failed by the test case"))
 }
 
 /// Answers every request with the fixture at `path`.
@@ -620,7 +615,7 @@ fn a_response_to_an_evicted_range_is_dropped() {
 fn local_cjk_glyphs_are_drawn_as_sdfs_without_a_request() {
     for (double_resolution, radius) in [(false, 8.0), (true, 16.0)] {
         let rasterizer = EveryRasterizer { advance: 24, double_resolution };
-        let raster = rasterizer.rasterize_glyph(&test_stack(), gid('中')).unwrap();
+        let raster = rasterizer.rasterize_glyph(&test_stack(), gid('中'), None).unwrap();
         let fixture = Fixture::new(local(rasterizer), ResponseType::Asynchronous);
         fixture.respond(|resource| panic!("requested {}", resource.url));
         fixture.glyphs().set_url(GLYPHS);
@@ -692,7 +687,11 @@ impl FontFaceEngine for DeferredEngine {
     }
 }
 
-const FONT_FACE: GlyphFont = GlyphFont::face(NonZeroU16::new(7).unwrap());
+/// A font face id allocated from the process-wide table so it never collides
+/// with `FontFace::device` ids when tests share a process.
+fn font_face() -> GlyphFont {
+    face_type("test://glyph-store-test-face.ttf", "", &[])
+}
 
 /// The text the font-face tests shape.
 const FACE_TEXT: [char; 2] = ['\u{5}', '\u{6}'];
@@ -711,23 +710,23 @@ fn font_face_fixture(engine: &Arc<DeferredEngine>) -> Fixture {
         assert_eq!(resource.url, "test://face.ttf");
         Some(data(Arc::clone(&font)))
     });
-    let face = FontFace { font: FONT_FACE, ..FontFace::new("Test Stack", "test://face.ttf", vec![]) };
+    let face = FontFace { font: font_face(), ..FontFace::new("Test Stack", "test://face.ttf", vec![]) };
     fixture.glyphs().set_font_faces(Some(Arc::new(vec![face])));
     fixture
 }
 
 /// The font face's file and the shaping of `FACE_TEXT` with it.
 fn font_face_dependencies() -> GlyphDependencies {
-    let ids: GlyphIDs = [GlyphID::with_type(0, FONT_FACE)].into_iter().collect();
+    let ids: GlyphIDs = [GlyphID::with_type(0, font_face())].into_iter().collect();
     let shapes = VecMap::from([(
         test_stack(),
-        VecMap::from([((FONT_FACE, TextOrientation::Horizontal), [FACE_TEXT.to_vec()].into_iter().collect())]),
+        VecMap::from([((font_face(), TextOrientation::Horizontal), [FACE_TEXT.to_vec()].into_iter().collect())]),
     )]);
     GlyphDependencies { glyphs: VecMap::from([(test_stack(), ids)]), shapes }
 }
 
 fn face_codes(answer: &ResolvedGlyphs) -> Vec<u16> {
-    shaped(answer, FONT_FACE, &FACE_TEXT).iter().map(|glyph| glyph.code).collect()
+    shaped(answer, font_face(), &FACE_TEXT).iter().map(|glyph| glyph.code).collect()
 }
 
 #[test]
@@ -752,9 +751,9 @@ fn a_font_face_waits_for_the_engine() {
     assert_eq!((engine.loads(), engine.prepares.load(Ordering::SeqCst)), (1, 1));
     // The file's glyph 0 only marks it as a dependency; the shaped glyphs
     // are drawn.
-    assert!(glyph_of(&answer, GlyphID::with_type(0, FONT_FACE)).is_none());
+    assert!(glyph_of(&answer, GlyphID::with_type(0, font_face())).is_none());
     assert_eq!(face_codes(&answer), [5, 6]);
-    let glyph = glyph_of(&answer, GlyphID::with_type(5, FONT_FACE)).expect("the shaped glyph");
+    let glyph = glyph_of(&answer, GlyphID::with_type(5, font_face())).expect("the shaped glyph");
     assert_eq!(glyph.metrics, stub_glyph(glyph.id).metrics);
 
     // A later wait is answered at once.
@@ -787,7 +786,7 @@ fn a_font_face_whose_file_fails_is_answered_without_its_shaping() {
     let answer = fixture.answered(font_face_dependencies());
 
     assert_eq!(face_codes(&answer), Vec::<u16>::new());
-    let range = glyph_range(GlyphID::with_type(0, FONT_FACE));
+    let range = glyph_range(GlyphID::with_type(0, font_face()));
     assert_eq!(answer.failed, VecSet::from([(test_stack(), range)]));
     assert_eq!(fixture.ranges("error"), [(test_stack(), range)]);
 }
@@ -801,7 +800,7 @@ fn shaped_text_is_shared_until_its_face_loads() {
     fixture.respond(fails_first_then(b"font".to_vec()));
     engine.report(&Ok(()));
     let shaping = |answer: &ResolvedGlyphs| {
-        Arc::clone(&answer.shaping[&test_stack()][&(FONT_FACE, TextOrientation::Horizontal)][&FACE_TEXT.to_vec()])
+        Arc::clone(&answer.shaping[&test_stack()][&(font_face(), TextOrientation::Horizontal)][&FACE_TEXT.to_vec()])
     };
 
     let failed = fixture.answered(font_face_dependencies());
@@ -836,7 +835,7 @@ fn a_font_face_with_its_data_needs_no_request() {
     let engine = Arc::new(DeferredEngine::default());
     let fixture = font_face_fixture(&engine);
     fixture.respond(|resource| panic!("requested {}", resource.url));
-    let face = FontFace { font: FONT_FACE, ..FontFace::new("", "app://face.ttf", vec![(0, 0xFFFF)]) }
+    let face = FontFace { font: font_face(), ..FontFace::new("", "app://face.ttf", vec![(0, 0xFFFF)]) }
         .with_data(FontData::new(Arc::new(b"font".to_vec())));
     fixture.glyphs().set_font_faces(Some(Arc::new(vec![face])));
     engine.report(&Ok(()));
@@ -908,7 +907,7 @@ fn a_fallback_face_draws_local_glyphs_before_the_device() {
         Arc::<DeferredEngine>::clone(&engine),
     );
     fixture.respond(|resource| panic!("requested {}", resource.url));
-    let face = FontFace { font: FONT_FACE, ..FontFace::new("", "app://face.ttf", vec![(0x4E2D, 0x4E2D)]) }
+    let face = FontFace { font: font_face(), ..FontFace::new("", "app://face.ttf", vec![(0x4E2D, 0x4E2D)]) }
         .with_data(FontData::new(Arc::new(b"font".to_vec())));
     fixture.glyphs().set_font_faces(Some(Arc::new(vec![face])));
     engine.report(&Ok(()));
@@ -922,6 +921,44 @@ fn a_fallback_face_draws_local_glyphs_before_the_device() {
     assert_eq!(katakana.asked(), ['テ']);
     // The fallback face and the device's font.
     assert_eq!(engine.loads(), 2);
+}
+
+/// The glyphs that fallback font faces drew go with them: other faces draw
+/// what they cover, and nothing of what only the faces before covered.
+#[test]
+fn other_fallback_faces_draw_local_glyphs_anew() {
+    let (fixture, _) = letter_fixture(&DeviceFonts::new(|_| None), LetterEngine::default());
+    fixture.respond(|resource| panic!("requested {}", resource.url));
+    let covering = |c: char, url: &str| {
+        let face = FontFace { font: face_type(url, "", &[]), ..FontFace::new("", url, vec![(c as u32, c as u32)]) };
+        Some(Arc::new(vec![face.with_data(FontData::new(Arc::new(b"font".to_vec())))]))
+    };
+
+    fixture.glyphs().set_font_faces(covering('中', "app://one.ttf"));
+    let answer = fixture.answered(dependencies(&['中', '文']));
+    assert!(glyph(&answer, '中').is_some() && glyph(&answer, '文').is_none());
+
+    fixture.glyphs().set_font_faces(covering('文', "app://two.ttf"));
+    let answer = fixture.answered(dependencies(&['中', '文']));
+    assert!(glyph(&answer, '中').is_none(), "the faces before drew it");
+    assert!(glyph(&answer, '文').is_some());
+}
+
+/// Equal font faces in a list of their own, as a style that loads again
+/// has, leave what the store loaded.
+#[test]
+fn equal_font_faces_keep_what_the_store_loaded() {
+    let engine = Arc::new(DeferredEngine::default());
+    let fixture = font_face_fixture(&engine);
+    engine.report(&Ok(()));
+    fixture.answered(font_face_dependencies());
+    let (loads, requests) = (engine.loads(), fixture.requests());
+
+    let faces = fixture.glyphs().font_faces.as_deref().cloned();
+    fixture.glyphs().set_font_faces(faces.map(Arc::new));
+    fixture.answered(font_face_dependencies());
+
+    assert_eq!((engine.loads(), fixture.requests()), (loads, requests));
 }
 
 /// The device's fonts as three: one for Hebrew, one for Arabic and one for
@@ -1119,16 +1156,16 @@ fn a_device_face_loads_at_its_weight() {
     let bold =
         Arc::new(DeviceFonts { fonts: |_| Some("bold"), clusters: |_| None, weight: 700, asked: Mutex::default() });
     let (fixture, engine) = letter_fixture(&bold, LetterEngine::default());
-    let face = FontFace { font: FONT_FACE, ..FontFace::new("Test Stack", "app://face.ttf", vec![(0, 0xFFFF)]) }
+    let face = FontFace { font: font_face(), ..FontFace::new("Test Stack", "app://face.ttf", vec![(0, 0xFFFF)]) }
         .with_data(FontData::from(b"font".to_vec()));
     fixture.glyphs().set_font_faces(Some(Arc::new(vec![face])));
     let mut dependencies = system_text("a");
-    dependencies.glyphs = VecMap::from([(test_stack(), [GlyphID::with_type(0, FONT_FACE)].into_iter().collect())]);
+    dependencies.glyphs = VecMap::from([(test_stack(), [GlyphID::with_type(0, font_face())].into_iter().collect())]);
     fixture.answered(dependencies);
     let device = FontFace::device("bold", 700, FontData::default()).font;
     let mut loads = engine.loads.lock().clone();
     loads.sort();
-    let mut expected = vec![(FONT_FACE, 400), (device, 700)];
+    let mut expected = vec![(font_face(), 400), (device, 700)];
     expected.sort();
     assert_eq!(loads, expected);
 }
@@ -1141,7 +1178,7 @@ fn without_a_file_source_only_faces_that_hold_their_files_load() {
     let katakana = DeviceFonts::new(|c| (c == 'テ').then_some("font"));
     let (fixture, engine) = letter_fixture(&katakana, LetterEngine::default());
     *fixture.store.file_source.borrow_mut() = None;
-    let face = FontFace { font: FONT_FACE, ..FontFace::new("", "app://face.ttf", vec![(0x4E2D, 0x4E2D)]) }
+    let face = FontFace { font: font_face(), ..FontFace::new("", "app://face.ttf", vec![(0x4E2D, 0x4E2D)]) }
         .with_data(FontData::from(b"font".to_vec()));
     fixture.glyphs().set_font_faces(Some(Arc::new(vec![face])));
     fixture.glyphs().set_url(GLYPHS);
@@ -1165,10 +1202,10 @@ fn a_fallback_face_that_failed_to_load_is_requested_again() {
         let fixture =
             Fixture::with_all(local, ResponseType::Synchronous, Arc::default(), Arc::new(LetterEngine::default()));
         fixture.respond(fails_first_then(b"font".to_vec()));
-        let face = FontFace { font: FONT_FACE, ..FontFace::new("", "app://face.ttf", vec![(0x4E2D, 0x4E2D)]) };
+        let face = FontFace { font: font_face(), ..FontFace::new("", "app://face.ttf", vec![(0x4E2D, 0x4E2D)]) };
         fixture.glyphs().set_font_faces(Some(Arc::new(vec![face])));
         fixture.glyphs().set_url("");
-        let range = (test_stack(), glyph_range(GlyphID::with_type(0, FONT_FACE)));
+        let range = (test_stack(), glyph_range(GlyphID::with_type(0, font_face())));
 
         let answer = fixture.answered(dependencies(&['中']));
         let first = glyph(&answer, '中');
@@ -1199,6 +1236,57 @@ fn a_local_glyph_stands_in_for_a_range_that_failed_to_load() {
     let answer = fixture.answered(dependencies(&['a']));
     assert_ne!(glyph(&answer, 'a').expect("a glyph").metrics.advance, 99, "the PBF's glyph");
     assert_eq!(fixture.glyphs().take_recovered(), VecSet::from([range]));
+}
+
+/// Each request's answer: the fixture its URL names, or a failure.
+fn its_url(resource: &Resource) -> Response {
+    if resource.url == "missing" {
+        failure(Reason::NotFound)
+    } else {
+        data(Arc::new(crate::tests::testdata(&resource.url)))
+    }
+}
+
+/// A new glyphs URL's PBFs answer the waits after it. What the local fonts
+/// drew in place of the URL before, for a glyph its PBF lacked or a range
+/// that failed, goes with that URL's ranges.
+#[test]
+fn a_new_url_answers_with_its_own_glyphs() {
+    for (before, c) in [(FAKE_GLYPHS, 'A'), ("missing", 'a')] {
+        let fixture = Fixture::new(local(wide_glyphs()), ResponseType::Synchronous);
+        fixture.respond(|resource| Some(its_url(resource)));
+        fixture.glyphs().set_url(before);
+        let answer = fixture.answered(dependencies(&[c, 'E']));
+        assert_eq!(glyph(&answer, c).expect("a glyph").metrics.advance, 99, "{before}: the rasterizer's glyph");
+        let e_before = glyph(&answer, 'E');
+
+        fixture.glyphs().set_url(GLYPHS);
+        let answer = fixture.answered(dependencies(&[c, 'E']));
+        assert_ne!(glyph(&answer, c).expect("a glyph").metrics.advance, 99, "{before}: the new URL's glyph");
+        assert_ne!(glyph(&answer, 'E'), e_before, "{before}: the new URL's 'E'");
+        assert_eq!(fixture.ranges("requested"), [(test_stack(), pbf_range()), (test_stack(), pbf_range())], "{before}");
+        assert_eq!(fixture.glyphs().take_recovered(), VecSet::new(), "{before}: a new URL's range didn't fail");
+    }
+}
+
+/// A wait that began under one glyphs URL is answered with the glyphs of
+/// the URL set while it waited.
+#[test]
+fn a_wait_is_answered_from_the_url_set_while_it_waited() {
+    let fixture = Fixture::new(LocalGlyphs::default(), ResponseType::Asynchronous);
+    fixture.respond(|resource| Some(its_url(resource)));
+    fixture.glyphs().set_url(FAKE_GLYPHS);
+    fixture.request(dependencies(&['A']));
+    let revision = fixture.glyphs().revision();
+    fixture.glyphs().set_url(GLYPHS);
+    // The revision tells a tile that waits to resolve again.
+    assert_ne!(fixture.glyphs().revision(), revision);
+    fixture.store.answer();
+
+    let answer = fixture.next_answer();
+
+    assert!(glyph(&answer, 'A').is_some(), "the first URL's PBF has no 'A'");
+    assert_eq!(fixture.ranges("loaded"), [(test_stack(), pbf_range())]);
 }
 
 /// A device glyph is the glyph its font maps the character to, as a PBF's
@@ -1279,13 +1367,13 @@ fn pbf_range_loads_preserve_shape_cache() {
 
     let first = fixture.answered(font_face_dependencies());
     let first_shaped =
-        Arc::clone(&first.shaping[&test_stack()][&(FONT_FACE, TextOrientation::Horizontal)][&FACE_TEXT.to_vec()]);
+        Arc::clone(&first.shaping[&test_stack()][&(font_face(), TextOrientation::Horizontal)][&FACE_TEXT.to_vec()]);
 
     // Loading a PBF glyph range bumps `revision`, not `shaping_revision`.
     fixture.answered(dependencies(&['a']));
     let second = fixture.answered(font_face_dependencies());
     let second_shaped =
-        Arc::clone(&second.shaping[&test_stack()][&(FONT_FACE, TextOrientation::Horizontal)][&FACE_TEXT.to_vec()]);
+        Arc::clone(&second.shaping[&test_stack()][&(font_face(), TextOrientation::Horizontal)][&FACE_TEXT.to_vec()]);
     assert!(Arc::ptr_eq(&first_shaped, &second_shaped));
 }
 
@@ -1309,8 +1397,8 @@ fn font_face_shaper_and_shaping_are_shared_across_font_stacks() {
 
     assert_eq!(engine.loads(), 1);
     assert!(Arc::ptr_eq(
-        &first.shaping[&test_stack()][&(FONT_FACE, TextOrientation::Horizontal)][&FACE_TEXT.to_vec()],
-        &second.shaping[&other_stack][&(FONT_FACE, TextOrientation::Horizontal)][&FACE_TEXT.to_vec()],
+        &first.shaping[&test_stack()][&(font_face(), TextOrientation::Horizontal)][&FACE_TEXT.to_vec()],
+        &second.shaping[&other_stack][&(font_face(), TextOrientation::Horizontal)][&FACE_TEXT.to_vec()],
     ));
 }
 
@@ -1324,12 +1412,12 @@ fn upright_and_horizontal_shapings_of_a_text_stay_apart() {
     engine.report(&Ok(()));
 
     let mut deps = font_face_dependencies();
-    let texts = deps.shapes[&test_stack()][&(FONT_FACE, TextOrientation::Horizontal)].clone();
-    deps.shapes.get_mut(&test_stack()).unwrap().insert((FONT_FACE, TextOrientation::Upright), texts);
+    let texts = deps.shapes[&test_stack()][&(font_face(), TextOrientation::Horizontal)].clone();
+    deps.shapes.get_mut(&test_stack()).unwrap().insert((font_face(), TextOrientation::Upright), texts);
     let answer = fixture.answered(deps);
 
     let advances = |orientation| -> Vec<f32> {
-        let shaped = &answer.shaping[&test_stack()][&(FONT_FACE, orientation)][&FACE_TEXT.to_vec()];
+        let shaped = &answer.shaping[&test_stack()][&(font_face(), orientation)][&FACE_TEXT.to_vec()];
         shaped.adjusts.iter().map(|adjust| adjust.advance).collect()
     };
     assert_eq!(advances(TextOrientation::Horizontal), [10.0, 10.0]);
@@ -1344,11 +1432,21 @@ fn local_rasterization_defers_while_waiting_and_batches_when_ready() {
         batches: Mutex<Vec<Vec<GlyphID>>>,
     }
     impl LocalGlyphRasterizer for BatchRecorder {
-        fn rasterize_glyph(&self, _font_stack: &FontStack, glyph_id: GlyphID) -> Option<Glyph> {
+        fn rasterize_glyph(
+            &self,
+            _font_stack: &FontStack,
+            glyph_id: GlyphID,
+            _language: Option<&str>,
+        ) -> Option<Glyph> {
             self.batches.lock().push(vec![glyph_id]);
             Some(stub_glyph(glyph_id))
         }
-        fn rasterize_glyphs(&self, _font_stack: &FontStack, glyph_ids: &[GlyphID]) -> Vec<Option<Glyph>> {
+        fn rasterize_glyphs(
+            &self,
+            _font_stack: &FontStack,
+            glyph_ids: &[GlyphID],
+            _language: Option<&str>,
+        ) -> Vec<Option<Glyph>> {
             self.batches.lock().push(glyph_ids.to_vec());
             glyph_ids.iter().map(|&id| Some(stub_glyph(id))).collect()
         }
@@ -1421,7 +1519,7 @@ fn background_font_face_loading_runs_off_render_thread() {
         name: String::new(),
         url: "face.ttf".to_owned(),
         ranges: vec![(0, 0xFFFF)],
-        font: FONT_FACE,
+        font: font_face(),
         weight: 400,
         data: None,
     }])));
@@ -1442,7 +1540,12 @@ fn failed_fallback_face_and_missing_local_glyph_falls_back_to_pbf() {
         calls: AtomicUsize,
     }
     impl LocalGlyphRasterizer for EmptyRasterizer {
-        fn rasterize_glyph(&self, _font_stack: &FontStack, _glyph_id: GlyphID) -> Option<Glyph> {
+        fn rasterize_glyph(
+            &self,
+            _font_stack: &FontStack,
+            _glyph_id: GlyphID,
+            _language: Option<&str>,
+        ) -> Option<Glyph> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             None
         }
@@ -1462,20 +1565,13 @@ fn failed_fallback_face_and_missing_local_glyph_falls_back_to_pbf() {
         name: String::new(),
         url: "missing-fallback.ttf".to_owned(),
         ranges: vec![(0x3000, 0x30FF)],
-        font: FONT_FACE,
+        font: font_face(),
         weight: 400,
         data: None,
     }])));
     fixture.respond(|resource| {
         if resource.url == "missing-fallback.ttf" {
-            Some(Response {
-                error: Some(Box::new(ResourceError {
-                    reason: Reason::NotFound,
-                    message: "missing".to_owned(),
-                    retry_after: None,
-                })),
-                ..Response::default()
-            })
+            Some(Response::not_found("missing"))
         } else {
             serve(CJK_GLYPHS)(resource)
         }
@@ -1485,7 +1581,7 @@ fn failed_fallback_face_and_missing_local_glyph_falls_back_to_pbf() {
     assert!(glyph(&answer, 'テ').is_some(), "should fall back to PBF glyph");
     assert_eq!(rasterizer.calls.load(Ordering::Relaxed), 1);
     assert!(
-        answer.failed.iter().any(|(_, range)| range.font == FONT_FACE),
+        answer.failed.iter().any(|(_, range)| range.font == font_face()),
         "failed fallback face range stays recorded so a later wait can retry it"
     );
 
@@ -1509,7 +1605,10 @@ fn font_face_batch_preserves_shaping_when_shape_cache_clears_mid_batch() {
     // Seed one cached entry before submitting a batch large enough to cross
     // `SHAPE_CACHE_TEXTS` (8192) and trigger a mid-batch cache clear.
     let first = fixture.answered(font_face_dependencies());
-    assert_ne!(first.shaping[&test_stack()][&(FONT_FACE, TextOrientation::Horizontal)][&FACE_TEXT.to_vec()].glyphs, []);
+    assert_ne!(
+        first.shaping[&test_stack()][&(font_face(), TextOrientation::Horizontal)][&FACE_TEXT.to_vec()].glyphs,
+        []
+    );
 
     let mut texts = BTreeSet::new();
     texts.insert(FACE_TEXT.to_vec());
@@ -1517,11 +1616,11 @@ fn font_face_batch_preserves_shaping_when_shape_cache_clears_mid_batch() {
         texts.insert(format!("l{i}").chars().collect());
     }
     let deps = GlyphDependencies {
-        glyphs: VecMap::from([(test_stack(), [GlyphID::with_type(0, FONT_FACE)].into_iter().collect())]),
-        shapes: VecMap::from([(test_stack(), VecMap::from([((FONT_FACE, TextOrientation::Horizontal), texts)]))]),
+        glyphs: VecMap::from([(test_stack(), [GlyphID::with_type(0, font_face())].into_iter().collect())]),
+        shapes: VecMap::from([(test_stack(), VecMap::from([((font_face(), TextOrientation::Horizontal), texts)]))]),
     };
     let answer = fixture.answered(deps);
-    let shaped = &answer.shaping[&test_stack()][&(FONT_FACE, TextOrientation::Horizontal)];
+    let shaped = &answer.shaping[&test_stack()][&(font_face(), TextOrientation::Horizontal)];
     assert_eq!(shaped.len(), 8201);
     assert!(
         shaped.values().all(|entry| !entry.glyphs.is_empty()),
@@ -1539,7 +1638,10 @@ fn replacing_font_faces_reloads_shapers_for_retained_stacks() {
     engine.report(&Ok(()));
 
     let first = fixture.answered(font_face_dependencies());
-    assert_ne!(first.shaping[&test_stack()][&(FONT_FACE, TextOrientation::Horizontal)][&FACE_TEXT.to_vec()].glyphs, []);
+    assert_ne!(
+        first.shaping[&test_stack()][&(font_face(), TextOrientation::Horizontal)][&FACE_TEXT.to_vec()].glyphs,
+        []
+    );
     assert_eq!(engine.loads(), 1);
 
     // Setting a fresh `Arc<FontFaces>` simulates loading another style that
@@ -1548,7 +1650,7 @@ fn replacing_font_faces_reloads_shapers_for_retained_stacks() {
         name: String::new(),
         url: "face-v2.ttf".to_owned(),
         ranges: vec![(0, 0xFFFF)],
-        font: FONT_FACE,
+        font: font_face(),
         weight: 400,
         data: None,
     }])));
@@ -1556,7 +1658,102 @@ fn replacing_font_faces_reloads_shapers_for_retained_stacks() {
     let second = fixture.answered(font_face_dependencies());
     assert_eq!(engine.loads(), 2);
     assert_ne!(
-        second.shaping[&test_stack()][&(FONT_FACE, TextOrientation::Horizontal)][&FACE_TEXT.to_vec()].glyphs,
+        second.shaping[&test_stack()][&(font_face(), TextOrientation::Horizontal)][&FACE_TEXT.to_vec()].glyphs,
         []
     );
+}
+
+/// Varies each glyph's advance by language so tests can distinguish glyphs
+/// rasterized under different tags.
+struct LanguageRasterizer;
+
+impl LanguageRasterizer {
+    fn advance_for(language: Option<&str>) -> u32 {
+        match language {
+            None => 24,
+            Some("ja") => 25,
+            Some("zh-Hant") => 26,
+            Some(_) => 27,
+        }
+    }
+}
+
+impl LocalGlyphRasterizer for LanguageRasterizer {
+    fn rasterize_glyph(&self, _font_stack: &FontStack, glyph_id: GlyphID, language: Option<&str>) -> Option<Glyph> {
+        let mut glyph = stub_glyph(glyph_id);
+        glyph.metrics.advance = Self::advance_for(language);
+        Some(glyph)
+    }
+}
+
+/// Changing the store's language invalidates locally rasterized glyphs so they
+/// re-rasterize under the new language, while keeping loaded PBF glyphs intact.
+#[test]
+fn changing_language_re_rasterizes_local_glyphs_and_preserves_pbf_glyphs() {
+    let local_glyphs = LocalGlyphs { ideographs: true, chooser: None, rasterizer: Some(Arc::new(LanguageRasterizer)) };
+    let fixture = Fixture::new(local_glyphs, ResponseType::Asynchronous);
+    fixture.respond(serve(GLYPHS));
+    fixture.glyphs().set_url(GLYPHS);
+
+    let initial = fixture.answered(dependencies(&['a', '中']));
+    let pbf_a = glyph(&initial, 'a').expect("PBF 'a'");
+    let local_cjk = glyph(&initial, '中').expect("local '中'");
+    assert_eq!(local_cjk.metrics.advance, 24);
+    assert_eq!(fixture.requests(), 1);
+
+    // Setting the same language keeps cached local glyphs.
+    fixture.glyphs().set_language(None);
+    let same = fixture.answered(dependencies(&['a', '中']));
+    assert!(Arc::ptr_eq(&local_cjk, &glyph(&same, '中').expect("cached local '中'")));
+
+    // Changing language re-rasterizes local glyphs without re-fetching PBFs.
+    for (language, expected_advance) in [(Some("ja"), 25), (Some("zh-Hant"), 26), (None, 24)] {
+        fixture.glyphs().set_language(language);
+        let answer = fixture.answered(dependencies(&['a', '中']));
+        assert!(Arc::ptr_eq(&pbf_a, &glyph(&answer, 'a').expect("PBF 'a' preserved")));
+        assert_eq!(glyph(&answer, '中').expect("re-rasterized '中'").metrics.advance, expected_advance);
+        assert_eq!(fixture.requests(), 1, "PBF range must not be re-requested");
+    }
+}
+
+/// Changing the store's language keeps cached fallback-face glyphs while
+/// retrying glyphs the rasterizer previously lacked.
+#[test]
+fn changing_language_preserves_fallback_face_glyphs_and_retries_missing_local_glyphs() {
+    struct JapaneseOnlyKatakana {
+        calls: Mutex<Vec<(GlyphID, Option<String>)>>,
+    }
+    impl LocalGlyphRasterizer for JapaneseOnlyKatakana {
+        fn rasterize_glyph(&self, _font_stack: &FontStack, glyph_id: GlyphID, language: Option<&str>) -> Option<Glyph> {
+            self.calls.lock().push((glyph_id, language.map(str::to_owned)));
+            (glyph_id.code == 'テ' as u16 && language == Some("ja")).then(|| {
+                let mut glyph = stub_glyph(glyph_id);
+                glyph.metrics.advance = 25;
+                glyph
+            })
+        }
+    }
+
+    let rasterizer = Arc::new(JapaneseOnlyKatakana { calls: Mutex::default() });
+    let local_glyphs = LocalGlyphs {
+        ideographs: true,
+        chooser: None,
+        rasterizer: Some(Arc::<JapaneseOnlyKatakana>::clone(&rasterizer)),
+    };
+    let fixture =
+        Fixture::with_all(local_glyphs, ResponseType::Synchronous, Arc::default(), Arc::new(LetterEngine::default()));
+    let face = FontFace { font: font_face(), ..FontFace::new("", "app://face.ttf", vec![(0x4E2D, 0x4E2D)]) }
+        .with_data(FontData::from(b"font".to_vec()));
+    fixture.glyphs().set_font_faces(Some(Arc::new(vec![face])));
+    fixture.glyphs().set_url("");
+
+    let first = fixture.answered(dependencies(&['中', 'テ']));
+    let face_glyph = glyph(&first, '中').expect("fallback face '中'");
+    assert!(glyph(&first, 'テ').is_none());
+
+    fixture.glyphs().set_language(Some("ja"));
+    let second = fixture.answered(dependencies(&['中', 'テ']));
+    assert!(Arc::ptr_eq(&face_glyph, &glyph(&second, '中').expect("fallback face '中' preserved")));
+    assert_eq!(glyph(&second, 'テ').expect("rasterized 'テ' under ja").metrics.advance, 25);
+    assert_eq!(*rasterizer.calls.lock(), vec![(gid('テ'), None), (gid('テ'), Some("ja".to_owned()))]);
 }

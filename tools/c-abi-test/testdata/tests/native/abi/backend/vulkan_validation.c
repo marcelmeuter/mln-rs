@@ -85,7 +85,7 @@ static void describe_ring(mln_test_target_call* call) {
 }
 
 static bool vulkan_build(void) {
-  return (mln_supported_render_backend_mask() &
+  return (mln_test_library_capabilities().render_backends &
           MLN_RENDER_BACKEND_FLAG_VULKAN) != 0;
 }
 
@@ -146,7 +146,7 @@ static void vulkan_set_target_rejects_malformed_replacements(void) {
   mln_map map = mln_test_create_map(runtime);
   mln_test_target_call call =
     mln_test_target_call_default(map, MLN_RENDER_DRIVER_CORE_WORKER);
-  call.session = mln_test_create_disposed_session(map);
+  call.map = mln_test_create_disposed_map(runtime);
   describe_ring(&call);
   static const mln_test_validation_case ring_rows[] = {
     MLN_TEST_BORROWED_CASES(vulkan_borrowed_textures),
@@ -167,7 +167,7 @@ static void vulkan_set_target_rejects_malformed_replacements(void) {
     ),
     mln_test_graphics_last_error()
   );
-  call.session = fixture.session;
+  call.map = fixture.map;
   static const mln_test_validation_case session_rows[] = {
     {"more images than the session's ring has slots", ring_with_another_depth,
      MLN_STATUS_INVALID_ARGUMENT, "ring depth"},

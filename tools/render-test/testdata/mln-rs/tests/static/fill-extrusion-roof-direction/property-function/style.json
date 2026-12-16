@@ -1,0 +1,249 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 384,
+      "height": 256,
+      "description": "Saltbox roofs whose long slope faces the direction of a feature property: north, east, south and west from the west, then 45 degrees, which turns the roof against its extrusion's sides, and one without the property, which has its frame's direction."
+    }
+  },
+  "sources": {
+    "geojson": {
+      "type": "geojson",
+      "data": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {
+              "direction": 0
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -0.00029644,
+                    5.39e-05
+                  ],
+                  [
+                    -0.00017068,
+                    5.39e-05
+                  ],
+                  [
+                    -0.00017068,
+                    0.00017966
+                  ],
+                  [
+                    -0.00029644,
+                    0.00017966
+                  ],
+                  [
+                    -0.00029644,
+                    5.39e-05
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "direction": 90
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -6.288e-05,
+                    5.39e-05
+                  ],
+                  [
+                    6.288e-05,
+                    5.39e-05
+                  ],
+                  [
+                    6.288e-05,
+                    0.00017966
+                  ],
+                  [
+                    -6.288e-05,
+                    0.00017966
+                  ],
+                  [
+                    -6.288e-05,
+                    5.39e-05
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "direction": 180
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    0.00017068,
+                    5.39e-05
+                  ],
+                  [
+                    0.00029644,
+                    5.39e-05
+                  ],
+                  [
+                    0.00029644,
+                    0.00017966
+                  ],
+                  [
+                    0.00017068,
+                    0.00017966
+                  ],
+                  [
+                    0.00017068,
+                    5.39e-05
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "direction": 270
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -0.00029644,
+                    -0.00017966
+                  ],
+                  [
+                    -0.00017068,
+                    -0.00017966
+                  ],
+                  [
+                    -0.00017068,
+                    -5.39e-05
+                  ],
+                  [
+                    -0.00029644,
+                    -5.39e-05
+                  ],
+                  [
+                    -0.00029644,
+                    -0.00017966
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "direction": 45
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -6.288e-05,
+                    -0.00017966
+                  ],
+                  [
+                    6.288e-05,
+                    -0.00017966
+                  ],
+                  [
+                    6.288e-05,
+                    -5.39e-05
+                  ],
+                  [
+                    -6.288e-05,
+                    -5.39e-05
+                  ],
+                  [
+                    -6.288e-05,
+                    -0.00017966
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {},
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    0.00017068,
+                    -0.00017966
+                  ],
+                  [
+                    0.00029644,
+                    -0.00017966
+                  ],
+                  [
+                    0.00029644,
+                    -5.39e-05
+                  ],
+                  [
+                    0.00017068,
+                    -5.39e-05
+                  ],
+                  [
+                    0.00017068,
+                    -0.00017966
+                  ]
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "center": [
+    0.0,
+    5.389891743126024e-05
+  ],
+  "zoom": 18,
+  "pitch": 50,
+  "bearing": -20,
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "#e8e4dc"
+      }
+    },
+    {
+      "id": "extrusion",
+      "type": "fill-extrusion",
+      "source": "geojson",
+      "paint": {
+        "fill-extrusion-height": 12,
+        "fill-extrusion-color": "#d9cfc0",
+        "fill-extrusion-roof-color": "#b4533a"
+      },
+      "layout": {
+        "fill-extrusion-roof-shape": "saltbox",
+        "fill-extrusion-roof-direction": [
+          "get",
+          "direction"
+        ]
+      }
+    }
+  ]
+}

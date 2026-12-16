@@ -118,8 +118,7 @@ static void render_recorded_tile(
   if (delivery == DELIVER_FROM_PLUGIN_SOURCE) {
     mln_registry_builder builder = MLN_HANDLE_NULL;
     mln_registry registry = MLN_HANDLE_NULL;
-    MLN_TEST_OK(mln_registry_builder_create(&builder, NULL));
-    MLN_TEST_OK(mln_registry_builder_register_builtins(builder, NULL));
+    MLN_TEST_OK(mln_registry_builder_create(true, &builder, NULL));
     const mln_plugin_source_type_options source_options = {
       .size = sizeof(mln_plugin_source_type_options),
       .fields = MLN_PLUGIN_SOURCE_TYPE_OPTION_MAX_ZOOM,
@@ -136,12 +135,12 @@ static void render_recorded_tile(
       builder, &source_options, &handler, NULL
     ));
     MLN_TEST_OK(mln_registry_builder_build(builder, &registry, NULL));
-    mln_registry_builder_release(builder);
+    mln_handle_dispose(builder, NULL);
     out->runtime = mln_test_create_runtime_with_options((mln_runtime_options){
       .size = sizeof(mln_runtime_options),
       .registry = registry,
     });
-    mln_registry_release(registry);
+    mln_handle_dispose(registry, NULL);
   } else {
     out->runtime = mln_test_create_runtime();
   }
@@ -154,7 +153,7 @@ static void render_recorded_tile(
     out->runtime, &provider, &completion.descriptor, NULL
   ));
 
-  mln_map_options options = mln_test_map_options();
+  mln_map_create_options options = mln_test_map_options();
   options.initial_extent =
     (mln_logical_extent){.width = 64, .height = 64, .scale_factor = 1.0};
   options.map_mode = MLN_MAP_MODE_STATIC;
@@ -186,8 +185,8 @@ static size_t count_admin_features(const mlt_map* map) {
   options.source_layer_ids = source_layers;
   options.source_layer_id_count = 1;
   mln_test_completion query = mln_test_completion_default(0);
-  MLN_TEST_OK(mln_render_session_query_source_features(
-    map->fixture.session, MLN_BUFFER_LITERAL("mlt-source"), &options,
+  MLN_TEST_OK(mln_map_query_source_features(
+    map->fixture.map, MLN_BUFFER_LITERAL("mlt-source"), &options,
     &query.descriptor, NULL
   ));
   MLN_TEST_OK(mln_test_render_fixture_finish_operation(&map->fixture, &query));

@@ -30,90 +30,44 @@ static void add_dem_source(mln_map map, const char* id) {
   ));
 }
 
-// Deep-copies one layer result, whose views die with the callback.
+// The listed layer named `id`; `found` reports whether the style has it.
 typedef struct layer_probe {
-  atomic_bool done;
-  mln_status status;
   bool found;
-  mln_style_layer_info info;
-  char id[64];
-  char type[32];
-  char source_id[64];
-  size_t source_id_size;
-  char source_layer[64];
-  size_t source_layer_size;
+  mln_test_style_entry info;
 } layer_probe;
 
-static void copy_view_into(
-  mln_buffer_view view, char* out, size_t capacity, size_t* out_size
-) {
-  TEST_ASSERT_LESS_THAN_size_t(capacity, view.size);
-  if (out_size != NULL) *out_size = view.size;
-  if (view.size != 0) memcpy(out, view.data, view.size);
-  out[view.size] = '\0';
-}
-
-static void copy_layer_result(
-  void* user_data, const mln_completion_result* result
-) {
-  layer_probe* probe = user_data;
-  probe->status = result->status;
-  probe->found = result->value_count == 1;
-  if (probe->found) {
-    const mln_style_layer_info* layer = result->value;
-    probe->info = *layer;
-    copy_view_into(layer->id, probe->id, sizeof(probe->id), NULL);
-    copy_view_into(layer->type, probe->type, sizeof(probe->type), NULL);
-    copy_view_into(
-      layer->source_id, probe->source_id, sizeof(probe->source_id),
-      &probe->source_id_size
-    );
-    copy_view_into(
-      layer->source_layer, probe->source_layer, sizeof(probe->source_layer),
-      &probe->source_layer_size
-    );
+static layer_probe find_layer(mln_map map, const char* id) {
+  const mln_test_style_list layers = mln_test_style_list_layers(map);
+  MLN_TEST_OK(layers.status);
+  layer_probe probe = {0};
+  for (size_t index = 0; index < layers.count; index += 1) {
+    if (strcmp(layers.entries[index].id, id) == 0) {
+      probe.found = true;
+      probe.info = layers.entries[index];
+    }
   }
-  mln_test_flag_set(&probe->done);
-}
-
-static layer_probe take_layer_result(
-  mln_runtime runtime, mln_map map, const char* id
-) {
-  layer_probe probe = {.status = MLN_STATUS_INVALID_STATE};
-  atomic_init(&probe.done, false);
-  const mln_completion completion = {
-    .size = sizeof(mln_completion),
-    .callback = copy_layer_result,
-    .user_data = &probe,
-  };
-  MLN_TEST_OK(mln_map_get_style_layer(
-    map, mln_buffer_view_from_cstr(id), &completion, NULL
-  ));
-  MLN_TEST_OK(mln_test_map_fence(map));
-  TEST_ASSERT_TRUE(atomic_load(&probe.done));
-  MLN_TEST_OK(probe.status);
   return probe;
 }
 
-static void layer_result_reports_scalars_and_carries_the_source_ids(void) {
+static void a_listed_layer_reports_scalars_and_carries_the_source_ids(void) {
   mln_runtime runtime = mln_test_create_runtime();
   mln_map map = mln_test_create_styled_map(runtime);
-  TEST_ASSERT_FALSE(take_layer_result(runtime, map, "missing-layer").found);
+  TEST_ASSERT_FALSE(find_layer(map, "missing-layer").found);
 
   add_source(map, "info-source");
   add_layer(
     map,
     "{\"id\":\"info-layer\",\"type\":\"circle\",\"source\":\"info-source\"}", ""
   );
-  layer_probe probe = take_layer_result(runtime, map, "info-layer");
+  layer_probe probe = find_layer(map, "info-layer");
   TEST_ASSERT_TRUE(probe.found);
-  TEST_ASSERT_EQUAL_STRING("info-layer", probe.id);
-  TEST_ASSERT_EQUAL_STRING("circle", probe.type);
+  TEST_ASSERT_EQUAL_STRING("info-layer", probe.info.id);
+  TEST_ASSERT_EQUAL_STRING("circle", probe.info.type);
   TEST_ASSERT_EQUAL_UINT32(
     MLN_STYLE_LAYER_VISIBILITY_VISIBLE, probe.info.visibility
   );
-  TEST_ASSERT_EQUAL_STRING("info-source", probe.source_id);
-  TEST_ASSERT_EQUAL_size_t(0, probe.source_layer_size);
+  TEST_ASSERT_EQUAL_STRING("info-source", probe.info.source_id);
+  TEST_ASSERT_EQUAL_STRING("", probe.info.source_layer);
   TEST_ASSERT_EQUAL_DOUBLE(-INFINITY, probe.info.min_zoom);
   TEST_ASSERT_EQUAL_DOUBLE(INFINITY, probe.info.max_zoom);
 
@@ -133,26 +87,14 @@ static void layer_result_reports_scalars_and_carries_the_source_ids(void) {
     map, MLN_BUFFER_LITERAL("info-layer"), MLN_BUFFER_LITERAL("source-layer"),
     MLN_BUFFER_LITERAL("\"roads\""), &completion.descriptor, NULL
   ));
-  probe = take_layer_result(runtime, map, "info-layer");
+  probe = find_layer(map, "info-layer");
   TEST_ASSERT_TRUE(probe.found);
   TEST_ASSERT_EQUAL_DOUBLE(3.0, probe.info.min_zoom);
   TEST_ASSERT_EQUAL_DOUBLE(12.0, probe.info.max_zoom);
   TEST_ASSERT_EQUAL_UINT32(
     MLN_STYLE_LAYER_VISIBILITY_NONE, probe.info.visibility
   );
-  TEST_ASSERT_EQUAL_STRING("roads", probe.source_layer);
-
-  const mln_test_style_list layers = mln_test_style_list_layers(map);
-  MLN_TEST_OK(layers.status);
-  TEST_ASSERT_EQUAL_size_t(1, layers.count);
-  const mln_test_style_entry* entry = &layers.entries[0];
-  TEST_ASSERT_EQUAL_STRING(probe.id, entry->id);
-  TEST_ASSERT_EQUAL_STRING(probe.type, entry->type);
-  TEST_ASSERT_EQUAL_STRING(probe.source_id, entry->source_id);
-  TEST_ASSERT_EQUAL_STRING(probe.source_layer, entry->source_layer);
-  TEST_ASSERT_EQUAL_DOUBLE(probe.info.min_zoom, entry->min_zoom);
-  TEST_ASSERT_EQUAL_DOUBLE(probe.info.max_zoom, entry->max_zoom);
-  TEST_ASSERT_EQUAL_UINT32(probe.info.visibility, entry->visibility);
+  TEST_ASSERT_EQUAL_STRING("roads", probe.info.source_layer);
 
   mln_test_destroy_map(map);
   mln_test_destroy_runtime(runtime);
@@ -290,7 +232,7 @@ static void root_properties_match_serialization_and_null_resets_zoom(void) {
     ));
     EXPECT_LAYER_PROPERTY("", map, "dots", zoom_names[index]);
   }
-  const layer_probe probe = take_layer_result(runtime, map, "dots");
+  const layer_probe probe = find_layer(map, "dots");
   TEST_ASSERT_EQUAL_DOUBLE(-INFINITY, probe.info.min_zoom);
   TEST_ASSERT_EQUAL_DOUBLE(INFINITY, probe.info.max_zoom);
   char json[512];
@@ -412,23 +354,23 @@ static void source_bindings_change_only_on_layers_that_take_a_source(void) {
     map, MLN_BUFFER_LITERAL("dots"), MLN_BUFFER_LITERAL("source"),
     MLN_BUFFER_LITERAL("\"not-yet-added\""), &completion.descriptor, NULL
   ));
-  layer_probe probe = take_layer_result(runtime, map, "dots");
-  TEST_ASSERT_EQUAL_STRING("not-yet-added", probe.source_id);
+  layer_probe probe = find_layer(map, "dots");
+  TEST_ASSERT_EQUAL_STRING("not-yet-added", probe.info.source_id);
   EXPECT_LAYER_PROPERTY("\"not-yet-added\"", map, "dots", "source");
-  TEST_ASSERT_EQUAL_STRING("", probe.source_layer);
+  TEST_ASSERT_EQUAL_STRING("", probe.info.source_layer);
   MLN_TEST_AWAIT_OK(mln_map_set_style_layer_property(
     map, MLN_BUFFER_LITERAL("dots"), MLN_BUFFER_LITERAL("source-layer"),
     MLN_BUFFER_LITERAL("\"pois\""), &completion.descriptor, NULL
   ));
-  probe = take_layer_result(runtime, map, "dots");
-  TEST_ASSERT_EQUAL_STRING("pois", probe.source_layer);
+  probe = find_layer(map, "dots");
+  TEST_ASSERT_EQUAL_STRING("pois", probe.info.source_layer);
   EXPECT_LAYER_PROPERTY("\"pois\"", map, "dots", "source-layer");
   MLN_TEST_AWAIT_OK(mln_map_set_style_layer_property(
     map, MLN_BUFFER_LITERAL("dots"), MLN_BUFFER_LITERAL("source-layer"),
     MLN_BUFFER_LITERAL("\"\""), &completion.descriptor, NULL
   ));
-  probe = take_layer_result(runtime, map, "dots");
-  TEST_ASSERT_EQUAL_STRING("", probe.source_layer);
+  probe = find_layer(map, "dots");
+  TEST_ASSERT_EQUAL_STRING("", probe.info.source_layer);
   EXPECT_LAYER_PROPERTY("", map, "dots", "source-layer");
 
   MLN_TEST_EXPECT_COMMAND_FAILED(
@@ -447,8 +389,8 @@ static void source_bindings_change_only_on_layers_that_take_a_source(void) {
       MLN_BUFFER_LITERAL("\"pois\""), &completion.descriptor, NULL
     )
   );
-  probe = take_layer_result(runtime, map, "paper");
-  TEST_ASSERT_EQUAL_STRING("", probe.source_id);
+  probe = find_layer(map, "paper");
+  TEST_ASSERT_EQUAL_STRING("", probe.info.source_id);
   EXPECT_LAYER_PROPERTY("", map, "paper", "source");
   EXPECT_LAYER_PROPERTY("", map, "paper", "source-layer");
 
@@ -470,9 +412,9 @@ static void a_layer_requires_a_source_that_supports_its_type(void) {
   MLN_TEST_AWAIT_OK(mln_map_add_style_layer_json(
     map, hillshade, MLN_BUFFER_LITERAL(""), &completion.descriptor, NULL
   ));
-  const layer_probe probe = take_layer_result(runtime, map, "hillshade");
-  TEST_ASSERT_EQUAL_STRING("hillshade", probe.type);
-  TEST_ASSERT_EQUAL_STRING("dem", probe.source_id);
+  const layer_probe probe = find_layer(map, "hillshade");
+  TEST_ASSERT_EQUAL_STRING("hillshade", probe.info.type);
+  TEST_ASSERT_EQUAL_STRING("dem", probe.info.source_id);
   MLN_TEST_EXPECT_COMMAND_FAILED(
     MLN_STATUS_ALREADY_EXISTS, "layer \"hillshade\" already exists",
     mln_map_add_style_layer_json(
@@ -509,7 +451,7 @@ static void a_layer_requires_a_source_that_supports_its_type(void) {
 }
 
 MLN_TEST_GROUP {
-  RUN_TEST(layer_result_reports_scalars_and_carries_the_source_ids);
+  RUN_TEST(a_listed_layer_reports_scalars_and_carries_the_source_ids);
   RUN_TEST(layer_properties_and_filters_round_trip_through_json);
   RUN_TEST(root_properties_match_serialization_and_null_resets_zoom);
   RUN_TEST(layer_json_serializes_the_current_layer);

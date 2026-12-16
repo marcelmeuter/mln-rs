@@ -20,7 +20,7 @@ use crate::expression::{Expr, Functions};
 use crate::filter::Filter;
 use crate::layer::SourceKind;
 use crate::range::Range;
-use crate::source::{Source, SourceData, SourceTypeInfo, StyleSourceType};
+use crate::source::{JsonObject, Source, SourceData, SourceTypeInfo, StyleSourceType};
 use crate::{Edit, constants};
 
 /// A `clusterProperties` member: its map expression, then its reduce
@@ -161,7 +161,7 @@ impl GeoJsonSourceOptions {
 }
 
 impl StyleSourceType for GeoJsonSourceType {
-    const INFO: SourceTypeInfo = SourceTypeInfo { name: "geojson", layer_kind: SourceKind::Geometry, from_json: true };
+    const INFO: SourceTypeInfo = SourceTypeInfo::borrowed("geojson", SourceKind::Geometry, true);
 
     type Options = GeoJsonSourceOptions;
 
@@ -171,6 +171,47 @@ impl StyleSourceType for GeoJsonSourceType {
         error: &mut ConversionError,
     ) -> Option<SourceData<Self>> {
         crate::conversion::source::convert_geojson_source(value, functions, error)
+    }
+
+    /// Writes every option, and as `data` the source's URL. A source without
+    /// a URL has no `data`, whether its GeoJSON came from its style JSON or
+    /// the API, so that reading a source never copies its GeoJSON; adding
+    /// the object back makes an empty source.
+    fn serialize(source: &GeoJsonSourceOptions, out: &mut JsonObject) {
+        let mut put = |name: &str, value: serde_json::Value| {
+            out.insert(name.to_owned(), value);
+        };
+        if let Some(url) = &source.url {
+            put("data", url.as_str().into());
+        }
+        let options = &source.options;
+        put("minzoom", options.minzoom.into());
+        put("maxzoom", options.maxzoom.into());
+        put("buffer", options.buffer.into());
+        put("tolerance", options.tolerance.into());
+        put("lineMetrics", options.line_metrics.into());
+        put("cluster", options.cluster.into());
+        put("clusterRadius", options.cluster_radius.into());
+        put("clusterMaxZoom", options.cluster_max_zoom.into());
+        put("clusterMinPoints", options.cluster_min_points.into());
+        if !options.cluster_properties.is_empty() {
+            let properties = options.cluster_properties.iter().map(|(name, (map, reduce))| {
+                let pair = crate::feature::Value::Array(vec![reduce.serialize(), map.serialize()]);
+                (name.clone(), crate::conversion::value_to_json(&pair))
+            });
+            put("clusterProperties", properties.collect());
+        }
+        put("generateId", options.generate_id.into());
+        if let Some(property) = &options.promote_id {
+            put("promoteId", property.as_str().into());
+        }
+        if let Some(filter) = &options.filter {
+            put("filter", crate::conversion::value_to_json(&filter.serialize()));
+        }
+        put("synchronousUpdate", source.synchronous_update.into());
+        if let Some(attribution) = &options.attribution {
+            put("attribution", attribution.as_str().into());
+        }
     }
 }
 

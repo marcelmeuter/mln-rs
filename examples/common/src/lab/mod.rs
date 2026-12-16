@@ -4,23 +4,26 @@
 //! Each showcase declares its controls through [`ControlKind`]. Hosts render
 //! [`LabSnapshot`] generically and forward user actions back into [`Lab`].
 
+mod camera;
+mod lod;
 mod overlays;
 mod probes;
 mod schema;
 
+use mln_engine::Map;
 use mln_engine::camera::{CameraUpdate, CameraUpdateMode};
 use mln_engine::geo::{EdgeInsets, ScreenCoordinate};
 use mln_engine::gestures::{GestureAnchor, GestureOptions};
-use mln_engine::map::CameraChange;
-use mln_runtime::Map;
+use mln_engine::map::{CameraChange, CameraSettings};
 use mln_style::error::Error;
 use mln_style::geo::LatLngBounds;
 use mln_style::image::StyleImage;
 
 pub use self::overlays::apply_tool_overlays;
 pub use self::schema::{
-    ActiveProbeSnapshot, CameraField, Control, ControlKind, ControlValue, HostState, LabSnapshot, LiveCamera, MapPopup,
-    PlaceItem, ProbeListItem, ProbeMeta, QueryHit, SegmentOption, SegmentStyle, TapEvent, ToolState, popup_from_hits,
+    ActiveProbeSnapshot, BearingLimitPreset, CameraField, Control, ControlKind, ControlValue, HostState, Inspection,
+    LabSnapshot, LiveCamera, MapPopup, PitchLimitPreset, PlaceItem, ProbeListItem, ProbeMeta, QueryHit, SegmentOption,
+    SegmentStyle, TapEvent, ToolState, fit_bounds_update,
 };
 
 /// Host-level side effects emitted by [`Lab`] methods.
@@ -34,25 +37,29 @@ pub enum LabEffect {
     RestoreCatalogStyle,
     /// Move the map camera programmatically (`CameraChangeSource::Command`).
     Camera(Box<CameraUpdate>),
-    /// Fit camera to geographic bounds with padding, motion mode, and optional animation duration.
-    FitBounds { bounds: LatLngBounds, padding: EdgeInsets, mode: CameraUpdateMode, duration_ms: Option<u64> },
+    /// Fit camera to geographic bounds with a margin, motion mode, and optional animation duration.
+    FitBounds { bounds: LatLngBounds, margin: EdgeInsets, mode: CameraUpdateMode, duration_ms: Option<u64> },
     /// Override the map projection (`None` reverts to the style's own).
     SetProjection(Option<String>),
-    /// Toggle globe free bearing.
-    SetFreeBearing(bool),
+    /// Emitted when globe trackball panning toggles (`false` = turntable, `true` = trackball)
+    /// so hosts that mirror free-bearing state externally can stay in sync.
+    SetGlobeTrackball(bool),
     /// Toggle center-anchored zoom/rotation gestures (used while following a live puck).
     SetCenterAnchoredZoom(bool),
     /// Sync `OpeningHoursClock` across map + tile workers and invalidate `org.maplibre.is-open-now`.
     SyncOpeningHoursClock(i64),
-    /// Run `RenderSession::query_rendered_features` and feed results back to [`Lab::on_query_result`].
+    /// Run `Map::query_rendered_features` and feed results back to [`Lab::on_query_result`].
     QueryRenderedFeatures { screen: ScreenCoordinate, layers: Option<Vec<String>> },
+    /// Decode an opaque image from the showcase's asset directory in the browser.
+    #[cfg(target_family = "wasm")]
+    LoadStyleImage { id: &'static str, file: &'static str },
     /// Fetch a JSON document over HTTP(S) and feed the response back to [`Lab::on_fetch_result`].
     FetchJson { request_id: u64, url: String },
 }
 
 /// Context passed into `Probe` hooks to mutate the live map and queue [`LabEffect`]s.
 pub(crate) struct ProbeCx<'a> {
-    map: &'a Map,
+    map: &'a mut Map,
     effects: &'a mut Vec<LabEffect>,
     popup: &'a mut Option<MapPopup>,
     next_fetch_id: &'a mut u64,
@@ -78,55 +85,55 @@ impl ProbeCx<'_> {
         *self.popup = popup;
     }
 
-    pub(crate) fn add_source_json(&self, id: &str, json: &str) {
-        log_sent(self.map.add_style_source_json(id, json));
+    pub(crate) fn add_source_json(&mut self, id: &str, json: &str) {
+        log_err(self.map.add_style_source_json(id, json));
     }
 
-    pub(crate) fn remove_source(&self, id: &str) {
-        log_sent(self.map.remove_style_source(id));
+    pub(crate) fn remove_source(&mut self, id: &str) {
+        log_err(self.map.remove_style_source(id));
     }
 
-    pub(crate) fn add_layer_json(&self, json: &str, before: Option<&str>) {
-        log_sent(self.map.add_style_layer_json(json, before.map(str::to_owned)));
+    pub(crate) fn add_layer_json(&mut self, json: &str, before: Option<&str>) {
+        log_err(self.map.add_style_layer_json(json, before));
     }
 
-    pub(crate) fn add_layer_json_before_first(&self, json: &str, candidates: &[&'static str]) {
-        let json = json.to_owned();
-        let candidates: Vec<&'static str> = candidates.to_vec();
-        log_sent(self.map.with_core(move |map| {
-            map.edit_loaded_style(|style| {
-                let before = candidates.iter().copied().find(|id| style.layer(id).is_some());
-                style.add_layer_json(&json, before)
-            })
+    pub(crate) fn add_layer_json_before_first(&mut self, json: &str, candidates: &[&'static str]) {
+        log_err(self.map.edit_loaded_style(|style| {
+            let before = candidates.iter().copied().find(|id| style.layer(id).is_some());
+            style.add_layer_json(json, before)
         }));
     }
 
-    pub(crate) fn remove_layer(&self, id: &str) {
-        log_sent(self.map.remove_style_layer(id));
+    pub(crate) fn remove_layer(&mut self, id: &str) {
+        log_err(self.map.remove_style_layer(id));
     }
 
-    pub(crate) fn set_layer_property(&self, layer_id: &str, property: &str, value_json: &str) {
-        log_sent(self.map.set_style_layer_property(layer_id, property, value_json));
+    pub(crate) fn set_layer_property(&mut self, layer_id: &str, property: &str, value_json: &str) {
+        log_err(self.map.set_style_layer_property(layer_id, property, value_json));
     }
 
-    pub(crate) fn edit_style(&self, edit: impl FnOnce(&mut mln_style::Style) -> Result<(), Error> + Send + 'static) {
-        log_sent(self.map.with_core(move |map| map.edit_loaded_style(edit)));
+    pub(crate) fn edit_style(&mut self, edit: impl FnOnce(&mut mln_style::Style) -> Result<(), Error>) {
+        log_err(self.map.edit_loaded_style(edit));
     }
 
-    pub(crate) fn set_root_property(&self, property: &str, value_json: &str) {
-        log_sent(self.map.set_style_root_property(property, value_json));
+    pub(crate) fn set_root_property(&mut self, property: &str, value_json: &str) {
+        log_err(self.map.set_style_root_property(property, value_json));
     }
 
-    pub(crate) fn set_style_image(&self, image: StyleImage) {
-        log_sent(self.map.set_style_image(image));
+    pub(crate) fn set_style_image(&mut self, image: StyleImage) {
+        log_err(self.map.set_style_image(image));
     }
 
-    pub(crate) fn remove_style_image(&self, id: &str) {
-        log_sent(self.map.remove_style_image(id));
+    pub(crate) fn remove_style_image(&mut self, id: &str) {
+        log_err(self.map.remove_style_image(id));
+    }
+
+    pub(crate) fn bearing_for_heading_at(&self, lat_lng: &mln_style::geo::LatLng, heading_deg: f64) -> Option<f64> {
+        self.map.view_converter().bearing_for_heading_at(lat_lng, heading_deg)
     }
 }
 
-pub(super) fn log_sent<T: Send + 'static>(result: Result<mln_runtime::Completion<T>, Error>) {
+pub(super) fn log_err(result: Result<(), Error>) {
     if let Err(err) = result {
         tracing::debug!(target: "mln_example::lab", error = %err.message, "map command rejected");
     }
@@ -183,6 +190,8 @@ pub struct Lab {
     probes: Vec<Box<dyn Probe>>,
     active: Option<usize>,
     tools: ToolState,
+    lod: lod::LodState,
+    camera: camera::CameraPanelState,
     host: HostState,
     popup: Option<MapPopup>,
     last_tap: Option<TapEvent>,
@@ -208,6 +217,8 @@ impl Lab {
             probes: probes::all_probes(),
             active: None,
             tools: ToolState::default(),
+            lod: lod::LodState::default(),
+            camera: camera::CameraPanelState::default(),
             host: HostState::default(),
             popup: None,
             last_tap: None,
@@ -241,10 +252,10 @@ impl Lab {
         self.active.and_then(|idx| self.probes.get(idx)).is_some_and(|p| p.needs_tick())
     }
 
-    /// Updates host-mirrored state (`free_bearing`).
-    pub fn set_free_bearing(&mut self, free_bearing: bool) {
-        if self.host.free_bearing != free_bearing {
-            self.host.free_bearing = free_bearing;
+    /// Synchronizes the Camera popover's limits and elasticity controls from
+    /// the map's live [`CameraSettings`].
+    pub fn sync_camera_settings(&mut self, settings: &CameraSettings) {
+        if self.camera.sync_bounds(settings) {
             self.revision += 1;
         }
     }
@@ -263,6 +274,12 @@ impl Lab {
         {
             self.revision += 1;
         }
+    }
+
+    /// A tap or showcase popup stays pinned until dismissed.
+    #[must_use]
+    pub fn can_hover(&self) -> bool {
+        self.tools.inspect && self.popup.is_none()
     }
 
     /// Dismisses the anchored map popup.
@@ -300,11 +317,18 @@ impl Lab {
                 owns_style: meta.owns_style,
             }
         });
-        LabSnapshot { showcases, active, tools: self.tools, popup: self.popup.clone() }
+        LabSnapshot {
+            showcases,
+            active,
+            camera: self.camera.controls(&self.host),
+            lod: self.lod.controls(self.tools),
+            tools: self.tools,
+            popup: self.popup.clone(),
+        }
     }
 
     /// Activates the showcase with `id`, or stops the active showcase for `None`.
-    pub fn select_probe(&mut self, id: Option<&str>, map: &Map) -> Vec<LabEffect> {
+    pub fn select_probe(&mut self, id: Option<&str>, map: &mut Map) -> Vec<LabEffect> {
         let next = id.and_then(|target| self.probes.iter().position(|p| p.meta().id == target));
         if next == self.active {
             return Vec::new();
@@ -377,7 +401,7 @@ impl Lab {
     /// style directly. Drops the outgoing showcase's `RestoreCatalogStyle` and
     /// deactivate camera reset, and optionally defers `next_camera` until the
     /// replacement style loads (so a planar showcase projection cannot clamp it).
-    pub fn dismiss_style_probe(&mut self, map: &Map, next_camera: Option<CameraUpdate>) -> Vec<LabEffect> {
+    pub fn dismiss_style_probe(&mut self, map: &mut Map, next_camera: Option<CameraUpdate>) -> Vec<LabEffect> {
         let mut effects = Vec::new();
         self.popup = None;
         self.pending_camera = next_camera.map(Box::new);
@@ -403,7 +427,7 @@ impl Lab {
     }
 
     /// Forwards a control change to the active showcase.
-    pub fn set_control(&mut self, id: &str, value: ControlValue, map: &Map) -> Vec<LabEffect> {
+    pub fn set_control(&mut self, id: &str, value: ControlValue, map: &mut Map) -> Vec<LabEffect> {
         let mut effects = Vec::new();
         if let Some(idx) = self.active
             && let Some(probe) = self.probes.get_mut(idx)
@@ -416,11 +440,56 @@ impl Lab {
         effects
     }
 
-    /// Toggles one of the developer tools (`tile-grid`, `label-boxes`, `inspect`).
-    pub fn set_tool(&mut self, id: &str, on: bool, map: &Map) -> Vec<LabEffect> {
+    /// Applies a change to one of the snapshot's camera popover controls.
+    pub fn set_camera_control(&mut self, id: &str, value: ControlValue, map: &mut Map) -> Vec<LabEffect> {
+        let (changed, effects) = self.camera.on_control(id, value, map);
+        if changed {
+            self.revision += 1;
+        }
+        effects
+    }
+
+    /// Applies a change to one of the snapshot's level-of-detail controls.
+    pub fn set_lod_control(&mut self, id: &str, value: &ControlValue, map: &mut Map) -> Vec<LabEffect> {
+        match *value {
+            ControlValue::Bool(on) => {
+                if let Some(tool) = lod::tool(id) {
+                    return self.set_tool(tool, on, map);
+                }
+            }
+            ControlValue::Number(value) => {
+                if self.lod.set(id, value, map) {
+                    self.revision += 1;
+                }
+            }
+            ControlValue::String(ref preset) => {
+                if id == "preset" && self.lod.set_preset(preset, map) {
+                    self.revision += 1;
+                }
+            }
+            ControlValue::Trigger => {}
+        }
+        Vec::new()
+    }
+
+    /// Keeps a level-of-detail preset that follows the view at what `map`
+    /// shows now. Hosts call it each frame.
+    pub fn sync_lod(&mut self, map: &mut Map) {
+        if self.lod.follow_view(map) {
+            self.revision += 1;
+        }
+    }
+
+    /// Toggles one of the developer tools (`tile-borders`, `tile-colors`,
+    /// `label-boxes`, `inspect`).
+    pub fn set_tool(&mut self, id: &str, on: bool, map: &mut Map) -> Vec<LabEffect> {
         let changed = match id {
-            "tile-grid" if self.tools.tile_grid != on => {
-                self.tools.tile_grid = on;
+            "tile-borders" if self.tools.tile_borders != on => {
+                self.tools.tile_borders = on;
+                true
+            }
+            "tile-colors" if self.tools.tile_colors != on => {
+                self.tools.tile_colors = on;
                 true
             }
             "label-boxes" if self.tools.label_boxes != on => {
@@ -444,7 +513,7 @@ impl Lab {
     }
 
     /// Must be called whenever a style finishes loading (`MapEvent::StyleLoaded`).
-    pub fn on_style_loaded(&mut self, map: &Map) -> Vec<LabEffect> {
+    pub fn on_style_loaded(&mut self, map: &mut Map) -> Vec<LabEffect> {
         let mut effects = Vec::new();
         if let Some(update) = self.pending_camera.take() {
             effects.push(LabEffect::Camera(update));
@@ -461,7 +530,7 @@ impl Lab {
     }
 
     /// Must be called when the user single-taps the map canvas.
-    pub fn on_tap(&mut self, tap: TapEvent, map: &Map) -> Vec<LabEffect> {
+    pub fn on_tap(&mut self, tap: TapEvent, map: &mut Map) -> Vec<LabEffect> {
         let mut effects = Vec::new();
         self.last_tap = Some(tap);
         let mut handled_by_probe = false;
@@ -484,7 +553,7 @@ impl Lab {
     }
 
     /// Delivers the result of a [`LabEffect::QueryRenderedFeatures`] back into the Lab.
-    pub fn on_query_result(&mut self, screen: ScreenCoordinate, hits: &[QueryHit], map: &Map) -> Vec<LabEffect> {
+    pub fn on_query_result(&mut self, screen: ScreenCoordinate, hits: &[QueryHit], map: &mut Map) -> Vec<LabEffect> {
         let tap = self.last_tap.filter(|t| t.screen == screen).unwrap_or(TapEvent { screen, lng_lat: None });
         let mut effects = Vec::new();
         let mut probe_set_popup = false;
@@ -499,16 +568,20 @@ impl Lab {
             probe_set_popup = self.popup != before && self.popup.is_some();
         }
         if self.tools.inspect && !probe_set_popup {
-            let filtered: Vec<QueryHit> =
-                hits.iter().filter(|h| !overlays::is_tool_overlay_layer(&h.layer)).cloned().collect();
-            self.popup = Some(popup_from_hits(tap, &filtered));
+            let mut visible = hits.iter().filter(|hit| !overlays::is_tool_overlay_layer(&hit.layer));
+            self.popup = Some(schema::popup_from_hits(tap, visible.next(), visible.count()));
         }
         self.revision += 1;
         effects
     }
 
     /// Delivers the result of a [`LabEffect::FetchJson`] back into the Lab.
-    pub fn on_fetch_result(&mut self, request_id: u64, result: Result<String, String>, map: &Map) -> Vec<LabEffect> {
+    pub fn on_fetch_result(
+        &mut self,
+        request_id: u64,
+        result: Result<String, String>,
+        map: &mut Map,
+    ) -> Vec<LabEffect> {
         let mut effects = Vec::new();
         if let Some(idx) = self.active
             && let Some(probe) = self.probes.get_mut(idx)
@@ -523,7 +596,7 @@ impl Lab {
     }
 
     /// Periodic tick for animated showcases (call only while [`needs_tick`](Self::needs_tick) is true).
-    pub fn tick(&mut self, dt_ms: f64, map: &Map) -> Vec<LabEffect> {
+    pub fn tick(&mut self, dt_ms: f64, map: &mut Map) -> Vec<LabEffect> {
         let mut effects = Vec::new();
         if let Some(idx) = self.active
             && let Some(probe) = self.probes.get_mut(idx)
@@ -540,7 +613,7 @@ impl Lab {
 
     /// Forwards a map camera-change notification so active showcases can react
     /// to user gestures (such as disengaging Follow mode on a pan).
-    pub fn on_camera_change(&mut self, change: CameraChange, map: &Map) -> Vec<LabEffect> {
+    pub fn on_camera_change(&mut self, change: CameraChange, map: &mut Map) -> Vec<LabEffect> {
         let mut effects = Vec::new();
         if let Some(idx) = self.active
             && let Some(probe) = self.probes.get_mut(idx)
@@ -555,13 +628,11 @@ impl Lab {
     }
 }
 
-/// Builds [`GestureOptions`] for normal browsing (`center_anchored = false`)
-/// or live-location following (`center_anchored = true`), where zoom and
-/// rotation gestures hold the padded camera center instead of the cursor or
-/// pinch midpoint.
-#[must_use]
-pub fn gesture_options_for_follow(center_anchored: bool) -> GestureOptions {
-    let mut options = GestureOptions::default();
+/// Updates gesture anchor options for normal browsing (`center_anchored = false`)
+/// or live-location following (`center_anchored = true`), preserving any other
+/// recognizer settings.
+pub fn apply_follow_anchors(options: &mut GestureOptions, center_anchored: bool) {
+    let defaults = GestureOptions::default();
     if center_anchored {
         options.gestures.pinch.zoom_anchor = GestureAnchor::CameraCenter;
         options.gestures.pinch.rotate_anchor = GestureAnchor::CameraCenter;
@@ -569,6 +640,21 @@ pub fn gesture_options_for_follow(center_anchored: bool) -> GestureOptions {
         options.gestures.two_finger_tap.anchor = GestureAnchor::CameraCenter;
         options.gestures.tap_drag.anchor = GestureAnchor::CameraCenter;
         options.gestures.drag.rotate_anchor = GestureAnchor::CameraCenter;
+    } else {
+        options.gestures.pinch.zoom_anchor = defaults.gestures.pinch.zoom_anchor;
+        options.gestures.pinch.rotate_anchor = defaults.gestures.pinch.rotate_anchor;
+        options.gestures.double_tap.anchor = defaults.gestures.double_tap.anchor;
+        options.gestures.two_finger_tap.anchor = defaults.gestures.two_finger_tap.anchor;
+        options.gestures.tap_drag.anchor = defaults.gestures.tap_drag.anchor;
+        options.gestures.drag.rotate_anchor = defaults.gestures.drag.rotate_anchor;
     }
+}
+
+/// Builds [`GestureOptions`] for normal browsing (`center_anchored = false`)
+/// or live-location following (`center_anchored = true`).
+#[must_use]
+pub fn gesture_options_for_follow(center_anchored: bool) -> GestureOptions {
+    let mut options = GestureOptions::default();
+    apply_follow_anchors(&mut options, center_anchored);
     options
 }

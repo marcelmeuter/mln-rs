@@ -1,0 +1,41 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 256,
+      "height": 256,
+      "description": "In EPSG:3413 at 45° E, north points left, toward the pole. A light anchored to the map shines from its azimuth of 335° counted from north there, so a cone lights on the flank facing north-northwest, the left, as the same cone does on its flank facing up the Mercator map."
+    }
+  },
+  "projection": {
+    "type": "EPSG:3413"
+  },
+  "center": [45.590657215, 75.40467471],
+  "zoom": 8,
+  "sources": {
+    "dem": {
+      "type": "raster-dem",
+      "tiles": ["local://tiles/cone-epsg3413/{z}/{x}/{y}.png"],
+      "tileSize": 512,
+      "minzoom": 8,
+      "maxzoom": 8
+    }
+  },
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "white"
+      }
+    },
+    {
+      "id": "hillshade",
+      "type": "hillshade",
+      "source": "dem",
+      "paint": {
+        "hillshade-illumination-anchor": "map"
+      }
+    }
+  ]
+}

@@ -4,14 +4,14 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use mln_style::layer::{ErasedLayerStyle, StyleLayerType};
+use mln_style::layer::{ErasedLayerStyle, layer_type_name};
 use mln_style::time::Instant;
 
 use super::index::CollisionGroups;
 use super::schedule::{PlacementState, Placing};
 use super::{
-    CollectCx, CommitCx, LaidBuckets, PlaceCx, Placed, PlacedSymbolData, Placement, PlacementBuckets,
-    PlacementController, PlacementInputs, PlacingLayer, PrepareCx, Prepared, TestedShape, UpdateCx,
+    CollectCx, CommitCx, LaidBuckets, PlaceCx, Placed, PlacedSymbolData, Placement, PlacementController,
+    PlacementInputs, PlacingLayer, PrepareCx, Prepared, TestedShape, UpdateCx,
 };
 use crate::Registry;
 use crate::camera::View;
@@ -27,7 +27,7 @@ use crate::worker::job::SourceKey;
 /// A [`Placement`] of any layer type, as the engine calls it.
 pub(crate) trait ErasedPlacement {
     /// The name of the participant's layer type.
-    fn layer_type(&self) -> &'static str;
+    fn layer_type(&self) -> &str;
     /// [`Placement::begin_frame`].
     fn begin_frame(&mut self);
     /// [`Placement::collect`] of `layer`, a layer of the participant's
@@ -48,6 +48,8 @@ pub(crate) trait ErasedPlacement {
     fn update(&mut self, cx: &mut UpdateCx<'_>);
     fn forget_buckets(&mut self);
     fn forget_placement(&mut self);
+    fn handle_wrap_jump(&mut self, wrap_delta: i16);
+    fn as_any(&self) -> &dyn Any;
 }
 
 /// A new participant of `P`'s type, as the engine calls it.
@@ -56,8 +58,8 @@ pub(crate) fn participant<P: Placement>() -> Box<dyn ErasedPlacement> {
 }
 
 impl<P: Placement> ErasedPlacement for P {
-    fn layer_type(&self) -> &'static str {
-        <<P::Layer as Layer>::Style as StyleLayerType>::INFO.name
+    fn layer_type(&self) -> &str {
+        layer_type_name::<<P::Layer as Layer>::Style>()
     }
 
     fn begin_frame(&mut self) {
@@ -113,6 +115,14 @@ impl<P: Placement> ErasedPlacement for P {
 
     fn forget_placement(&mut self) {
         Placement::forget_placement(self);
+    }
+
+    fn handle_wrap_jump(&mut self, wrap_delta: i16) {
+        Placement::handle_wrap_jump(self, wrap_delta);
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
     }
 }
 
@@ -196,7 +206,7 @@ impl Placements {
         source: Option<SourceKey>,
     ) {
         let style = &layer.base().style;
-        let name = style.info().name;
+        let name = style.type_name();
         let Some(index) = self.participants.iter().position(|participant| participant.layer_type() == name) else {
             return;
         };
@@ -213,15 +223,14 @@ impl Placements {
         &mut self,
         update_parameters: &UpdateParameters,
         ground: Option<&Arc<TerrainElevation>>,
-        buckets: &mut dyn LaidBuckets,
+        buckets: &dyn LaidBuckets,
         fading_tiles: bool,
     ) -> PlacedFrame {
         self.order_layers(update_parameters.cross_source_collisions);
         let view = &update_parameters.view;
         let mut prepared = Prepared::default();
         for (participant, layers) in self.participants.iter_mut().zip(&self.placing) {
-            let mut cx =
-                PrepareCx { view, ground: ground.map(|ground| &**ground), buckets: PlacementBuckets::new(buckets) };
+            let mut cx = PrepareCx { view, ground: ground.map(|ground| &**ground), buckets };
             let participant = participant.prepare(layers, &mut cx);
             prepared.added |= participant.added;
             prepared.changed |= participant.changed;
@@ -262,10 +271,15 @@ impl Placements {
             placed.changed = stale && due;
             if placed.changed {
                 let prev = self.controller.take_placement();
-                let mut placement = PlacementState::create(inputs, time, Some(prev));
+                let mut placement = PlacementState::create(inputs.clone(), time, Some(prev));
                 placement.record_tested(self.record_tested);
                 let placement = self.run(placement, buckets);
                 self.controller.set_placement(placement);
+                // A placement whose symbols haven't reached the end of their
+                // fade places again once due, so the frame says when.
+                if self.controller.is_stale(&inputs) {
+                    placed.repaint_at = self.controller.next_placement_at(&inputs, None);
+                }
             } else if stale {
                 placed.repaint_at = next_placement_at;
             }
@@ -307,7 +321,7 @@ impl Placements {
     }
 
     /// [`run`] of the renderer's participants.
-    fn run(&mut self, placement: PlacementState, buckets: &mut dyn LaidBuckets) -> PlacementState {
+    fn run(&mut self, placement: PlacementState, buckets: &dyn LaidBuckets) -> PlacementState {
         let mut participants: Vec<&mut dyn ErasedPlacement> = self
             .participants
             .iter_mut()
@@ -324,22 +338,32 @@ impl Placements {
         view: &View,
         mode: MapMode,
         placed: bool,
-        buckets: &mut dyn LaidBuckets,
+        buckets: &dyn LaidBuckets,
         changed: &mut ChangedBuckets,
     ) {
         let (index, ground) = self.controller.placement_mut().index_and_ground();
         for participant in &mut self.participants {
-            let mut cx = UpdateCx {
-                view,
-                mode,
-                placed,
-                ground,
-                index: &mut *index,
-                buckets: PlacementBuckets::new(&mut *buckets),
-                changed: &mut *changed,
-            };
+            let mut cx = UpdateCx { view, mode, placed, ground, index: &mut *index, buckets, changed: &mut *changed };
             participant.update(&mut cx);
         }
+    }
+
+    /// Shifts wrap-keyed placement state across all participants when the
+    /// camera's longitude wraps across the antimeridian.
+    pub(crate) fn handle_wrap_jump(&mut self, wrap_delta: i16) {
+        for participant in &mut self.participants {
+            participant.handle_wrap_jump(wrap_delta);
+        }
+    }
+
+    /// Returns the participant of type `P`, if registered.
+    pub(crate) fn get<P: Placement>(&self) -> Option<&P> {
+        self.participants.iter().find_map(|p| p.as_any().downcast_ref::<P>())
+    }
+
+    /// Returns the participant registered for `layer_type`, if any.
+    pub(crate) fn get_by_layer_type(&self, layer_type: &str) -> Option<&dyn Any> {
+        self.participants.iter().find(|p| p.layer_type() == layer_type).map(|p| p.as_any())
     }
 
     /// Forgets what the participants keep of the renderer's buckets, which
@@ -347,6 +371,7 @@ impl Placements {
     pub(crate) fn forget_buckets(&mut self) {
         for participant in &mut self.participants {
             participant.forget_buckets();
+            participant.forget_placement();
         }
     }
 
@@ -414,7 +439,7 @@ fn run(
     participants: &mut [&mut dyn ErasedPlacement],
     order: &[(usize, PlacingLayer)],
     placing: &[Vec<PlacingLayer>],
-    buckets: &mut dyn LaidBuckets,
+    buckets: &dyn LaidBuckets,
 ) -> PlacementState {
     let Placing { index, inputs, records, tested } = placement.placing();
     let Some(inputs) = inputs else {
@@ -422,25 +447,27 @@ fn run(
     };
     let mode = inputs.mode();
     let view = inputs.view();
-    let mut cx = PlaceCx { index, view, mode, ground: inputs.ground(), buckets: &*buckets, records, tested };
-    for participant in participants.iter_mut() {
-        participant.begin(&mut cx);
-    }
-    if mode == MapMode::Tile {
-        for (participant, layers) in participants.iter_mut().zip(placing) {
-            if !layers.is_empty() {
-                participant.place_crossing(layers, &mut cx);
+    {
+        let mut cx = PlaceCx { index, view, mode, ground: inputs.ground(), buckets, records, tested };
+        for participant in participants.iter_mut() {
+            participant.begin(&mut cx);
+        }
+        if mode == MapMode::Tile {
+            for (participant, layers) in participants.iter_mut().zip(placing) {
+                if !layers.is_empty() {
+                    participant.place_crossing(layers, &mut cx);
+                }
             }
         }
-    }
-    for (participant, layer) in order {
-        participants[*participant].place(layer, &mut cx);
+        for (participant, layer) in order {
+            participants[*participant].place(layer, &mut cx);
+        }
     }
 
     let fade = placement.commit_fade();
     let mut placed = Placed::default();
     for participant in participants.iter_mut() {
-        let mut cx = CommitCx { mode, fade, buckets: PlacementBuckets::new(buckets) };
+        let mut cx = CommitCx { mode, fade, buckets };
         placed |= participant.commit(&mut cx);
     }
     placement.end_commit(placed);
@@ -468,7 +495,7 @@ pub(crate) fn place_alone(
     participant: &mut dyn ErasedPlacement,
     layers: &[PlacingLayer],
     update_parameters: &UpdateParameters,
-    buckets: &mut dyn LaidBuckets,
+    buckets: &dyn LaidBuckets,
 ) {
     let order: Vec<(usize, PlacingLayer)> = layers.iter().rev().map(|layer| (0, *layer)).collect();
     let inputs = PlacementInputs::new(update_parameters, None);

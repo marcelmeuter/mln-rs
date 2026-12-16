@@ -4,12 +4,15 @@
 //! [`StyleLayerType`](crate::layer::StyleLayerType) at compile time. A dynamic
 //! layer type ([`DynamicStyleLayerType`]) implements
 //! [`ErasedStyleLayerType`] directly from a validated runtime property schema
-//! ([`DynamicLayerDesc`]), reusing [`PropertyValue`], [`TransitionableValue`],
-//! [`TransitioningValue`], and [`Evaluated`] so transitions, global state, and
-//! [`Wire`] serialization match static layer types.
+//! ([`DynamicLayerDesc`]), reusing [`PropertyValue`],
+//! [`TransitionableValue`](crate::property::set::TransitionableValue),
+//! [`TransitioningValue`], and [`Evaluated`] through [`DynamicValue<S>`] so
+//! transitions, global state, and [`Wire`] serialization match static layer
+//! types.
 
 use std::any::Any;
-use std::sync::{Arc, OnceLock};
+use std::borrow::Cow;
+use std::sync::Arc;
 
 use mln_wire::{Reader, Wire, Writer};
 
@@ -18,15 +21,16 @@ use crate::color::Color;
 use crate::conversion::to_value::make_transition_style_property;
 use crate::conversion::{Converter, Convertible, Error as ConversionError};
 use crate::expression::{Dependency, EvaluationContext, Functions, ValueConverter};
-use crate::feature::{Value, ValueObject};
+use crate::feature::ValueObject;
 use crate::geo::LatLng;
 use crate::layer::{
     ErasedLayerStyle, ErasedStyleLayerType, FontStack, LayerBase, LayerTypeInfo, PropertyScope, SourceKind,
 };
 use crate::property::evaluated::Evaluated;
 use crate::property::evaluation::PropertyEvaluationParameters;
-use crate::property::set::{TransitionableValue, TransitioningValue};
-use crate::property::table::{Kind, PropertyInfo, SetPropertyError, StyleProperty};
+use crate::property::set::TransitioningValue;
+use crate::property::stage::{PossiblyEvaluated, Stage, Transitionable, Transitioning, Unevaluated};
+use crate::property::table::{self, Kind, PropertyInfo, SetPropertyError, StyleProperty};
 use crate::property::transition::{PropertyTransition, TransitionParameters};
 use crate::property::value::{PropertyValue, StyleValue};
 use crate::sort;
@@ -38,35 +42,64 @@ pub const MAX_DYNAMIC_PROPERTIES: usize = 256;
 /// Maximum number of data-driven paint properties (`u64` `constants_mask`).
 pub const MAX_DYNAMIC_DATA_DRIVEN_PAINT: usize = 64;
 
-/// Matches a dynamic value enum (`Self`) on its kind and evaluates `$body`
-/// with `$v` bound to whichever variant's value it holds.
+/// Matches a [`DynamicValue`] on its kind and evaluates `$body` with `$v`
+/// bound to whichever variant's value it holds.
 ///
 /// - `each_kind!(value, v => body)` passes through the body's result. `String`
 ///   and `Enum` hold the same type, so they share an arm.
-/// - `each_kind!((a, b), B, (x, y) => body, _ => fallback)` matches `a` and
-///   `b` (of enum `B`) on the same kind, and evaluates `fallback` when their
-///   kinds differ.
+/// - `each_kind!((a, b), (x, y) => body, _ => fallback)` matches `a` and `b`
+///   (possibly at different stages) on the same kind, and evaluates `fallback`
+///   when their kinds differ.
+/// - `each_kind!(map value, v => body)` maps every variant to the same variant
+///   of another stage.
 macro_rules! each_kind {
     ($value:expr, $v:ident => $body:expr) => {
         match $value {
-            Self::Float($v) => $body,
-            Self::Bool($v) => $body,
-            Self::Color($v) => $body,
-            Self::Vec2($v) => $body,
-            Self::LatLng($v) => $body,
-            Self::Rotation($v) => $body,
-            Self::String($v) | Self::Enum($v) => $body,
+            DynamicValue::Float($v) => $body,
+            DynamicValue::Bool($v) => $body,
+            DynamicValue::Color($v) => $body,
+            DynamicValue::Vec2($v) => $body,
+            DynamicValue::LatLng($v) => $body,
+            DynamicValue::Rotation($v) => $body,
+            DynamicValue::String($v) | DynamicValue::Enum($v) => $body,
         }
     };
-    ($pair:expr, $other:ident, ($a:ident, $b:ident) => $body:expr, _ => $fallback:expr) => {
-        match $pair {
-            (Self::Float($a), $other::Float($b)) => $body,
-            (Self::Bool($a), $other::Bool($b)) => $body,
-            (Self::Color($a), $other::Color($b)) => $body,
-            (Self::Vec2($a), $other::Vec2($b)) => $body,
-            (Self::LatLng($a), $other::LatLng($b)) => $body,
-            (Self::Rotation($a), $other::Rotation($b)) => $body,
-            (Self::String($a), $other::String($b)) | (Self::Enum($a), $other::Enum($b)) => $body,
+    (map $value:expr, $v:ident => $body:expr) => {
+        match $value {
+            DynamicValue::Float($v) => DynamicValue::Float($body),
+            DynamicValue::Bool($v) => DynamicValue::Bool($body),
+            DynamicValue::Color($v) => DynamicValue::Color($body),
+            DynamicValue::Vec2($v) => DynamicValue::Vec2($body),
+            DynamicValue::LatLng($v) => DynamicValue::LatLng($body),
+            DynamicValue::Rotation($v) => DynamicValue::Rotation($body),
+            DynamicValue::String($v) => DynamicValue::String($body),
+            DynamicValue::Enum($v) => DynamicValue::Enum($body),
+        }
+    };
+    (($lhs:expr, $rhs:expr), ($a:ident, $b:ident) => $body:expr, _ => $fallback:expr) => {
+        match ($lhs, $rhs) {
+            (DynamicValue::Float($a), DynamicValue::Float($b)) => $body,
+            (DynamicValue::Bool($a), DynamicValue::Bool($b)) => $body,
+            (DynamicValue::Color($a), DynamicValue::Color($b)) => $body,
+            (DynamicValue::Vec2($a), DynamicValue::Vec2($b)) => $body,
+            (DynamicValue::LatLng($a), DynamicValue::LatLng($b)) => $body,
+            (DynamicValue::Rotation($a), DynamicValue::Rotation($b)) => $body,
+            (DynamicValue::String($a), DynamicValue::String($b)) | (DynamicValue::Enum($a), DynamicValue::Enum($b)) => {
+                $body
+            }
+            _ => $fallback,
+        }
+    };
+    (map ($lhs:expr, $rhs:expr), ($a:ident, $b:ident) => $body:expr, _ => $fallback:expr) => {
+        match ($lhs, $rhs) {
+            (DynamicValue::Float($a), DynamicValue::Float($b)) => DynamicValue::Float($body),
+            (DynamicValue::Bool($a), DynamicValue::Bool($b)) => DynamicValue::Bool($body),
+            (DynamicValue::Color($a), DynamicValue::Color($b)) => DynamicValue::Color($body),
+            (DynamicValue::Vec2($a), DynamicValue::Vec2($b)) => DynamicValue::Vec2($body),
+            (DynamicValue::LatLng($a), DynamicValue::LatLng($b)) => DynamicValue::LatLng($body),
+            (DynamicValue::Rotation($a), DynamicValue::Rotation($b)) => DynamicValue::Rotation($body),
+            (DynamicValue::String($a), DynamicValue::String($b)) => DynamicValue::String($body),
+            (DynamicValue::Enum($a), DynamicValue::Enum($b)) => DynamicValue::Enum($body),
             _ => $fallback,
         }
     };
@@ -81,8 +114,8 @@ pub enum DynamicDefault {
     Vec2([f32; 2]),
     LatLng(LatLng),
     Rotation(Rotation),
-    String(&'static str),
-    Enum { variants: &'static [&'static str], default: u32 },
+    String(Cow<'static, str>),
+    Enum { variants: Vec<Cow<'static, str>>, default: u32 },
 }
 
 impl DynamicDefault {
@@ -129,34 +162,39 @@ impl DynamicDefault {
         )
     }
 
+    /// An undefined [`DynamicValue`] at stage `S` matching this default's type.
+    fn undefined<S: Stage>(&self) -> DynamicValue<S>
+    where
+        S::Of<f32>: Default,
+        S::Of<bool>: Default,
+        S::Of<Color>: Default,
+        S::Of<[f32; 2]>: Default,
+        S::Of<LatLng>: Default,
+        S::Of<Rotation>: Default,
+        S::Of<String>: Default,
+    {
+        match self {
+            DynamicDefault::Float(_) => DynamicValue::Float(Default::default()),
+            DynamicDefault::Bool(_) => DynamicValue::Bool(Default::default()),
+            DynamicDefault::Color(_) => DynamicValue::Color(Default::default()),
+            DynamicDefault::Vec2(_) => DynamicValue::Vec2(Default::default()),
+            DynamicDefault::LatLng(_) => DynamicValue::LatLng(Default::default()),
+            DynamicDefault::Rotation(_) => DynamicValue::Rotation(Default::default()),
+            DynamicDefault::String(_) => DynamicValue::String(Default::default()),
+            DynamicDefault::Enum { .. } => DynamicValue::Enum(Default::default()),
+        }
+    }
+
     /// An undefined [`DynamicPropertyValue`] matching this default's type.
     #[must_use]
     pub fn undefined_value(&self) -> DynamicPropertyValue {
-        match self {
-            DynamicDefault::Float(_) => DynamicPropertyValue::Float(PropertyValue::Undefined),
-            DynamicDefault::Bool(_) => DynamicPropertyValue::Bool(PropertyValue::Undefined),
-            DynamicDefault::Color(_) => DynamicPropertyValue::Color(PropertyValue::Undefined),
-            DynamicDefault::Vec2(_) => DynamicPropertyValue::Vec2(PropertyValue::Undefined),
-            DynamicDefault::LatLng(_) => DynamicPropertyValue::LatLng(PropertyValue::Undefined),
-            DynamicDefault::Rotation(_) => DynamicPropertyValue::Rotation(PropertyValue::Undefined),
-            DynamicDefault::String(_) => DynamicPropertyValue::String(PropertyValue::Undefined),
-            DynamicDefault::Enum { .. } => DynamicPropertyValue::Enum(PropertyValue::Undefined),
-        }
+        self.undefined()
     }
 
     /// An undefined [`DynamicTransitionable`] matching this default's type.
     #[must_use]
     pub fn undefined_transitionable(&self) -> DynamicTransitionable {
-        match self {
-            DynamicDefault::Float(_) => DynamicTransitionable::Float(TransitionableValue::default()),
-            DynamicDefault::Bool(_) => DynamicTransitionable::Bool(TransitionableValue::default()),
-            DynamicDefault::Color(_) => DynamicTransitionable::Color(TransitionableValue::default()),
-            DynamicDefault::Vec2(_) => DynamicTransitionable::Vec2(TransitionableValue::default()),
-            DynamicDefault::LatLng(_) => DynamicTransitionable::LatLng(TransitionableValue::default()),
-            DynamicDefault::Rotation(_) => DynamicTransitionable::Rotation(TransitionableValue::default()),
-            DynamicDefault::String(_) => DynamicTransitionable::String(TransitionableValue::default()),
-            DynamicDefault::Enum { .. } => DynamicTransitionable::Enum(TransitionableValue::default()),
-        }
+        self.undefined()
     }
 
     /// A default constant [`DynamicEvaluated`] matching this default's value.
@@ -169,39 +207,25 @@ impl DynamicDefault {
             DynamicDefault::Vec2(v) => DynamicEvaluated::Vec2(Evaluated::Constant(*v)),
             DynamicDefault::LatLng(v) => DynamicEvaluated::LatLng(Evaluated::Constant(*v)),
             DynamicDefault::Rotation(v) => DynamicEvaluated::Rotation(Evaluated::Constant(*v)),
-            DynamicDefault::String(v) => DynamicEvaluated::String(Evaluated::Constant((*v).to_owned())),
+            DynamicDefault::String(v) => DynamicEvaluated::String(Evaluated::Constant(v.as_ref().to_owned())),
             DynamicDefault::Enum { variants, default } => {
-                let s = variants.get(*default as usize).copied().unwrap_or_default();
+                let s = variants.get(*default as usize).map_or("", AsRef::as_ref);
                 DynamicEvaluated::Enum(Evaluated::Constant(s.to_owned()))
             }
         }
     }
 
-    fn matches_value(&self, value: &DynamicPropertyValue) -> bool {
+    fn matches<S: Stage>(&self, value: &DynamicValue<S>) -> bool {
         matches!(
             (self, value),
-            (DynamicDefault::Float(_), DynamicPropertyValue::Float(_))
-                | (DynamicDefault::Bool(_), DynamicPropertyValue::Bool(_))
-                | (DynamicDefault::Color(_), DynamicPropertyValue::Color(_))
-                | (DynamicDefault::Vec2(_), DynamicPropertyValue::Vec2(_))
-                | (DynamicDefault::LatLng(_), DynamicPropertyValue::LatLng(_))
-                | (DynamicDefault::Rotation(_), DynamicPropertyValue::Rotation(_))
-                | (DynamicDefault::String(_), DynamicPropertyValue::String(_))
-                | (DynamicDefault::Enum { .. }, DynamicPropertyValue::Enum(_))
-        )
-    }
-
-    fn matches_transitionable(&self, value: &DynamicTransitionable) -> bool {
-        matches!(
-            (self, value),
-            (DynamicDefault::Float(_), DynamicTransitionable::Float(_))
-                | (DynamicDefault::Bool(_), DynamicTransitionable::Bool(_))
-                | (DynamicDefault::Color(_), DynamicTransitionable::Color(_))
-                | (DynamicDefault::Vec2(_), DynamicTransitionable::Vec2(_))
-                | (DynamicDefault::LatLng(_), DynamicTransitionable::LatLng(_))
-                | (DynamicDefault::Rotation(_), DynamicTransitionable::Rotation(_))
-                | (DynamicDefault::String(_), DynamicTransitionable::String(_))
-                | (DynamicDefault::Enum { .. }, DynamicTransitionable::Enum(_))
+            (DynamicDefault::Float(_), DynamicValue::Float(_))
+                | (DynamicDefault::Bool(_), DynamicValue::Bool(_))
+                | (DynamicDefault::Color(_), DynamicValue::Color(_))
+                | (DynamicDefault::Vec2(_), DynamicValue::Vec2(_))
+                | (DynamicDefault::LatLng(_), DynamicValue::LatLng(_))
+                | (DynamicDefault::Rotation(_), DynamicValue::Rotation(_))
+                | (DynamicDefault::String(_), DynamicValue::String(_))
+                | (DynamicDefault::Enum { .. }, DynamicValue::Enum(_))
         )
     }
 }
@@ -286,7 +310,7 @@ pub struct ResourceSpec {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DynamicPropertyDesc {
     /// Style-spec property name (kebab-case).
-    pub name: &'static str,
+    pub name: Cow<'static, str>,
     pub scope: PropertyScope,
     /// Whether the property accepts feature-dependent expressions.
     pub data_driven: bool,
@@ -307,9 +331,11 @@ pub struct DynamicPropertyDesc {
 
 impl DynamicPropertyDesc {
     fn property_info(&self) -> PropertyInfo {
+        // `PropertyValue::convert` reads only the flags and scope of `PropertyInfo`,
+        // never `name`.
         let info = match self.scope {
-            PropertyScope::Paint => PropertyInfo::paint(self.name),
-            PropertyScope::Layout => PropertyInfo::layout(self.name),
+            PropertyScope::Paint => PropertyInfo::paint(""),
+            PropertyScope::Layout => PropertyInfo::layout(""),
         };
         let info = if self.data_driven { info.data_driven() } else { info };
         if self.default.is_interpolated() { info.interpolated() } else { info }
@@ -357,7 +383,7 @@ pub enum DynamicLayerError {
     InvalidResource { property: String, reason: &'static str },
 }
 
-/// Validates `desc` without allocating leaked state.
+/// Validates `desc`.
 pub fn validate_dynamic_layer_desc(desc: &DynamicLayerDesc) -> Result<(), DynamicLayerError> {
     if desc.info.name.is_empty() {
         return Err(DynamicLayerError::EmptyLayerName);
@@ -372,34 +398,36 @@ pub fn validate_dynamic_layer_desc(desc: &DynamicLayerDesc) -> Result<(), Dynami
     let mut data_driven_paint = 0usize;
 
     for prop in &desc.properties {
-        if prop.name.is_empty() {
+        let prop_name: &str = &prop.name;
+        if prop_name.is_empty() {
             return Err(DynamicLayerError::EmptyPropertyName);
         }
-        if !names.insert(prop.name) {
-            return Err(DynamicLayerError::DuplicatePropertyName(prop.name.to_owned()));
+        if !names.insert(prop_name) {
+            return Err(DynamicLayerError::DuplicatePropertyName(prop_name.to_owned()));
         }
         if prop.scope == PropertyScope::Paint {
-            paint_names.insert(prop.name);
+            paint_names.insert(prop_name);
             if prop.data_driven {
                 data_driven_paint += 1;
             }
         }
         if let DynamicDefault::Enum { variants, default } = &prop.default {
             if variants.is_empty() {
-                return Err(DynamicLayerError::EmptyEnumVariants(prop.name.to_owned()));
+                return Err(DynamicLayerError::EmptyEnumVariants(prop_name.to_owned()));
             }
             if (*default as usize) >= variants.len() {
                 return Err(DynamicLayerError::InvalidEnumDefault {
-                    property: prop.name.to_owned(),
+                    property: prop_name.to_owned(),
                     default: *default,
                     count: variants.len(),
                 });
             }
             let mut seen_variants = VecSet::<&str>::new();
-            for &variant in *variants {
+            for variant in variants {
+                let variant: &str = variant;
                 if !seen_variants.insert(variant) {
                     return Err(DynamicLayerError::DuplicateEnumVariant {
-                        property: prop.name.to_owned(),
+                        property: prop_name.to_owned(),
                         variant: variant.to_owned(),
                     });
                 }
@@ -411,25 +439,25 @@ pub fn validate_dynamic_layer_desc(desc: &DynamicLayerDesc) -> Result<(), Dynami
         if let Some(attr) = prop.attribute {
             if attr.is_empty() {
                 return Err(DynamicLayerError::InvalidAttribute {
-                    property: prop.name.to_owned(),
+                    property: prop_name.to_owned(),
                     reason: "attribute name must not be empty",
                 });
             }
             if prop.scope != PropertyScope::Paint {
                 return Err(DynamicLayerError::InvalidAttribute {
-                    property: prop.name.to_owned(),
+                    property: prop_name.to_owned(),
                     reason: "attributes are only supported on paint properties",
                 });
             }
             if !prop.data_driven {
                 return Err(DynamicLayerError::InvalidAttribute {
-                    property: prop.name.to_owned(),
+                    property: prop_name.to_owned(),
                     reason: "attributes require a data-driven paint property",
                 });
             }
             if !prop.default.supports_paint_binder() {
                 return Err(DynamicLayerError::InvalidAttribute {
-                    property: prop.name.to_owned(),
+                    property: prop_name.to_owned(),
                     reason: "attributes are not supported on String or LatLng paint properties",
                 });
             }
@@ -449,7 +477,7 @@ pub fn validate_dynamic_layer_desc(desc: &DynamicLayerDesc) -> Result<(), Dynami
         if let Some(base) = prop.name.strip_suffix("-transition")
             && paint_names.contains(base)
         {
-            return Err(DynamicLayerError::TransitionNameCollision(prop.name.to_owned()));
+            return Err(DynamicLayerError::TransitionNameCollision(prop.name.as_ref().to_owned()));
         }
     }
 
@@ -478,32 +506,35 @@ fn validate_resource(desc: &DynamicLayerDesc, prop: &DynamicPropertyDesc) -> Res
     } else {
         return Ok(());
     };
-    Err(DynamicLayerError::InvalidResource { property: prop.name.to_owned(), reason })
+    Err(DynamicLayerError::InvalidResource { property: prop.name.as_ref().to_owned(), reason })
 }
 
-/// A validated, process-lifetime dynamic style layer type.
 #[derive(Debug)]
-pub struct DynamicStyleLayerType {
+struct DynamicStyleLayerInner {
     info: LayerTypeInfo,
     paint_properties: Vec<DynamicPropertyDesc>,
     layout_properties: Vec<DynamicPropertyDesc>,
-    /// `(name, scope, scope_slot)` sorted by `name`.
-    by_name: Vec<(&'static str, PropertyScope, usize)>,
+    /// `(scope, scope_slot)` sorted by the property's name.
+    by_name: Vec<(PropertyScope, usize)>,
     reports_content_elevation: bool,
-    self_ref: OnceLock<&'static Self>,
 }
 
-impl DynamicStyleLayerType {
-    /// Whether the layout of the type's tiles reads files
-    /// ([`ResourceUse::lays_out`]).
-    #[must_use]
-    pub fn lays_out_resources(&self) -> bool {
-        self.layout_properties.iter().any(|prop| prop.resource.is_some_and(|spec| spec.usage.lays_out()))
+impl DynamicStyleLayerInner {
+    fn property_name(&self, scope: PropertyScope, slot: usize) -> &str {
+        match scope {
+            PropertyScope::Paint => &self.paint_properties[slot].name,
+            PropertyScope::Layout => &self.layout_properties[slot].name,
+        }
     }
+}
 
-    /// Validates `desc` and leaks a process-lifetime [`DynamicStyleLayerType`].
-    /// Validation runs before allocation/leaking so errors never leak.
-    pub fn leak(desc: DynamicLayerDesc) -> Result<&'static Self, DynamicLayerError> {
+/// A validated, reference-counted runtime-defined style layer type.
+#[derive(Clone, Debug)]
+pub struct DynamicStyleLayerType(Arc<DynamicStyleLayerInner>);
+
+impl DynamicStyleLayerType {
+    /// Validates `desc` and constructs a [`DynamicStyleLayerType`].
+    pub fn new(desc: DynamicLayerDesc) -> Result<Self, DynamicLayerError> {
         validate_dynamic_layer_desc(&desc)?;
 
         let mut paint_properties = Vec::new();
@@ -511,84 +542,89 @@ impl DynamicStyleLayerType {
         let mut by_name = Vec::with_capacity(desc.properties.len());
 
         for prop in desc.properties {
-            let name = prop.name;
             match prop.scope {
                 PropertyScope::Paint => {
                     let slot = paint_properties.len();
                     paint_properties.push(prop);
-                    by_name.push((name, PropertyScope::Paint, slot));
+                    by_name.push((PropertyScope::Paint, slot));
                 }
                 PropertyScope::Layout => {
                     let slot = layout_properties.len();
                     layout_properties.push(prop);
-                    by_name.push((name, PropertyScope::Layout, slot));
+                    by_name.push((PropertyScope::Layout, slot));
                 }
             }
         }
-        sort::sort_by_key(&mut by_name, |&(name, _, _)| name);
+        sort::sort_by(&mut by_name, |&(a_scope, a_slot), &(b_scope, b_slot)| {
+            let name_of = |scope: PropertyScope, slot: usize| -> &str {
+                match scope {
+                    PropertyScope::Paint => &paint_properties[slot].name,
+                    PropertyScope::Layout => &layout_properties[slot].name,
+                }
+            };
+            name_of(a_scope, a_slot).cmp(name_of(b_scope, b_slot))
+        });
 
-        let leaked: &'static Self = Box::leak(Box::new(DynamicStyleLayerType {
+        Ok(DynamicStyleLayerType(Arc::new(DynamicStyleLayerInner {
             info: desc.info,
             paint_properties,
             layout_properties,
             by_name,
             reports_content_elevation: desc.reports_content_elevation,
-            self_ref: OnceLock::new(),
-        }));
-        let _ = leaked.self_ref.set(leaked);
-        Ok(leaked)
+        })))
     }
 
-    fn static_ref(&self) -> &'static Self {
-        // Every `DynamicStyleLayerType` is created via `leak`, which sets `self_ref`.
-        self.self_ref.get().copied().unwrap_or_else(|| {
-            // Unreachable for instances constructed by `leak`; fallback avoids panicking.
-            static EMPTY: OnceLock<DynamicStyleLayerType> = OnceLock::new();
-            EMPTY.get_or_init(|| DynamicStyleLayerType {
-                info: LayerTypeInfo { name: "", source: SourceKind::None, from_json: false },
-                paint_properties: Vec::new(),
-                layout_properties: Vec::new(),
-                by_name: Vec::new(),
-                reports_content_elevation: false,
-                self_ref: OnceLock::new(),
-            })
-        })
+    /// Whether `a` and `b` refer to the same registered dynamic layer type.
+    #[must_use]
+    pub fn ptr_eq(a: &Self, b: &Self) -> bool {
+        Arc::ptr_eq(&a.0, &b.0)
+    }
+
+    /// Whether the layout of the type's tiles reads files
+    /// ([`ResourceUse::lays_out`]).
+    #[must_use]
+    pub fn lays_out_resources(&self) -> bool {
+        self.0.layout_properties.iter().any(|prop| prop.resource.is_some_and(|spec| spec.usage.lays_out()))
     }
 
     #[must_use]
-    pub fn info(&self) -> LayerTypeInfo {
-        self.info
+    pub fn info(&self) -> &LayerTypeInfo {
+        &self.0.info
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.0.info.name()
     }
 
     /// Paint properties in 0-based declaration order.
     #[must_use]
     pub fn paint_properties(&self) -> &[DynamicPropertyDesc] {
-        &self.paint_properties
+        &self.0.paint_properties
     }
 
     /// Layout properties in 0-based declaration order.
     #[must_use]
     pub fn layout_properties(&self) -> &[DynamicPropertyDesc] {
-        &self.layout_properties
+        &self.0.layout_properties
     }
 
     #[must_use]
     pub fn paint_property(&self, slot: usize) -> Option<&DynamicPropertyDesc> {
-        self.paint_properties.get(slot)
+        self.0.paint_properties.get(slot)
     }
 
     #[must_use]
     pub fn layout_property(&self, slot: usize) -> Option<&DynamicPropertyDesc> {
-        self.layout_properties.get(slot)
+        self.0.layout_properties.get(slot)
     }
 
     /// Looks up a property by style-spec name, returning its scope and 0-based
     /// index within that scope.
     #[must_use]
     pub fn find_property(&self, name: &str) -> Option<(PropertyScope, usize)> {
-        let idx = self.by_name.binary_search_by_key(&name, |&(n, _, _)| n).ok()?;
-        let (_, scope, slot) = self.by_name[idx];
-        Some((scope, slot))
+        let idx = self.0.by_name.binary_search_by(|&(scope, slot)| self.0.property_name(scope, slot).cmp(name)).ok()?;
+        Some(self.0.by_name[idx])
     }
 
     /// Resolves `name` to `(scope, slot, is_transition)`.
@@ -603,34 +639,58 @@ impl DynamicStyleLayerType {
 
     #[must_use]
     pub fn default_paint(&self) -> Vec<DynamicTransitionable> {
-        self.paint_properties.iter().map(|prop| prop.default.undefined_transitionable()).collect()
+        self.0.paint_properties.iter().map(|prop| prop.default.undefined_transitionable()).collect()
     }
 
     #[must_use]
     pub fn default_layout(&self) -> Vec<DynamicPropertyValue> {
-        self.layout_properties.iter().map(|prop| prop.default.undefined_value()).collect()
+        self.0.layout_properties.iter().map(|prop| prop.default.undefined_value()).collect()
     }
 
     #[must_use]
     pub fn default_evaluated_paint(&self) -> DynamicEvaluatedPaint {
         DynamicEvaluatedPaint {
-            values: self.paint_properties.iter().map(|prop| prop.default.default_evaluated()).collect(),
+            values: self.0.paint_properties.iter().map(|prop| prop.default.default_evaluated()).collect(),
         }
     }
 }
 
-/// One dynamic property's style value (undefined, constant, or expression).
-#[derive(Clone, Debug, PartialEq, mln_wire::Wire)]
-pub enum DynamicPropertyValue {
-    Float(PropertyValue<f32>),
-    Bool(PropertyValue<bool>),
-    Color(PropertyValue<Color>),
-    Vec2(PropertyValue<[f32; 2]>),
-    LatLng(PropertyValue<LatLng>),
-    Rotation(PropertyValue<Rotation>),
-    String(PropertyValue<String>),
-    Enum(PropertyValue<String>),
+/// Where a plugin resource URL comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, mln_wire::Wire)]
+pub enum UrlOrigin {
+    /// Written in the style, so it may name a local file.
+    Style,
+    /// Can come from tile feature data, so it can't name a local file.
+    TileData,
 }
+
+/// One dynamic property's value at stage `S`.
+#[derive(Clone, Debug, PartialEq, mln_wire::Wire)]
+#[wire(
+    bound = "S::Of<f32>: Wire, S::Of<bool>: Wire, S::Of<Color>: Wire, S::Of<[f32; 2]>: Wire, S::Of<LatLng>: Wire, S::Of<Rotation>: Wire, S::Of<String>: Wire"
+)]
+pub enum DynamicValue<S: Stage> {
+    Float(S::Of<f32>),
+    Bool(S::Of<bool>),
+    Color(S::Of<Color>),
+    Vec2(S::Of<[f32; 2]>),
+    LatLng(S::Of<LatLng>),
+    Rotation(S::Of<Rotation>),
+    String(S::Of<String>),
+    Enum(S::Of<String>),
+}
+
+/// One dynamic property's style value (undefined, constant, or expression).
+pub type DynamicPropertyValue = DynamicValue<Unevaluated>;
+
+/// One dynamic paint property's value and transition options.
+pub type DynamicTransitionable = DynamicValue<Transitionable>;
+
+/// One dynamic paint property in transition.
+pub type DynamicTransitioning = DynamicValue<Transitioning>;
+
+/// One dynamic paint property evaluated for a frame.
+pub type DynamicEvaluated = DynamicValue<PossiblyEvaluated>;
 
 impl DynamicPropertyValue {
     /// Converts a style JSON value for `desc`.
@@ -653,7 +713,7 @@ impl DynamicPropertyValue {
             DynamicDefault::Enum { variants, .. } => {
                 let converted = PropertyValue::<String>::convert(value, &info, functions)?;
                 if let PropertyValue::Constant(ref s) = converted
-                    && !variants.contains(&s.as_str())
+                    && !variants.iter().any(|v| v == s)
                 {
                     return Err(ConversionError::new(format!("invalid value '{s}' for enum property '{}'", desc.name)));
                 }
@@ -672,21 +732,20 @@ impl DynamicPropertyValue {
         Ok(converted)
     }
 
-    /// Whether a string resource property's evaluated URL can originate from
-    /// untrusted tile feature data rather than style-authored literals.
+    /// Where a string resource property's evaluated URL can come from.
     ///
     /// A style expression that branches on feature properties (such as `match`
-    /// or `case`) is still style-trusted when every possible output is a
-    /// style-authored literal.
+    /// or `case`) is still [`UrlOrigin::Style`] when every possible output is
+    /// a style-authored literal.
     #[must_use]
-    pub fn url_from_tile_data(&self) -> bool {
+    pub fn url_origin(&self) -> UrlOrigin {
         let Self::String(PropertyValue::Expression(expression)) = self else {
-            return false;
+            return UrlOrigin::Style;
         };
         if expression.is_feature_constant() {
-            return false;
+            return UrlOrigin::Style;
         }
-        expression.possible_outputs().iter().any(Option::is_none)
+        if expression.possible_outputs().iter().any(Option::is_none) { UrlOrigin::TileData } else { UrlOrigin::Style }
     }
 
     #[must_use]
@@ -725,19 +784,6 @@ impl DynamicPropertyValue {
     }
 }
 
-/// One dynamic paint property's value and transition options.
-#[derive(Clone, Debug, PartialEq, mln_wire::Wire)]
-pub enum DynamicTransitionable {
-    Float(TransitionableValue<PropertyValue<f32>>),
-    Bool(TransitionableValue<PropertyValue<bool>>),
-    Color(TransitionableValue<PropertyValue<Color>>),
-    Vec2(TransitionableValue<PropertyValue<[f32; 2]>>),
-    LatLng(TransitionableValue<PropertyValue<LatLng>>),
-    Rotation(TransitionableValue<PropertyValue<Rotation>>),
-    String(TransitionableValue<PropertyValue<String>>),
-    Enum(TransitionableValue<PropertyValue<String>>),
-}
-
 impl DynamicTransitionable {
     #[must_use]
     pub fn style_property(&self, transition: bool) -> StyleProperty {
@@ -757,21 +803,21 @@ impl DynamicTransitionable {
     }
 
     fn value_eq(&self, value: &DynamicPropertyValue) -> bool {
-        each_kind!((self, value), DynamicPropertyValue, (a, b) => a.value == *b, _ => false)
+        each_kind!((self, value), (a, b) => a.value == *b, _ => false)
     }
 
     fn set_value(&mut self, value: DynamicPropertyValue) {
-        each_kind!((self, value), DynamicPropertyValue, (a, b) => a.value = b, _ => {});
+        each_kind!((self, value), (a, b) => a.value = b, _ => {});
     }
 
     #[must_use]
     pub fn has_data_driven_property_difference(&self, other: &Self) -> bool {
-        each_kind!((self, other), Self, (a, b) => a.value.has_data_driven_property_difference(&b.value), _ => true)
+        each_kind!((self, other), (a, b) => a.value.has_data_driven_property_difference(&b.value), _ => true)
     }
 
     #[must_use]
     pub fn value_differs(&self, other: &Self) -> bool {
-        each_kind!((self, other), Self, (a, b) => a.value != b.value, _ => true)
+        each_kind!((self, other), (a, b) => a.value != b.value, _ => true)
     }
 
     #[must_use]
@@ -791,55 +837,13 @@ impl DynamicTransitionable {
 
     #[must_use]
     pub fn untransitioned(&self) -> DynamicTransitioning {
-        match self {
-            Self::Float(v) => DynamicTransitioning::Float(TransitioningValue::new(v.value.clone())),
-            Self::Bool(v) => DynamicTransitioning::Bool(TransitioningValue::new(v.value.clone())),
-            Self::Color(v) => DynamicTransitioning::Color(TransitioningValue::new(v.value.clone())),
-            Self::Vec2(v) => DynamicTransitioning::Vec2(TransitioningValue::new(v.value.clone())),
-            Self::LatLng(v) => DynamicTransitioning::LatLng(TransitioningValue::new(v.value.clone())),
-            Self::Rotation(v) => DynamicTransitioning::Rotation(TransitioningValue::new(v.value.clone())),
-            Self::String(v) => DynamicTransitioning::String(TransitioningValue::new(v.value.clone())),
-            Self::Enum(v) => DynamicTransitioning::Enum(TransitioningValue::new(v.value.clone())),
-        }
+        each_kind!(map self, v => TransitioningValue::new(v.value.clone()))
     }
 
     #[must_use]
     pub fn transitioned(&self, parameters: &TransitionParameters, prior: DynamicTransitioning) -> DynamicTransitioning {
-        match (self, prior) {
-            (Self::Float(v), DynamicTransitioning::Float(p)) => {
-                DynamicTransitioning::Float(v.transition(parameters, p))
-            }
-            (Self::Bool(v), DynamicTransitioning::Bool(p)) => DynamicTransitioning::Bool(v.transition(parameters, p)),
-            (Self::Color(v), DynamicTransitioning::Color(p)) => {
-                DynamicTransitioning::Color(v.transition(parameters, p))
-            }
-            (Self::Vec2(v), DynamicTransitioning::Vec2(p)) => DynamicTransitioning::Vec2(v.transition(parameters, p)),
-            (Self::LatLng(v), DynamicTransitioning::LatLng(p)) => {
-                DynamicTransitioning::LatLng(v.transition(parameters, p))
-            }
-            (Self::Rotation(v), DynamicTransitioning::Rotation(p)) => {
-                DynamicTransitioning::Rotation(v.transition(parameters, p))
-            }
-            (Self::String(v), DynamicTransitioning::String(p)) => {
-                DynamicTransitioning::String(v.transition(parameters, p))
-            }
-            (Self::Enum(v), DynamicTransitioning::Enum(p)) => DynamicTransitioning::Enum(v.transition(parameters, p)),
-            _ => self.untransitioned(),
-        }
+        each_kind!(map (self, prior), (v, p) => v.transition(parameters, p), _ => self.untransitioned())
     }
-}
-
-/// One dynamic paint property in transition.
-#[derive(Clone, Debug)]
-pub enum DynamicTransitioning {
-    Float(TransitioningValue<PropertyValue<f32>>),
-    Bool(TransitioningValue<PropertyValue<bool>>),
-    Color(TransitioningValue<PropertyValue<Color>>),
-    Vec2(TransitioningValue<PropertyValue<[f32; 2]>>),
-    LatLng(TransitioningValue<PropertyValue<LatLng>>),
-    Rotation(TransitioningValue<PropertyValue<Rotation>>),
-    String(TransitioningValue<PropertyValue<String>>),
-    Enum(TransitioningValue<PropertyValue<String>>),
 }
 
 impl DynamicTransitioning {
@@ -879,13 +883,13 @@ impl DynamicTransitioning {
                 DynamicEvaluated::Rotation(u.evaluate_with_previous(Evaluated::plain, parameters, *d, p).settled())
             }
             (Self::String(u), DynamicDefault::String(d), DynamicEvaluated::String(p)) => DynamicEvaluated::String(
-                u.evaluate_with_previous(Evaluated::plain, parameters, (*d).to_owned(), p).settled(),
+                u.evaluate_with_previous(Evaluated::plain, parameters, d.as_ref().to_owned(), p).settled(),
             ),
             (Self::Enum(u), DynamicDefault::Enum { variants, default: idx }, DynamicEvaluated::Enum(p)) => {
-                let def = variants.get(*idx as usize).copied().unwrap_or_default().to_owned();
+                let def = variants.get(*idx as usize).map_or("", AsRef::as_ref).to_owned();
                 let mut eval = u.evaluate_with_previous(Evaluated::plain, parameters, def.clone(), p).settled();
                 if let Evaluated::Constant(ref mut s) = eval
-                    && !variants.contains(&s.as_str())
+                    && !variants.iter().any(|v| v == s)
                 {
                     *s = def;
                 }
@@ -896,17 +900,28 @@ impl DynamicTransitioning {
     }
 }
 
-/// One dynamic paint property evaluated for a frame.
-#[derive(Clone, Debug, PartialEq, mln_wire::Wire)]
-pub enum DynamicEvaluated {
-    Float(Evaluated<f32>),
-    Bool(Evaluated<bool>),
-    Color(Evaluated<Color>),
-    Vec2(Evaluated<[f32; 2]>),
-    LatLng(Evaluated<LatLng>),
-    Rotation(Evaluated<Rotation>),
-    String(Evaluated<String>),
-    Enum(Evaluated<String>),
+macro_rules! evaluated_getters {
+    ($(($as_fn:ident, $uniform_fn:ident, $eval_fn:ident, $variant:ident, $ty:ty)),* $(,)?) => {
+        $(
+            #[must_use]
+            pub fn $as_fn(&self) -> Option<&Evaluated<$ty>> {
+                match self {
+                    Self::$variant(v) => Some(v),
+                    _ => None,
+                }
+            }
+
+            #[must_use]
+            pub fn $uniform_fn(&self) -> Option<$ty> {
+                self.$as_fn().map(|v| *v.uniform())
+            }
+
+            #[must_use]
+            pub fn $eval_fn(&self, context: &EvaluationContext<'_>) -> Option<$ty> {
+                self.$as_fn().map(|v| v.evaluate(context))
+            }
+        )*
+    };
 }
 
 impl DynamicEvaluated {
@@ -930,53 +945,14 @@ impl DynamicEvaluated {
         each_kind!(self, v => v.host_function_refs())
     }
 
-    #[must_use]
-    pub fn as_float(&self) -> Option<&Evaluated<f32>> {
-        match self {
-            Self::Float(v) => Some(v),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub fn as_bool(&self) -> Option<&Evaluated<bool>> {
-        match self {
-            Self::Bool(v) => Some(v),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub fn as_color(&self) -> Option<&Evaluated<Color>> {
-        match self {
-            Self::Color(v) => Some(v),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub fn as_vec2(&self) -> Option<&Evaluated<[f32; 2]>> {
-        match self {
-            Self::Vec2(v) => Some(v),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub fn as_lat_lng(&self) -> Option<&Evaluated<LatLng>> {
-        match self {
-            Self::LatLng(v) => Some(v),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub fn as_rotation(&self) -> Option<&Evaluated<Rotation>> {
-        match self {
-            Self::Rotation(v) => Some(v),
-            _ => None,
-        }
-    }
+    evaluated_getters!(
+        (as_float, uniform_float, evaluate_float, Float, f32),
+        (as_bool, uniform_bool, evaluate_bool, Bool, bool),
+        (as_color, uniform_color, evaluate_color, Color, Color),
+        (as_vec2, uniform_vec2, evaluate_vec2, Vec2, [f32; 2]),
+        (as_lat_lng, uniform_lat_lng, evaluate_lat_lng, LatLng, LatLng),
+        (as_rotation, uniform_rotation, evaluate_rotation, Rotation, Rotation),
+    );
 
     #[must_use]
     pub fn as_string(&self) -> Option<&Evaluated<String>> {
@@ -992,36 +968,6 @@ impl DynamicEvaluated {
             Self::Enum(v) => Some(v),
             _ => None,
         }
-    }
-
-    #[must_use]
-    pub fn uniform_float(&self) -> Option<f32> {
-        self.as_float().map(|v| *v.uniform())
-    }
-
-    #[must_use]
-    pub fn uniform_bool(&self) -> Option<bool> {
-        self.as_bool().map(|v| *v.uniform())
-    }
-
-    #[must_use]
-    pub fn uniform_color(&self) -> Option<Color> {
-        self.as_color().map(|v| *v.uniform())
-    }
-
-    #[must_use]
-    pub fn uniform_vec2(&self) -> Option<[f32; 2]> {
-        self.as_vec2().map(|v| *v.uniform())
-    }
-
-    #[must_use]
-    pub fn uniform_lat_lng(&self) -> Option<LatLng> {
-        self.as_lat_lng().map(|v| *v.uniform())
-    }
-
-    #[must_use]
-    pub fn uniform_rotation(&self) -> Option<Rotation> {
-        self.as_rotation().map(|v| *v.uniform())
     }
 
     #[must_use]
@@ -1055,38 +1001,9 @@ impl DynamicEvaluated {
     /// Resolves a uniform enum value against `variants`, falling back to
     /// `default` when not found. Returns `None` if this value is not `Enum`.
     #[must_use]
-    pub fn enum_index(&self, variants: &[&str], default: u32) -> Option<u32> {
+    pub fn enum_index<S: AsRef<str>>(&self, variants: &[S], default: u32) -> Option<u32> {
         let s = self.as_enum()?.uniform().as_str();
-        Some(variants.iter().position(|&v| v == s).map_or(default, |idx| idx as u32))
-    }
-
-    /// Evaluates a float property against a feature context (for `hit()`).
-    #[must_use]
-    pub fn evaluate_float(&self, context: &EvaluationContext<'_>) -> Option<f32> {
-        self.as_float().map(|v| v.evaluate(context))
-    }
-
-    /// Evaluates a bool property against a feature context (for `hit()`).
-    #[must_use]
-    pub fn evaluate_bool(&self, context: &EvaluationContext<'_>) -> Option<bool> {
-        self.as_bool().map(|v| v.evaluate(context))
-    }
-
-    /// Evaluates a color property against a feature context (for `hit()`).
-    #[must_use]
-    pub fn evaluate_color(&self, context: &EvaluationContext<'_>) -> Option<Color> {
-        self.as_color().map(|v| v.evaluate(context))
-    }
-
-    /// Evaluates a vec2 property against a feature context (for `hit()`).
-    #[must_use]
-    pub fn evaluate_vec2(&self, context: &EvaluationContext<'_>) -> Option<[f32; 2]> {
-        self.as_vec2().map(|v| v.evaluate(context))
-    }
-
-    #[must_use]
-    pub fn evaluate_rotation(&self, context: &EvaluationContext<'_>) -> Option<Rotation> {
-        self.as_rotation().map(|v| v.evaluate(context))
+        Some(variants.iter().position(|v| v.as_ref() == s).map_or(default, |idx| idx as u32))
     }
 
     /// Evaluates a string property against a feature context (for `hit()`).
@@ -1101,9 +1018,14 @@ impl DynamicEvaluated {
     /// Evaluates an enum property against a feature context, returning the
     /// variant index (or `default` if the evaluated string is not in `variants`).
     #[must_use]
-    pub fn evaluate_enum_index(&self, context: &EvaluationContext<'_>, variants: &[&str], default: u32) -> Option<u32> {
+    pub fn evaluate_enum_index<S: AsRef<str>>(
+        &self,
+        context: &EvaluationContext<'_>,
+        variants: &[S],
+        default: u32,
+    ) -> Option<u32> {
         let s = self.as_enum()?.evaluate(context);
-        Some(variants.iter().position(|&v| v == s).map_or(default, |idx| idx as u32))
+        Some(variants.iter().position(|v| v.as_ref() == s).map_or(default, |idx| idx as u32))
     }
 }
 
@@ -1209,13 +1131,13 @@ pub struct DynamicLayerStyle {
     pub layout: Vec<DynamicPropertyValue>,
     /// Paint properties in 0-based declaration order.
     pub paint: Vec<DynamicTransitionable>,
-    layer_type: &'static DynamicStyleLayerType,
+    layer_type: DynamicStyleLayerType,
 }
 
 impl std::fmt::Debug for DynamicLayerStyle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DynamicLayerStyle")
-            .field("type", &self.layer_type.info.name)
+            .field("type", &self.layer_type.info().name())
             .field("base", &self.base)
             .field("layout", &self.layout)
             .field("paint", &self.paint)
@@ -1225,18 +1147,15 @@ impl std::fmt::Debug for DynamicLayerStyle {
 
 impl DynamicLayerStyle {
     #[must_use]
-    pub fn new(layer_type: &'static DynamicStyleLayerType, layer_id: String, source_id: String) -> Self {
-        DynamicLayerStyle {
-            base: LayerBase::new(layer_id, source_id),
-            layout: layer_type.default_layout(),
-            paint: layer_type.default_paint(),
-            layer_type,
-        }
+    pub fn new(layer_type: DynamicStyleLayerType, layer_id: String, source_id: String) -> Self {
+        let layout = layer_type.default_layout();
+        let paint = layer_type.default_paint();
+        DynamicLayerStyle { base: LayerBase::new(layer_id, source_id), layout, paint, layer_type }
     }
 
     #[must_use]
-    pub fn dynamic_type(&self) -> &'static DynamicStyleLayerType {
-        self.layer_type
+    pub fn dynamic_type(&self) -> &DynamicStyleLayerType {
+        &self.layer_type
     }
 
     #[must_use]
@@ -1266,7 +1185,7 @@ impl DynamicLayerStyle {
         let values = self
             .paint
             .iter()
-            .zip(&self.layer_type.paint_properties)
+            .zip(self.layer_type.paint_properties())
             .map(|(prop, desc)| match prior_iter.next() {
                 Some(p) if desc.transitions => prop.transitioned(parameters, p),
                 _ => prop.untransitioned(),
@@ -1295,26 +1214,34 @@ impl ErasedLayerStyle for DynamicLayerStyle {
     }
 
     fn info(&self) -> LayerTypeInfo {
-        self.layer_type.info
+        self.layer_type.info().clone()
+    }
+
+    fn type_name(&self) -> &str {
+        self.layer_type.info().name()
     }
 
     fn layout_difference(&self, other: &dyn ErasedLayerStyle) -> bool {
         let Some(other) = DynamicLayerStyle::recover_ref(other) else {
             return true;
         };
-        if !std::ptr::eq(self.layer_type, other.layer_type) {
+        if !DynamicStyleLayerType::ptr_eq(&self.layer_type, &other.layer_type) {
             return true;
         }
-        if self.layer_type.info.source != SourceKind::Geometry {
+        if self.layer_type.info().source != SourceKind::Geometry {
             return false;
         }
-        if self.base.filter != other.base.filter || self.base.visibility != other.base.visibility {
+        if self.base.source != other.base.source
+            || self.base.source_layer != other.base.source_layer
+            || self.base.filter != other.base.filter
+            || self.base.visibility != other.base.visibility
+        {
             return true;
         }
         if self.layout != other.layout {
             return true;
         }
-        self.layer_type.paint_properties.iter().enumerate().any(|(slot, desc)| {
+        self.layer_type.paint_properties().iter().enumerate().any(|(slot, desc)| {
             let (Some(a), Some(b)) = (self.paint.get(slot), other.paint.get(slot)) else {
                 return true;
             };
@@ -1328,7 +1255,7 @@ impl ErasedLayerStyle for DynamicLayerStyle {
         for value in &self.layout {
             deps |= value.dependencies();
         }
-        for (desc, value) in self.layer_type.paint_properties.iter().zip(&self.paint) {
+        for (desc, value) in self.layer_type.paint_properties().iter().zip(&self.paint) {
             if desc.paint_lays_out {
                 deps |= value.dependencies();
             }
@@ -1343,7 +1270,7 @@ impl ErasedLayerStyle for DynamicLayerStyle {
                 refs.extend(prop_refs.iter().cloned());
             }
         }
-        for (desc, value) in self.layer_type.paint_properties.iter().zip(&self.paint) {
+        for (desc, value) in self.layer_type.paint_properties().iter().zip(&self.paint) {
             if desc.paint_lays_out
                 && let Some(prop_refs) = value.global_state_refs()
             {
@@ -1359,7 +1286,7 @@ impl ErasedLayerStyle for DynamicLayerStyle {
                 refs.extend(prop_refs.iter().cloned());
             }
         }
-        for (desc, value) in self.layer_type.paint_properties.iter().zip(&self.paint) {
+        for (desc, value) in self.layer_type.paint_properties().iter().zip(&self.paint) {
             if desc.paint_lays_out
                 && let Some(prop_refs) = value.host_function_refs()
             {
@@ -1385,12 +1312,12 @@ impl ErasedLayerStyle for DynamicLayerStyle {
                 continue;
             };
             let urls = match value {
-                PropertyValue::Undefined => vec![Some((*default).to_owned())],
+                PropertyValue::Undefined => vec![Some(default.as_ref().to_owned())],
                 PropertyValue::Constant(url) => vec![Some(url.clone())],
                 PropertyValue::Expression(expression) => {
                     let mut outputs = expression.possible_outputs();
                     if !default.is_empty() {
-                        outputs.push(Some((*default).to_owned()));
+                        outputs.push(Some(default.as_ref().to_owned()));
                     }
                     outputs
                 }
@@ -1404,11 +1331,11 @@ impl ErasedLayerStyle for DynamicLayerStyle {
     }
 
     fn reports_bucket_elevation(&self) -> bool {
-        self.layer_type.reports_content_elevation
+        self.layer_type.0.reports_content_elevation
     }
 
-    fn layer_type(&self) -> &'static dyn ErasedStyleLayerType {
-        self.layer_type
+    fn layer_type(&self) -> Arc<dyn ErasedStyleLayerType> {
+        Arc::new(self.layer_type.clone())
     }
 
     fn property(&self, name: &str) -> StyleProperty {
@@ -1426,35 +1353,22 @@ impl ErasedLayerStyle for DynamicLayerStyle {
     }
 
     fn serialize_properties(&self, out: &mut ValueObject) {
-        let mut insert = |scope: PropertyScope, name: String, prop: StyleProperty| {
-            if prop.kind() == Kind::Undefined {
-                return;
-            }
-            let key = match scope {
-                PropertyScope::Paint => "paint",
-                PropertyScope::Layout => "layout",
-            };
-            if let Some(Value::Object(existing)) = out.get_mut(key) {
-                existing.entry(name).or_insert_with(|| prop.value().clone());
-            } else {
-                let mut inner = ValueObject::new();
-                inner.insert(name, prop.value().clone());
-                out.insert(key.to_owned(), Value::Object(inner));
-            }
-        };
-
-        for (desc, prop) in self.layer_type.paint_properties.iter().zip(&self.paint) {
-            insert(PropertyScope::Paint, desc.name.to_owned(), prop.style_property(false));
-        }
-        for (desc, prop) in self.layer_type.paint_properties.iter().zip(&self.paint) {
-            let transition = prop.style_property(true);
-            if transition.kind() != Kind::Undefined {
-                insert(PropertyScope::Paint, format!("{}-transition", desc.name), transition);
-            }
-        }
-        for (desc, prop) in self.layer_type.layout_properties.iter().zip(&self.layout) {
-            insert(PropertyScope::Layout, desc.name.to_owned(), prop.style_property());
-        }
+        let paint_values = self.layer_type.paint_properties().iter().zip(&self.paint).filter_map(|(desc, prop)| {
+            let value = prop.style_property(false);
+            (value.kind() != Kind::Undefined).then(|| (desc.name.as_ref().to_owned(), PropertyScope::Paint, value))
+        });
+        let paint_transitions =
+            self.layer_type.paint_properties().iter().zip(&self.paint).filter_map(|(desc, prop)| {
+                let value = prop.style_property(true);
+                (value.kind() != Kind::Undefined)
+                    .then(|| (format!("{}-transition", desc.name), PropertyScope::Paint, value))
+            });
+        let layout_values = self.layer_type.layout_properties().iter().zip(&self.layout).filter_map(|(desc, prop)| {
+            let value = prop.style_property();
+            (value.kind() != Kind::Undefined).then(|| (desc.name.as_ref().to_owned(), PropertyScope::Layout, value))
+        });
+        let defined = paint_values.chain(paint_transitions).chain(layout_values).collect();
+        table::insert_properties(defined, out);
     }
 
     fn copy_without_paint(&self, id: &str) -> Arc<dyn ErasedLayerStyle> {
@@ -1483,11 +1397,15 @@ fn make_dynamic_mut(style: &mut Arc<dyn ErasedLayerStyle>) -> Option<&mut Dynami
 
 impl ErasedStyleLayerType for DynamicStyleLayerType {
     fn info(&self) -> LayerTypeInfo {
-        self.info
+        self.0.info.clone()
+    }
+
+    fn name(&self) -> &str {
+        self.0.info.name()
     }
 
     fn create(&self, id: &str, source: &str) -> Arc<dyn ErasedLayerStyle> {
-        Arc::new(DynamicLayerStyle::new(self.static_ref(), id.to_owned(), source.to_owned()))
+        Arc::new(DynamicLayerStyle::new(self.clone(), id.to_owned(), source.to_owned()))
     }
 
     fn set_property(
@@ -1501,7 +1419,7 @@ impl ErasedStyleLayerType for DynamicStyleLayerType {
         let Some(current) = DynamicLayerStyle::recover_ref(&**style) else {
             return Err(SetPropertyError::Unknown);
         };
-        if !std::ptr::eq(current.layer_type, self.static_ref()) {
+        if !DynamicStyleLayerType::ptr_eq(&current.layer_type, self) {
             return Err(SetPropertyError::Unknown);
         }
         let Some((prop_scope, slot, transition)) = self.resolve(name) else {
@@ -1513,7 +1431,7 @@ impl ErasedStyleLayerType for DynamicStyleLayerType {
 
         match prop_scope {
             PropertyScope::Paint => {
-                let Some(desc) = self.paint_properties.get(slot) else {
+                let Some(desc) = self.paint_property(slot) else {
                     return Err(SetPropertyError::Unknown);
                 };
                 let Some(cur) = current.paint.get(slot) else {
@@ -1543,7 +1461,7 @@ impl ErasedStyleLayerType for DynamicStyleLayerType {
                 Ok(())
             }
             PropertyScope::Layout => {
-                let Some(desc) = self.layout_properties.get(slot) else {
+                let Some(desc) = self.layout_property(slot) else {
                     return Err(SetPropertyError::Unknown);
                 };
                 let Some(cur) = current.layout.get(slot) else {
@@ -1564,7 +1482,7 @@ impl ErasedStyleLayerType for DynamicStyleLayerType {
 
     fn mutate_base(&self, style: &mut Arc<dyn ErasedLayerStyle>, f: &mut dyn FnMut(&mut LayerBase)) {
         if let Some(style_mut) = make_dynamic_mut(style)
-            && std::ptr::eq(style_mut.layer_type, self.static_ref())
+            && DynamicStyleLayerType::ptr_eq(&style_mut.layer_type, self)
         {
             f(&mut style_mut.base);
         }
@@ -1574,628 +1492,18 @@ impl ErasedStyleLayerType for DynamicStyleLayerType {
         let base = LayerBase::read(r)?;
         let layout = Vec::<DynamicPropertyValue>::read(r)?;
         let paint = Vec::<DynamicTransitionable>::read(r)?;
-        if layout.len() != self.layout_properties.len() || paint.len() != self.paint_properties.len() {
+        if layout.len() != self.0.layout_properties.len() || paint.len() != self.0.paint_properties.len() {
             return r.fail("dynamic layer style property count mismatch");
         }
-        if !self.layout_properties.iter().zip(&layout).all(|(d, v)| d.default.matches_value(v))
-            || !self.paint_properties.iter().zip(&paint).all(|(d, v)| d.default.matches_transitionable(v))
+        if !self.0.layout_properties.iter().zip(&layout).all(|(d, v)| d.default.matches(v))
+            || !self.0.paint_properties.iter().zip(&paint).all(|(d, v)| d.default.matches(v))
         {
             return r.fail("dynamic layer style property type mismatch");
         }
-        Some(Arc::new(DynamicLayerStyle { base, layout, paint, layer_type: self.static_ref() }))
+        Some(Arc::new(DynamicLayerStyle { base, layout, paint, layer_type: self.clone() }))
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use super::*;
-    use crate::feature::PropertyMap;
-    use crate::registry::StyleRegistry;
-    use crate::style::Style;
-    use crate::tests::util::StubGeometryTileFeature;
-    use crate::time::Instant;
-
-    fn prop(name: &'static str, scope: PropertyScope, default: DynamicDefault) -> DynamicPropertyDesc {
-        let transitions = default.default_transitions();
-        DynamicPropertyDesc {
-            name,
-            scope,
-            data_driven: false,
-            default,
-            attribute: None,
-            paint_lays_out: false,
-            resource: None,
-            transitions,
-        }
-    }
-
-    fn base_desc(properties: Vec<DynamicPropertyDesc>) -> DynamicLayerDesc {
-        DynamicLayerDesc {
-            info: LayerTypeInfo { name: "test:dynamic", source: SourceKind::Geometry, from_json: true },
-            properties,
-            reports_content_elevation: false,
-        }
-    }
-
-    #[test]
-    fn validation_rejects_invalid_descriptors() {
-        let too_many_props: Vec<DynamicPropertyDesc> = (0..=MAX_DYNAMIC_PROPERTIES)
-            .map(|i| {
-                prop(Box::leak(format!("p-{i}").into_boxed_str()), PropertyScope::Layout, DynamicDefault::Float(0.0))
-            })
-            .collect();
-        let too_many_dd: Vec<DynamicPropertyDesc> = (0..=MAX_DYNAMIC_DATA_DRIVEN_PAINT)
-            .map(|i| DynamicPropertyDesc {
-                name: Box::leak(format!("dd-{i}").into_boxed_str()),
-                scope: PropertyScope::Paint,
-                data_driven: true,
-                default: DynamicDefault::Float(0.0),
-                attribute: None,
-                paint_lays_out: false,
-                resource: None,
-                transitions: true,
-            })
-            .collect();
-        let resource = |scope, default| DynamicPropertyDesc {
-            data_driven: true,
-            resource: Some(ResourceSpec { usage: ResourceUse::DRAW, kind: 0 }),
-            ..prop("model", scope, default)
-        };
-        let invalid_resource = |reason| DynamicLayerError::InvalidResource { property: "model".to_owned(), reason };
-
-        let cases: [(&str, DynamicLayerDesc, DynamicLayerError); 20] = [
-            (
-                "empty layer name",
-                DynamicLayerDesc {
-                    info: LayerTypeInfo { name: "", source: SourceKind::None, from_json: true },
-                    properties: vec![],
-                    reports_content_elevation: false,
-                },
-                DynamicLayerError::EmptyLayerName,
-            ),
-            (
-                "empty property name",
-                base_desc(vec![prop("", PropertyScope::Paint, DynamicDefault::Float(1.0))]),
-                DynamicLayerError::EmptyPropertyName,
-            ),
-            (
-                "duplicate property name across scopes",
-                base_desc(vec![
-                    prop("radius", PropertyScope::Paint, DynamicDefault::Float(1.0)),
-                    prop("radius", PropertyScope::Layout, DynamicDefault::Float(2.0)),
-                ]),
-                DynamicLayerError::DuplicatePropertyName("radius".to_owned()),
-            ),
-            (
-                "transition name collision",
-                base_desc(vec![
-                    prop("radius", PropertyScope::Paint, DynamicDefault::Float(1.0)),
-                    prop("radius-transition", PropertyScope::Layout, DynamicDefault::Float(2.0)),
-                ]),
-                DynamicLayerError::TransitionNameCollision("radius-transition".to_owned()),
-            ),
-            (
-                "too many properties",
-                base_desc(too_many_props),
-                DynamicLayerError::TooManyProperties(MAX_DYNAMIC_PROPERTIES + 1),
-            ),
-            (
-                "too many data-driven paint properties",
-                base_desc(too_many_dd),
-                DynamicLayerError::TooManyDataDrivenPaintProperties(MAX_DYNAMIC_DATA_DRIVEN_PAINT + 1),
-            ),
-            (
-                "empty enum variants",
-                base_desc(vec![prop("mode", PropertyScope::Paint, DynamicDefault::Enum { variants: &[], default: 0 })]),
-                DynamicLayerError::EmptyEnumVariants("mode".to_owned()),
-            ),
-            (
-                "duplicate enum variant",
-                base_desc(vec![prop(
-                    "mode",
-                    PropertyScope::Paint,
-                    DynamicDefault::Enum { variants: &["a", "a"], default: 0 },
-                )]),
-                DynamicLayerError::DuplicateEnumVariant { property: "mode".to_owned(), variant: "a".to_owned() },
-            ),
-            (
-                "enum default out of range",
-                base_desc(vec![prop(
-                    "mode",
-                    PropertyScope::Paint,
-                    DynamicDefault::Enum { variants: &["a", "b"], default: 2 },
-                )]),
-                DynamicLayerError::InvalidEnumDefault { property: "mode".to_owned(), default: 2, count: 2 },
-            ),
-            (
-                "attribute on non-data-driven property",
-                base_desc(vec![DynamicPropertyDesc {
-                    attribute: Some("a_r"),
-                    ..prop("radius", PropertyScope::Paint, DynamicDefault::Float(1.0))
-                }]),
-                DynamicLayerError::InvalidAttribute {
-                    property: "radius".to_owned(),
-                    reason: "attributes require a data-driven paint property",
-                },
-            ),
-            (
-                "attribute on unsupported type",
-                base_desc(vec![DynamicPropertyDesc {
-                    data_driven: true,
-                    attribute: Some("a_label"),
-                    ..prop("label", PropertyScope::Paint, DynamicDefault::String("x"))
-                }]),
-                DynamicLayerError::InvalidAttribute {
-                    property: "label".to_owned(),
-                    reason: "attributes are not supported on String or LatLng paint properties",
-                },
-            ),
-            (
-                "empty attribute name",
-                base_desc(vec![DynamicPropertyDesc {
-                    data_driven: true,
-                    attribute: Some(""),
-                    ..prop("radius", PropertyScope::Paint, DynamicDefault::Float(1.0))
-                }]),
-                DynamicLayerError::InvalidAttribute {
-                    property: "radius".to_owned(),
-                    reason: "attribute name must not be empty",
-                },
-            ),
-            (
-                "duplicate attribute name",
-                base_desc(vec![
-                    DynamicPropertyDesc {
-                        data_driven: true,
-                        attribute: Some("a_val"),
-                        ..prop("radius", PropertyScope::Paint, DynamicDefault::Float(1.0))
-                    },
-                    DynamicPropertyDesc {
-                        data_driven: true,
-                        attribute: Some("a_val"),
-                        ..prop("width", PropertyScope::Paint, DynamicDefault::Float(2.0))
-                    },
-                ]),
-                DynamicLayerError::DuplicateAttributeName("a_val".to_owned()),
-            ),
-            (
-                "resource with empty usage",
-                base_desc(vec![DynamicPropertyDesc {
-                    resource: Some(ResourceSpec { usage: ResourceUse::NONE, kind: 0 }),
-                    ..resource(PropertyScope::Layout, DynamicDefault::String(""))
-                }]),
-                invalid_resource("resource properties must name at least one stage"),
-            ),
-            (
-                "resource that isn't a string",
-                base_desc(vec![resource(PropertyScope::Layout, DynamicDefault::Float(0.0))]),
-                invalid_resource("resource properties hold a URL string"),
-            ),
-            (
-                "data-driven resource in paint",
-                base_desc(vec![resource(PropertyScope::Paint, DynamicDefault::String(""))]),
-                invalid_resource("paint resource properties name one file for the layer"),
-            ),
-            (
-                "resource in paint that layout reads",
-                base_desc(vec![DynamicPropertyDesc {
-                    data_driven: false,
-                    resource: Some(ResourceSpec { usage: ResourceUse::LAYOUT.union(ResourceUse::DRAW), kind: 0 }),
-                    ..resource(PropertyScope::Paint, DynamicDefault::String(""))
-                }]),
-                invalid_resource("only drawing reads a paint resource property"),
-            ),
-            (
-                "resource on a layer without geometry",
-                DynamicLayerDesc {
-                    info: LayerTypeInfo { name: "test:dynamic", source: SourceKind::Raster, from_json: true },
-                    properties: vec![resource(PropertyScope::Layout, DynamicDefault::String(""))],
-                    reports_content_elevation: false,
-                },
-                invalid_resource("layout resource properties need a geometry layer"),
-            ),
-            (
-                "resource with an attribute",
-                base_desc(vec![DynamicPropertyDesc {
-                    attribute: Some("a_model"),
-                    ..resource(PropertyScope::Layout, DynamicDefault::String(""))
-                }]),
-                invalid_resource("resource properties take no attribute and don't lay out paint"),
-            ),
-            (
-                "resource with transitions enabled",
-                base_desc(vec![DynamicPropertyDesc {
-                    data_driven: false,
-                    transitions: true,
-                    ..resource(PropertyScope::Paint, DynamicDefault::String(""))
-                }]),
-                invalid_resource("resource properties do not support transitions"),
-            ),
-        ];
-
-        for (label, desc, expected) in cases {
-            assert_eq!(DynamicStyleLayerType::leak(desc).unwrap_err(), expected, "case: {label}");
-        }
-    }
-
-    fn all_types_layer_type() -> &'static DynamicStyleLayerType {
-        static LAYER_TYPE: OnceLock<&'static DynamicStyleLayerType> = OnceLock::new();
-        LAYER_TYPE.get_or_init(|| {
-            DynamicStyleLayerType::leak(DynamicLayerDesc {
-                info: LayerTypeInfo { name: "test:all-types", source: SourceKind::Geometry, from_json: true },
-                properties: vec![
-                    DynamicPropertyDesc {
-                        data_driven: true,
-                        attribute: Some("a_radius"),
-                        ..prop("p-float", PropertyScope::Paint, DynamicDefault::Float(4.0))
-                    },
-                    prop("p-bool", PropertyScope::Paint, DynamicDefault::Bool(false)),
-                    DynamicPropertyDesc {
-                        data_driven: true,
-                        attribute: Some("a_color"),
-                        ..prop("p-color", PropertyScope::Paint, DynamicDefault::Color(Color::red()))
-                    },
-                    prop("p-vec2", PropertyScope::Paint, DynamicDefault::Vec2([1.0, 2.0])),
-                    prop("p-latlng", PropertyScope::Paint, DynamicDefault::LatLng(LatLng::new(10.0, 20.0).unwrap())),
-                    prop("p-rot", PropertyScope::Paint, DynamicDefault::Rotation(Rotation::new(0.0))),
-                    prop("p-str", PropertyScope::Paint, DynamicDefault::String("hi")),
-                    DynamicPropertyDesc {
-                        data_driven: true,
-                        ..prop(
-                            "p-enum",
-                            PropertyScope::Paint,
-                            DynamicDefault::Enum { variants: &["flat", "raised"], default: 0 },
-                        )
-                    },
-                    DynamicPropertyDesc {
-                        paint_lays_out: true,
-                        ..prop("p-layout-paint", PropertyScope::Paint, DynamicDefault::Float(1.0))
-                    },
-                    prop("l-size", PropertyScope::Layout, DynamicDefault::Float(8.0)),
-                ],
-                reports_content_elevation: false,
-            })
-            .unwrap()
-        })
-    }
-
-    fn registry_with(layer_type: &'static DynamicStyleLayerType) -> Arc<StyleRegistry> {
-        let types: [&'static dyn ErasedStyleLayerType; 1] = [layer_type];
-        Arc::new(StyleRegistry::new(Functions::with_builtins(), types, [], [], []))
-    }
-
-    #[test]
-    fn style_json_parsing_serialization_wire_and_layout_diff_work_for_dynamic_layers() {
-        let layer_type = all_types_layer_type();
-        let registry = registry_with(layer_type);
-        let style_json = r##"{
-            "version": 8,
-            "sources": {},
-            "layers": [{
-                "id": "dyn-1",
-                "type": "test:all-types",
-                "source": "src",
-                "layout": { "l-size": 12 },
-                "paint": {
-                    "p-float": 10,
-                    "p-float-transition": { "duration": 200 },
-                    "p-bool": true,
-                    "p-color": "#00ff00",
-                    "p-vec2": [3, 4],
-                    "p-latlng": [45, -122],
-                    "p-rot": 90,
-                    "p-str": "hello",
-                    "p-enum": "raised"
-                }
-            }]
-        }"##;
-        let style = Style::from_json(&registry, style_json).unwrap();
-        let layer = style.layer("dyn-1").unwrap();
-        let dyn_style = DynamicLayerStyle::recover(layer.style()).unwrap();
-        assert_eq!(dyn_style.dynamic_type().info().name, "test:all-types");
-        assert_eq!(layer_type.resolve("p-float"), Some((PropertyScope::Paint, 0, false)));
-        assert_eq!(layer_type.resolve("l-size"), Some((PropertyScope::Layout, 0, false)));
-
-        // Property readback & serialization.
-        assert_ne!(dyn_style.property("p-float").kind(), Kind::Undefined);
-        assert_ne!(dyn_style.property("p-float-transition").kind(), Kind::Undefined);
-        assert_eq!(dyn_style.property("unknown").kind(), Kind::Undefined);
-
-        let mut serialized = ValueObject::new();
-        dyn_style.serialize_properties(&mut serialized);
-        let Some(Value::Object(paint_obj)) = serialized.get("paint") else {
-            panic!("expected serialized paint object");
-        };
-        assert!(paint_obj.contains_key("p-float"));
-        assert!(paint_obj.contains_key("p-float-transition"));
-        assert!(paint_obj.contains_key("p-enum"));
-        let Some(Value::Object(layout_obj)) = serialized.get("layout") else {
-            panic!("expected serialized layout object");
-        };
-        assert!(layout_obj.contains_key("l-size"));
-
-        // copy_without_paint resets paint while preserving layout.
-        let no_paint = dyn_style.copy_without_paint("dyn-copy");
-        let no_paint_dyn = DynamicLayerStyle::recover(&no_paint).unwrap();
-        assert_eq!(no_paint_dyn.base.id, "dyn-copy");
-        assert_eq!(no_paint_dyn.property("p-float").kind(), Kind::Undefined);
-        assert_ne!(no_paint_dyn.property("l-size").kind(), Kind::Undefined);
-
-        // Wire roundtrip.
-        let mut w = Writer::new();
-        dyn_style.write(&mut w);
-        let bytes = w.finish().unwrap();
-        let mut r = Reader::new(&bytes);
-        let decoded = layer_type.read_style(&mut r).unwrap();
-        let decoded_dyn = DynamicLayerStyle::recover(&decoded).unwrap();
-        assert_eq!(decoded_dyn.layout, dyn_style.layout);
-        assert_eq!(decoded_dyn.paint, dyn_style.paint);
-
-        // Invalid enum constant is rejected.
-        let bad_enum = r#"{
-            "version": 8,
-            "sources": {},
-            "layers": [{
-                "id": "dyn-bad",
-                "type": "test:all-types",
-                "source": "src",
-                "paint": { "p-enum": "invalid-variant" }
-            }]
-        }"#;
-        let bad_style = Style::from_json(&registry, bad_enum).unwrap();
-        let bad_layer = bad_style.layer("dyn-bad").unwrap();
-        assert_eq!(bad_layer.style().property("p-enum").kind(), Kind::Undefined);
-
-        // layout_difference reacts to layout, data-driven paint, and paint_lays_out, not plain paint.
-        let mut updated = layer.clone();
-        assert!(updated.set_property("p-bool", &Convertible::from(&serde_json::json!(false)), None).is_none());
-        assert!(!dyn_style.layout_difference(updated.style().as_ref()));
-
-        assert!(updated.set_property("p-layout-paint", &Convertible::from(&serde_json::json!(5.0)), None).is_none());
-        assert!(dyn_style.layout_difference(updated.style().as_ref()));
-
-        let mut dd_updated = layer.clone();
-        assert!(
-            dd_updated.set_property("p-float", &Convertible::from(&serde_json::json!(["get", "r"])), None).is_none()
-        );
-        assert!(dyn_style.layout_difference(dd_updated.style().as_ref()));
-
-        // Scope mismatches are rejected for dynamic layer properties too.
-        let mut scoped = layer.clone();
-        assert!(
-            scoped
-                .set_property("p-bool", &Convertible::from(&serde_json::json!(false)), Some(PropertyScope::Layout))
-                .is_some()
-        );
-        assert!(
-            scoped
-                .set_property(
-                    "p-float-transition",
-                    &Convertible::from(&serde_json::json!({"duration": 100})),
-                    Some(PropertyScope::Layout),
-                )
-                .is_some()
-        );
-        assert!(
-            scoped
-                .set_property("l-size", &Convertible::from(&serde_json::json!(12.0)), Some(PropertyScope::Paint))
-                .is_some()
-        );
-        assert!(
-            scoped
-                .set_property("p-bool", &Convertible::from(&serde_json::json!(false)), Some(PropertyScope::Paint))
-                .is_none()
-        );
-        assert!(
-            scoped
-                .set_property("l-size", &Convertible::from(&serde_json::json!(12.0)), Some(PropertyScope::Layout))
-                .is_none()
-        );
-    }
-
-    fn eval_params(now: Instant) -> PropertyEvaluationParameters {
-        PropertyEvaluationParameters { now: Some(now), ..PropertyEvaluationParameters::new(0.0) }
-    }
-
-    #[test]
-    fn a_paint_resource_switches_urls_at_once_and_cant_follow_the_camera() {
-        let layer_type = DynamicStyleLayerType::leak(DynamicLayerDesc {
-            info: LayerTypeInfo { name: "test:paint-resource", source: SourceKind::None, from_json: true },
-            properties: vec![DynamicPropertyDesc {
-                resource: Some(ResourceSpec { usage: ResourceUse::DRAW, kind: 3 }),
-                ..prop("model", PropertyScope::Paint, DynamicDefault::String(""))
-            }],
-            reports_content_elevation: false,
-        })
-        .unwrap();
-        let registry = registry_with(layer_type);
-        let style_of = |model: &str| {
-            let json = format!(
-                r#"{{"version": 8, "sources": {{}}, "transition": {{"duration": 1000}},
-                    "layers": [{{"id": "l", "type": "test:paint-resource", "paint": {{"model": {model}}}}}]}}"#
-            );
-            DynamicLayerStyle::recover(Style::from_json(&registry, &json).unwrap().layer("l").unwrap().style()).unwrap()
-        };
-
-        let t0 = Instant::now();
-        let parameters = TransitionParameters {
-            now: Some(t0),
-            transition: PropertyTransition::with_duration(Duration::from_millis(1000)),
-            easing: None,
-            global_state_change: None,
-        };
-        let car = style_of(r#""car.glb""#);
-        let truck = style_of(r#"["step", ["zoom"], "truck.glb", 10, "car.glb"]"#);
-        let mut transitioned = truck.transitioned_paint(&parameters, car.untransitioned_paint());
-        assert!(!transitioned.has_transition(), "the URL switches at once");
-        let evaluated = transitioned.evaluate_with_previous(
-            layer_type,
-            &eval_params(t0 + Duration::from_millis(1)),
-            &layer_type.default_evaluated_paint(),
-        );
-        assert_eq!(evaluated.get(0).and_then(DynamicEvaluated::uniform_str), Some("truck.glb"));
-
-        let pitched = style_of(r#"["case", [">", ["pitch"], 30], "car.glb", "truck.glb"]"#);
-        assert_eq!(
-            pitched.paint[0],
-            DynamicTransitionable::String(TransitionableValue::default()),
-            "camera URLs are refused"
-        );
-    }
-
-    #[test]
-    fn transitions_constants_mask_and_feature_evaluation_use_held_clock() {
-        let layer_type = all_types_layer_type();
-        let registry = registry_with(layer_type);
-        let json_a = r##"{
-            "version": 8,
-            "sources": {},
-            "layers": [{
-                "id": "l",
-                "type": "test:all-types",
-                "source": "s",
-                "paint": {
-                    "p-float": 0,
-                    "p-float-transition": { "duration": 1000 },
-                    "p-color": "#ff0000",
-                    "p-enum": ["get", "mode"]
-                }
-            }]
-        }"##;
-        let json_b = r#"{
-            "version": 8,
-            "sources": {},
-            "layers": [{
-                "id": "l",
-                "type": "test:all-types",
-                "source": "s",
-                "paint": {
-                    "p-float": 100,
-                    "p-float-transition": { "duration": 1000 },
-                    "p-color": ["get", "color"],
-                    "p-enum": ["get", "mode"]
-                }
-            }]
-        }"#;
-        let style_a =
-            DynamicLayerStyle::recover(Style::from_json(&registry, json_a).unwrap().layer("l").unwrap().style())
-                .unwrap();
-        let style_b =
-            DynamicLayerStyle::recover(Style::from_json(&registry, json_b).unwrap().layer("l").unwrap().style())
-                .unwrap();
-
-        let t0 = Instant::now();
-        let default_eval = layer_type.default_evaluated_paint();
-        let mut uneval = style_a.untransitioned_paint();
-        let eval_t0 = uneval.evaluate_with_previous(layer_type, &eval_params(t0), &default_eval);
-        assert_eq!(eval_t0.get(0).and_then(DynamicEvaluated::uniform_float), Some(0.0));
-        // p-float (dd bit 0) constant, p-color (dd bit 1) constant, p-enum (dd bit 2) data-driven.
-        assert_eq!(eval_t0.constants_mask(layer_type), 0b011);
-
-        let trans_params = TransitionParameters {
-            now: Some(t0),
-            transition: PropertyTransition::with_duration(Duration::from_millis(1000)),
-            easing: None,
-            global_state_change: None,
-        };
-        let mut transitioned = style_b.transitioned_paint(&trans_params, uneval);
-        assert!(transitioned.has_transition());
-
-        // Midpoint at t0 + 500ms -> ~50.0.
-        let eval_mid =
-            transitioned.evaluate_with_previous(layer_type, &eval_params(t0 + Duration::from_millis(500)), &eval_t0);
-        let mid_float = eval_mid.get(0).and_then(DynamicEvaluated::uniform_float).unwrap();
-        assert!((mid_float - 50.0).abs() < 1.0, "expected midpoint near 50, got {mid_float}");
-        // p-color is now data-driven so only bit 0 (p-float) is constant.
-        assert_eq!(eval_mid.constants_mask(layer_type), 0b001);
-
-        // End of transition at t0 + 1000ms -> 100.0 and no active transition.
-        let eval_end =
-            transitioned.evaluate_with_previous(layer_type, &eval_params(t0 + Duration::from_millis(1000)), &eval_mid);
-        assert_eq!(eval_end.get(0).and_then(DynamicEvaluated::uniform_float), Some(100.0));
-        assert!(!transitioned.has_transition());
-
-        // Feature evaluation of p-enum: known variant resolves to index, unknown falls back to default (0).
-        let mut props_known = PropertyMap::new();
-        props_known.insert("mode".to_owned(), Value::String("raised".to_owned()));
-        let f_known = StubGeometryTileFeature::new(props_known);
-        let ctx_known = EvaluationContext::with_zoom_feature(0.0, Some(&f_known));
-        let variants = ["flat", "raised"];
-        assert_eq!(eval_end.get(7).and_then(|v| v.evaluate_enum_index(&ctx_known, &variants, 0)), Some(1));
-
-        let mut props_bad = PropertyMap::new();
-        props_bad.insert("mode".to_owned(), Value::String("bogus".to_owned()));
-        let f_bad = StubGeometryTileFeature::new(props_bad);
-        let ctx_bad = EvaluationContext::with_zoom_feature(0.0, Some(&f_bad));
-        assert_eq!(eval_end.get(7).and_then(|v| v.evaluate_enum_index(&ctx_bad, &variants, 0)), Some(0));
-    }
-
-    #[test]
-    fn transitions_disabled_snaps_immediately_and_reports_content_elevation() {
-        let layer_type = DynamicStyleLayerType::leak(DynamicLayerDesc {
-            info: LayerTypeInfo { name: "test:snap-and-elev", source: SourceKind::Geometry, from_json: true },
-            properties: vec![
-                DynamicPropertyDesc {
-                    name: "snap-val",
-                    scope: PropertyScope::Paint,
-                    data_driven: false,
-                    default: DynamicDefault::Float(0.0),
-                    attribute: None,
-                    paint_lays_out: false,
-                    resource: None,
-                    transitions: false,
-                },
-                DynamicPropertyDesc {
-                    name: "smooth-val",
-                    scope: PropertyScope::Paint,
-                    data_driven: false,
-                    default: DynamicDefault::Float(0.0),
-                    attribute: None,
-                    paint_lays_out: false,
-                    resource: None,
-                    transitions: true,
-                },
-            ],
-            reports_content_elevation: true,
-        })
-        .unwrap();
-        let registry = registry_with(layer_type);
-        let style_a = Style::from_json(
-            &registry,
-            r#"{"version":8,"sources":{},"layers":[{"id":"l","type":"test:snap-and-elev","source":"s","paint":{"snap-val":0,"smooth-val":0}}]}"#,
-        )
-        .unwrap();
-        let style_b = Style::from_json(
-            &registry,
-            r#"{"version":8,"sources":{},"layers":[{"id":"l","type":"test:snap-and-elev","source":"s","paint":{"snap-val":100,"smooth-val":100}}]}"#,
-        )
-        .unwrap();
-        let layer_a = style_a.layer("l").unwrap();
-        assert!(layer_a.style().reports_bucket_elevation());
-
-        let dyn_a = DynamicLayerStyle::recover(layer_a.style()).unwrap();
-        let dyn_b = DynamicLayerStyle::recover(style_b.layer("l").unwrap().style()).unwrap();
-
-        let t0 = Instant::now();
-        let default_eval = layer_type.default_evaluated_paint();
-        let mut uneval = dyn_a.untransitioned_paint();
-        let eval_t0 = uneval.evaluate_with_previous(layer_type, &eval_params(t0), &default_eval);
-
-        let trans_params = TransitionParameters {
-            now: Some(t0),
-            transition: PropertyTransition::with_duration(Duration::from_millis(1000)),
-            easing: None,
-            global_state_change: None,
-        };
-        let mut transitioned = dyn_b.transitioned_paint(&trans_params, uneval);
-        let eval_mid =
-            transitioned.evaluate_with_previous(layer_type, &eval_params(t0 + Duration::from_millis(500)), &eval_t0);
-        // `snap-val` has transitions: false, so it snaps to 100 immediately.
-        assert_eq!(eval_mid.get(0).and_then(DynamicEvaluated::uniform_float), Some(100.0));
-        // `smooth-val` interpolates to ~50 at midpoint.
-        let smooth_mid = eval_mid.get(1).and_then(DynamicEvaluated::uniform_float).unwrap();
-        assert!((smooth_mid - 50.0).abs() < 1.0, "expected midpoint near 50, got {smooth_mid}");
-    }
-}
+#[path = "dynamic_test.rs"]
+mod tests;

@@ -270,6 +270,7 @@ impl SurfaceTarget {
             color: frame.color,
             depth_stencil: Some(depth_stencil),
             keeps_depth: false,
+            depth_attachable_to_any_color: true,
             targets: TargetFormats { color: Some(COLOR), depth_stencil: Some(DEPTH_STENCIL) },
         })
     }
@@ -286,12 +287,12 @@ impl SurfaceTarget {
         if let Some(overlay) = self.overlay.as_mut() {
             gpu.take_waits_into_next_submit(color);
             let device = &self.device;
-            let submitted = gpu.submit_native(|command_buffer| {
+            let encoded = gpu.encode_native(|command_buffer| {
                 overlay(&OverlayTarget { device, command_buffer, texture: &texture, size });
             });
-            if let Err(error) = submitted {
-                tracing::error!(target: log_target::RENDER, error = %error, "Submitting the overlay failed");
-                overlay_error = Some(Error::failed(format!("Submitting the overlay failed: {error}")));
+            if let Err(error) = encoded {
+                tracing::error!(target: log_target::RENDER, error = %error, "Encoding the overlay failed");
+                overlay_error = Some(Error::failed(format!("Encoding the overlay failed: {error}")));
             }
         }
 

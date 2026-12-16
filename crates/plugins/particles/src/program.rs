@@ -7,16 +7,18 @@ use bytemuck::{Pod, Zeroable};
 use mln_plugin::shaders::{GROUND_VISIBILITY_GLSL, GROUND_VISIBILITY_MSL, GROUND_VISIBILITY_WGSL};
 use mln_plugin::{
     AttributeDesc, AttributeFormat, BlockDesc, BlockMember, BlockMemberType, BufferDesc, BufferKind, GlslEsSource,
-    GlslSource, Host, MslSource, Program, ProgramDesc, ProjectionMode, Result, ShaderStages, TextureDesc, TextureRead,
-    Variants, WgslSource,
+    GlslSource, Host, MslSource, Program, ProgramDesc, ProjectionUniforms, Result, ShaderStages, TextureDesc,
+    TextureRead, Variants, WgslSource,
 };
 
 use crate::camera::{CameraBasis, VolumeLattice};
-use crate::schema::{OverlayProps, SpriteMode};
+use crate::schema::OverlayProps;
+use crate::sprite::SpriteBinding;
+use crate::travel::Totals;
 use crate::{glsl, msl, wgsl};
 
 /// Single std140 uniform block for `org.maplibre.particle-overlay`
-/// (15 `vec4` lanes = 240 bytes, strictly 16-byte aligned).
+/// (16 `vec4` lanes = 256 bytes, strictly 16-byte aligned).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub(crate) struct ParticleOverlayUbo {
@@ -38,16 +40,21 @@ pub(crate) struct ParticleOverlayUbo {
     pub(crate) volume_ctrl: [f32; 4],
     /// Premultiplied `particle-color` scaled by `particle-opacity`.
     pub(crate) color: [f32; 4],
-    /// `(direction_rad, elevation_rad, spread_half_rad, speed_px_s)`.
+    /// `(axis_east, axis_north, axis_up, scatter)` velocities in px/s, for
+    /// streak tails ([`Totals::rates`]).
     pub(crate) motion: [f32; 4],
-    /// `(turbulence_px, spin_rad_s, stretch_s, time_s)`.
+    /// `(turbulence_px, spin_turns, stretch_s, wander_s)`, the spin and
+    /// turbulence clock wrapped as [`Totals`] describes.
     pub(crate) dynamics: [f32; 4],
     /// `(size_px, blur, seed, m_per_px)`.
     pub(crate) look: [f32; 4],
-    /// `(sprite_mode, sprite_aspect, 0, 0)`.
+    /// `(sprite_mode, sprite_aspect, spin_settle, 0)`.
     pub(crate) sprite: [f32; 4],
     /// Globe tile anchor: `(eye_tile_x, eye_tile_y, eye_alt_m, tu_per_px)`.
     pub(crate) anchor_geo: [f32; 4],
+    /// `(axis_east, axis_north, axis_up, scatter)` distances travelled, in
+    /// lattice boxes ([`Totals`]).
+    pub(crate) travel: [f32; 4],
 }
 
 impl ParticleOverlayUbo {
@@ -60,8 +67,8 @@ impl ParticleOverlayUbo {
         screen: [f32; 4],
         target_count: f32,
         props: &OverlayProps,
-        sprite_mode: SpriteMode,
-        sprite_aspect: f32,
+        totals: &Totals,
+        sprite: &SpriteBinding,
     ) -> Self {
         let premul = props.color.to_premultiplied();
         let op = props.opacity;
@@ -77,15 +84,21 @@ impl ParticleOverlayUbo {
             volume_ctrl: [lattice.weights[0], lattice.weights[1], target_count, basis.ground_clip_z],
             color: [premul[0] * op, premul[1] * op, premul[2] * op, premul[3] * op],
             motion: [
-                props.direction_deg.to_radians(),
-                props.elevation_deg.to_radians(),
-                props.spread_deg.to_radians(),
-                props.speed,
+                totals.rates.axis_px_s[0] as f32,
+                totals.rates.axis_px_s[1] as f32,
+                totals.rates.axis_px_s[2] as f32,
+                totals.rates.scatter_px_s as f32,
             ],
-            dynamics: [props.turbulence, props.spin_deg_s.to_radians(), props.stretch, props.time_s],
+            dynamics: [props.turbulence, totals.spin_turns as f32, props.stretch, totals.wander_s as f32],
             look: [props.size, props.blur, props.seed, basis.m_per_px],
-            sprite: [f32::from(sprite_mode as u8), sprite_aspect, 0.0, 0.0],
+            sprite: [f32::from(sprite.mode as u8), sprite.aspect, totals.spin_settle as f32, 0.0],
             anchor_geo: basis.anchor_geo,
+            travel: [
+                totals.axis_box[0] as f32,
+                totals.axis_box[1] as f32,
+                totals.axis_box[2] as f32,
+                totals.scatter_box as f32,
+            ],
         }
     }
 }
@@ -109,6 +122,7 @@ pub(crate) fn create_program(host: &Host<'_>) -> Result<Program> {
         BlockMember::new("look", BlockMemberType::Vec4, offset_of!(ParticleOverlayUbo, look) as u32),
         BlockMember::new("sprite", BlockMemberType::Vec4, offset_of!(ParticleOverlayUbo, sprite) as u32),
         BlockMember::new("anchor_geo", BlockMemberType::Vec4, offset_of!(ParticleOverlayUbo, anchor_geo) as u32),
+        BlockMember::new("travel", BlockMemberType::Vec4, offset_of!(ParticleOverlayUbo, travel) as u32),
     ];
     let buffers = [BufferDesc {
         name: "props",
@@ -149,7 +163,7 @@ pub(crate) fn create_program(host: &Host<'_>) -> Result<Program> {
         name: "ParticleOverlayShader",
         buffers: &buffers,
         paint_params: None,
-        projection: ProjectionMode::PerDraw,
+        projection: ProjectionUniforms::PerDraw,
         attributes: &attributes,
         instance_attributes: &instance_attributes,
         textures: &textures,

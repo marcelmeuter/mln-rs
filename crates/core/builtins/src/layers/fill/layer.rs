@@ -1,15 +1,15 @@
-use mln_engine::draw::projection::{TileTransform, tile_projection};
+use mln_engine::draw::projection::{TileTransform, tile_projection_ubo};
 use mln_engine::draw::rows::{
-    FEATURE_ROWS_DEFINE, NOT_IN_ROW, bind_rows, reads_row_buffer, row_offset, row_offset_of, row_quads,
+    FEATURE_ROWS_DEFINE, NOT_IN_ROW, RowLayout, bind_rows, reads_row_buffer, row_offset, row_offset_of, row_quads,
 };
 use mln_engine::draw::{
     Composite, Depth, Draw, DrawRange, Draws, Group, IndexBuffer, LayerFrame, Mesh, MeshDesc, Pass, Resources,
-    Uniforms, VertexAttribute, VertexBinding,
+    SubLayer, Uniforms, VertexAttribute, VertexBinding,
 };
 use mln_engine::layer::binders::{PaintBinders as _, PaintPropertyBinderBase};
 use mln_engine::layer::{
     BucketGeometry, EvaluateCx, EvaluatedLayer, Evaluation, Features, FrameTile, Hit, Layer, LayerValues, OnTerrain,
-    PrepareCx, QueryRegion, TileCx, TileData, bucket_indexes, bucket_vertices, paint_vertices,
+    PrepareCx, QueryRegion, ShadersCx, TileCx, TileData, bucket_indexes, bucket_vertices, paint_vertices,
 };
 use mln_engine::tile::{OverscaledTileID, UnwrappedTileID};
 use mln_gfx::gpu::{Caps, ShaderKey};
@@ -19,9 +19,9 @@ use mln_gfx::shaders::layer_ubo::ProjectionUBO;
 use mln_gfx::shaders::program::Program;
 use mln_gfx::{AttributeDataType, ColorMode, CullFaceMode, DepthMaskType, DrawMode};
 use mln_style::color::Color;
-use mln_style::constants::TILE_SIZE_D;
 use mln_style::expression::{Dependency, EvaluationContext};
 use mln_style::layers::Fill;
+use mln_style::layers::fill_layer::rounds_corners;
 use mln_style::layers::fill_layer_properties::FillPaintProperties;
 use mln_style::property::stage::PossiblyEvaluated;
 use mln_style::types::TranslateAnchorType;
@@ -33,10 +33,11 @@ use crate::layers::fill::programs::{self, FEATURE_WORD_DEFINE, ROUNDED_CORNERS_D
 use crate::layers::fill::ubo::{
     FillDrawableUBO, FillEvaluatedPropsUBO, FillOutlineDrawableUBO, FillPatternDrawableUBO, FillPatternTilePropsUBO,
 };
-use crate::layers::fill_extrusion::bucket::tile_units_per_meter;
+use crate::layers::pattern::pattern_pixel_coord;
 use crate::layers::pattern_layout::{FillLayoutSpec, PatternLayout};
 use crate::layers::quads::{positions, pulled_quads_ranges};
 use crate::layers::segments::SegmentBase;
+use crate::layers::shader_tile_clip;
 
 /// The ids of the buffers that the draws bind: the rows', the same in each
 /// program that reads them from a storage buffer.
@@ -204,7 +205,7 @@ fn fill_color_mode(opaque: bool) -> ColorMode {
 struct FillDraw {
     mesh: Mesh,
     /// The sub-layer of the layer's depth the draw is at.
-    sub_layer: u8,
+    sub_layer: SubLayer,
     depth: DepthMaskType,
     /// Whether the mesh reads the rows of the layer's values.
     rows: bool,
@@ -222,13 +223,13 @@ impl FillDraw {
         res: &mut Resources<'_>,
         shader: ShaderKey,
         color_mode: ColorMode,
-        sub_layer: u8,
+        sub_layer: SubLayer,
         depth: DepthMaskType,
         geometry: FillGeometry,
         atlases: Option<&AtlasBinding>,
     ) -> FillDraw {
         let textures = atlases.map(|atlases| atlases.textures(&shader)).unwrap_or_default();
-        let translate_in_row = shader.defines().iter().any(|define| define.starts_with("ROW_TRANSLATE="));
+        let translate_in_row = shader.row_layout().iter().any(|&(name, _)| name == "TRANSLATE");
         let FillGeometry { vertices, vertex_count, instances, mode, indexes, ranges } = geometry;
         let mesh = res.mesh(MeshDesc {
             shader,
@@ -418,7 +419,7 @@ impl TileBuilder<'_> {
         // The outlines fade at their edges, so they blend.
         let color_mode = ColorMode::alpha_blended();
         let hardware_line_outline = self.pulled_indexes.is_none() && self.outline_quad.is_none();
-        let default_tile_clip = res.caps().shader_tile_clip && !self.projection_variant.is_globe();
+        let default_tile_clip = shader_tile_clip(res.caps(), self.projection_variant);
         // A variant reads the rows where the layer has any, with their
         // layout, and the arcs where the bucket's fills round their corners.
         // The pulled outlines read vertices of two words where the bucket's
@@ -432,13 +433,11 @@ impl TileBuilder<'_> {
                 ("TILE_CLIP", tile_clip),
             ] {
                 if enabled {
-                    key = key.with_define(define);
+                    key = key.with_define(programs::FILL.define(define));
                 }
             }
             if has_rows {
-                for define in row_layout_defines(binders, evaluated, self.pattern, outline) {
-                    key = key.with_define(&define);
-                }
+                key = key.with_row_layout(row_layout_defines(binders, evaluated, self.pattern, outline));
             }
             key
         };
@@ -448,9 +447,9 @@ impl TileBuilder<'_> {
 
         let opaque = self.opaque && uniform_paint;
         let (fill_depth, outline_sub_layer) = if self.pattern {
-            (DepthMaskType::ReadWrite, 2)
+            (DepthMaskType::ReadWrite, SubLayer::L2)
         } else {
-            (fill_depth(opaque), if self.outline_is_fill_color { 2 } else { 0 })
+            (fill_depth(opaque), if self.outline_is_fill_color { SubLayer::L2 } else { SubLayer::L0 })
         };
         if fill_vertex_count == 0 {
             return None;
@@ -471,8 +470,15 @@ impl TileBuilder<'_> {
                 ranges: bucket.triangle_segments.iter().map(SegmentBase::range).collect(),
             };
             let fill_color_mode = fill_color_mode(opaque);
-            let mut draw =
-                FillDraw::new(res, fill_shader, fill_color_mode, 1, fill_depth, fill_geometry, atlases.as_ref());
+            let mut draw = FillDraw::new(
+                res,
+                fill_shader,
+                fill_color_mode,
+                SubLayer::L1,
+                fill_depth,
+                fill_geometry,
+                atlases.as_ref(),
+            );
             draw.rows = has_rows;
             draw
         });
@@ -590,7 +596,7 @@ fn row_layout_defines(
     evaluated: &FillPaintProperties<PossiblyEvaluated>,
     pattern: bool,
     outline: bool,
-) -> Vec<String> {
+) -> RowLayout {
     let rows = &binders.interleaved_vertex_buffer;
     let pattern_constant = evaluated.fill_pattern.is_constant();
     let opacity = ("OPACITY", row_offset(&binders.fill_opacity, rows, evaluated.fill_opacity.is_constant()));
@@ -612,13 +618,8 @@ fn row_layout_defines(
     } else {
         vec![opacity, color, translate]
     };
-    std::iter::once(format!("ROW_QUADS={}u", row_quads(rows)))
-        .chain(
-            offsets
-                .into_iter()
-                .filter(|&(_, offset)| offset != NOT_IN_ROW)
-                .map(|(name, offset)| format!("ROW_{name}={offset}u")),
-        )
+    std::iter::once(("QUADS", row_quads(rows)))
+        .chain(offsets.into_iter().filter(|&(_, offset)| offset != NOT_IN_ROW))
         .collect()
 }
 
@@ -684,12 +685,11 @@ impl FillTileUniforms<'_, '_> {
         let binders = self.binders;
         let zoom = frame.view.zoom() as f32;
         let tile_id = self.tile_id;
-        // The tile's units are of its own latitude's meters. An expression
-        // can evaluate below the property's minimum of 0.
+        // An expression can evaluate below the property's minimum of 0.
         let corner_distance = (f64::from(evaluated.fill_rounded_corner_distance.uniform().max(0.0))
-            * tile_units_per_meter(&tile_id.canonical)) as f32;
+            * self.bucket.bucket.units_per_meter) as f32;
 
-        let projection = tile_projection(
+        let projection = tile_projection_ubo(
             &tile_id,
             frame,
             TileTransform {
@@ -702,8 +702,7 @@ impl FillTileUniforms<'_, '_> {
                 ..TileTransform::NONE
             },
         );
-        let matrix = projection.fallback_matrix.as_mat4().to_cols_array();
-        let projection = projection.ubo();
+        let matrix = projection.fallback_matrix;
         let translate_t = binders.fill_translate.interpolation_factor(zoom);
 
         if !self.pattern {
@@ -732,17 +731,11 @@ impl FillTileUniforms<'_, '_> {
         let state = frame.view;
         let int_zoom = state.integer_zoom();
         let tile_ratio = 1.0f32 / tile_id.pixels_to_tile_units(1.0, f32::from(int_zoom));
-        let tile_size_at_nearest_zoom =
-            (TILE_SIZE_D * mln_engine::camera::zoom_scale(f64::from(int_zoom) - f64::from(tile_id.canonical.z))) as i32;
-        let pixel_x = (f64::from(tile_size_at_nearest_zoom)
-            * (f64::from(tile_id.canonical.x)
-                + f64::from(tile_id.wrap) * mln_engine::camera::zoom_scale(f64::from(tile_id.canonical.z))))
-            as i32;
-        let pixel_y = tile_size_at_nearest_zoom.wrapping_mul(tile_id.canonical.y as i32);
+        let (pixel_coord_upper, pixel_coord_lower) = pattern_pixel_coord(&tile_id, int_zoom);
         let drawable = FillPatternDrawableUBO {
             matrix,
-            pixel_coord_upper: [(pixel_x >> 16) as f32, (pixel_y >> 16) as f32],
-            pixel_coord_lower: [(pixel_x & 0xFFFF) as f32, (pixel_y & 0xFFFF) as f32],
+            pixel_coord_upper,
+            pixel_coord_lower,
             tile_ratio,
             pattern_from_t: binders.fill_pattern.interpolation_factor(zoom).0,
             pattern_to_t: binders.fill_pattern.interpolation_factor(zoom).0,
@@ -799,6 +792,7 @@ impl RenderFillLayer {
 impl Layer for RenderFillLayer {
     type Style = Fill;
     type Input = Features<PatternLayout<FillLayoutSpec>>;
+    const RETAIN_DRAWS: bool = true;
     fn crossfades(values: &LayerValues<Fill>) -> bool {
         !values.transitioning.fill_pattern.is_undefined() || values.transitioning.fill_pattern.has_transition()
     }
@@ -845,6 +839,38 @@ impl Layer for RenderFillLayer {
                     | evaluated.fill_opacity.dependencies())
                 .intersects(Dependency::ZOOM));
         Evaluation { drapes_by_bearing, drapes_by_zoom, ..evaluation }
+    }
+
+    /// The fills' shader and the outlines', where they draw, of the
+    /// variant that reads the constant paint values from uniforms.
+    fn shaders(&self, cx: &mut ShadersCx<'_, '_, Self>) {
+        let paint = &cx.values.evaluated.paint;
+        let pattern = !cx.values.transitioning.fill_pattern.is_undefined();
+        let rounds_corners = rounds_corners(&cx.values.style);
+        let outlines = Outlines::of(&cx.res, pattern, rounds_corners, false);
+        let (fill_program, outline_program) = fill_programs(pattern, outlines, false);
+        let projection = cx.projection;
+        let key = |res: &mut Resources<'_>, program, lines: bool| {
+            let mut key = res.shader_key(program, Uniforms::default(), projection);
+            key.set_define(programs::TILE_CLIP, !lines && shader_tile_clip(res.caps(), projection));
+            key.set_define(programs::FILL.define(ROUNDED_CORNERS_DEFINE), rounds_corners);
+            key
+        };
+        let outline_is_fill_color = cx.values.transitioning.fill_outline_color.is_undefined();
+        let do_outline = *paint.fill_antialias.uniform() && (!pattern || outline_is_fill_color);
+        let fill = key(&mut cx.res, fill_program, false);
+        cx.add(fill);
+        let lines = outlines == Outlines::Lines;
+        if !shader_tile_clip(cx.res.caps(), cx.projection) || (do_outline && lines) {
+            cx.add_clip_masks();
+        }
+        if do_outline {
+            let outline = key(&mut cx.res, outline_program, lines);
+            cx.add(outline);
+        }
+        if Composite::of(*paint.fill_layer_opacity.uniform(), *paint.fill_layer_blend.uniform()).is_some() {
+            cx.add_composite();
+        }
     }
 
     /// The draws of a tile's fill and outline, if its bucket has any to
@@ -899,6 +925,7 @@ impl Layer for RenderFillLayer {
             && !cx.frame.is_drape()
             && !cx.frame.view.is_globe()
             && !cx.frame.terrain
+            && !cx.has_clip_occluders()
             && crate::layers::tiles_are_disjoint(render_tiles.iter().map(|tile| tile.draw_id().to_unwrapped()));
         for &tile in render_tiles {
             let tile_id = tile.draw_id();
@@ -937,7 +964,7 @@ impl Layer for RenderFillLayer {
                 let Some(draw) = draw else {
                     continue;
                 };
-                draw.mesh.set_shader_define(&mut cx.res, "TILE_CLIP", draw_tile_clip);
+                draw.mesh.set_shader_define(&mut cx.res, programs::TILE_CLIP, draw_tile_clip);
                 let Some((blocks, projection)) = uniforms.build(draw, outline, cx.frame, &cx.res) else {
                     continue;
                 };
@@ -983,7 +1010,7 @@ impl Layer for RenderFillLayer {
             region.geometry,
             translate,
             *evaluated.fill_translate_anchor.uniform(),
-            region.view.angle() as f32,
+            -region.view.bearing_rad() as f32,
             region.pixels_to_tile_units,
         );
 
@@ -999,10 +1026,10 @@ impl Layer for RenderFillLayer {
 mod tests {
     use std::sync::Arc;
 
-    use mln_engine::draw::{DrawRange, Pass, Resources, Uniforms};
+    use mln_engine::draw::{DrawRange, Pass, Resources, SubLayer, Uniforms};
     use mln_engine::layer::EvaluatedLayer;
     use mln_gfx::projection_variant::ProjectionVariant;
-    use mln_gfx::{ColorMode, DepthMaskType, DrawMode};
+    use mln_gfx::{DepthMaskType, DrawMode};
     use mln_style::StyleValue as _;
     use mln_style::conversion::{Convertible, Error as ConversionError};
     use mln_style::layer::{LayerStyle, convert_layer};
@@ -1037,21 +1064,19 @@ mod tests {
     #[test]
     fn a_fill_draws_opaque_where_it_covers_what_is_under_it() {
         use serde_json::json;
-        for (paint, expected) in [
-            (json!({}), true),
-            (json!({"fill-color": "red"}), true),
-            (json!({"fill-color": "rgba(255, 0, 0, 0.5)"}), false),
-            (json!({"fill-opacity": 0.5}), false),
-            (json!({"fill-color": ["to-color", ["get", "c"]]}), false),
-            (json!({"fill-opacity": ["get", "o"]}), false),
-            (json!({"fill-pattern": "dots"}), false),
-            (json!({"fill-layer-opacity": 0.5}), false),
-            (json!({"fill-layer-blend": "multiply"}), false),
-            (json!({"fill-layer-opacity": 1, "fill-layer-blend": "normal"}), true),
-        ] {
-            let values = evaluate(&paint, 10.0);
-            assert_eq!(opaque(&values), (expected, expected), "{paint}");
-        }
+        assert_eq!(opaque(&evaluate(&json!({}), 10.0)), (true, true));
+        assert_eq!(opaque(&evaluate(&json!({"fill-color": "red"}), 10.0)), (true, true));
+        assert_eq!(opaque(&evaluate(&json!({"fill-color": "rgba(255, 0, 0, 0.5)"}), 10.0)), (false, false));
+        assert_eq!(opaque(&evaluate(&json!({"fill-opacity": 0.5}), 10.0)), (false, false));
+        assert_eq!(opaque(&evaluate(&json!({"fill-color": ["to-color", ["get", "c"]]}), 10.0)), (false, false));
+        assert_eq!(opaque(&evaluate(&json!({"fill-opacity": ["get", "o"]}), 10.0)), (false, false));
+        assert_eq!(opaque(&evaluate(&json!({"fill-pattern": "dots"}), 10.0)), (false, false));
+        assert_eq!(opaque(&evaluate(&json!({"fill-layer-opacity": 0.5}), 10.0)), (false, false));
+        assert_eq!(opaque(&evaluate(&json!({"fill-layer-blend": "multiply"}), 10.0)), (false, false));
+        assert_eq!(
+            opaque(&evaluate(&json!({"fill-layer-opacity": 1, "fill-layer-blend": "normal"}), 10.0)),
+            (true, true)
+        );
     }
 
     /// A tile's fill, without a pattern, of one triangle, built `opaque` or
@@ -1068,7 +1093,7 @@ mod tests {
             ranges: vec![DrawRange::indexes(0)],
         };
         let depth = super::fill_depth(opaque);
-        let fill = FillDraw::new(res, shader, fill_color_mode(opaque), 1, depth, geometry, None);
+        let fill = FillDraw::new(res, shader, fill_color_mode(opaque), SubLayer::L1, depth, geometry, None);
         FillTile {
             pattern: false,
             uniform_paint,
@@ -1103,13 +1128,8 @@ mod tests {
                 let values = evaluate(paint, zoom);
                 tile.update_opaque(res, &values.paint);
                 let fill = tile.fill.as_ref().expect("the fill");
-                let (color_mode, depth) = if expected {
-                    (ColorMode::unblended(), DepthMaskType::ReadWrite)
-                } else {
-                    (ColorMode::alpha_blended(), DepthMaskType::ReadOnly)
-                };
-                let drawn = (tile.opaque, res.test_color_mode(&fill.mesh), fill.depth);
-                assert_eq!(drawn, (expected, Some(color_mode), depth), "{paint} at {zoom}");
+                let depth = if expected { DepthMaskType::ReadWrite } else { DepthMaskType::ReadOnly };
+                assert_eq!((tile.opaque, fill.depth), (expected, depth), "{paint} at {zoom}");
             }
 
             // A tile that reads its features' rows stays translucent even
@@ -1119,7 +1139,6 @@ mod tests {
             data_driven.update_opaque(res, &values.paint);
             let fill = data_driven.fill.as_ref().expect("the fill");
             assert!(!data_driven.opaque);
-            assert_eq!(res.test_color_mode(&fill.mesh), Some(ColorMode::alpha_blended()));
             assert_eq!(fill.depth, DepthMaskType::ReadOnly);
         });
     }

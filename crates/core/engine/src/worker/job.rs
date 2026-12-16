@@ -30,26 +30,27 @@ use crate::Registry;
 use crate::exec::panic;
 use crate::image::decoder;
 use crate::layer::dynamic::DynamicLayerType;
-use crate::layer::group_by_layout::{LayerGroup, group_layers};
+use crate::layer::feature_transform::SourceTransforms;
+use crate::layer::group_by_layout::{LayerGroup, group_layers_with_transforms};
 use crate::layer::layer_resource::{DecodedImage, DecodedResource, ResourceDecodeBuilder};
 use crate::layer::layer_type::ErasedEvaluatedLayer;
 use crate::layer::tile_layout::{Dependencies, Discovered, LayoutInput, LayoutParams, Resolved, build, discover};
-use crate::text::glyph::FontFaces;
+use crate::text::glyph::{FontFaces, same_font_faces};
 use crate::tile::dem_data::DEMData;
-use crate::tile::{OverscaledTileID, TileData, TileLayers};
+use crate::tile::{DataTileID, GeoJsonFeature, TileData, TileLayers};
 use crate::tile_store::contents::LayoutResult;
 use crate::tile_store::raster::RasterImage;
 use crate::worker::worker_codec::fields::{SharedAvailableImages, SharedSourceStyle};
 
 /// A source, as the renderer numbers it. Never reused within a renderer, so
 /// a late reply can't match a source that was removed and added again.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, mln_wire::Wire)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug, mln_wire::Wire)]
 pub struct SourceKey(pub(crate) u64);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct TileKey {
     pub(crate) source: SourceKey,
-    pub(crate) id: OverscaledTileID,
+    pub(crate) id: DataTileID,
 }
 
 /// Identifies one job on a worker: either a tile job (one generation of a
@@ -90,18 +91,16 @@ mod resource_layer_type {
 
     use super::{DynamicLayerType, Registry};
 
-    #[expect(clippy::trivially_copy_pass_by_ref, reason = "mln_wire::Wire derive passes &field")]
-    pub(crate) fn write(layer_type: &&'static DynamicLayerType, w: &mut Writer<'_>) {
-        mln_wire::write_str(w, layer_type.style_type().info().name);
+    pub(crate) fn write(layer_type: &DynamicLayerType, w: &mut Writer<'_>) {
+        mln_wire::write_str(w, layer_type.style_type().name());
     }
 
-    pub(crate) fn read(r: &mut Reader<'_>) -> Option<&'static DynamicLayerType> {
+    pub(crate) fn read(r: &mut Reader<'_>) -> Option<DynamicLayerType> {
         let name = mln_wire::read_str(r)?;
         let Some(registry) = r.context::<Registry>() else {
             return r.fail("a resource job without a registry to resolve its layer type against");
         };
-        let Some(layer_type) = registry.layer_type(name).and_then(crate::layer::layer_type::ErasedLayerType::dynamic)
-        else {
+        let Some(layer_type) = registry.layer_type(name).and_then(|ty| ty.dynamic().cloned()) else {
             return r.fail("unknown dynamic layer type");
         };
         Some(layer_type)
@@ -130,12 +129,20 @@ pub(crate) enum Job {
     /// layout and draw data.
     Resource {
         #[wire(with = "resource_layer_type")]
-        layer_type: &'static DynamicLayerType,
+        layer_type: DynamicLayerType,
         kind: u32,
         url: String,
         #[wire(with = "shared_bytes")]
         bytes: Arc<Vec<u8>>,
     },
+}
+
+/// Auxiliary tile data from another source passed into a [`LayoutJob`] for
+/// feature transforms.
+#[derive(mln_wire::Wire)]
+pub(crate) struct AuxTileInput {
+    pub(crate) source: SourceKey,
+    pub(crate) data: DataInput,
 }
 
 /// Everything a layout reads.
@@ -151,6 +158,9 @@ pub(crate) struct LayoutJob {
     #[wire(with = "shared::ByKey::<SharedAvailableImages>")]
     pub(crate) available_images: Arc<VecSet<String>>,
     pub(crate) data: DataInput,
+    /// Auxiliary source tiles read by feature transforms attached to this
+    /// source's layers.
+    pub(crate) aux_tiles: Vec<AuxTileInput>,
     pub(crate) params: LayoutParams,
     /// Every resolved dependency the layout may use: empty on a first try,
     /// the previous layout's on a relayout, the answer to `NeedsDeps` on a
@@ -182,10 +192,13 @@ pub(crate) struct SourceStyle {
     pub(crate) version: u64,
     /// The source's visible layers in style order, for every zoom.
     pub(crate) layers: Vec<Arc<dyn ErasedEvaluatedLayer>>,
+    /// Feature transforms attached to `layers`.
+    pub(crate) transforms: Arc<SourceTransforms>,
     pub(crate) global_state: Option<Arc<GlobalStateMap>>,
     pub(crate) font_faces: Option<Arc<FontFaces>>,
-    /// Whether the style has a `glyphs` URL.
-    pub(crate) glyph_pbfs: bool,
+    /// The style's `glyphs` URL, which the layouts' glyph PBFs come from, or
+    /// "" without one.
+    pub(crate) glyph_url: String,
     /// The mapping of the map's world square, which the source's tiles
     /// divide and `within` and `distance` take their features to lng/lat
     /// through.
@@ -196,19 +209,30 @@ pub(crate) struct SourceStyle {
 
 impl SourceStyle {
     /// `layers` grouped by their layouts, in group order. A group's layers
-    /// share their zoom range.
+    /// share their zoom range and attached feature transforms.
     pub(crate) fn layer_groups(&self) -> &[LayerGroup] {
-        self.layer_groups
-            .get_or_init(|| group_layers(&self.layers).into_iter().map(|(_, layers)| layers.into()).collect())
+        self.layer_groups.get_or_init(|| {
+            group_layers_with_transforms(&self.layers, &self.transforms)
+                .into_iter()
+                .map(|(_, layers)| layers.into())
+                .collect()
+        })
+    }
+
+    /// Whether text laid out with `other` gets the glyphs that it gets with
+    /// this style: from the same glyphs URL, and font faces that are equal.
+    pub(crate) fn glyphs_as(&self, other: &SourceStyle) -> bool {
+        same_font_faces(self.font_faces.as_ref(), other.font_faces.as_ref()) && self.glyph_url == other.glyph_url
     }
 
     /// Whether this style has these exact values.
     pub(crate) fn is(
         &self,
         layers: &[Arc<dyn ErasedEvaluatedLayer>],
+        transforms: &SourceTransforms,
         global_state: Option<&Arc<GlobalStateMap>>,
         font_faces: Option<&Arc<FontFaces>>,
-        glyph_pbfs: bool,
+        glyph_url: &str,
         world: &WorldMapping,
     ) -> bool {
         fn same<T: ?Sized>(a: Option<&Arc<T>>, b: Option<&Arc<T>>) -> bool {
@@ -220,9 +244,10 @@ impl SourceStyle {
         }
         self.layers.len() == layers.len()
             && self.layers.iter().zip(layers).all(|(a, b)| Arc::ptr_eq(a, b))
+            && *self.transforms == *transforms
             && same(self.global_state.as_ref(), global_state)
             && same(self.font_faces.as_ref(), font_faces)
-            && self.glyph_pbfs == glyph_pbfs
+            && self.glyph_url == glyph_url
             && self.world == *world
     }
 }
@@ -289,13 +314,13 @@ pub(crate) fn run_job(
             guard.finish(dem.map_or_else(JobResult::Failed, JobResult::Dem), JobTimes::default());
         }),
         Job::Resource { layer_type, kind, url, bytes } => {
-            decode_resource_job(layer_type, kind, &url, &bytes, guard);
+            decode_resource_job(&layer_type, kind, &url, &bytes, guard);
         }
     }
 }
 
 fn decode_resource_job<F: FnOnce(Reply, JobTimes) + 'static>(
-    layer_type: &'static DynamicLayerType,
+    layer_type: &DynamicLayerType,
     kind: u32,
     url: &str,
     bytes: &[u8],
@@ -397,36 +422,48 @@ impl<F: FnOnce(Reply, JobTimes)> Drop for ReplyGuard<F> {
 fn layout(
     id: JobId,
     job: LayoutJob,
-    cache: Option<&mut DataCache>,
+    mut cache: Option<&mut DataCache>,
     memo: Option<&DiscoveryMemo>,
 ) -> (JobResult, JobTimes) {
-    let LayoutJob { style, available_images, data, params, resolved } = job;
+    let LayoutJob { style, available_images, data, aux_tiles, params, resolved } = job;
     let mut times = JobTimes::default();
-    let data = match (data, cache) {
-        (DataInput::Full { key, data }, Some(cache)) => {
-            if let Some(data) = &data {
-                cache.insert(key, data.clone());
+    let resolve_data = |input: DataInput, cache: &mut Option<&mut DataCache>| -> Option<Option<TileData>> {
+        match (input, cache.as_deref_mut()) {
+            (DataInput::Full { key, data }, Some(cache)) => {
+                if let Some(data) = &data {
+                    cache.insert(key, data.clone());
+                }
+                Some(data)
             }
-            data
+            (DataInput::Full { data, .. }, None) => Some(data),
+            (DataInput::Cached(key), cache) => cache.and_then(|cache| cache.get(&key)).map(Some),
         }
-        (DataInput::Full { data, .. }, None) => data,
-        (DataInput::Cached(key), cache) => match cache.and_then(|cache| cache.get(&key)) {
-            Some(data) => Some(data),
-            None => return (JobResult::NeedsData, times),
-        },
     };
+    let Some(data) = resolve_data(data, &mut cache) else {
+        return (JobResult::NeedsData, times);
+    };
+    let mut resolved_aux: Vec<(SourceKey, Option<TileData>)> = Vec::with_capacity(aux_tiles.len());
+    for aux in aux_tiles {
+        let Some(aux_data) = resolve_data(aux.data, &mut cache) else {
+            return (JobResult::NeedsData, times);
+        };
+        resolved_aux.push((aux.source, aux_data));
+    }
 
     let Some(tile_key) = id.tile() else {
         return (JobResult::Failed(Error::failed("layout job without a tile id")), times);
     };
-    let tile_id = tile_key.id;
+    let tile_id = tile_key.id.unwrap_to(0);
     let input = LayoutInput {
         id: tile_id,
+        primary_source: tile_key.source,
         layers: data.as_ref().map(TileLayers::new),
         groups: style.layer_groups(),
+        transforms: &style.transforms,
+        aux_tiles: &resolved_aux,
         global_state: style.global_state.as_ref(),
         font_faces: style.font_faces.as_ref(),
-        glyph_pbfs: style.glyph_pbfs,
+        glyph_pbfs: !style.glyph_url.is_empty(),
         world: &style.world,
         available_images: &available_images,
         params,
@@ -622,13 +659,11 @@ fn data_bytes(data: &TileData) -> usize {
     match data {
         TileData::Mvt(tile) => tile.bytes().len(),
         TileData::Mlt(tile) => tile.bytes().len(),
-        TileData::Features(features) => features
-            .iter()
-            .map(|feature| {
-                let coordinates = feature.geometry.as_ref().map_or(0, coordinate_count);
-                size_of_val(feature) + coordinates * 4 + feature.properties.len() * 64
-            })
-            .sum(),
+        TileData::Features(features) => features_bytes(features),
+        TileData::Parts(parts) => {
+            let whole = parts.whole_polygons.iter().map(|whole| polygon_coordinate_count(&whole.polygon) * 4);
+            features_bytes(&parts.features) + whole.sum::<usize>()
+        }
         // The ancestor stays while the map side holds it, whatever the
         // cache keeps: a cut tile's own data is about its share of it.
         TileData::Cut(data) => {
@@ -637,11 +672,22 @@ fn data_bytes(data: &TileData) -> usize {
     }
 }
 
+/// About how many bytes `features` take: their structs and coordinates.
+fn features_bytes(features: &[GeoJsonFeature]) -> usize {
+    let bytes = |feature: &GeoJsonFeature| {
+        let coordinates = feature.geometry.as_ref().map_or(0, coordinate_count);
+        size_of_val(feature) + coordinates * 4 + feature.properties.len() * 64
+    };
+    features.iter().map(bytes).sum()
+}
+
+fn polygon_coordinate_count(polygon: &geo_types::Polygon<i16>) -> usize {
+    polygon.exterior().0.len() + polygon.interiors().iter().map(|ring| ring.0.len()).sum::<usize>()
+}
+
 fn coordinate_count(geometry: &geo_types::Geometry<i16>) -> usize {
     use geo_types::Geometry;
-    let polygon = |polygon: &geo_types::Polygon<i16>| {
-        polygon.exterior().0.len() + polygon.interiors().iter().map(|ring| ring.0.len()).sum::<usize>()
-    };
+    let polygon = polygon_coordinate_count;
     match geometry {
         Geometry::Point(_) => 1,
         Geometry::Line(_) => 2,

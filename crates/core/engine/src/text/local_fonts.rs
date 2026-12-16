@@ -41,17 +41,23 @@ pub trait FontChooser: Send + Sync {
 /// canvas does. It doesn't shape.
 pub trait LocalGlyphRasterizer: Send + Sync {
     /// The coverage of the character `glyph_id` names, for a label in
-    /// `font_stack`, at 24 px, which the glyph store turns into a signed
-    /// distance field. A bitmap twice that size sets
+    /// `font_stack`, at 24 px, with the forms for `language` (a BCP 47 tag, or
+    /// `None` for the platform's default forms), which the glyph store turns
+    /// into a signed distance field. A bitmap twice that size sets
     /// `GlyphMetrics::is_double_resolution`, with the metrics of 24 px.
     /// `None` when the device can't draw it.
-    fn rasterize_glyph(&self, font_stack: &FontStack, glyph_id: GlyphID) -> Option<Glyph>;
+    fn rasterize_glyph(&self, font_stack: &FontStack, glyph_id: GlyphID, language: Option<&str>) -> Option<Glyph>;
 
-    /// Rasterizes a batch of glyphs for `font_stack`, returning one result per
-    /// entry in `glyph_ids` in the same order. Defaults to calling
-    /// [`rasterize_glyph`](Self::rasterize_glyph) for each glyph.
-    fn rasterize_glyphs(&self, font_stack: &FontStack, glyph_ids: &[GlyphID]) -> Vec<Option<Glyph>> {
-        glyph_ids.iter().map(|&glyph_id| self.rasterize_glyph(font_stack, glyph_id)).collect()
+    /// Rasterizes a batch of glyphs for `font_stack` in `language`, returning
+    /// one result per entry in `glyph_ids` in the same order. Defaults to
+    /// calling [`rasterize_glyph`](Self::rasterize_glyph) for each glyph.
+    fn rasterize_glyphs(
+        &self,
+        font_stack: &FontStack,
+        glyph_ids: &[GlyphID],
+        language: Option<&str>,
+    ) -> Vec<Option<Glyph>> {
+        glyph_ids.iter().map(|&glyph_id| self.rasterize_glyph(font_stack, glyph_id, language)).collect()
     }
 }
 

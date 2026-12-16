@@ -1,12 +1,16 @@
-// DXC, from the `dxcompiler.dll` of the DLL search path, loaded when the
-// first compiler is made, as wgpu loads it. Where `dxil.dll` sits beside it,
+// DXC, loaded when the first compiler is made from the `dxcompiler.dll` beside
+// the module that holds this crate, or else from the DLL search path, which
+// doesn't take that module's directory: hosts such as .NET and Python load the
+// C library from a directory of their own. Where `dxil.dll` sits beside it,
 // DXC validates and signs what it compiles.
 //
 // What it compiles is kept in the disk cache (`mln_gfx::disk_cache`), under
 // the versions of the compiler and the validator, the arguments and the
 // source, so that the next process loads it instead.
 
-use std::ffi::c_void;
+use std::ffi::{OsStr, OsString, c_void};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::PathBuf;
 
 use mln_gfx::disk_cache::{self, DiskCache};
 use mln_glsl::Stage;
@@ -16,7 +20,10 @@ use windows::Win32::Graphics::Direct3D::Dxc::{
     IDxcCompiler3, IDxcResult, IDxcValidator, IDxcVersionInfo, IDxcVersionInfo2,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
+    GetModuleHandleExW, GetProcAddress, LoadLibraryW,
+};
 use windows::core::{GUID, HRESULT, Interface, PCWSTR, s, w};
 
 use super::hlsl::Hlsl;
@@ -36,6 +43,39 @@ impl Drop for Library {
     }
 }
 
+/// Loads `dxcompiler.dll` from this module's directory, if it's there, or
+/// else from the DLL search path.
+fn load_library() -> Result<Library, String> {
+    let beside = module_directory().map(|directory| directory.join("dxcompiler.dll")).filter(|path| path.is_file());
+    let name = beside.as_deref().map_or(OsStr::new("dxcompiler.dll"), |path| path.as_os_str());
+    let wide: Vec<u16> = name.encode_wide().chain([0]).collect();
+    // SAFETY: the name is a valid string, and DXC's initialization is safe
+    // to run.
+    unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }.map(Library).map_err(|error| format!("{}: {error}", name.display()))
+}
+
+/// The directory of the executable or DLL that holds this crate.
+fn module_directory() -> Option<PathBuf> {
+    let mut module = HMODULE::default();
+    // SAFETY: the address is this function's, in the module asked for, and
+    // the handle is only read while the module is loaded, as it is while
+    // this code runs.
+    unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            PCWSTR((module_directory as *const ()).cast::<u16>()),
+            &raw mut module,
+        )
+    }
+    .ok()?;
+    // Room for the longest path that Windows has.
+    let mut name = vec![0u16; 32_768];
+    // SAFETY: the module is loaded, and the buffer is writable.
+    let length = unsafe { GetModuleFileNameW(Some(module), &mut name) } as usize;
+    name.truncate(length);
+    PathBuf::from(OsString::from_wide(&name)).parent().map(PathBuf::from)
+}
+
 /// A DXC compiler.
 pub(crate) struct Dxc {
     compiler: IDxcCompiler3,
@@ -49,9 +89,7 @@ pub(crate) struct Dxc {
 impl Dxc {
     /// Loads `dxcompiler.dll` and makes a compiler.
     pub(crate) fn load() -> Result<Dxc, String> {
-        // SAFETY: the name is a valid string, and DXC's initialization is
-        // safe to run.
-        let library = Library(unsafe { LoadLibraryW(w!("dxcompiler.dll")) }.map_err(|error| format!("{error}"))?);
+        let library = load_library()?;
         // SAFETY: the library is loaded, and the name is a valid string.
         let create = unsafe { GetProcAddress(library.0, s!("DxcCreateInstance")) }
             .ok_or_else(|| "dxcompiler.dll has no DxcCreateInstance".to_owned())?;
@@ -172,5 +210,17 @@ unsafe fn bytes(blob: &IDxcBlob) -> &[u8] {
     unsafe {
         let (data, size) = (blob.GetBufferPointer(), blob.GetBufferSize());
         if size == 0 { &[] } else { std::slice::from_raw_parts(data.cast(), size) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_module_directory_is_the_one_that_holds_this_crate() {
+        // A test executable links the crate statically.
+        let executable = std::env::current_exe().unwrap();
+        assert_eq!(module_directory().as_deref(), executable.parent());
     }
 }

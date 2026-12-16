@@ -12,6 +12,7 @@ use super::collision::{self, LabelRun, PartCollision, PlacedFeatureResult};
 use super::collision_feature::CollisionFeature;
 use super::context::PlacementContext;
 use super::{JointPlacement, Placer, VariableOffset};
+use crate::layers::symbol::alignment::{Alignment, LabelAlignment};
 use crate::layers::symbol::instance::{IconPart, SymbolInstance, TextPart};
 use crate::layers::symbol::projection::evaluate_size_for_feature;
 
@@ -24,10 +25,10 @@ impl VariableOffset {
 
     /// The shift as a viewport offset, for boxes that aren't projected:
     /// turned with the map where the label turns with it.
-    pub(crate) fn screen_shift(&self, rotate_with_map: bool, pitch_with_map: bool, bearing: f32) -> Vec2 {
+    pub(crate) fn screen_shift(&self, alignment: LabelAlignment, bearing: f32) -> Vec2 {
         let shift = self.layout_shift();
-        if rotate_with_map {
-            Vec2::from_angle(if pitch_with_map { bearing } else { -bearing }).rotate(shift)
+        if alignment.rotation == Alignment::Map {
+            Vec2::from_angle(if alignment.pitch == Alignment::Map { bearing } else { -bearing }).rotate(shift)
         } else {
             shift
         }
@@ -68,9 +69,14 @@ fn orientation(vertical: bool) -> TextWritingModeType {
 }
 
 impl Placer<'_> {
-    /// Places `symbol`, a symbol of `ctx`'s bucket, and records where.
-    pub(super) fn place_symbol(&mut self, symbol: &SymbolInstance, ctx: &PlacementContext<'_>) -> JointPlacement {
-        let Some(id) = symbol.cross_tile_id else {
+    /// Places `symbol` (at `symbol_index`), a symbol of `ctx`'s bucket, and records where.
+    pub(super) fn place_symbol(
+        &mut self,
+        symbol_index: usize,
+        symbol: &SymbolInstance,
+        ctx: &PlacementContext<'_>,
+    ) -> JointPlacement {
+        let Some(id) = ctx.state.cross_tile_id(symbol_index) else {
             return JointPlacement::UNPLACED;
         };
         // A tile held to fade out shows none of its symbols, and doesn't
@@ -80,7 +86,7 @@ impl Placer<'_> {
         }
         // A symbol its filter hides in this view takes no room, and fades
         // out as one that doesn't fit does.
-        if !ctx.camera_filter.passes(symbol.data_feature_index) {
+        if !ctx.camera_filter.passes(symbol.data_feature_index, || ctx.distance_from_camera(symbol)) {
             self.run.next.placements.insert(id, JointPlacement::UNPLACED);
             return JointPlacement::UNPLACED;
         }
@@ -165,13 +171,13 @@ impl Placer<'_> {
         text: &TextPart,
         ctx: &PlacementContext<'_>,
     ) -> Option<PlacedText> {
-        let state = &ctx.bucket.state;
-        let run = &state.text.placed_symbols[text.runs.default_horizontal()?];
-        let vertical_symbol = text.runs.vertical.map(|i| &state.text.placed_symbols[i as usize]);
+        let bucket = ctx.bucket;
+        let run = bucket.text.placed_symbols.get(text.runs.default_horizontal()?)?;
+        let vertical_symbol = text.runs.vertical.and_then(|i| bucket.text.placed_symbols.get(i as usize));
         let label = LabelRun {
             symbol: run,
             vertical_symbol,
-            pools: &state.text.pools,
+            pools: &bucket.text.pools,
             font_size: evaluate_size_for_feature(&ctx.text_size, run),
         };
         let anchors = text.anchors();
@@ -181,7 +187,7 @@ impl Placer<'_> {
                     return PlacedText::default();
                 }
                 let feature = text.collision(vertical);
-                let boxes = state.symbol_instance_pools.boxes(feature);
+                let boxes = bucket.symbol_instance_pools.boxes(feature);
                 this.run.text_boxes.clear();
                 let result = collision::place_feature(
                     &*this.index,
@@ -198,7 +204,7 @@ impl Placer<'_> {
                 }
                 PlacedText { result, vertical, shift: None }
             })
-        } else if !text.collision.along_line() && !state.symbol_instance_pools.boxes(&text.collision).is_empty() {
+        } else if !text.collision.along_line() && !bucket.symbol_instance_pools.boxes(&text.collision).is_empty() {
             let anchors = self.anchors_in_order(id, anchors, ctx);
             let placed = self.place_in_writing_modes(text, ctx, |this, vertical| {
                 if vertical && !(ctx.bucket.allow_vertical_placement && text.vertical_collision.is_some()) {
@@ -294,7 +300,7 @@ impl Placer<'_> {
         ctx: &PlacementContext<'_>,
     ) -> PlacedText {
         let VariableLabel { id, text, icon_feature, anchors, run: label } = *label;
-        let pools = &ctx.bucket.state.symbol_instance_pools;
+        let pools = &ctx.bucket.symbol_instance_pools;
         let feature = text.collision(vertical);
         let unplaced = PlacedText { vertical, ..PlacedText::default() };
         let (Some(text_box), Some(offsets)) = (pools.boxes(feature).first(), &text.variable_anchors) else {
@@ -322,7 +328,7 @@ impl Placer<'_> {
                     text_box_scale: text.box_scale,
                 };
                 let shift = offset.layout_shift();
-                let screen_shift = offset.screen_shift(ctx.rotate_text_with_map, ctx.pitch_text_with_map, ctx.bearing);
+                let screen_shift = offset.screen_shift(ctx.text_alignment, ctx.bearing);
                 self.run.text_boxes.clear();
                 if !self.can_place_at_variable_anchor(text_box, anchor, screen_shift, anchors, ctx) {
                     continue;
@@ -376,10 +382,12 @@ impl Placer<'_> {
         text: Option<PlacedText>,
         ctx: &PlacementContext<'_>,
     ) -> (PlacedFeatureResult, bool) {
-        let state = &ctx.bucket.state;
+        let bucket = ctx.bucket;
         let shift = text.filter(|text| ctx.has_icon_text_fit && text.result.placed).and_then(|text| text.shift);
-        let buffer = if icon.sdf { &state.sdf_icon } else { &state.icon };
-        let run = &buffer.placed_symbols[icon.run as usize];
+        let buffer = if icon.sdf { &bucket.sdf_icon } else { &bucket.icon };
+        let Some(run) = buffer.placed_symbols.get(icon.run as usize) else {
+            return (PlacedFeatureResult::default(), false);
+        };
         let label = LabelRun {
             symbol: run,
             vertical_symbol: None,
@@ -392,7 +400,7 @@ impl Placer<'_> {
             &*self.index,
             &if shift.is_some() { ctx.fitted_icon_collision() } else { ctx.icon_collision(icon) },
             feature,
-            state.symbol_instance_pools.boxes(feature),
+            bucket.symbol_instance_pools.boxes(feature),
             &label,
             shift,
             &mut self.run.icon_boxes,

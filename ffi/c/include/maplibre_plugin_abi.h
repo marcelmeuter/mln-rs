@@ -92,9 +92,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "maplibre_native_c/base.h"        // IWYU pragma: export
-#include "maplibre_native_c/projection.h"  // IWYU pragma: export
-#include "maplibre_native_c/web.h"         // IWYU pragma: export
+#include "maplibre_native_c/base.h"  // IWYU pragma: export
+#include "maplibre_native_c/web.h"   // IWYU pragma: export
 
 #ifdef __cplusplus
 extern "C" {
@@ -114,6 +113,13 @@ extern "C" {
 
 /** Required alignment for all Wasm plugin ABI buffers
  * (`mln_plugin_alloc`/`free`). */
+/**
+ * Sentinel `target_handle` (`Some(0)` in the wire encoding) selecting the
+ * layer's depth-only shadow-caster draw group in `HOST_OP_DRAWS_PUSH` and
+ * `HOST_OP_DRAWS_SET_BLOCK`. Not valid for `HOST_OP_DRAWS_SET_COMPOSITE`.
+ */
+#define MLN_PLUGIN_SHADOW_DRAW_GROUP 0ull
+
 #define MLN_PLUGIN_WASM_BUFFER_ALIGN 8u
 
 /* -------------------------------------------------------------------------
@@ -182,10 +188,7 @@ struct mln_plugin_host {
  * after-GPU cleanup notifications.
  *
  * Return `MLN_STATUS_UNSUPPORTED` for optional guest opcodes that a plugin does
- * not implement; the host applies the default no-op behavior. For
- * `MLN_PLUGIN_GUEST_OP_LAYER_BUILD_TILE_GEOMETRY`, every status other than
- * `MLN_STATUS_OK` fails the tile's build: a layer with no geometry for a tile
- * returns `MLN_STATUS_OK` and adds none.
+ * not implement; the host applies the default no-op behavior.
  */
 typedef mln_status (*mln_plugin_invoke_fn)(
   void* plugin_data, uint32_t opcode, uint64_t handle, mln_buffer_view request,
@@ -240,6 +243,7 @@ typedef enum mln_plugin_host_op : uint32_t {
   MLN_PLUGIN_HOST_OP_REGISTER_PROJECTION = 0x0003u,
   MLN_PLUGIN_HOST_OP_REGISTER_MEMBER = 0x0004u,
   MLN_PLUGIN_HOST_OP_REGISTER_ROUTER = 0x0005u,
+  MLN_PLUGIN_HOST_OP_REGISTER_FEATURE_TRANSFORM = 0x0006u,
   MLN_PLUGIN_HOST_OP_CLOCK_NOW_NS = 0x0010u,
 
   /* 0x0100: Shader programs & ground-height caches */
@@ -247,6 +251,7 @@ typedef enum mln_plugin_host_op : uint32_t {
   MLN_PLUGIN_HOST_OP_PROGRAM_RELEASE = 0x0102u,
   MLN_PLUGIN_HOST_OP_PROGRAM_BUFFER_ID = 0x0103u,
   MLN_PLUGIN_HOST_OP_PROGRAM_TEXTURE_SLOT = 0x0104u,
+  /** `handle` is the borrowed resources handle of a tile or prepare call. */
   MLN_PLUGIN_HOST_OP_GROUND_HEIGHTS_CREATE = 0x0105u,
   MLN_PLUGIN_HOST_OP_GROUND_HEIGHTS_RELEASE = 0x0106u,
   MLN_PLUGIN_HOST_OP_GROUND_HEIGHTS_APPLY = 0x0107u,
@@ -268,12 +273,17 @@ typedef enum mln_plugin_host_op : uint32_t {
   MLN_PLUGIN_HOST_OP_VIEW_MAP_ALIGNED_SCALE_AT = 0x0308u,
   MLN_PLUGIN_HOST_OP_VIEW_GLOBE_EXTRUDE_SCALE = 0x0309u,
   MLN_PLUGIN_HOST_OP_VIEW_TILE_UNIT_TRANSLATION = 0x030Au,
+  MLN_PLUGIN_HOST_OP_VIEW_TILE_GROUND_FRAME = 0x030Bu,
+  MLN_PLUGIN_HOST_OP_VIEW_HEIGHT_METERS_PER_WORLD_UNIT = 0x030Cu,
   MLN_PLUGIN_HOST_OP_FRAME_INFO = 0x0310u,
   MLN_PLUGIN_HOST_OP_FRAME_TILE_PROJECTION = 0x0311u,
   MLN_PLUGIN_HOST_OP_FRAME_CAMERA_RELATIVE_PROJECTION = 0x0312u,
   MLN_PLUGIN_HOST_OP_FRAME_GROUND_HEIGHT = 0x0313u,
   MLN_PLUGIN_HOST_OP_FRAME_GROUND_DEPTH_TEXTURE = 0x0314u,
   MLN_PLUGIN_HOST_OP_FRAME_COLLISION_SHAPES = 0x0315u,
+  MLN_PLUGIN_HOST_OP_FRAME_SHADOW_MAP_TEXTURE = 0x0317u,
+  MLN_PLUGIN_HOST_OP_FRAME_SHADOW_CASTER_PROJECTION = 0x0318u,
+  MLN_PLUGIN_HOST_OP_FRAME_SHADOW_TILE_RECEIVER = 0x0319u,
 
   /* 0x0400: Tile & TileGeometry */
   MLN_PLUGIN_HOST_OP_TILE_INFO = 0x0401u,
@@ -290,6 +300,7 @@ typedef enum mln_plugin_host_op : uint32_t {
   /* 0x0500: UpdateCx, PrepareCx & PaintResources */
   MLN_PLUGIN_HOST_OP_UPDATE_CX_INFO = 0x0501u,
   MLN_PLUGIN_HOST_OP_UPDATE_CX_PICK_TILES = 0x0502u,
+  MLN_PLUGIN_HOST_OP_UPDATE_CX_SET_ELEVATION_BOUNDS = 0x0503u,
   MLN_PLUGIN_HOST_OP_PREPARE_CX_INFO = 0x0510u,
   MLN_PLUGIN_HOST_OP_PREPARE_CX_TILE_RESOURCES = 0x0511u,
   MLN_PLUGIN_HOST_OP_PREPARE_CX_TAKE_TILE_CHANGES = 0x0512u,
@@ -309,6 +320,14 @@ typedef enum mln_plugin_host_op : uint32_t {
   MLN_PLUGIN_HOST_OP_TILE_BUILD_CX_POPULATE_BINDERS = 0x0607u,
   MLN_PLUGIN_HOST_OP_TILE_BUILD_CX_INDEX_CURRENT_FEATURE = 0x0608u,
   MLN_PLUGIN_HOST_OP_TILE_BUILD_CX_DEPEND_ON_IMAGE = 0x0609u,
+  /**
+   * Batched ground frames for tile points. `payload` holds packed little-endian
+   * `int16_t[2]` tile points (`(x, y)` in tile units); the reply `payload`
+   * holds one packed little-endian `float[4]` (`[east_x, east_y, north_x,
+   * north_y]` in tile units per meter) per point, or four NaNs where the
+   * projection has no frame.
+   */
+  MLN_PLUGIN_HOST_OP_TILE_BUILD_CX_GROUND_FRAMES = 0x060Au,
   MLN_PLUGIN_HOST_OP_TILE_GEOM_BUILDER_ADD_VERTICES = 0x0610u,
   MLN_PLUGIN_HOST_OP_TILE_GEOM_BUILDER_ADD_INDEXES = 0x0611u,
   MLN_PLUGIN_HOST_OP_TILE_GEOM_BUILDER_ADD_DRAW_RANGE = 0x0612u,
@@ -377,14 +396,24 @@ typedef enum mln_plugin_host_op : uint32_t {
   MLN_PLUGIN_HOST_OP_FRAME_QUERY_CX_PUSH_FEATURE_JSON = 0x0A13u,
   MLN_PLUGIN_HOST_OP_FRAME_QUERY_CX_PUSH_POINT_FEATURE = 0x0A14u,
 
-  /* 0x0B00: Style extensions (ExprCompileCx, StyleView & Routes) */
+  /* 0x0B00: Style extensions (ExprCompileCx, StyleView, Routes &
+     FeatureTransform) */
   MLN_PLUGIN_HOST_OP_EXPR_COMPILE = 0x0B01u,
   MLN_PLUGIN_HOST_OP_COMPILED_EXPR_RELEASE = 0x0B02u,
   MLN_PLUGIN_HOST_OP_STYLE_VIEW_LAYERS = 0x0B10u,
   MLN_PLUGIN_HOST_OP_STYLE_VIEW_ROOT_MEMBER = 0x0B11u,
   MLN_PLUGIN_HOST_OP_STYLE_VIEW_LAYER_MEMBER = 0x0B12u,
+  MLN_PLUGIN_HOST_OP_STYLE_VIEW_LAYER_INFOS = 0x0B13u,
   MLN_PLUGIN_HOST_OP_ROUTES_TARGET = 0x0B20u,
   MLN_PLUGIN_HOST_OP_ROUTES_ROUTE = 0x0B21u,
+  MLN_PLUGIN_HOST_OP_TRANSFORM_PLAN_ATTACH = 0x0B30u,
+  MLN_PLUGIN_HOST_OP_TRANSFORM_CX_INFO = 0x0B40u,
+  MLN_PLUGIN_HOST_OP_TRANSFORM_CX_LOAD_FEATURE = 0x0B41u,
+  MLN_PLUGIN_HOST_OP_TRANSFORM_CX_FEATURE_RING = 0x0B42u,
+  MLN_PLUGIN_HOST_OP_TRANSFORM_CX_LOAD_AUX_FEATURE = 0x0B43u,
+  MLN_PLUGIN_HOST_OP_TRANSFORM_CX_AUX_FEATURE_RING = 0x0B44u,
+  MLN_PLUGIN_HOST_OP_TRANSFORM_BUILDER_DROP_FEATURE = 0x0B50u,
+  MLN_PLUGIN_HOST_OP_TRANSFORM_BUILDER_REPLACE_GEOMETRY = 0x0B51u,
 } mln_plugin_host_op;
 
 /* -------------------------------------------------------------------------
@@ -417,14 +446,16 @@ typedef enum mln_plugin_guest_op : uint32_t {
   /* 0x0200: ExpressionPlugin */
   MLN_PLUGIN_GUEST_OP_EXPR_EVAL = 0x0201u,
 
-  /* 0x0300: ProjectionPlugin */
+  /* 0x0300: ProjectionPlugin (orientation-preserving CRS, +y up) */
   MLN_PLUGIN_GUEST_OP_PROJECTION_FORWARD = 0x0301u,
   MLN_PLUGIN_GUEST_OP_PROJECTION_INVERSE = 0x0302u,
 
-  /* 0x0400: StyleMember & TargetRouter */
+  /* 0x0400: StyleMember, TargetRouter & FeatureTransform */
   MLN_PLUGIN_GUEST_OP_MEMBER_PARSE = 0x0401u,
   MLN_PLUGIN_GUEST_OP_MEMBER_DESTROY_VALUE = 0x0402u,
   MLN_PLUGIN_GUEST_OP_ROUTER_ROUTE = 0x0403u,
+  MLN_PLUGIN_GUEST_OP_FEATURE_TRANSFORM_PLAN = 0x0404u,
+  MLN_PLUGIN_GUEST_OP_FEATURE_TRANSFORM_RUN = 0x0405u,
 } mln_plugin_guest_op;
 
 /* -------------------------------------------------------------------------
@@ -522,7 +553,8 @@ typedef struct mln_plugin_evaluation_result {
   uint8_t reads_backdrop;
   uint8_t blends;
   uint8_t has_placement;
-  uint8_t _reserved[7];
+  uint8_t casts_shadow;
+  uint8_t _reserved[6];
   mln_plugin_placement_params placement;
 } mln_plugin_evaluation_result;
 
@@ -814,6 +846,18 @@ typedef struct mln_plugin_router_route_req {
   uint64_t style_view;
   uint64_t routes;
 } mln_plugin_router_route_req;
+
+/** Request POD for `MLN_PLUGIN_GUEST_OP_FEATURE_TRANSFORM_PLAN` (16 bytes). */
+typedef struct mln_plugin_feature_transform_plan_req {
+  uint64_t style_view;
+  uint64_t plan;
+} mln_plugin_feature_transform_plan_req;
+
+/** Request POD for `MLN_PLUGIN_GUEST_OP_FEATURE_TRANSFORM_RUN` (16 bytes). */
+typedef struct mln_plugin_feature_transform_run_req {
+  uint64_t cx;
+  uint64_t builder;
+} mln_plugin_feature_transform_run_req;
 
 // NOLINTEND(modernize-use-using,modernize-use-trailing-return-type)
 

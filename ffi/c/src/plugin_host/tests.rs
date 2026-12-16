@@ -41,26 +41,19 @@ use crate::generated::types::{
     MLN_STYLE_EXPRESSION_OPTION_REGISTRY, mln_buffer_view, mln_completion_result, mln_diagnostic, mln_map,
     mln_plugin_entry_point_module, mln_plugin_host, mln_plugin_library_path_module, mln_plugin_module,
     mln_plugin_module_data, mln_plugin_web_module, mln_registry, mln_registry_builder, mln_render_abandon_result,
-    mln_render_session, mln_rendered_query_geometry, mln_rendered_query_geometry_data, mln_runtime,
-    mln_runtime_options, mln_screen_point, mln_status, mln_style_expression_options,
+    mln_rendered_query_geometry, mln_rendered_query_geometry_data, mln_runtime, mln_runtime_options, mln_screen_point,
+    mln_status, mln_style_expression_options,
 };
-use crate::map::tests::{create_map, options as map_options, release_map, view};
-use crate::map::{mln_map_invalidate_expression_functions, mln_map_set_style_json};
-use crate::query::mln_render_session_query_rendered_features;
-use crate::registry::{
-    mln_registry_builder_build, mln_registry_builder_create, mln_registry_builder_load_plugin,
-    mln_registry_builder_register_builtins, mln_registry_builder_release, mln_registry_release,
-};
-use crate::render_session::mln_render_session_abandon;
-use crate::render_session::tests::{
-    attach_options, demand, offscreen_target, read_pixel, release_session, sized, wait_for_result,
-};
-use crate::render_target::mln_map_attach;
+use crate::map::tests::{create_map, options as map_options, release_map, style_text, view};
+use crate::map::{mln_map_invalidate_expression_functions, mln_map_set_style};
+use crate::query::mln_map_query_rendered_features;
+use crate::registry::{mln_registry_builder_build, mln_registry_builder_create, mln_registry_builder_load_plugin};
+use crate::render_session::mln_map_abandon_target;
+use crate::render_session::tests::{attach_options, demand, offscreen_target, read_pixel, sized, wait_for_result};
+use crate::render_target::mln_map_attach_target;
 use crate::runtime::mln_runtime_create;
 use crate::runtime::tests::{Waiter, channel_completion, release};
-use crate::style_expression::{
-    mln_style_expression_create, mln_style_expression_evaluate, mln_style_expression_release,
-};
+use crate::style_expression::{mln_style_expression_create, mln_style_expression_evaluate};
 
 const NO_DIAGNOSTIC: *mut mln_diagnostic = core::ptr::null_mut();
 
@@ -78,9 +71,7 @@ fn render_pass_flags_read_back_as_passes_and_unknown_flags_are_rejected() {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Test harness helpers for talking the raw Plugin ABI directly
-// ---------------------------------------------------------------------------
 
 struct ReplyBuffer {
     reply: Vec<u8>,
@@ -192,8 +183,7 @@ fn new_builder() -> mln_registry_builder {
     let mut builder = 0;
     // SAFETY: local out pointer.
     unsafe {
-        assert_eq!(mln_registry_builder_create(&raw mut builder, NO_DIAGNOSTIC), MLN_STATUS_OK);
-        assert_eq!(mln_registry_builder_register_builtins(builder, NO_DIAGNOSTIC), MLN_STATUS_OK);
+        assert_eq!(mln_registry_builder_create(true, &raw mut builder, NO_DIAGNOSTIC), MLN_STATUS_OK);
     }
     builder
 }
@@ -203,7 +193,7 @@ fn build_runtime(builder: mln_registry_builder) -> (mln_registry, mln_runtime) {
     // SAFETY: live builder handle and local out pointers.
     unsafe {
         assert_eq!(mln_registry_builder_build(builder, &raw mut registry, NO_DIAGNOSTIC), MLN_STATUS_OK);
-        mln_registry_builder_release(builder);
+        crate::base::tests::dispose(builder);
         let opts = mln_runtime_options { registry, ..sized() };
         assert_eq!(mln_runtime_create(&raw const opts, &raw mut runtime, NO_DIAGNOSTIC), MLN_STATUS_OK);
     }
@@ -213,34 +203,25 @@ fn build_runtime(builder: mln_registry_builder) -> (mln_registry, mln_runtime) {
 fn set_style(map: mln_map, style_json: &str) {
     let waiter = Waiter::new();
     // SAFETY: live map and local waiter.
-    let status = unsafe { mln_map_set_style_json(map, view(style_json), &raw const waiter.descriptor, NO_DIAGNOSTIC) };
+    let status =
+        unsafe { mln_map_set_style(map, &style_text(style_json), &raw const waiter.descriptor, NO_DIAGNOSTIC) };
     assert_eq!((status, waiter.status()), (MLN_STATUS_OK, MLN_STATUS_OK));
 }
 
-fn attach_offscreen(map: mln_map, width: u32, height: u32) -> mln_render_session {
+fn attach_offscreen(map: mln_map, width: u32, height: u32) {
     let target = offscreen_target(width, height);
     let opts = attach_options();
     let waiter = Waiter::new();
-    let mut session = 0;
     // SAFETY: live map and local target/options.
     let status = unsafe {
-        mln_map_attach(
-            map,
-            &raw const target,
-            0,
-            &raw const opts,
-            &raw mut session,
-            &raw const waiter.descriptor,
-            NO_DIAGNOSTIC,
-        )
+        mln_map_attach_target(map, &raw const target, 0, &raw const opts, &raw const waiter.descriptor, NO_DIAGNOSTIC)
     };
     assert_eq!((status, waiter.status()), (MLN_STATUS_OK, MLN_STATUS_OK));
-    session
 }
 
-fn render_once(session: mln_render_session, token: u64) {
-    assert_eq!(demand(session, MLN_FRAME_DEMAND_FORCE, token), MLN_STATUS_OK);
-    assert_eq!(wait_for_result(session).disposition, MLN_RENDER_RESULT_RENDERED);
+fn render_once(map: mln_map, token: u64) {
+    assert_eq!(demand(map, MLN_FRAME_DEMAND_FORCE, token), MLN_STATUS_OK);
+    assert_eq!(wait_for_result(map).disposition, MLN_RENDER_RESULT_RENDERED);
 }
 
 unsafe extern "C" fn send_count(user_data: *mut c_void, result: *const mln_completion_result) {
@@ -251,9 +232,7 @@ unsafe extern "C" fn send_count(user_data: *mut c_void, result: *const mln_compl
     let _ = sender.send((res.status, res.value_count));
 }
 
-// ---------------------------------------------------------------------------
 // 1. Loader validation & entry modes
-// ---------------------------------------------------------------------------
 
 unsafe extern "C" fn failing_entry(
     _host: *const mln_plugin_host,
@@ -373,14 +352,12 @@ fn load_plugin_validates_inputs_and_error_paths() {
             mln_registry_builder_load_plugin(builder, &raw const fail_mod, NO_DIAGNOSTIC),
             MLN_STATUS_INVALID_STATE
         );
-        mln_registry_builder_release(builder);
-        mln_registry_release(registry);
+        crate::base::tests::dispose(builder);
+        crate::base::tests::dispose(registry);
     }
 }
 
-// ---------------------------------------------------------------------------
 // 2. Expression function plugin + invalidation + duplicate rejection
-// ---------------------------------------------------------------------------
 
 struct ExprPluginState {
     multiplier: AtomicU32,
@@ -522,7 +499,7 @@ fn expression_plugin_evaluates_errors_invalidates_and_releases() {
             MLN_STATUS_OK
         );
     }
-    mln_style_expression_release(expr);
+    crate::base::tests::dispose(expr);
     let result_str: String =
         String::from_utf8(out_buf[..out_len].iter().map(|b| b.to_ne_bytes()[0]).collect()).unwrap();
     assert_eq!(result_str, "21.0");
@@ -546,14 +523,11 @@ fn expression_plugin_evaluates_errors_invalidates_and_releases() {
 
     release_map(map);
     release(runtime);
-    // SAFETY: live registry.
-    unsafe { mln_registry_release(registry) };
+    crate::base::tests::dispose(registry);
     assert!(released.load(Ordering::SeqCst), "expression plugin user_data must release when registry drops");
 }
 
-// ---------------------------------------------------------------------------
 // 3. Projection plugin round-trip
-// ---------------------------------------------------------------------------
 
 struct ProjectionState {
     forward_calls: Arc<AtomicU32>,
@@ -663,25 +637,21 @@ fn projection_plugin_registers_projects_and_releases() {
         map,
         r#"{"version":8,"projection":{"type":"test:planar"},"sources":{},"layers":[{"id":"bg","type":"background","paint":{"background-color":"blue"}}]}"#,
     );
-    let session = attach_offscreen(map, 16, 16);
-    render_once(session, 1);
+    attach_offscreen(map, 16, 16);
+    render_once(map, 1);
 
     assert!(forward_calls.load(Ordering::SeqCst) > 0, "projection forward should be called during render");
-    let (_, pixel) = read_pixel(session);
+    let (_, pixel) = read_pixel(map);
     let (_, _, rgba) = pixel.expect("read rendered pixel");
     assert_eq!(rgba, [0, 0, 255, 255]);
 
-    release_session(session);
     release_map(map);
     release(runtime);
-    // SAFETY: live registry.
-    unsafe { mln_registry_release(registry) };
+    crate::base::tests::dispose(registry);
     assert!(released.load(Ordering::SeqCst), "projection user_data must release when registry drops");
 }
 
-// ---------------------------------------------------------------------------
 // 4. Frame layer + shader program + resources + hit_frame + member + router
-// ---------------------------------------------------------------------------
 
 const QUAD_WGSL_VERTEX: &str = r"
 struct VertexOutput {
@@ -1328,26 +1298,26 @@ fn frame_layer_renders_with_program_member_router_and_hit_frame() {
             ]
         }"#,
     );
-    let session = attach_offscreen(map, 16, 16);
-    render_once(session, 1);
+    attach_offscreen(map, 16, 16);
+    render_once(map, 1);
 
     assert!(router_ran.load(Ordering::SeqCst), "target router should have run");
     assert_eq!(*member_eval_seen.lock(), Some(5.0), "compiled member expression should evaluate to 5.0");
-    let (_, pixel) = read_pixel(session);
+    let (_, pixel) = read_pixel(map);
     let (_, _, rgba) = pixel.expect("read rendered pixel");
     assert_eq!(rgba, [0, 255, 0, 255], "plugin quad should paint green over red background");
 
-    // Verify `hit_frame` via `mln_render_session_query_rendered_features`.
+    // Verify `hit_frame` via `mln_map_query_rendered_features`.
     let (completion, rx) = channel_completion::<(mln_status, usize)>(send_count);
     let query_geom = mln_rendered_query_geometry {
         size: size_of::<mln_rendered_query_geometry>() as u32,
         type_: MLN_RENDERED_QUERY_GEOMETRY_TYPE_POINT,
         data: mln_rendered_query_geometry_data { point: mln_screen_point { x: 8.0, y: 8.0 } },
     };
-    // SAFETY: live session and local query geometry.
+    // SAFETY: live map and local query geometry.
     let qstatus = unsafe {
-        mln_render_session_query_rendered_features(
-            session,
+        mln_map_query_rendered_features(
+            map,
             &raw const query_geom,
             core::ptr::null(),
             &raw const completion,
@@ -1360,16 +1330,12 @@ fn frame_layer_renders_with_program_member_router_and_hit_frame() {
     assert!(hit_frame_called.load(Ordering::SeqCst), "hit_frame should have been invoked");
     assert!(count >= 1, "expected at least one queried feature from hit_frame");
 
-    release_session(session);
     release_map(map);
     release(runtime);
-    // SAFETY: live registry.
-    unsafe { mln_registry_release(registry) };
+    crate::base::tests::dispose(registry);
 }
 
-// ---------------------------------------------------------------------------
 // 5. Lend + AfterGpu (Completed on teardown & ContextLost on abandon)
-// ---------------------------------------------------------------------------
 
 struct LendPluginState {
     host: PluginHost,
@@ -1517,22 +1483,20 @@ fn lend_and_after_gpu_report_completed_and_context_lost() {
             map,
             r#"{"version":8,"sources":{},"layers":[{"id":"bg","type":"background"},{"id":"lend","type":"test.lend-after-gpu"}]}"#,
         );
-        let session = attach_offscreen(map, 16, 16);
-        render_once(session, 1);
+        attach_offscreen(map, 16, 16);
+        render_once(map, 1);
         assert!(lend_calls.load(Ordering::SeqCst) >= 1, "lend callback should have run");
 
         if abandon {
             let mut result = sized::<mln_render_abandon_result>();
-            // SAFETY: live session.
-            let status = unsafe { mln_render_session_abandon(session, &raw mut result, NO_DIAGNOSTIC) };
+            // SAFETY: live map.
+            let status = unsafe { mln_map_abandon_target(map, false, &raw mut result, NO_DIAGNOSTIC) };
             assert_eq!(status, MLN_STATUS_OK);
         }
 
-        release_session(session);
         release_map(map);
         release(runtime);
-        // SAFETY: live registry.
-        unsafe { mln_registry_release(registry) };
+        crate::base::tests::dispose(registry);
 
         let ends = gpu_ends.lock().clone();
         assert!(!ends.is_empty(), "after_gpu callback should have fired (abandon={abandon})");
@@ -1544,9 +1508,7 @@ fn lend_and_after_gpu_report_completed_and_context_lost() {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 6. Failed create_instance degrades gracefully without panicking
-// ---------------------------------------------------------------------------
 
 unsafe extern "C" fn failing_create_instance_invoke(
     _plugin_data: *mut c_void,
@@ -1608,24 +1570,20 @@ fn failed_create_instance_falls_back_cleanly() {
         map,
         r#"{"version":8,"sources":{},"layers":[{"id":"bg","type":"background","paint":{"background-color":"red"}},{"id":"broken","type":"test.failing-instance"}]}"#,
     );
-    let session = attach_offscreen(map, 16, 16);
-    render_once(session, 1);
+    attach_offscreen(map, 16, 16);
+    render_once(map, 1);
 
-    let (_, pixel) = read_pixel(session);
+    let (_, pixel) = read_pixel(map);
     let (_, _, rgba) = pixel.expect("read rendered pixel");
     assert_eq!(rgba, [255, 0, 0, 255]);
 
-    release_session(session);
     release_map(map);
     release(runtime);
-    // SAFETY: live registry.
-    unsafe { mln_registry_release(registry) };
+    crate::base::tests::dispose(registry);
 }
 
-// ---------------------------------------------------------------------------
 // 7. Call-frame isolation, transactional rollback, reply-writer failure, and
 //    cross-thread AfterGpu handles
-// ---------------------------------------------------------------------------
 
 #[test]
 fn nested_call_scope_cannot_access_outer_borrowed_handles_or_registration() {
@@ -1805,11 +1763,8 @@ fn failed_plugin_entry_rolls_back_staged_registrations_and_allows_retry() {
     let mut registry = 0u64;
     // SAFETY: live builder and out handle.
     assert_eq!(unsafe { mln_registry_builder_build(builder, &raw mut registry, NO_DIAGNOSTIC) }, MLN_STATUS_OK);
-    // SAFETY: live builder and registry.
-    unsafe {
-        mln_registry_builder_release(builder);
-        mln_registry_release(registry);
-    }
+    crate::base::tests::dispose(builder);
+    crate::base::tests::dispose(registry);
     assert_eq!(
         retry_releases.load(Ordering::SeqCst),
         4,
@@ -1914,11 +1869,8 @@ fn failed_reply_writer_leaves_registration_ownership_with_plugin() {
     let mut registry = 0u64;
     // SAFETY: live builder and out handle.
     assert_eq!(unsafe { mln_registry_builder_build(builder, &raw mut registry, NO_DIAGNOSTIC) }, MLN_STATUS_OK);
-    // SAFETY: live builder and registry.
-    unsafe {
-        mln_registry_builder_release(builder);
-        mln_registry_release(registry);
-    }
+    crate::base::tests::dispose(builder);
+    crate::base::tests::dispose(registry);
     assert_eq!(failed_release_calls.load(Ordering::SeqCst), 0);
     assert_eq!(retry_release_calls.load(Ordering::SeqCst), 1);
 }
@@ -2073,8 +2025,8 @@ fn cloned_after_gpu_pushes_and_releases_from_another_thread() {
         map,
         r#"{"version":8,"sources":{},"layers":[{"id":"bg","type":"background"},{"id":"lend","type":"test.cross-thread-after-gpu"}]}"#,
     );
-    let session = attach_offscreen(map, 16, 16);
-    render_once(session, 1);
+    attach_offscreen(map, 16, 16);
+    render_once(map, 1);
 
     assert!(pushed_from_worker.load(Ordering::Acquire), "cross-thread worker should have pushed callback");
     let handle = cloned_handle.lock().expect("cloned handle recorded");
@@ -2083,18 +2035,14 @@ fn cloned_after_gpu_pushes_and_releases_from_another_thread() {
         "cross-thread AfterGpuRelease must remove the host entry without leaking"
     );
 
-    release_session(session);
     release_map(map);
     release(runtime);
-    // SAFETY: live registry.
-    unsafe { mln_registry_release(registry) };
+    crate::base::tests::dispose(registry);
 
     assert_eq!(*gpu_ends.lock(), vec![GpuEndPod::Completed]);
 }
 
-// ---------------------------------------------------------------------------
 // 7. Handle isolation, input validation, lock drop, owner drain
-// ---------------------------------------------------------------------------
 
 struct HandleOwnerCtx {
     shared_program: Arc<std::sync::atomic::AtomicU64>,
@@ -2182,7 +2130,7 @@ fn persistent_handles_are_isolated_per_plugin_instance() {
     unsafe {
         assert_eq!(mln_registry_builder_load_plugin(builder, &raw const mod_a, NO_DIAGNOSTIC), MLN_STATUS_OK);
         assert_eq!(mln_registry_builder_load_plugin(builder, &raw const mod_b, NO_DIAGNOSTIC), MLN_STATUS_OK);
-        mln_registry_builder_release(builder);
+        crate::base::tests::dispose(builder);
     }
 
     let prog = shared_program.load(Ordering::SeqCst);
@@ -2392,8 +2340,7 @@ fn compiled_expr_release_does_not_deadlock_when_drop_calls_host() {
     // GuestTarget.
     release_map(map);
     release(runtime);
-    // SAFETY: live registry.
-    unsafe { mln_registry_release(registry) };
+    crate::base::tests::dispose(registry);
     assert!(!dropped.load(Ordering::SeqCst), "compiled expression must still keep function target alive");
 
     // Releasing the compiled expression drops the GuestTarget and runs
@@ -2479,7 +2426,7 @@ fn drain_owner_handles_reclaims_only_target_owner_handles() {
     unsafe {
         assert_eq!(mln_registry_builder_load_plugin(builder, &raw const mod_a, NO_DIAGNOSTIC), MLN_STATUS_OK);
         assert_eq!(mln_registry_builder_load_plugin(builder, &raw const mod_b, NO_DIAGNOSTIC), MLN_STATUS_OK);
-        mln_registry_builder_release(builder);
+        crate::base::tests::dispose(builder);
     }
 
     let ha = prog_a.load(Ordering::SeqCst);
@@ -2492,10 +2439,13 @@ fn drain_owner_handles_reclaims_only_target_owner_handles() {
     let host_b = host_b.lock().take().expect("host B");
     let owner_a = super::HandleOwner::Native(host_a.0.context.addr());
 
-    let (gh_a_bytes, _) = host_call(&host_a.0, HostOp::GroundHeightsCreate, 0, &[], &[]).expect("gh A");
-    let gh_a = decode_u64(&gh_a_bytes).expect("gh A handle");
-    let (gh_b_bytes, _) = host_call(&host_b.0, HostOp::GroundHeightsCreate, 0, &[], &[]).expect("gh B");
-    let gh_b = decode_u64(&gh_b_bytes).expect("gh B handle");
+    let (gh_a, gh_b) = {
+        let scope = super::CallScope::enter();
+        let resources = register_placeholder_resources(&scope);
+        let (gh_a_bytes, _) = host_call(&host_a.0, HostOp::GroundHeightsCreate, resources, &[], &[]).expect("gh A");
+        let (gh_b_bytes, _) = host_call(&host_b.0, HostOp::GroundHeightsCreate, resources, &[], &[]).expect("gh B");
+        (decode_u64(&gh_a_bytes).expect("gh A handle"), decode_u64(&gh_b_bytes).expect("gh B handle"))
+    };
 
     super::drain_owner_handles(owner_a);
     assert!(!super::GLOBAL_HANDLES.lock().programs.contains_key(ha));
@@ -2505,6 +2455,46 @@ fn drain_owner_handles_reclaims_only_target_owner_handles() {
 
     host_call(&host_b.0, HostOp::GroundHeightsRelease, gh_b, &[], &[]).expect("release gh B");
     host_call(&host_b.0, HostOp::ProgramRelease, hb, &[], &[]).expect("release B");
+}
+
+/// Registers a `Resources` entry in `scope` for host calls that only check that
+/// they run in a render-time resources scope and never read the resources.
+fn register_placeholder_resources(scope: &super::CallScope) -> u64 {
+    static PLACEHOLDER: u8 = 0;
+    scope.register(super::BorrowedEntry::Resources((&raw const PLACEHOLDER).cast()))
+}
+
+#[test]
+fn ground_heights_create_requires_a_resources_scope() {
+    let host = Arc::new(Mutex::new(None));
+    let program = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut ctx = OwnerDrainEntryCtx { host: Arc::clone(&host), program_handle: Arc::clone(&program) };
+    let builder = new_builder();
+    let module = entry_module(Some(owner_drain_entry), (&raw mut ctx).cast(), &[]);
+    // SAFETY: live builder and local module.
+    unsafe {
+        assert_eq!(mln_registry_builder_load_plugin(builder, &raw const module, NO_DIAGNOSTIC), MLN_STATUS_OK);
+        crate::base::tests::dispose(builder);
+    }
+    let host = host.lock().take().expect("host").0;
+    let owner = super::HandleOwner::Native(host.context.addr());
+
+    let outside = host_call(&host, HostOp::GroundHeightsCreate, 0, &[], &[]);
+    assert_eq!(outside.map_err(|(status, _)| status), Err(STATUS_INVALID_ARGUMENT));
+
+    let scope = super::CallScope::enter();
+    let dummy: u8 = 0;
+    let view = scope.register(super::BorrowedEntry::View((&raw const dummy).cast()));
+    let wrong_scope = host_call(&host, HostOp::GroundHeightsCreate, view, &[], &[]);
+    assert_eq!(wrong_scope.map_err(|(status, _)| status), Err(STATUS_INVALID_ARGUMENT));
+
+    let resources = register_placeholder_resources(&scope);
+    let (reply, _) = host_call(&host, HostOp::GroundHeightsCreate, resources, &[], &[]).expect("create in scope");
+    let heights = decode_u64(&reply).expect("ground heights handle");
+    assert!(super::with_render_handles(|t| t.ground_heights.contains_key(heights)));
+    drop(scope);
+
+    super::drain_owner_handles(owner);
 }
 
 struct Zoom32HostState {
@@ -2610,13 +2600,11 @@ fn frame_ground_height_and_view_projection_accept_zoom_32_tile_id() {
         map,
         r#"{"version":8,"sources":{},"layers":[{"id":"bg","type":"background"},{"id":"z32","type":"test.zoom32-host"}]}"#,
     );
-    let session = attach_offscreen(map, 16, 16);
-    render_once(session, 1);
+    attach_offscreen(map, 16, 16);
+    render_once(map, 1);
     assert!(checked.load(Ordering::SeqCst), "zoom-32 host calls must have executed cleanly");
 
-    release_session(session);
     release_map(map);
     release(runtime);
-    // SAFETY: live registry.
-    unsafe { mln_registry_release(registry) };
+    crate::base::tests::dispose(registry);
 }

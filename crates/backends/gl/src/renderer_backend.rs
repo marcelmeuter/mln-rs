@@ -49,6 +49,9 @@ pub(crate) struct GlContext {
     /// The context `gl` calls, for the calls that take a JS array.
     #[cfg(target_family = "wasm")]
     webgl2: web_sys::WebGl2RenderingContext,
+    /// The browser's losses of `webgl2` before this was made.
+    #[cfg(target_family = "wasm")]
+    losses: u32,
     state: State,
     platform: Box<dyn PlatformContext>,
     /// How many calls have the context current.
@@ -68,7 +71,15 @@ impl GlContext {
             reason = "the backend lives on the browser's one thread, and the `Arc` only shares the WebGL2 context among its objects"
         )]
         let gl = Arc::new(glow::Context::from_webgl2_context(webgl2.clone()));
-        GlContext { gl, webgl2, state: State::default(), platform, depth: 0 }
+        let losses = crate::canvas_target::losses(&webgl2);
+        GlContext { gl, webgl2, losses, state: State::default(), platform, depth: 0 }
+    }
+
+    /// Whether the browser lost the context since this was made: its GL
+    /// objects are gone, even once the browser restores the context.
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn lost(&self) -> bool {
+        self.webgl2.is_context_lost() || crate::canvas_target::losses(&self.webgl2) != self.losses
     }
 
     /// The GL functions, which call the context while it is current.
@@ -188,21 +199,36 @@ impl RendererBackend {
     }
 
     /// A backend on a private `OffscreenCanvas`'s WebGL2 context, for
-    /// offscreen rendering and readback.
+    /// offscreen rendering and readback, on the GPU that `power_preference`
+    /// asks the browser for.
     #[cfg(target_arch = "wasm32")]
-    pub fn offscreen_web_gl() -> Result<Self, mln_gfx::Error> {
-        crate::canvas_target::offscreen_webgl2_backend()
+    pub fn offscreen_web_gl(power_preference: mln_gfx::PowerPreference) -> Result<Self, mln_gfx::Error> {
+        crate::canvas_target::offscreen_webgl2_backend(power_preference)
     }
 
     /// A backend on the host's wrapped WebGL2 context.
+    ///
+    /// Fails with [`ErrorKind::Failed`](mln_gfx::ErrorKind) when the context
+    /// is lost.
     #[cfg(target_arch = "wasm32")]
-    #[must_use]
-    pub fn from_web_gl(device: &crate::web_borrowed::WebGlDevice) -> Self {
+    pub fn from_web_gl(device: &crate::web_borrowed::WebGlDevice) -> Result<Self, mln_gfx::Error> {
         let webgl2 = device.context().clone();
+        crate::canvas_target::check_not_lost(&webgl2)?;
+        // The host restores its context, or doesn't.
+        crate::canvas_target::watch_for_loss(&webgl2, false);
         // WebGL2 renders into float textures once this is asked for (the
         // heatmap's half-float one).
         let _ = webgl2.get_extension("EXT_color_buffer_float");
-        Self::from_parts(webgl2.clone(), Box::new(crate::web_borrowed::HostWebGlContext::new(webgl2)))
+        Ok(Self::from_parts(webgl2.clone(), Box::new(crate::web_borrowed::HostWebGlContext::new(webgl2))))
+    }
+
+    /// Whether the browser lost the backend's WebGL2 context since the
+    /// backend was made. Its GL objects are gone, even once the browser
+    /// restores the context, and nothing it draws shows.
+    #[cfg(target_family = "wasm")]
+    #[must_use]
+    pub fn context_lost(&self) -> bool {
+        self.gpu.context().lost()
     }
 
     /// `GL_RENDERER`: the name of the GL implementation.

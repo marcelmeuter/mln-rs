@@ -1,11 +1,9 @@
 // The map's Web Worker: its own instance of the page's module, whose
 // runtime renders the map into the page's canvas (an OffscreenCanvas), so
-// that the map's work never runs on the page's thread. The page starts the
-// tile workers' Web Workers (worker.ts) and gives this worker a control port
-// to each, where the runtime connects its render session to them
-// (`mlnWebConfigureTileWorkers`): requests go as bytes, and replies come back
-// as bytes and payloads, transferred, straight to this worker's instance.
-// The control ports also carry how many replies each tile worker sent.
+// that the map's work never runs on the page's thread. This worker spawns its
+// own nested tile workers' Web Workers (worker.ts) through
+// `mlnWebConfigureTileWorkers`, communicating directly over `Worker.postMessage`
+// (no shipped `MessagePort`s).
 //
 // The page sends a preload as soon as it starts, the start once the module
 // compiled, then the rest of ToMap (protocol.ts); this worker answers with
@@ -23,7 +21,7 @@
 // The page names this worker `webgl2` where the map draws with WebGL2: it
 // then runs that build of the module (pkg/webgl). When the browser's API
 // can't start the map, the worker says `unsupported` rather than `fatal`,
-// and when the map lost its device, `lost` (src/map.rs's `drain_frames`).
+// and when the map lost its device, `lost` (src/map.rs's `WebMap::frame`).
 
 import type { WebMap } from "./pkg/mln_web.js";
 import type {
@@ -34,12 +32,12 @@ import type {
   CheckBindings,
   CheckWebMap,
   FromMap,
+  FromTileWorker,
   Input,
   LabSnapshot,
   Loaded,
   Start,
   StyleSource,
-  TileWorkerReport,
   ToMap,
   WebLabHostEffect,
 } from "./protocol.ts";
@@ -85,13 +83,36 @@ globalThis.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
   );
 };
 
+// Vite gives these files content hashes. Fetch and decode only the selected
+// showcase's images so they stay out of the Wasm loaded by every worker.
+async function styleImage(probe: string, file: string) {
+  const url = new URL(`../../common/assets/${probe}/${file}`, import.meta.url);
+  const response = await fetch(url);
+  const bytes = await response.arrayBuffer();
+  if (!response.ok) throw new Error(`HTTP ${response.status} for ${url}`);
+  const bitmap = await createImageBitmap(new Blob([bytes]));
+  try {
+    const { width, height } = bitmap;
+    const ctx = new OffscreenCanvas(width, height).getContext("2d");
+    if (!ctx) throw new Error("Could not read showcase image pixels");
+    ctx.drawImage(bitmap, 0, 0);
+    return ctx.getImageData(0, 0, width, height);
+  } finally {
+    bitmap.close();
+  }
+}
+
 const webgl2 = self.name === "webgl2";
 
 // Imported rather than a static import, so that the preloads below don't
 // wait for it.
 const bindings: Promise<
   Bindings<
-    "WebMap" | "set_preloads" | "mlnWebStopPump" | "mlnWebConfigureTileWorkers"
+    | "WebMap"
+    | "set_preloads"
+    | "mlnWebStopPump"
+    | "mlnWebConfigureTileWorkers"
+    | "mlnWebEnsureTileWorkers"
   > &
     CheckBindings
 > = webgl2 ? import("./pkg/webgl/mln_web.js") : import("./pkg/mln_web.js");
@@ -100,6 +121,16 @@ type Handle = (message: ToMap) => void;
 
 // Frames without a camera change after which the map has stopped moving.
 const IDLE_FRAMES = 10;
+// Extra animation frames to run after the last one that drew. They draw
+// nothing.
+//
+// A workaround for a browser bug, seen in Huawei Browser 14 (an Android
+// WebView on Chromium 99): the frame a worker draws to its canvas may never
+// reach the screen unless another animation frame follows it. Without the
+// extra frames, a map that stops asking for frames once it has loaded can
+// stay stuck showing a half-loaded map until it next draws. One extra
+// frame is not always enough.
+const SETTLE_FRAMES = 2;
 // How often a map that hasn't loaded yet looks again whether it has, and how
 // long a status report waits after the last one.
 const LOADING_POLL_MS = 100;
@@ -108,7 +139,10 @@ const REPORT_MS = 250;
 let start: Promise<Handle | undefined> | null = null;
 const early: ToMap[] = []; // messages before the map exists
 onmessage = ({ data }: MessageEvent<ToMap>) => {
-  if (data.type === "preload") preloadStyle(data.style, data.ratio, data.zoom);
+  if (data.type === "ping") {
+    post({ type: "pong", id: data.id });
+  } else if (data.type === "preload")
+    preloadStyle(data.style, data.ratio, data.zoom);
   else if (data.type === "fetches")
     post({ type: "fetches", fetches: Object.fromEntries(fetches) });
   else if (data.type === "start")
@@ -345,7 +379,7 @@ function percentEncode(text: string): string {
 async function run({
   module,
   canvas,
-  tileWorkers,
+  tileWorkers: tileWorkerCount,
   width,
   height,
   ratio,
@@ -355,7 +389,9 @@ async function run({
   camera,
   localIdeographs,
   capDrapeMemory,
+  fixedLimits,
   panic,
+  panicTile,
 }: Start): Promise<Handle> {
   const {
     default: init,
@@ -364,6 +400,7 @@ async function run({
     panic_for_check,
     mlnWebStopPump,
     mlnWebConfigureTileWorkers,
+    mlnWebEnsureTileWorkers,
   } = await bindings;
   const exports = (await init({ module_or_path: module })) as {
     memory?: WebAssembly.Memory;
@@ -371,31 +408,76 @@ async function run({
   stopPump = mlnWebStopPump;
   set_preloads(takePreload);
 
-  // The runtime connects its session to the tile workers' Web Workers over
-  // their control ports, which report the replies they send, clock-sync
-  // acknowledgements, and their panics.
+  // Nested tile workers communicate directly over Worker.postMessage (no
+  // shipped MessagePorts), reporting reply counts, clock-sync acks, and panics.
   let replies = 0;
   let clockSeq = 0;
-  let pendingClockAcks = 0;
+  const pendingClockAcks = new Set<number>();
+  let lastClockUnixSeconds: number | null = null;
   let clockMap: WebMap | undefined;
-  tileWorkers.forEach((control, i) => {
-    control.onmessage = ({ data }: MessageEvent<TileWorkerReport>) => {
-      if ("fatal" in data) fatal(`tile worker ${i}`, data.fatal);
-      else if ("clockAck" in data) {
-        if (data.clockAck === clockSeq && pendingClockAcks > 0) {
-          pendingClockAcks--;
-          if (pendingClockAcks === 0) {
-            guard(() => clockMap?.lab_clock_synced());
-            requestFrame();
+  let pendingTilePanic = panicTile;
+  const liveTileWorkers = new Map<number, Worker>();
+  const spawnTileWorker = (i: number): Worker => {
+    const worker = webgl2
+      ? new Worker(new URL("./worker-webgl.ts", import.meta.url), {
+          type: "module",
+        })
+      : new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
+    worker.addEventListener(
+      "message",
+      ({ data }: MessageEvent<FromTileWorker>) => {
+        if (Array.isArray(data) && Array.isArray(data[1])) {
+          replies += data[1].length;
+        } else if (typeof data === "object" && data !== null) {
+          if ("fatal" in data) {
+            fatal(`tile worker ${i}`, data.fatal);
+          } else if ("type" in data && data.type === "clockAck") {
+            if (
+              liveTileWorkers.get(i) === worker &&
+              data.seq === clockSeq &&
+              pendingClockAcks.delete(i)
+            ) {
+              if (pendingClockAcks.size === 0) {
+                guard(() => clockMap?.lab_clock_synced());
+                requestFrame();
+              }
+            }
           }
         }
-      } else {
-        replies += data.replies;
+      },
+    );
+    const terminate = worker.terminate.bind(worker);
+    worker.terminate = () => {
+      if (liveTileWorkers.get(i) === worker) {
+        liveTileWorkers.delete(i);
+        if (pendingClockAcks.delete(i) && pendingClockAcks.size === 0) {
+          const seq = clockSeq;
+          queueMicrotask(() => {
+            if (seq === clockSeq && pendingClockAcks.size === 0) {
+              guard(() => clockMap?.lab_clock_synced());
+              requestFrame();
+            }
+          });
+        }
       }
+      terminate();
     };
-  });
-  let spawned = 0;
-  mlnWebConfigureTileWorkers(tileWorkers.length, () => tileWorkers[spawned++]);
+    liveTileWorkers.set(i, worker);
+    if (pendingTilePanic !== undefined && i === 0) {
+      const message = pendingTilePanic;
+      pendingTilePanic = undefined;
+      worker.postMessage({ type: "panic", message });
+    }
+    if (lastClockUnixSeconds !== null) {
+      worker.postMessage({
+        type: "syncClock",
+        unixSeconds: lastClockUnixSeconds,
+        seq: clockSeq,
+      });
+    }
+    return worker;
+  };
+  mlnWebConfigureTileWorkers(tileWorkerCount, spawnTileWorker);
 
   // The map's work (finished fetches, worker replies, queued tasks, its
   // frames) runs as soon as the map asks for it, in a task of its own
@@ -413,12 +495,14 @@ async function run({
   // Animation frames run only while the map has work for them: the map
   // says when it next needs one after each (`next_frame`), and asks for one
   // when work arrives between them (`set_wake`), as the page's messages and
-  // rendered frames do.
+  // rendered frames do. A frame that drew is followed by `SETTLE_FRAMES`
+  // more, so that browsers with the bug described there show it.
   let frameRequest: number | null = null;
   let frameTimer: { at: number; id: ReturnType<typeof setTimeout> } | null =
     null;
+  let ready = false;
   function requestFrame() {
-    if (stopped || frameRequest !== null || rendering === undefined) return;
+    if (stopped || frameRequest !== null || !ready) return;
     frameRequest = requestAnimationFrame(frame);
   }
   // Asks for an animation frame at `time`, on performance.now()'s clock.
@@ -435,14 +519,6 @@ async function run({
       }, delay),
     };
   }
-  // In the task that rendered a frame, while the canvas has it.
-  let rendering: WebMap | undefined;
-  const onFrame = () => {
-    guard(() => {
-      if (rendering) framesRendered(rendering);
-    });
-    requestFrame();
-  };
   let map: WebMap;
   try {
     map = await WebMap.create(
@@ -453,36 +529,57 @@ async function run({
       loadShaper,
       fallbackFontFaces,
       localIdeographs,
-      onFrame,
       capDrapeMemory,
     );
   } catch (error) {
     if (!stopToRestart(error)) throw error;
     return () => {};
   }
-  rendering = map;
+  ready = true;
   clockMap = map;
   map.set_wake(requestFrame);
   let publishedLabRev = -1n;
+  let syncingLab = false;
   const syncLab = () => {
+    if (!syncingLab) return;
     const effectsJson = map.lab_take_host_effects_json();
     if (effectsJson !== undefined) {
       const effects = JSON.parse(effectsJson) as WebLabHostEffect[];
       for (const effect of effects) {
         if (effect.type === "syncClock") {
           clockSeq++;
-          if (tileWorkers.length === 0) {
+          lastClockUnixSeconds = effect.unix_seconds;
+          if (liveTileWorkers.size === 0) {
             map.lab_clock_synced();
           } else {
-            pendingClockAcks = tileWorkers.length;
-            for (const control of tileWorkers) {
-              control.postMessage({
+            const seq = clockSeq;
+            pendingClockAcks.clear();
+            for (const [i, worker] of liveTileWorkers) {
+              pendingClockAcks.add(i);
+              worker.postMessage({
                 type: "syncClock",
                 unixSeconds: effect.unix_seconds,
-                seq: clockSeq,
+                seq,
               });
             }
           }
+        } else if (effect.type === "loadStyleImage") {
+          const { probe, id, file } = effect;
+          styleImage(probe, file).then(
+            ({ width, height, data }) => {
+              guard(() =>
+                map.lab_style_image(
+                  probe,
+                  id,
+                  width,
+                  height,
+                  new Uint8Array(data.buffer),
+                ),
+              );
+              requestFrame();
+            },
+            (err: unknown) => console.error("Showcase image failed", err),
+          );
         } else if (effect.type === "fetchJson") {
           const { request_id, url } = effect;
           fetch(url)
@@ -495,19 +592,21 @@ async function run({
             })
             .then(
               (text) => {
-                if (stopped) return;
-                map.lab_fetch_result(request_id, true, text);
-                syncLab();
+                guard(() => {
+                  map.lab_fetch_result(request_id, true, text);
+                  syncLab();
+                });
                 requestFrame();
               },
               (err: unknown) => {
-                if (stopped) return;
-                map.lab_fetch_result(
-                  request_id,
-                  false,
-                  err instanceof Error ? err.message : String(err),
-                );
-                syncLab();
+                guard(() => {
+                  map.lab_fetch_result(
+                    request_id,
+                    false,
+                    err instanceof Error ? err.message : String(err),
+                  );
+                  syncLab();
+                });
               },
             );
         } else {
@@ -527,7 +626,6 @@ async function run({
     post({ type: "canvasSize", width, height, ratio: map.scale_factor() });
   };
   reportCanvasSize();
-  syncLab();
 
   if (panic) {
     if (!panic_for_check) {
@@ -537,6 +635,12 @@ async function run({
   }
   const checkMap: WebMap & CheckWebMap = map;
 
+  if (fixedLimits) {
+    map.set_pitch_limit("fixed", false);
+    map.set_bearing_limit("free", false);
+    map.set_elastic_limits(false);
+    syncLab();
+  }
   applyStyle(map, style, terrain);
   map.jump_to(...camera);
 
@@ -547,9 +651,12 @@ async function run({
   let nextFrames = 0; // `nextFrame` requests to answer
   let gpuChecks = 0; // `checkGpu` requests to answer
   let stillFrames = 0;
+  let settleFrames = 0; // extra frames still to run (`SETTLE_FRAMES`)
   let reported = 0;
   let attribution = "";
   let styleName = "";
+  let projectionOverridable: boolean | null = null;
+  let styleSeq = 0;
   // Whether the page shows its debug overlay.
   let debug = false;
   // A report put off by `report`'s pace, for when its time comes.
@@ -574,24 +681,34 @@ async function run({
     post({
       type: "status",
       text:
-        `${tileWorkers.length} tile workers, ${replies} replies` +
+        `${liveTileWorkers.size} tile workers, ${replies} replies` +
         (webgl2 ? ", WebGL2" : "") +
         (loaded === null
           ? ""
           : `, loaded in ${Math.round(loaded.loadedMs)} ms`),
     });
     // A source's attribution can come later than its style, with its
-    // TileJSON. They come from the last read, a report ago.
+    // TileJSON. They come from the last read, a report ago. Always publish
+    // attributions for the currently rendered style, and gate `styleName` on
+    // `style_document_loaded()` so an outgoing style's name isn't attached to a
+    // replacement URL while it loads or if it fails.
     map.read_style_info();
     const next = map.attributions();
     if (next.join("\n") !== attribution) {
       attribution = next.join("\n");
       post({ type: "attribution", attribution: next });
     }
-    const name = map.style_name();
-    if (name !== styleName) {
-      styleName = name;
-      post({ type: "styleName", name });
+    if (map.style_document_loaded()) {
+      const name = map.style_name();
+      if (name !== styleName) {
+        styleName = name;
+        post({ type: "styleName", seq: styleSeq, name });
+      }
+      const overridable = map.projection_overridable();
+      if (overridable !== projectionOverridable) {
+        projectionOverridable = overridable;
+        post({ type: "projectionOverridable", seq: styleSeq, overridable });
+      }
     }
     if (debug) {
       const [drawCalls = 0, textures = 0, buffers = 0] = map.render_stats();
@@ -620,12 +737,14 @@ async function run({
   function scheduleFrame() {
     const next = map.next_frame();
     const now = performance.now();
-    // `idle` counts still frames, and the others answer with a frame.
+    // `idle` counts still frames, the page's other requests answer with a
+    // frame, and a frame that drew is followed by `SETTLE_FRAMES` more.
     if (
       idle > 0 ||
       nextFrames > 0 ||
       gpuChecks > 0 ||
       readPixels > 0 ||
+      settleFrames > 0 ||
       (next !== undefined && next <= now)
     ) {
       requestFrame();
@@ -645,6 +764,22 @@ async function run({
   let lastDrawn: number | null = null;
   function drawFrame(time: number) {
     const drew = map.frame(performance.now());
+    if (drew) settleFrames = SETTLE_FRAMES;
+    else if (settleFrames > 0) settleFrames--;
+    if (drew && readPixels > 0) {
+      const pixels = canvasPixels(canvas);
+      if (pixels !== undefined) {
+        readPixels--;
+        post(
+          {
+            type: "pixels",
+            pixels: { width: canvas.width, height: canvas.height, pixels },
+          },
+          [pixels.buffer],
+        );
+        if (readPixels > 0) map.request_pixels();
+      }
+    }
     syncLab();
     if (map.take_notch()) post({ type: "notch" });
     if (map.take_map_tap()) post({ type: "mapTap" });
@@ -670,12 +805,19 @@ async function run({
       fov = 36.87,
     ] = map.camera_full();
     const full: CameraFull = [lat, lon, zoom, bearing, pitch, roll, fov];
-    const next = full.join();
+    const [ndKind = 0, ndVal = 0] = map.north_direction();
+    const northDirection =
+      ndKind === 1
+        ? ({ kind: "angle", degrees: ndVal } as const)
+        : ndKind === 2
+          ? ({ kind: "atPole", pole: ndVal === 0 ? "north" : "south" } as const)
+          : ({ kind: "unavailable" } as const);
+    const next = `${full.join()}|${ndKind},${ndVal}`;
     const camera: Camera = [lat, lon, zoom, bearing, pitch];
     if (next !== shownCamera) {
       shownCamera = next;
       stillFrames = 0;
-      post({ type: "camera", camera, full });
+      post({ type: "camera", camera, full, northDirection });
     } else {
       stillFrames++;
     }
@@ -697,22 +839,6 @@ async function run({
       report(true);
     }
     report(false);
-  }
-  // The session rendered frames: the canvas has the last one until this task
-  // ends.
-  function framesRendered(map: WebMap) {
-    if (map.drain_frames() === 0 || readPixels === 0) return;
-    const pixels = canvasPixels(canvas);
-    if (pixels === undefined) return;
-    readPixels--;
-    post(
-      {
-        type: "pixels",
-        pixels: { width: canvas.width, height: canvas.height, pixels },
-      },
-      [pixels.buffer],
-    );
-    if (readPixels > 0) map.request_pixels();
   }
   requestFrame();
 
@@ -751,10 +877,12 @@ async function run({
           applyStyle(map, data.style, data.terrain);
           started = performance.now();
           loaded = null;
+          styleSeq = data.seq;
           // The page clears both for the new style, so they go again even
           // when the new style's are the same.
           attribution = "";
           styleName = "";
+          projectionOverridable = null;
           report(true);
           break;
         case "jumpTo":
@@ -816,6 +944,14 @@ async function run({
           map.lab_set_control(data.id, JSON.stringify(data.value));
           syncLab();
           break;
+        case "labCameraControl":
+          map.lab_set_camera_control(data.id, JSON.stringify(data.value));
+          syncLab();
+          break;
+        case "labLodControl":
+          map.lab_set_lod_control(data.id, JSON.stringify(data.value));
+          syncLab();
+          break;
         case "labTool":
           map.lab_set_tool(data.id, data.on);
           syncLab();
@@ -824,6 +960,10 @@ async function run({
           map.lab_clear_popup();
           syncLab();
           break;
+        case "ensureTileWorkers":
+          void mlnWebEnsureTileWorkers();
+          break;
+        case "ping":
         case "preload":
         case "start":
         case "fetches":
@@ -831,6 +971,8 @@ async function run({
       }
     });
   for (const data of early.splice(0)) handle(data);
+  syncingLab = true;
+  guard(syncLab);
   return handle;
 }
 
@@ -875,7 +1017,10 @@ function applyInput(map: WebMap, input: Input) {
       );
       break;
     case "pointer_move":
-      map.pointer_move(input.id, input.x, input.y, time);
+      map.pointer_move(input.id, input.x, input.y, time, input.hovering);
+      break;
+    case "pointer_leave":
+      map.pointer_leave();
       break;
     case "pointer_up":
       map.pointer_up(input.id, input.x, input.y, time);

@@ -19,8 +19,10 @@ pub(crate) struct Anchor {
     pub(crate) height: f64,
     /// The tile units that a logical pixel spans at the position.
     pub(crate) pixels_to_tile_units: f64,
-    /// The tile units that a meter on the ground spans at the position.
-    pub(crate) tile_units_per_meter: f64,
+    /// The tile-unit vector that a meter east spans at the position.
+    pub(crate) east: [f64; 2],
+    /// The tile-unit vector that a meter north spans at the position.
+    pub(crate) north: [f64; 2],
     /// How far the position is from the camera, in pixels.
     pub(crate) distance: f64,
 }
@@ -54,8 +56,8 @@ pub(crate) fn anchors(view: View<'_>, at: LatLng, height: impl Fn(TileId, [f64; 
         copies.push((0, (wx, wy)));
     }
 
-    let tile_units_per_meter = tiles * EXTENT / view.ground_meters_per_world_unit_at(at);
     let last = tiles as u32 - 1;
+    let mut cached_frame: Option<([f64; 2], [f64; 2])> = None;
     copies
         .into_iter()
         .filter_map(|(wrap, (px, py))| {
@@ -67,12 +69,34 @@ pub(crate) fn anchors(view: View<'_>, at: LatLng, height: impl Fn(TileId, [f64; 
             let h = height(tile, point);
             let drawn = view.project_tile_point(tile, point[0], point[1], h).ok()?;
             let distance = drawn.signed_distance_from_camera;
-            (distance > 0.0 && !drawn.occluded).then(|| Anchor {
+            if !distance.is_finite() || distance <= 0.0 || drawn.occluded {
+                return None;
+            }
+            let (east, north) = *cached_frame.get_or_insert_with(|| {
+                if let Ok(Some(frame)) = view.tile_ground_frame(tile, point[0], point[1]) {
+                    let east = [f64::from(frame.east.x), f64::from(frame.east.y)];
+                    let north = [f64::from(frame.north.x), f64::from(frame.north.y)];
+                    let footprint = east[0] * north[1] - east[1] * north[0];
+                    let lengths = east[0].hypot(east[1]) * north[0].hypot(north[1]);
+                    if footprint.abs() > lengths * 1e-6 {
+                        return (east, north);
+                    }
+                }
+                // Where north is undefined (e.g. exactly at a pole), keep
+                // screen-up north and the scalar ground scale so the dot and
+                // accuracy circle still draw.
+                let m_per_world = view.ground_meters_per_world_unit_at(at);
+                let per_meter =
+                    if m_per_world.is_finite() && m_per_world > 0.0 { tiles * EXTENT / m_per_world } else { 0.0 };
+                ([per_meter, 0.0], [0.0, -per_meter])
+            });
+            Some(Anchor {
                 tile,
                 point,
                 height: h,
                 pixels_to_tile_units: pixels_to_tile_units * view.map_aligned_scale_at(tile, point[0], point[1]),
-                tile_units_per_meter,
+                east,
+                north,
                 distance,
             })
         })
@@ -100,14 +124,14 @@ mod tests {
 
     use approx::{assert_abs_diff_eq, assert_relative_eq};
     use mln_engine::camera::constants::MAX_ZOOM;
-    use mln_engine::camera::{CameraLimits, TransformState, View as EngineView};
+    use mln_engine::camera::{CameraLimits, TransformState, View as EngineView, ViewProjection};
     use mln_engine::geo::ScreenCoordinate;
     use mln_engine::geo::constants::{EARTH_RADIUS_M, M2PI};
     use mln_engine::plugin::with_view;
-    use mln_style::crs::{Crs, WorldMapping};
-    use mln_style::geo::LatLng as StyleLatLng;
+    use mln_style::MapProjection;
+    use mln_style::crs::{Crs, DistanceMetric};
+    use mln_style::geo::{LatLng as StyleLatLng, UnwrappedLatLng};
     use mln_style::size::Size;
-    use mln_style::types::{ProjectionDefinition, ProjectionType};
 
     use super::*;
 
@@ -115,19 +139,20 @@ mod tests {
         let mut state = TransformState::default();
         state.set_size(Size::new(512, 256));
         if globe {
-            state.set_projection(ProjectionDefinition::new(ProjectionType::Globe).into());
+            state.set_projection(ViewProjection::vertical_perspective());
         }
-        state.set_lat_lng_zoom(&StyleLatLng::new(latitude, longitude).unwrap(), zoom);
+        state.set_lat_lng_zoom(&UnwrappedLatLng::new(latitude, longitude).unwrap(), zoom);
         state
     }
 
-    fn identity_camera(latitude: f64, longitude: f64, zoom: f64) -> TransformState {
+    /// A camera on the identity's coordinates measured on the Earth's
+    /// sphere, an equirectangular projection.
+    fn equirectangular_camera(latitude: f64, longitude: f64, zoom: f64) -> TransformState {
         let mut state = TransformState::default();
         state.set_size(Size::new(512, 256));
-        state.set_projection(mln_engine::camera::ViewProjection::Registered(WorldMapping::new(Arc::new(
-            Crs::identity(),
-        ))));
-        state.set_lat_lng_zoom(&StyleLatLng::new(latitude, longitude).unwrap(), zoom);
+        let crs = Crs { distance_metric: DistanceMetric::EARTH, ..Crs::identity() };
+        state.set_projection(ViewProjection::single(MapProjection::from_crs(Arc::new(crs))));
+        state.set_lat_lng_zoom(&UnwrappedLatLng::new(latitude, longitude).unwrap(), zoom);
         state
     }
 
@@ -137,8 +162,7 @@ mod tests {
 
     fn screen(view: &EngineView, at: LatLng) -> ScreenCoordinate {
         let ll = StyleLatLng::new(at.latitude, at.longitude).unwrap();
-        let point = view.lat_lng_to_screen_coordinate(&ll);
-        ScreenCoordinate::new(point.x, f64::from(view.size().height) - point.y)
+        view.lat_lng_to_screen_coordinate(&ll)
     }
 
     #[test]
@@ -171,7 +195,8 @@ mod tests {
             assert_abs_diff_eq!(expected.y, actual.y, epsilon = 1e-6);
         }
         let expected = 8.0 * EXTENT / (M2PI * EARTH_RADIUS_M * 12f64.to_radians().cos());
-        assert_abs_diff_eq!(anchors[1].tile_units_per_meter, expected, epsilon = 1e-9);
+        assert_abs_diff_eq!(anchors[1].east[0], expected, epsilon = 1e-9);
+        assert_abs_diff_eq!(anchors[1].north[1], -expected, epsilon = 1e-9);
         assert_abs_diff_eq!(anchors[1].distance, view.camera_to_center_distance(), epsilon = 1.0);
         let tile_units = f64::from(anchors[1].tile.pixels_to_tile_units(1.0, view.zoom() as f32));
         assert_abs_diff_eq!(anchors[1].pixels_to_tile_units, tile_units, epsilon = 1e-4);
@@ -223,7 +248,7 @@ mod tests {
 
     #[test]
     fn in_a_registered_projection_a_position_anchors_once_where_the_projection_places_it() {
-        let state = identity_camera(20.0, 10.0, 2.0);
+        let state = equirectangular_camera(20.0, 10.0, 2.0);
         let view = state.view();
         let at = LatLng::new(22.5, 22.5);
         let anchors = flat(view, at);
@@ -246,22 +271,31 @@ mod tests {
 
     #[test]
     fn in_a_registered_projection_a_meter_spans_what_the_maps_meters_per_pixel_make_it() {
-        let state = identity_camera(20.0, 10.0, 2.0);
+        let state = equirectangular_camera(20.0, 10.0, 2.0);
         let anchors = flat(state.view(), LatLng::new(20.0, 10.0));
         assert_eq!(1, anchors.len());
-        let meters_per_pixel = 16.0 / anchors[0].tile_units_per_meter;
-        assert_relative_eq!(meters_per_pixel, 9_182.565_332_549_524, max_relative = 1e-9);
+        let half_meridian = std::f64::consts::PI * 6_371_008.8;
+        let world_size = 512.0 * 4.0;
+        let east_meters_per_pixel = 16.0 / anchors[0].east[0];
+        let north_meters_per_pixel = 16.0 / -anchors[0].north[1];
+        assert_relative_eq!(
+            east_meters_per_pixel,
+            half_meridian * 20f64.to_radians().cos() / world_size,
+            max_relative = 1e-6
+        );
+        assert_relative_eq!(north_meters_per_pixel, half_meridian / world_size, max_relative = 1e-6);
     }
 
     #[test]
     fn in_a_registered_projection_a_meter_spans_finite_tile_units_at_the_highest_zoom() {
-        let mut state = identity_camera(60.0, 10.0, 2.0);
+        let mut state = equirectangular_camera(60.0, 10.0, 2.0);
         state.set_limits(CameraLimits { max_zoom: MAX_ZOOM, ..CameraLimits::default() }).unwrap();
-        state.set_lat_lng_zoom(&StyleLatLng::new(60.0, 10.0).unwrap(), 25.0);
+        state.set_lat_lng_zoom(&UnwrappedLatLng::new(60.0, 10.0).unwrap(), 25.0);
         let anchors = flat(state.view(), LatLng::new(60.0, 10.0));
         assert_eq!(1, anchors.len());
         let half_parallel = std::f64::consts::PI * 6_371_008.8 * 60f64.to_radians().cos();
         let expected = 2f64.powi(25) * EXTENT / half_parallel;
-        assert_relative_eq!(anchors[0].tile_units_per_meter, expected, max_relative = 1e-6);
+        assert_relative_eq!(anchors[0].east[0], expected, max_relative = 1e-6);
+        assert_relative_eq!(-anchors[0].north[1], expected * 0.5, max_relative = 1e-6);
     }
 }

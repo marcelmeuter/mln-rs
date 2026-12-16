@@ -11,6 +11,7 @@ mod msl;
 pub mod programs;
 mod query;
 pub(crate) mod rings;
+pub(crate) mod roof;
 pub mod ubo;
 mod wgsl;
 

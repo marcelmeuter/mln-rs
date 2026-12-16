@@ -6,7 +6,7 @@
 //! and the features it hovers) is generated from a fixed seed.
 
 use mln_engine::map::MapMode;
-use mln_runtime::FeatureState;
+use mln_rs::FeatureState;
 use mln_style::bitmap::PremultipliedImage;
 use mln_style::feature::Value;
 use mln_style::geo::LatLngBounds;
@@ -223,9 +223,10 @@ fn overlay_layer(index: usize, random: &mut Random) -> serde_json::Value {
 /// to a new value that depends on each building's height cost, until the
 /// map shows it? Such a value is how an application colors features by
 /// their data; one that depends on a feature's properties is evaluated for
-/// each feature, and transitions from the old one over the style's
-/// default 300 ms. One measured unit is one edit: the edit, and the frames
-/// until the transition has ended. Six edits run, each with new colors.
+/// each feature, so it shows at once rather than easing from the old one,
+/// on buildings laid out again with it. One measured unit is one edit: the
+/// edit, laying out the tiles in view again, and the frames until the map
+/// shows them. Six edits run, each with new colors.
 fn paint(bench: &mut Bench) {
     const EDITS: usize = 6;
 

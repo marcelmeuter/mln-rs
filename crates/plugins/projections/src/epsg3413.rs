@@ -168,15 +168,11 @@ mod tests {
     #[test]
     fn rejects_south_pole_and_non_finite() {
         let plugin = Epsg3413Plugin::new();
-        for coord in [
-            LatLng::new(-90.0, 0.0),
-            LatLng::new(-90.5, 0.0),
-            LatLng::new(90.5, 0.0),
-            LatLng::new(f64::NAN, 10.0),
-            LatLng::new(45.0, f64::NAN),
-        ] {
-            assert!(plugin.forward(coord).is_none(), "{coord:?} should be out of domain");
-        }
+        assert!(plugin.forward(LatLng::new(-90.0, 0.0)).is_none());
+        assert!(plugin.forward(LatLng::new(-90.5, 0.0)).is_none());
+        assert!(plugin.forward(LatLng::new(90.5, 0.0)).is_none());
+        assert!(plugin.forward(LatLng::new(f64::NAN, 10.0)).is_none());
+        assert!(plugin.forward(LatLng::new(45.0, f64::NAN)).is_none());
         assert!(plugin.inverse(CrsPoint::new(f64::NAN, 0.0)).is_none());
     }
 }

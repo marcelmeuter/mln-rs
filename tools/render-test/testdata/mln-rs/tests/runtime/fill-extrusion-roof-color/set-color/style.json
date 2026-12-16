@@ -1,0 +1,133 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 256,
+      "height": 192,
+      "description": "A wall color set after the tiles are laid out, from tan to blue, draws without laying them out again. The east feature has no roof color, and its roof turns blue with its walls. The west roof stays green.",
+      "operations": [
+        [
+          "wait"
+        ],
+        [
+          "setPaintProperty",
+          "extrusion",
+          "fill-extrusion-color",
+          "#5b7fb0"
+        ],
+        [
+          "wait"
+        ]
+      ]
+    }
+  },
+  "sources": {
+    "geojson": {
+      "type": "geojson",
+      "data": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {
+              "roof": "#4f8f5f"
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -0.00019763,
+                    -5.39e-05
+                  ],
+                  [
+                    -5.39e-05,
+                    -5.39e-05
+                  ],
+                  [
+                    -5.39e-05,
+                    5.39e-05
+                  ],
+                  [
+                    -0.00019763,
+                    5.39e-05
+                  ],
+                  [
+                    -0.00019763,
+                    -5.39e-05
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {},
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    5.39e-05,
+                    -5.39e-05
+                  ],
+                  [
+                    0.00019763,
+                    -5.39e-05
+                  ],
+                  [
+                    0.00019763,
+                    5.39e-05
+                  ],
+                  [
+                    5.39e-05,
+                    5.39e-05
+                  ],
+                  [
+                    5.39e-05,
+                    -5.39e-05
+                  ]
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "center": [
+    0.0,
+    5.389891743126024e-05
+  ],
+  "zoom": 18,
+  "pitch": 50,
+  "bearing": -20,
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "#e8e4dc"
+      }
+    },
+    {
+      "id": "extrusion",
+      "type": "fill-extrusion",
+      "source": "geojson",
+      "paint": {
+        "fill-extrusion-height": 12,
+        "fill-extrusion-color": "#d9cfc0",
+        "fill-extrusion-roof-color": [
+          "to-color",
+          [
+            "get",
+            "roof"
+          ]
+        ]
+      },
+      "layout": {
+        "fill-extrusion-roof-shape": "half_hipped"
+      }
+    }
+  ]
+}

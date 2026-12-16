@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use mln_bench_workload::Snapshot;
 use mln_bench_workload::paths::{FRAMES, Path};
 use mln_engine::camera::CameraOptions;
-use mln_runtime::DemandOrigin;
+use mln_engine::target::DemandOrigin;
 
 /// What the benchmark mode draws, and the frames it has timed.
 pub(crate) struct Benchmark {

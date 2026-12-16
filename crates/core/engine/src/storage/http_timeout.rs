@@ -8,7 +8,7 @@ use crate::storage::response::Reason;
 
 /// How long from `now` until `timestamp`; zero once it has passed.
 pub(crate) fn until(timestamp: Timestamp, now: Timestamp) -> Duration {
-    Duration::from_secs(u64::try_from(timestamp.secs_since_epoch() - now.secs_since_epoch()).unwrap_or(0))
+    Duration::from_secs(u64::try_from(timestamp.secs_since_epoch().saturating_sub(now.secs_since_epoch())).unwrap_or(0))
 }
 
 /// The longest wait between retries after a run of connection or server
@@ -43,7 +43,7 @@ pub(crate) fn error_retry_timeout(
         // Immediate exponential backoff.
         (Reason::Connection, _) => Some(backoff(failed_requests.saturating_sub(1))),
         (Reason::RateLimit, None) => Some(DEFAULT_RATE_LIMIT_TIMEOUT),
-        // Not an error that triggers retries.
+        // The reasons without a retry: `Reason::retries` names the others.
         (Reason::NotFound | Reason::Other, _) => None,
     }
 }
@@ -57,6 +57,7 @@ mod tests {
         let now = Timestamp::from_secs(1_000_000);
         let in_a_minute = Some(Timestamp::from_secs(1_000_060));
         let a_second_ago = Some(Timestamp::from_secs(999_999));
+        let earliest = Some(Timestamp::from_secs(i64::MIN));
         let secs = |secs| Some(Duration::from_secs(secs));
         for (reason, failed, retry_after, timeout) in [
             (Reason::NotFound, 1, None, None),
@@ -80,12 +81,15 @@ mod tests {
             (Reason::Server, 1, in_a_minute, secs(60)),
             (Reason::RateLimit, 1, a_second_ago, secs(1)),
             (Reason::Server, 1, a_second_ago, secs(1)),
+            // A time so far back that its difference from now overflows.
+            (Reason::RateLimit, 1, earliest, secs(1)),
         ] {
             assert_eq!(
                 error_retry_timeout(reason, failed, retry_after, now),
                 timeout,
                 "{reason:?} after {failed} failures, retry after {retry_after:?}"
             );
+            assert_eq!(reason.retries(), timeout.is_some(), "{reason:?}");
         }
     }
 }

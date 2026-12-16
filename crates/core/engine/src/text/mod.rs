@@ -20,6 +20,7 @@ pub mod browser_glyph_rasterizer;
 pub mod constants;
 mod face;
 pub mod font_face_engine;
+pub mod font_face_wire;
 #[cfg(any(feature = "system-fonts", target_family = "wasm"))]
 pub(crate) mod font_name;
 pub(crate) mod font_stack;
@@ -47,12 +48,12 @@ pub use bidi::{BiDiRun, starts_right_to_left, visual_runs};
 pub(crate) use face::FontFile;
 pub use glyph::{
     Bounds, Glyph, GlyphFont, GlyphID, GlyphMap, GlyphMetrics, GlyphPosition, GlyphPositions, GlyphRange,
-    PositionedGlyph, PositionedLine, ShapeResults, Shaping, TextOrientation,
+    PositionedContent, PositionedGlyph, PositionedLine, ShapeResults, Shaping, TextOrientation,
 };
 pub use glyph_cache::GlyphCache;
 pub use shaper::{GlyphAdjust, ShapeDirection, ShapedText, Shaper};
 pub use shaping::{PositionedIcon, ShapingOptions, anchor_alignment, anchor_justification, shape_text};
-pub use tagged_string::{SectionOptions, TaggedString};
+pub use tagged_string::{Section, SectionOptions, TaggedString};
 
 #[cfg(test)]
 mod tests;

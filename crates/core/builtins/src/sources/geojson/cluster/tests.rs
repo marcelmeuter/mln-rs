@@ -10,7 +10,7 @@ use mln_style::feature::{Feature, Identifier, PropertyMap, Value};
 use serde_json::Value as Json;
 
 use super::{Aggregate, Clusters, Error, MAX_ZOOM, Options, abbreviate};
-use crate::sources::geojson::TileFeatures;
+use crate::sources::geojson::{Page, TileFeatures};
 
 const DEFAULT: Options = Options { max_zoom: 16, radius: 40.0, extent: 512, min_points: 2, generate_id: false };
 
@@ -106,7 +106,7 @@ fn finds_a_clusters_children_leaves_and_expansion_zoom() {
     assert_eq!(clusters.expansion_zoom(257), Ok(1));
     assert_eq!(clusters.expansion_zoom(994), Ok(2));
 
-    let leaves = clusters.leaves(1, 10, 5).unwrap();
+    let leaves = clusters.leaves(1, Page { limit: 10, offset: 5 }).unwrap();
     assert_eq!(
         leaves.iter().map(name).collect::<Vec<_>>(),
         [
@@ -127,7 +127,7 @@ fn finds_a_clusters_children_leaves_and_expansion_zoom() {
 #[test]
 fn leaves_page_through_every_point_of_a_cluster() {
     let clusters = mercator(places(), DEFAULT, None);
-    let all = clusters.leaves(1, usize::MAX, 0).unwrap();
+    let all = clusters.leaves(1, Page { limit: u32::MAX, offset: 0 }).unwrap();
     let count = clusters
         .children(1)
         .unwrap()
@@ -135,10 +135,13 @@ fn leaves_page_through_every_point_of_a_cluster() {
         .map(|c| c.properties.get("point_count").map_or(1, |_| uint(&c.properties, "point_count")))
         .sum::<u64>();
     assert_eq!(all.len() as u64, count);
-    let paged: Vec<_> = (0..all.len()).step_by(4).flat_map(|offset| clusters.leaves(1, 4, offset).unwrap()).collect();
+    let paged: Vec<_> = (0..all.len())
+        .step_by(4)
+        .flat_map(|offset| clusters.leaves(1, Page { limit: 4, offset: u32::try_from(offset).unwrap() }).unwrap())
+        .collect();
     assert_eq!(paged, all);
-    assert_eq!(clusters.leaves(1, 10, all.len()), Ok(Vec::new()));
-    assert_eq!(clusters.leaves(1, 0, 0), Ok(Vec::new()));
+    assert_eq!(clusters.leaves(1, Page { limit: 10, offset: u32::try_from(all.len()).unwrap() }), Ok(Vec::new()));
+    assert_eq!(clusters.leaves(1, Page { limit: 0, offset: 0 }), Ok(Vec::new()));
 }
 
 #[test]
@@ -146,7 +149,7 @@ fn an_unknown_cluster_is_not_found() {
     let clusters = mercator(places(), DEFAULT, None);
     for id in [0, 7, 32, u32::MAX] {
         assert_eq!(clusters.children(id), Err(Error::NoSuchCluster), "{id}");
-        assert_eq!(clusters.leaves(id, 0, 0), Err(Error::NoSuchCluster), "{id}");
+        assert_eq!(clusters.leaves(id, Page { limit: 0, offset: 0 }), Err(Error::NoSuchCluster), "{id}");
         assert_eq!(clusters.expansion_zoom(id), Err(Error::NoSuchCluster), "{id}");
     }
 }
@@ -209,9 +212,11 @@ fn clusters_no_points() {
 #[test]
 fn abbreviates_counts_from_a_thousand() {
     assert_eq!(abbreviate(999), Value::Uint(999));
-    for (count, text) in [(1000, "1k"), (1249, "1.2k"), (1250, "1.3k"), (9999, "10k"), (12_345, "12k")] {
-        assert_eq!(abbreviate(count), Value::String(text.to_owned()));
-    }
+    assert_eq!(abbreviate(1000), Value::String("1k".to_owned()));
+    assert_eq!(abbreviate(1249), Value::String("1.2k".to_owned()));
+    assert_eq!(abbreviate(1250), Value::String("1.3k".to_owned()));
+    assert_eq!(abbreviate(9999), Value::String("10k".to_owned()));
+    assert_eq!(abbreviate(12_345), Value::String("12k".to_owned()));
 }
 
 #[test]
@@ -306,4 +311,23 @@ fn mercator_clusters_retain_points_at_and_beyond_latitude_limits() {
     let total: u64 =
         tile.iter().map(|f| if is_cluster(&f.properties) { uint(&f.properties, "point_count") } else { 1 }).sum();
     assert_eq!(total, 4);
+}
+
+#[test]
+fn mercator_clusters_points_past_the_antimeridian_at_their_place_in_the_world() {
+    // Two points at each longitude, at latitude 10.
+    let at = |longitude: f64| {
+        let point = Feature::new(Geometry::Point(Point::new(longitude, 10.0)));
+        mercator(vec![point.clone(), point], DEFAULT, None)
+    };
+    let clusters = at(190.0);
+
+    // Tile 2/0/1 holds longitude -170, which is longitude 190.
+    let tile = clusters.tile(2, 0, 1);
+    let [cluster] = &tile[..] else { panic!("{tile:?}") };
+    assert_eq!(cluster.geometry, at(-170.0).tile(2, 0, 1)[0].geometry);
+    let id = u32::try_from(uint(&cluster.properties, "cluster_id")).unwrap();
+    assert_eq!(clusters.leaves(id, Page { limit: u32::MAX, offset: 0 }).unwrap().len(), 2);
+    // Points at one place never part.
+    assert_eq!(clusters.expansion_zoom(id), Ok(DEFAULT.max_zoom + 1));
 }

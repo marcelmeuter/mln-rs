@@ -146,6 +146,37 @@ impl<'a> StyleView<'a> {
         self.backend.layer_id(index)
     }
 
+    /// Returns the style layer type name of the layer at `index` (e.g.
+    /// `"fill-extrusion"`, `"org.maplibre.clip"`), if in range.
+    #[must_use]
+    pub fn layer_type(&self, index: usize) -> Option<&str> {
+        self.backend.layer_type(index)
+    }
+
+    /// Returns the source ID of the layer at `index`, if in range and set.
+    #[must_use]
+    pub fn layer_source(&self, index: usize) -> Option<&str> {
+        self.backend.layer_source(index)
+    }
+
+    /// Returns the source-layer name of the layer at `index`, if in range and set.
+    #[must_use]
+    pub fn layer_source_layer(&self, index: usize) -> Option<&str> {
+        self.backend.layer_source_layer(index)
+    }
+
+    /// Returns whether the layer at `index` has `visibility != "none"`.
+    #[must_use]
+    pub fn layer_visible(&self, index: usize) -> bool {
+        self.backend.layer_visible(index)
+    }
+
+    /// Returns `(minzoom, maxzoom)` of the layer at `index`, if in range.
+    #[must_use]
+    pub fn layer_zoom_range(&self, index: usize) -> Option<(f32, f32)> {
+        self.backend.layer_zoom_range(index)
+    }
+
     /// Returns the parsed value of layer extension member `name` on layer `index`,
     /// if in range, set, and of type `T`.
     #[must_use]
@@ -208,9 +239,18 @@ pub trait PluginRegistrar {
     /// Registers a custom [`LayerPlugin`].
     fn add_layer_plugin<P: LayerPlugin>(&mut self, plugin: P) -> Result<()>;
 
+    /// Registers a custom [`ExpressionPlugin`](crate::ExpressionPlugin).
+    fn add_expression_plugin<P: crate::ExpressionPlugin>(&mut self, plugin: P) -> Result<()>;
+
+    /// Registers a custom [`ProjectionPlugin`](crate::ProjectionPlugin).
+    fn add_projection_plugin<P: crate::ProjectionPlugin>(&mut self, plugin: P) -> Result<()>;
+
     /// Registers a style extension [`StyleMember`].
     fn add_member_plugin<M: StyleMember>(&mut self, member: M) -> Result<()>;
 
     /// Registers a shared-target [`TargetRouter`].
     fn add_router_plugin<R: TargetRouter>(&mut self, router: R) -> Result<()>;
+
+    /// Registers a tile-layout [`FeatureTransform`](crate::FeatureTransform).
+    fn add_feature_transform_plugin<T: crate::FeatureTransform>(&mut self, transform: T) -> Result<()>;
 }

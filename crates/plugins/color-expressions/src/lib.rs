@@ -153,3 +153,10 @@ fn contrast_ratio(a: Color, b: Color) -> f64 {
     let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
     (hi + 0.05) / (lo + 0.05)
 }
+
+/// Registers [`MixColorPlugin`] and [`ContrastColorPlugin`] on `registrar`.
+pub fn register<R: mln_plugin::PluginRegistrar>(registrar: &mut R) -> mln_plugin::Result<()> {
+    registrar.add_expression_plugin(MixColorPlugin::new())?;
+    registrar.add_expression_plugin(ContrastColorPlugin::new())?;
+    Ok(())
+}

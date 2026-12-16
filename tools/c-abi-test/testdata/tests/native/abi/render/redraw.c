@@ -13,9 +13,9 @@ static void count_redraw(void* user_data) {
   mln_test_pulse();
 }
 
-static mln_render_session_attach_options redraw_options(void) {
-  mln_render_session_attach_options options = {
-    .size = sizeof(mln_render_session_attach_options)
+static mln_render_attach_options redraw_options(void) {
+  mln_render_attach_options options = {
+    .size = sizeof(mln_render_attach_options)
   };
   options.redraw_wake.callback = count_redraw;
   return options;
@@ -26,7 +26,7 @@ static mln_render_session_attach_options redraw_options(void) {
 static void fence_driver(const mln_test_render_fixture* fixture) {
   MLN_TEST_RENDER_AWAIT(
     MLN_STATUS_OK, fixture,
-    mln_render_session_barrier(fixture->session, &completion.descriptor, NULL)
+    mln_map_render_barrier(fixture->map, &completion.descriptor, NULL)
   );
 }
 
@@ -46,10 +46,10 @@ static void move_camera(mln_map map, double zoom) {
 // returns its disposition.
 static mln_render_result redraw(const mln_test_render_fixture* fixture) {
   const mln_frame_demand demand = {.size = sizeof(mln_frame_demand)};
-  MLN_TEST_OK(mln_render_session_demand_frame(fixture->session, &demand, NULL));
+  MLN_TEST_OK(mln_map_demand_frame(fixture->map, &demand, NULL));
   mln_render_frame_batch batch = mln_test_render_wait_for_results(fixture);
   const mln_render_frame_result result = mln_test_render_batch_result(batch, 0);
-  mln_render_frame_batch_release(batch);
+  mln_handle_dispose(batch, NULL);
   return result.disposition;
 }
 
@@ -58,7 +58,7 @@ static void a_change_asks_for_one_redraw_until_the_next_demand(void) {
   mln_runtime runtime = mln_test_create_runtime();
   mln_map map = mln_test_create_map(runtime);
   mln_test_render_prepare_map(map);
-  const mln_render_session_attach_options options = redraw_options();
+  const mln_render_attach_options options = redraw_options();
   mln_test_completion attach = mln_test_completion_default(0);
   mln_test_render_fixture fixture = {0};
   MLN_TEST_OK(mln_test_render_fixture_start_attach(
@@ -91,7 +91,7 @@ static void a_session_without_a_target_asks_for_no_redraw(void) {
   mln_runtime runtime = mln_test_create_runtime();
   mln_map map = mln_test_create_map(runtime);
   mln_test_render_prepare_map(map);
-  const mln_render_session_attach_options options = redraw_options();
+  const mln_render_attach_options options = redraw_options();
   mln_test_render_fixture fixture = {0};
   mln_test_completion attach = mln_test_completion_default(0);
   MLN_TEST_OK(mln_test_render_fixture_start_surface_attach(
@@ -105,8 +105,8 @@ static void a_session_without_a_target_asks_for_no_redraw(void) {
 
   MLN_TEST_RENDER_AWAIT(
     MLN_STATUS_OK, &fixture,
-    mln_render_session_release_target(
-      fixture.session, &completion.descriptor, NULL
+    mln_map_release_target(
+      fixture.map, &completion.descriptor, NULL
     )
   );
   const int released = atomic_load(&redraws);

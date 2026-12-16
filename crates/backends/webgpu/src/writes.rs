@@ -354,7 +354,9 @@ impl Writes {
                     usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
-                self.staging = Some(staging.clone());
+                if let Some(old) = self.staging.replace(staging.clone()) {
+                    old.destroy();
+                }
                 staging
             }
         };
@@ -366,6 +368,15 @@ impl Writes {
         }
         self.pending.clear();
         Some(encoder.finish())
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for Writes {
+    fn drop(&mut self) {
+        if let Some(staging) = self.staging.take() {
+            staging.destroy();
+        }
     }
 }
 

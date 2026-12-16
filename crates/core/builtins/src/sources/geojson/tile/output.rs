@@ -3,16 +3,20 @@
 use std::sync::Arc;
 
 use geo_types::{Coord, Geometry, LineString, MultiLineString, MultiPoint, MultiPolygon, Point, Polygon};
+use mln_engine::tile::WholePolygon;
 use mln_style::feature::{Feature as TileFeature, PropertyMap, Value};
 
 use super::TileId;
-use super::geometry::{Feature, Geometry as VtGeometry, Line, Parts, Ring, Vertex};
+use super::geometry::{Feature, Geometry as VtGeometry, Line, Parts, Polygon as VtPolygon, Ring, Vertex, Whole};
 use crate::sources::geojson::TileFeatures;
 
 /// A tile's features.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Tile {
     pub(super) features: TileFeatures,
+    /// The polygons that the tile holds a part of, whole
+    /// ([`FeatureParts::whole_polygons`](mln_engine::tile::FeatureParts::whole_polygons)).
+    pub(super) whole_polygons: Vec<WholePolygon>,
     /// The points of the features it was written from.
     pub(super) num_points: u32,
 }
@@ -20,8 +24,17 @@ pub(super) struct Tile {
 impl Tile {
     /// Writes `features` in the coordinates of tile `id`, `extent` units
     /// wide, leaving out what simplifying with `tolerance` (in the unit
-    /// square) drops.
-    pub(super) fn new(features: &[Feature], id: TileId, extent: u16, tolerance: f64, line_metrics: bool) -> Self {
+    /// square) drops. A polygon that the tile holds a part of, and that is
+    /// less than `whole_under` across (in the unit square), is written whole
+    /// as well.
+    pub(super) fn new(
+        features: &[Feature],
+        id: TileId,
+        extent: u16,
+        tolerance: f64,
+        whole_under: f64,
+        line_metrics: bool,
+    ) -> Self {
         let writer = Writer {
             z2: 2f64.powi(i32::from(id.z)),
             x: f64::from(id.x),
@@ -29,12 +42,13 @@ impl Tile {
             extent: f64::from(extent),
             tolerance,
             sq_tolerance: tolerance * tolerance,
+            whole_under,
             line_metrics,
         };
-        let mut tile = Tile { features: Vec::with_capacity(features.len()), num_points: 0 };
+        let mut tile = Tile { features: Vec::with_capacity(features.len()), ..Tile::default() };
         for feature in features {
             tile.num_points += feature.num_points;
-            writer.write(feature, &mut tile.features);
+            writer.write(feature, &mut tile);
         }
         tile
     }
@@ -47,11 +61,12 @@ struct Writer {
     extent: f64,
     tolerance: f64,
     sq_tolerance: f64,
+    whole_under: f64,
     line_metrics: bool,
 }
 
 impl Writer {
-    fn write(&self, feature: &Feature, out: &mut TileFeatures) {
+    fn write(&self, feature: &Feature, out: &mut Tile) {
         let mut properties = Arc::clone(&feature.properties);
         let geometry = match &feature.geometry {
             VtGeometry::Points(points) => match points[..] {
@@ -78,16 +93,31 @@ impl Writer {
                 }
             }
             VtGeometry::Polygons(polygons) => {
-                let mut polygons: Parts<Polygon<i16>> =
-                    polygons.iter().filter_map(|rings| self.polygon(rings)).collect();
-                match polygons.len() {
+                let mut parts: Parts<Polygon<i16>> = Parts::new();
+                for polygon in polygons {
+                    let Some(part) = self.polygon(&polygon.rings) else { continue };
+                    // The polygon again, as it was before it was cut.
+                    if let Some(polygon) = self.whole(polygon).and_then(|rings| self.polygon(rings)) {
+                        let (feature, part) = (out.features.len() as u32, parts.len() as u32);
+                        out.whole_polygons.push(WholePolygon { feature, part, polygon });
+                    }
+                    parts.push(part);
+                }
+                match parts.len() {
                     0 => return,
-                    1 => Geometry::Polygon(polygons.swap_remove(0)),
-                    _ => Geometry::MultiPolygon(MultiPolygon(polygons.into_vec())),
+                    1 => Geometry::Polygon(parts.swap_remove(0)),
+                    _ => Geometry::MultiPolygon(MultiPolygon(parts.into_vec())),
                 }
             }
         };
-        out.push(TileFeature { geometry: Some(geometry), properties, id: feature.id.clone() });
+        out.features.push(TileFeature { geometry: Some(geometry), properties, id: feature.id.clone() });
+    }
+
+    /// The rings of `polygon` before it was cut, if it was and the tile has
+    /// it whole.
+    fn whole<'a>(&self, polygon: &'a VtPolygon) -> Option<&'a [Ring]> {
+        let whole = polygon.whole.as_ref().filter(|whole| Whole::is_under(whole.bbox, self.whole_under))?;
+        Some(&whole.rings)
     }
 
     fn transform(&self, p: Vertex) -> Coord<i16> {

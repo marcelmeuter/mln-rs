@@ -55,3 +55,8 @@ impl ExpressionPlugin for CameraScalePlugin {
         Ok(ExprValue::Number(camera.meters_per_pixel))
     }
 }
+
+/// Registers [`CameraScalePlugin`] on `registrar`.
+pub fn register<R: mln_plugin::PluginRegistrar>(registrar: &mut R) -> mln_plugin::Result<()> {
+    registrar.add_expression_plugin(CameraScalePlugin::new())
+}

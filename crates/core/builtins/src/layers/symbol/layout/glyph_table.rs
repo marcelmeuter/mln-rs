@@ -222,13 +222,16 @@ mod tests {
         // A script the device has no font for stays with the PBFs.
         assert_eq!(with_pbfs.get('\u{1780}', GlyphFont::FontPBF), GlyphFont::FontPBF);
         let without_pbfs = GlyphTypeTable::new(&stack, &faces, false);
-        for c in ['a', '\u{0915}', '\u{1780}', '\u{0627}'] {
-            assert_eq!(without_pbfs.get(c, GlyphFont::FontPBF), GlyphFont::SYSTEM, "{c:?}");
-        }
+        assert_eq!(without_pbfs.get('a', GlyphFont::FontPBF), GlyphFont::SYSTEM);
+        assert_eq!(without_pbfs.get('\u{0915}', GlyphFont::FontPBF), GlyphFont::SYSTEM);
+        assert_eq!(without_pbfs.get('\u{1780}', GlyphFont::FontPBF), GlyphFont::SYSTEM);
+        assert_eq!(without_pbfs.get('\u{0627}', GlyphFont::FontPBF), GlyphFont::SYSTEM);
         // Line breaking and vertical writing place these on their own.
-        for c in [' ', '\n', '-', '\u{4E2D}', '\u{AC00}'] {
-            assert_eq!(without_pbfs.get(c, GlyphFont::SYSTEM), GlyphFont::FontPBF, "{c:?}");
-        }
+        assert_eq!(without_pbfs.get(' ', GlyphFont::SYSTEM), GlyphFont::FontPBF);
+        assert_eq!(without_pbfs.get('\n', GlyphFont::SYSTEM), GlyphFont::FontPBF);
+        assert_eq!(without_pbfs.get('-', GlyphFont::SYSTEM), GlyphFont::FontPBF);
+        assert_eq!(without_pbfs.get('\u{4E2D}', GlyphFont::SYSTEM), GlyphFont::FontPBF);
+        assert_eq!(without_pbfs.get('\u{AC00}', GlyphFont::SYSTEM), GlyphFont::FontPBF);
         // A joiner stays with the shaped text before it.
         assert_eq!(with_pbfs.get('\u{200D}', GlyphFont::SYSTEM), GlyphFont::SYSTEM);
         assert_eq!(with_pbfs.get('\u{200D}', GlyphFont::FontPBF), GlyphFont::FontPBF);
@@ -239,9 +242,9 @@ mod tests {
         let faces: FontFaces = vec![face("Noto Sans", 2, &[(0x4E00, 0x9FFF)])];
         let table = GlyphTypeTable::new(&["Noto Sans".to_owned()], &faces, true);
         let han = GlyphFont::face(NonZeroU16::new(2).unwrap());
-        for selector in ['\u{FE00}', '\u{FE0F}', '\u{E0100}'] {
-            assert_eq!(table.get(selector, han), han, "{selector:?}");
-        }
+        assert_eq!(table.get('\u{FE00}', han), han);
+        assert_eq!(table.get('\u{FE0F}', han), han);
+        assert_eq!(table.get('\u{E0100}', han), han);
     }
 
     #[test]

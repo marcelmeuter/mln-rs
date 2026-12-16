@@ -8,6 +8,7 @@
 //! programs, the blocks they read, and their text in each language.
 //! [`register`] adds the layer type to a registry.
 
+pub(crate) mod alignment;
 pub(crate) mod anchor;
 pub(crate) mod anchors;
 pub(crate) mod bucket;

@@ -2,7 +2,8 @@
 
 A demo page that runs mln-rs compiled to `wasm32-unknown-unknown`, with Web
 Workers in place of threads. The build uses no atomics or shared memory, so it
-needs no COOP/COEP headers.
+needs no COOP/COEP headers. Browsers need `OffscreenCanvas` (Safari 16.4+,
+Chromium, Firefox).
 
 ## Build and run
 
@@ -27,20 +28,26 @@ size-optimized build GitHub Pages deploys.
 mice and trackpads in each browser yet.
 
 Serve dist/ over HTTP and open `index.html`. It takes these URL parameters
-(web/map-bridge.ts):
+(web/url-state.ts):
 
 | Parameter                                | Effect                                                                                                                            |
 | ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
 | `style=<key or URL>`                     | a style from [examples/styles.json](../styles.json), or any style URL (default: OpenFreeMap Liberty)                              |
 | `probe=<id>`                             | open the Showcases sheet directly on a showcase (e.g. `live-location`, `image-effects`, `true-width`, `open-now`, `roof-gallery`) |
 | `lat`, `lon`, `zoom`, `bearing`, `pitch` | the starting camera, unless the URL hash has one (`#zoom/lat/lon[/bearing/pitch]`)                                                |
+| `roll`, `fov`                            | camera roll (`-45` to `45` degrees) and vertical field of view (`20` to `70` degrees)                                             |
 | `backend=webgpu` or `webgl2`             | the renderer (default: WebGPU where the browser has it)                                                                           |
 | `workers=<n>`                            | the number of tile workers (default: up to 4)                                                                                     |
 | `width`, `height`, `ratio`               | a fixed map size in CSS pixels, and pixel ratio                                                                                   |
 | `compare`                                | overlay MapLibre GL JS's map of the same style, right of a draggable divider                                                      |
 | `debug`                                  | the performance strip: frame rate, frame time by phase, draw calls, memory, requests                                              |
-| `projection=flat`, `globe` or `handoff`  | Mercator, the sphere at every zoom, or the sphere until zoom 11–12, over the style's                                              |
+| `drape-cap`                              | enable the optional terrain drape GPU memory cap                                                                                  |
+| `projection=flat` or `globe`             | Mercator or the globe (handing off to Mercator at zoom 11–12), over the style's                                                   |
 | `freeBearing`                            | free bearing on the globe                                                                                                         |
+| `label-boxes`, `inspect`                 | label collision boxes and feature inspection on hover or tap                                                                      |
+| `tile-borders`, `tile-colors`            | tile boundary outlines and per-zoom tile color overlays                                                                           |
+| `lod=gl-js`, `by-size`, or `one-zoom`    | level-of-detail zoom tolerance preset                                                                                             |
+| `zoom-tolerance=<n>`, `zoom-shift=<n>`   | custom LOD zoom tolerance (`0`–`8`) and zoom shift (`-3`–`3`)                                                                     |
 | `localIdeographFontFamily=false`         | download CJK glyphs rather than draw them with the browser's fonts                                                                |
 | `fallbackFontFaces=<json>`               | font files that every font stack falls back to, as a style's `font-faces` entry, unnamed                                          |
 | `panic=map` or `panic=tile`              | make the map's or the first tile worker's wasm instance panic at startup, for the check (requires `web:build --gpu-check`)        |
@@ -49,56 +56,60 @@ The page draws a React + Tailwind v4 + Radix UI shell over the map: a top-left
 Dock that expands into a two-tab Sheet (`Showcases` driven by the shared Rust
 definitions in [examples/common](../common), and `Styles` with live map previews
 that follow the viewport while open), a top-right instrument column (one-click
-Flat / Globe / Auto projection icons, a Tools popover for tile grid, label
-boxes, tap inspect, side-by-side GL JS compare, performance telemetry, and
-renderer switching, plus zoom buttons and a compass), a bottom-left renderer and
-performance strip, a collapsible attribution pill, and anchored map popups on
-taps. Its Satellite 3D and Liberty 3D are VersaTiles' Satellite and
-OpenFreeMap's Liberty with [Mapterhorn](https://mapterhorn.com)'s terrain added
-once they load, and Liberty 3D with a hillshade of it and a sky (web/styles.ts).
-Its Blue Marble and Arctic styles draw NASA GIBS's imagery in `EPSG:4326` and
-`EPSG:3413`, projections that the demo registers ([examples/common](../common)).
-The camera tilts up to 85°, past the map's default of 60°, to look across
-terrain.
+Flat / Globe projection icons, a Tools popover for label boxes, inspection,
+side-by-side GL JS compare, performance telemetry, and renderer switching, a
+Camera popover for the camera's angles, a Level of detail popover for the zoom
+tolerance, its presets and the zoom shift, and for tile borders and colors, plus
+zoom buttons and a compass), a bottom-left renderer and performance strip, a
+collapsible attribution pill, and anchored map popups on taps. Its Satellite 3D
+and Liberty 3D are VersaTiles' Satellite and OpenFreeMap's Liberty with
+[Mapterhorn](https://mapterhorn.com)'s terrain added once they load, and Liberty
+3D with a hillshade of it and a sky (web/styles.ts). Its Blue Marble and Arctic
+styles draw NASA GIBS's imagery in `EPSG:4326` and `EPSG:3413`, projections that
+the demo registers ([examples/common](../common)). The camera tilts up to 85°,
+past the map's default of 60°, to look across terrain.
+
+With **Tools → Inspect** on, hover over a feature to preview it. Click or tap to
+pin its details and coordinates. Dismiss the popup to resume live inspection.
 
 ## How it runs
 
 ```
 page (main thread, no wasm)
- ├─ map worker:    WebMap: a runtime, its map and a render session on the canvas
- │   └─ shaper module, loaded on demand
- ├─ tile worker 0: TileWorkerHost: parses, lays out and decodes tiles
- ├─ tile worker 1
- ├─ ...
+ ├─ map worker: WebMap: a context, its map and canvas target
+ │   ├─ shaper module, loaded on demand
+ │   ├─ tile worker 0: TileWorkerHost: parses, lays out and decodes tiles
+ │   ├─ tile worker 1
+ │   └─ ...
  └─ while the style picker is open:
-     ├─ preview worker: a WebMap per style, each for its preview's canvas
-     └─ tile workers of the previews' own, up to two
+     └─ preview worker: a WebMap per style, each for its preview's canvas
+         └─ tile workers of the previews' own, up to two
 ```
 
-- The page compiles the wasm module once and sends it to each worker, which
-  instantiates it with its own memory. The page transfers its canvas to the map
-  worker as an OffscreenCanvas, and forwards pointer, wheel, keyboard and focus
-  events to it. The map worker's gesture recognizer (mln_engine::gestures) turns
-  them into camera moves.
-- The map worker drives the map through mln_runtime, as any host does: a
-  `Runtime` and its `Map`, and a `RenderSession` that presents to the canvas.
-  The runtime's and the session's work runs in short tasks as it arrives, and
-  each animation frame demands a frame when the map has something new to draw.
+- The page compiles the wasm module once and sends it to the map and preview
+  workers, which instantiate it with their own memory and forward it to their
+  nested tile workers. The page transfers its canvas to the map worker as an
+  OffscreenCanvas, and forwards pointer, wheel, keyboard and focus events to it.
+  The map worker's gesture recognizer (mln_engine::gestures) turns them into
+  camera moves.
+- The map worker drives the map directly through `mln_engine`: a `Context`, its
+  `Map`, and a canvas render target. Work runs in short tasks as it arrives, and
+  each animation frame renders when the map has something new to draw.
 - Each worker runs its queues and pool tasks in a pump in place of threads, and
   finished fetches, tile replies and tasks are handled as they arrive, and
   retries and revalidations once they're due
-  ([ffi/runtime/src/web](../../ffi/runtime/src/web)).
-- The render session sends work to the tile workers as serialized messages over
-  MessageChannels, which the runtime connects through a control port that the
-  page gives the map worker for each tile worker. Large arrays, such as pixels
-  and vertices, are transferred rather than copied.
+  ([crates/core/engine/src/web/pump.rs](../../crates/core/engine/src/web/pump.rs)).
+- The map sends work to the tile workers as serialized messages multiplexed over
+  `Worker.postMessage` (the map and preview workers spawn their own nested tile
+  workers). Large arrays, such as pixels and vertices, are transferred rather
+  than copied.
 - The style picker's previews are maps like the page's, one per style, in a Web
-  Worker of their own (web/preview-worker.ts). The page starts it and its tile
-  workers when the picker opens and terminates them when it closes, so the map's
-  thread does none of their work and a closed picker holds no memory. A browser
-  gives a Web Worker only a few WebGL2 contexts (Chromium four), so with WebGL2
-  the previews' maps draw with one, a whole frame at a time, and each frame goes
-  to its preview's canvas as a bitmap.
+  Worker of their own (web/preview-worker.ts). The page starts it when the
+  picker opens (it spawns its own nested tile workers) and terminates it when it
+  closes, so the map's thread does none of their work and a closed picker holds
+  no memory. A browser gives a Web Worker only a few WebGL2 contexts (Chromium
+  four), so with WebGL2 the previews' maps draw with one, a whole frame at a
+  time, and each frame goes to its preview's canvas as a bitmap.
 - The module comes in two builds, and a browser downloads only one: WebGPU
   (mln_webgpu), or WebGL2 (mln_gl, the `webgl` feature without the default ones)
   for browsers without a working WebGPU.

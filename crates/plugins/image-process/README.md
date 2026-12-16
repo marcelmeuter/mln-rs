@@ -8,8 +8,8 @@ filters, color/coverage operations, procedural gradients/noise, and combinations
 with other targets, and draws the result over the map in its place, or into a
 target of its own.
 
-An app adds it to the registry it starts its runtime with
-(`mln_rs::Runtime::with_registry`):
+An app adds it to the registry it starts its context with
+(`mln_rs::Context::with_registry`):
 
 ```rust,ignore
 let mut builder = mln_rs::mln_engine::RegistryBuilder::new();

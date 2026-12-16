@@ -8,7 +8,8 @@ use mln_gfx::shaders::bindings::TextureSlot;
 use mln_gfx::shaders::program::Program;
 use mln_gfx::texture2d::SamplerState;
 use mln_gfx::types::{TextureFilterType, TextureWrapType};
-use mln_style::types::AlignmentType;
+
+use crate::layers::symbol::alignment::Alignment;
 
 /// Gives a draw the textures of its tile's glyph and icon atlases, and
 /// the states it samples them with, before each frame draws it.
@@ -20,7 +21,7 @@ pub(crate) struct AtlasBinding {
     glyph_slot: Option<TextureSlot>,
     is_text: bool,
     always_linear_icons: bool,
-    rotation_alignment: AlignmentType,
+    rotation: Alignment,
     text_size_is_zoom_constant: bool,
 }
 
@@ -34,7 +35,7 @@ impl AtlasBinding {
             glyph_slot,
             is_text: false,
             always_linear_icons: false,
-            rotation_alignment: AlignmentType::Auto,
+            rotation: Alignment::Viewport,
             text_size_is_zoom_constant: false,
         }
     }
@@ -51,12 +52,12 @@ impl AtlasBinding {
         atlases: &TileAtlasTextures,
         icon_slot: TextureSlot,
         glyph_slot: TextureSlot,
-        rotation_alignment: AlignmentType,
+        rotation: Alignment,
         text_size_is_zoom_constant: bool,
     ) -> Self {
         AtlasBinding {
             is_text: true,
-            rotation_alignment,
+            rotation,
             text_size_is_zoom_constant,
             ..Self::base(atlases, Some(icon_slot), Some(glyph_slot))
         }
@@ -68,12 +69,12 @@ impl AtlasBinding {
         atlases: &TileAtlasTextures,
         icon_slot: TextureSlot,
         glyph_slot: TextureSlot,
-        rotation_alignment: AlignmentType,
+        rotation: Alignment,
         always_linear: bool,
     ) -> Self {
         AtlasBinding {
             always_linear_icons: always_linear,
-            rotation_alignment,
+            rotation,
             ..Self::base(atlases, Some(icon_slot), Some(glyph_slot))
         }
     }
@@ -91,7 +92,7 @@ impl AtlasBinding {
     /// glyphs' linearly, and the icons' linearly where the icons scale,
     /// turn or move with the frame's camera.
     pub(crate) fn bind(&self, mesh: &Mesh, res: &mut Resources<'_>, frame: &LayerFrame<'_>) {
-        let transformed = self.rotation_alignment == AlignmentType::Map || frame.view.pitch() != 0.0;
+        let transformed = self.rotation == Alignment::Map || frame.view.pitch() != 0.0;
         let linear_filter_for_icons = if self.is_text {
             frame.camera_moving || transformed || !self.text_size_is_zoom_constant
         } else {

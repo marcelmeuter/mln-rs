@@ -7,10 +7,19 @@ mod drape_redraws;
 mod drapes;
 mod dynamic_plugins;
 mod expression_invalidation;
+mod failed_builds;
+mod frame_scissor;
+mod layer_blend;
 mod layer_repaint;
 mod orchestrator;
+mod pipelines_before_bindings;
+mod pixel_ratio;
+mod shader_prewarm;
+#[cfg(feature = "webgpu")]
+mod stencil_clear;
 mod terrain;
 
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use mln_gfx::frame::FrameTarget;
@@ -25,9 +34,13 @@ use crate::map::{MapMode, TerrainOptions};
 use crate::render::events::{RendererEvent, RendererEvents};
 use crate::render::orchestrator::RenderOrchestrator;
 use crate::render::renderer::Renderer;
-use crate::render::update_parameters::UpdateParameters;
+use crate::render::update_parameters::{StillImageId, UpdateId, UpdateParameters};
 use crate::tests::fake_gpu::FakeGpu;
-use crate::tile_store::TileLodMode;
+
+/// The still image request numbered `n`.
+pub(super) fn still(n: u64) -> StillImageId {
+    StillImageId::new(NonZeroU64::new(n).expect("requests number from 1"))
+}
 
 /// An update in `mode` of `style`, loaded, in `view`, with the map's
 /// defaults otherwise: no clock, file source, fades or ground.
@@ -47,19 +60,15 @@ pub(super) fn update_parameters(style: Arc<Style>, view: View, mode: MapMode) ->
         feature_states: Arc::default(),
         file_source: None,
         prefetch_zoom_delta: 0,
-        still_image_request: false,
-        still_image_request_id: 0,
-        update_id: 0,
+        still_image: None,
+        update_id: UpdateId::default(),
         cross_source_collisions: true,
         fade_duration: None,
         fades: true,
         terrain: TerrainOptions::default(),
         elevation: None,
-        tile_lod_min_radius: 3.0,
-        tile_lod_scale: 1.0,
-        tile_lod_pitch_threshold: mln_style::math::deg2rad(60.0),
+        tile_lod_zoom_tolerance: crate::tile_store::DEFAULT_ZOOM_TOLERANCE,
         tile_lod_zoom_shift: 0.0,
-        tile_lod_mode: TileLodMode::Default,
         subdivision_granularity: SubdivisionGranularitySetting::none(),
         host_expression_epochs: Arc::default(),
     }
@@ -68,7 +77,10 @@ pub(super) fn update_parameters(style: Arc<Style>, view: View, mode: MapMode) ->
 /// The style of `json`: its sources with what their types know without a
 /// fetch, its layers, its terrain and its transition.
 pub(super) fn style_of(json: &str) -> Style {
-    let registry = crate::tests::registry();
+    style_with_registry(&crate::tests::registry(), json)
+}
+
+fn style_with_registry(registry: &crate::Registry, json: &str) -> Style {
     let parsed = Style::from_json(registry.style(), json).expect("the style");
     let mut style = Style::new(Arc::clone(registry.style()));
     for source in parsed.sources().iter() {
@@ -86,6 +98,7 @@ pub(super) fn style_of(json: &str) -> Style {
 pub(super) fn orchestrator(pool: &Pool) -> RenderOrchestrator {
     RenderOrchestrator::new(
         true,
+        8192,
         crate::text::local_fonts::LocalGlyphs::default(),
         Arc::default(),
         crate::text::font_face_engine::default_engine(),
@@ -102,6 +115,9 @@ pub(super) struct TestRenderer {
     target: OffscreenTarget<FakeGpu>,
     pub(super) renderer: Renderer,
     events: RendererEvents,
+    /// Whether passes draw into the frame's depth and stencil only with its
+    /// color, as into a window's.
+    window_attachments: bool,
 }
 
 impl TestRenderer {
@@ -119,7 +135,16 @@ impl TestRenderer {
         let events = RendererEvents::new();
         renderer.set_event_queue(Some(events.clone()));
         let target = OffscreenTarget::new(mln_gfx::Size::new(size.width, size.height));
-        TestRenderer { gpu, target, renderer, events }
+        TestRenderer { gpu, target, renderer, events, window_attachments: false }
+    }
+
+    /// A renderer of `size` pixels whose background work runs on `pool`,
+    /// whose frames' depth and stencil passes draw into only with the
+    /// frames' color, as into a window's.
+    pub(super) fn with_window_attachments(size: Size, pool: &Pool) -> Self {
+        let mut renderer = Self::new(size, pool);
+        renderer.window_attachments = true;
+        renderer
     }
 
     /// Draws a frame of `parameters`, and returns what the renderer reported.
@@ -136,7 +161,13 @@ impl TestRenderer {
         let Some(frame) = self.renderer.update(gpu, parameters) else {
             return (false, self.events.take());
         };
-        let image = self.target.begin_frame(gpu).expect("the frame's image");
+        let mut image = self.target.begin_frame(gpu).expect("the frame's image");
+        if self.window_attachments
+            && let Some(depth_stencil) = image.depth_stencil
+        {
+            gpu.pair_attachments(image.color, depth_stencil);
+            image.depth_attachable_to_any_color = false;
+        }
         let drawn = self.renderer.render(gpu, &image, frame);
         let handoff = self.target.end_frame(gpu);
         self.renderer.finish_frame(gpu, drawn, handoff);
@@ -148,4 +179,25 @@ impl Drop for TestRenderer {
     fn drop(&mut self) {
         self.target.tear_down(&mut self.gpu);
     }
+}
+
+#[test]
+fn a_frame_flushes_once_in_end_frame() {
+    let pool = Pool::local();
+    let size = Size::new(64, 64);
+    let mut renderer = TestRenderer::new(size, &pool);
+    let style = Arc::new(style_of(r#"{"version": 8, "sources": {}, "layers": []}"#));
+    let mut transform = crate::camera::transform::Transform::new(crate::camera::ConstrainMode::None);
+    transform.resize(size).unwrap();
+    let parameters = Arc::new(update_parameters(style, transform.view().clone(), MapMode::Continuous));
+
+    let frame = renderer.renderer.update(&mut renderer.gpu, &parameters).expect("frame update");
+    let image = renderer.target.begin_frame(&mut renderer.gpu).expect("frame image");
+    let before = renderer.gpu.flushes();
+    let drawn = renderer.renderer.render(&mut renderer.gpu, &image, frame);
+    assert_eq!(renderer.gpu.flushes(), before, "Renderer::render must not flush before target::end_frame");
+    let handoff = renderer.target.end_frame(&mut renderer.gpu);
+    assert_eq!(renderer.gpu.flushes(), before + 1, "target::end_frame flushes the frame once");
+    renderer.renderer.finish_frame(&mut renderer.gpu, drawn, handoff);
+    assert_eq!(renderer.gpu.flushes(), before + 1, "Renderer::finish_frame adds no extra flush");
 }

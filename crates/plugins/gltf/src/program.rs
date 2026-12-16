@@ -1,15 +1,28 @@
-//! Shader program and uniform block layouts for `org.maplibre.gltf`.
+//! Shader programs and uniform block layouts for `org.maplibre.gltf`.
 
 use core::mem::offset_of;
 
 use bytemuck::{Pod, Zeroable};
+#[cfg(not(target_family = "wasm"))]
+use mln_plugin::GlslSource;
+#[cfg(target_vendor = "apple")]
+use mln_plugin::MslSource;
+#[cfg(target_vendor = "apple")]
+use mln_plugin::shaders::SHADOW_SAMPLE_MSL;
+use mln_plugin::shaders::{SHADOW_SAMPLE_GLSL, SHADOW_SAMPLE_WGSL, SHADOWS_DEFINE};
 use mln_plugin::{
     AttributeDesc, AttributeFormat, BlockDesc, BlockMember, BlockMemberType, BufferDesc, BufferKind, GlslEsSource,
-    GlslSource, Host, MslSource, Program, ProgramDesc, ProjectionMode, Result, ShaderStages, TextureDesc, TextureRead,
+    Host, Program, ProgramDesc, ProjectionUniforms, Result, ShaderStages, TextureDesc, TextureRead, TextureSlot,
     Variants, WgslSource,
 };
 
-use crate::{glsl, msl, wgsl};
+#[cfg(target_vendor = "apple")]
+use crate::msl;
+use crate::{glsl, wgsl};
+
+/// Define passed to `GltfShader` for opaque depth-prepass and shadow-caster draws
+/// so they skip color/lighting work and preserve early-Z.
+pub(crate) const DEPTH_ONLY_DEFINE: &str = "DEPTH_ONLY";
 
 /// Per-draw storage block (`drawableVector`, read by both vertex and fragment stages).
 #[repr(C)]
@@ -19,12 +32,9 @@ pub(crate) struct GltfDrawableUbo {
     pub(crate) base_color_factor: [f32; 4],
     /// `xyz` = linear emissive factor, `w` = alpha test cutoff for `ALPHA_MODE_MASK`.
     pub(crate) emissive_and_cutoff: [f32; 4],
-    /// `x` = `canonical_y / 2^z`, `y` = `1 / (8192 * 2^z)`,
-    /// `z` = `(8192 * 2^z) / (2 * pi * EARTH_RADIUS_M)`, `w` = `pixels_to_tile_units`.
-    pub(crate) tile_scale: [f32; 4],
     /// Binder zoom interpolation factors: `[heading_t, pitch_t, roll_t, scale_t]`.
     pub(crate) interp_a: [f32; 4],
-    /// `[altitude_t, color_t, globe_extrude_scale, 0.0]`.
+    /// `[altitude_t, color_t, globe_extrude_scale, height_tile_units_per_meter]`.
     pub(crate) interp_b: [f32; 4],
     /// `0` = OPAQUE, `1` = MASK, `2` = BLEND.
     pub(crate) alpha_mode: i32,
@@ -32,7 +42,12 @@ pub(crate) struct GltfDrawableUbo {
     pub(crate) unlit: i32,
     /// Non-zero when a base-color texture is bound.
     pub(crate) has_texture: i32,
-    pub(crate) pad: i32,
+    /// The tile units that a logical pixel spans at the tile's zoom.
+    pub(crate) pixels_to_tile_units: f32,
+    /// `[u_offset, v_offset, u_scale, v_scale]` for flat Mercator tile shadow coordinates.
+    pub(crate) shadow_flat: [f32; 4],
+    /// `[origin_u, origin_v, origin_z, 0.0]` for globe anchor-relative shadow coordinates.
+    pub(crate) shadow_globe: [f32; 4],
 }
 
 /// Layer-wide uniform block (`props`, shared by every draw of the layer in a frame).
@@ -56,14 +71,29 @@ pub(crate) struct GltfPropsUbo {
     pub(crate) scale_mode: i32,
     pub(crate) pad1: f32,
     pub(crate) pad2: f32,
+    /// `[intensity, normal_bias_m, depth_bias, slope_bias]` when shadows are active.
+    pub(crate) shadow_params: [f32; 4],
+    /// `[shear_u, shear_v, z_scale, z_offset]` for flat Mercator elevation terms.
+    pub(crate) shadow_flat_z: [f32; 4],
+    /// Rows 0..2 of the globe shadow linear 3×3 transform (`w = 0`).
+    pub(crate) shadow_globe_row0: [f32; 4],
+    pub(crate) shadow_globe_row1: [f32; 4],
+    pub(crate) shadow_globe_row2: [f32; 4],
 }
 
 const _: () = {
-    assert!(size_of::<GltfDrawableUbo>() == 96);
-    assert!(size_of::<GltfPropsUbo>() == 96);
+    assert!(size_of::<GltfDrawableUbo>() == 112);
+    assert!(size_of::<GltfPropsUbo>() == 176);
 };
 
-pub(crate) fn create_program(host: &Host<'_>) -> Result<Program> {
+#[derive(Clone, Debug)]
+pub(crate) struct GltfPrograms {
+    pub(crate) program: Program,
+    pub(crate) base_color_slot: TextureSlot,
+    pub(crate) shadow_map_slot: TextureSlot,
+}
+
+pub(crate) fn create_programs(host: &Host<'_>) -> Result<GltfPrograms> {
     let drawable_members = [
         BlockMember::new(
             "base_color_factor",
@@ -75,13 +105,18 @@ pub(crate) fn create_program(host: &Host<'_>) -> Result<Program> {
             BlockMemberType::Vec4,
             offset_of!(GltfDrawableUbo, emissive_and_cutoff) as u32,
         ),
-        BlockMember::new("tile_scale", BlockMemberType::Vec4, offset_of!(GltfDrawableUbo, tile_scale) as u32),
         BlockMember::new("interp_a", BlockMemberType::Vec4, offset_of!(GltfDrawableUbo, interp_a) as u32),
         BlockMember::new("interp_b", BlockMemberType::Vec4, offset_of!(GltfDrawableUbo, interp_b) as u32),
         BlockMember::new("alpha_mode", BlockMemberType::Int, offset_of!(GltfDrawableUbo, alpha_mode) as u32),
         BlockMember::new("unlit", BlockMemberType::Int, offset_of!(GltfDrawableUbo, unlit) as u32),
         BlockMember::new("has_texture", BlockMemberType::Int, offset_of!(GltfDrawableUbo, has_texture) as u32),
-        BlockMember::new("pad", BlockMemberType::Int, offset_of!(GltfDrawableUbo, pad) as u32),
+        BlockMember::new(
+            "pixels_to_tile_units",
+            BlockMemberType::Float,
+            offset_of!(GltfDrawableUbo, pixels_to_tile_units) as u32,
+        ),
+        BlockMember::new("shadow_flat", BlockMemberType::Vec4, offset_of!(GltfDrawableUbo, shadow_flat) as u32),
+        BlockMember::new("shadow_globe", BlockMemberType::Vec4, offset_of!(GltfDrawableUbo, shadow_globe) as u32),
     ];
 
     let props_members = [
@@ -97,6 +132,23 @@ pub(crate) fn create_program(host: &Host<'_>) -> Result<Program> {
         BlockMember::new("scale_mode", BlockMemberType::Int, offset_of!(GltfPropsUbo, scale_mode) as u32),
         BlockMember::new("pad1", BlockMemberType::Float, offset_of!(GltfPropsUbo, pad1) as u32),
         BlockMember::new("pad2", BlockMemberType::Float, offset_of!(GltfPropsUbo, pad2) as u32),
+        BlockMember::new("shadow_params", BlockMemberType::Vec4, offset_of!(GltfPropsUbo, shadow_params) as u32),
+        BlockMember::new("shadow_flat_z", BlockMemberType::Vec4, offset_of!(GltfPropsUbo, shadow_flat_z) as u32),
+        BlockMember::new(
+            "shadow_globe_row0",
+            BlockMemberType::Vec4,
+            offset_of!(GltfPropsUbo, shadow_globe_row0) as u32,
+        ),
+        BlockMember::new(
+            "shadow_globe_row1",
+            BlockMemberType::Vec4,
+            offset_of!(GltfPropsUbo, shadow_globe_row1) as u32,
+        ),
+        BlockMember::new(
+            "shadow_globe_row2",
+            BlockMemberType::Vec4,
+            offset_of!(GltfPropsUbo, shadow_globe_row2) as u32,
+        ),
     ];
 
     let buffers = [
@@ -129,14 +181,14 @@ pub(crate) fn create_program(host: &Host<'_>) -> Result<Program> {
     ];
 
     let attributes = [
-        AttributeDesc::new("pos", AttributeFormat::Float3),
-        AttributeDesc::new("normal", AttributeFormat::Float3),
-        AttributeDesc::new("texcoord", AttributeFormat::Float2),
+        AttributeDesc::new("pos_u", AttributeFormat::Float4),
+        AttributeDesc::new("normal_v", AttributeFormat::Float4),
         AttributeDesc::new("vertex_color", AttributeFormat::UByte4Normalized),
     ];
 
     let instance_attributes = [
         AttributeDesc::new("anchor", AttributeFormat::Short2),
+        AttributeDesc::new("ground_frame", AttributeFormat::Float4),
         AttributeDesc::new("heading", AttributeFormat::Float2),
         AttributeDesc::new("pitch", AttributeFormat::Float2),
         AttributeDesc::new("roll", AttributeFormat::Float2),
@@ -146,40 +198,66 @@ pub(crate) fn create_program(host: &Host<'_>) -> Result<Program> {
         AttributeDesc::standing("ground_height", AttributeFormat::Float),
     ];
 
-    let textures = [TextureDesc {
-        name: "base_color",
-        read: TextureRead::Filtered,
-        stages: ShaderStages::Fragment,
-        variants: Variants::All,
-    }];
+    let textures = [
+        TextureDesc {
+            name: "base_color",
+            read: TextureRead::Filtered,
+            stages: ShaderStages::Fragment,
+            variants: Variants::All,
+        },
+        TextureDesc {
+            name: "shadow_map",
+            read: TextureRead::DepthCompare,
+            stages: ShaderStages::Fragment,
+            variants: Variants::Defined(SHADOWS_DEFINE),
+        },
+    ];
 
     let properties = ["heading", "pitch", "roll", "scale", "altitude", "color"];
 
-    host.create_program(&ProgramDesc {
+    let wgsl_fragment = format!("{SHADOW_SAMPLE_WGSL}{}", wgsl::FRAGMENT);
+    let glsl_fragment = format!("{SHADOW_SAMPLE_GLSL}{}", glsl::FRAGMENT);
+    #[cfg(target_vendor = "apple")]
+    let msl_source = format!("{SHADOW_SAMPLE_MSL}{}", msl::SOURCE);
+    #[cfg(target_vendor = "apple")]
+    let msl = Some(MslSource {
+        vertex_main_function: "vertexMain",
+        fragment_main_function: "fragmentMain",
+        source: &msl_source,
+        fast_math: true,
+    });
+    #[cfg(not(target_vendor = "apple"))]
+    let msl = None;
+
+    #[cfg(not(target_family = "wasm"))]
+    let glsl = Some(GlslSource { vertex: glsl::VERTEX, fragment: &glsl_fragment });
+    #[cfg(target_family = "wasm")]
+    let glsl = None;
+
+    let program = host.create_program(&ProgramDesc {
         name: "GltfShader",
         buffers: &buffers,
         paint_params: Some(ShaderStages::Vertex),
-        projection: ProjectionMode::PerDraw,
+        projection: ProjectionUniforms::PerDraw,
         attributes: &attributes,
         instance_attributes: &instance_attributes,
         textures: &textures,
         properties: &properties,
-        wgsl: Some(WgslSource { vertex: wgsl::VERTEX, fragment: wgsl::FRAGMENT, prelude: wgsl::PRELUDE }),
-        msl: Some(MslSource {
-            vertex_main_function: "vertexMain",
-            fragment_main_function: "fragmentMain",
-            source: msl::SOURCE,
-            fast_math: true,
-        }),
-        glsl: Some(GlslSource { vertex: glsl::VERTEX, fragment: glsl::FRAGMENT }),
+        wgsl: Some(WgslSource { vertex: wgsl::VERTEX, fragment: &wgsl_fragment, prelude: wgsl::PRELUDE }),
+        msl,
+        glsl,
         glsl_es: Some(GlslEsSource {
             vertex: glsl::VERTEX,
-            fragment: glsl::FRAGMENT,
+            fragment: &glsl_fragment,
             member_precisions: &[],
             attribute_precisions: &[],
             highp_samplers: &[],
         }),
-    })
+    })?;
+
+    let base_color_slot = program.texture_slot("base_color")?;
+    let shadow_map_slot = program.texture_slot("shadow_map")?;
+    Ok(GltfPrograms { program, base_color_slot, shadow_map_slot })
 }
 
 #[cfg(all(test, not(any(all(target_vendor = "apple", not(target_os = "macos")), target_family = "wasm"))))]
@@ -214,13 +292,22 @@ mod tests {
                     ty: MemberType::Vec4,
                     offset: offset_of!(GltfDrawableUbo, emissive_and_cutoff),
                 },
-                Member { name: "tile_scale", ty: MemberType::Vec4, offset: offset_of!(GltfDrawableUbo, tile_scale) },
                 Member { name: "interp_a", ty: MemberType::Vec4, offset: offset_of!(GltfDrawableUbo, interp_a) },
                 Member { name: "interp_b", ty: MemberType::Vec4, offset: offset_of!(GltfDrawableUbo, interp_b) },
                 Member { name: "alpha_mode", ty: MemberType::Int, offset: offset_of!(GltfDrawableUbo, alpha_mode) },
                 Member { name: "unlit", ty: MemberType::Int, offset: offset_of!(GltfDrawableUbo, unlit) },
                 Member { name: "has_texture", ty: MemberType::Int, offset: offset_of!(GltfDrawableUbo, has_texture) },
-                Member { name: "pad", ty: MemberType::Int, offset: offset_of!(GltfDrawableUbo, pad) },
+                Member {
+                    name: "pixels_to_tile_units",
+                    ty: MemberType::Float,
+                    offset: offset_of!(GltfDrawableUbo, pixels_to_tile_units),
+                },
+                Member { name: "shadow_flat", ty: MemberType::Vec4, offset: offset_of!(GltfDrawableUbo, shadow_flat) },
+                Member {
+                    name: "shadow_globe",
+                    ty: MemberType::Vec4,
+                    offset: offset_of!(GltfDrawableUbo, shadow_globe),
+                },
             ],
         };
         static PROPS_BLOCK: Block = Block {
@@ -243,9 +330,26 @@ mod tests {
                 Member { name: "scale_mode", ty: MemberType::Int, offset: offset_of!(GltfPropsUbo, scale_mode) },
                 Member { name: "pad1", ty: MemberType::Float, offset: offset_of!(GltfPropsUbo, pad1) },
                 Member { name: "pad2", ty: MemberType::Float, offset: offset_of!(GltfPropsUbo, pad2) },
+                Member { name: "shadow_params", ty: MemberType::Vec4, offset: offset_of!(GltfPropsUbo, shadow_params) },
+                Member { name: "shadow_flat_z", ty: MemberType::Vec4, offset: offset_of!(GltfPropsUbo, shadow_flat_z) },
+                Member {
+                    name: "shadow_globe_row0",
+                    ty: MemberType::Vec4,
+                    offset: offset_of!(GltfPropsUbo, shadow_globe_row0),
+                },
+                Member {
+                    name: "shadow_globe_row1",
+                    ty: MemberType::Vec4,
+                    offset: offset_of!(GltfPropsUbo, shadow_globe_row1),
+                },
+                Member {
+                    name: "shadow_globe_row2",
+                    ty: MemberType::Vec4,
+                    offset: offset_of!(GltfPropsUbo, shadow_globe_row2),
+                },
             ],
         };
-        static GLSL_SRC: GfxGlslSource = GfxGlslSource { vertex: glsl::VERTEX, fragment: glsl::FRAGMENT };
+        static EMPTY_SRC: GfxGlslSource = GfxGlslSource { vertex: glsl::VERTEX, fragment: glsl::FRAGMENT };
         static PROGRAM: GfxProgram = GfxProgram {
             name: "GltfShader",
             buffers: &[
@@ -268,13 +372,13 @@ mod tests {
             projection: Projection::PerDraw,
             clip_layer_depth: false,
             attributes: &[
-                Attribute::new("pos", AttributeDataType::Float3),
-                Attribute::new("normal", AttributeDataType::Float3),
-                Attribute::new("texcoord", AttributeDataType::Float2),
+                Attribute::new("pos_u", AttributeDataType::Float4),
+                Attribute::new("normal_v", AttributeDataType::Float4),
                 Attribute::new("vertex_color", AttributeDataType::UByte4Normalized),
             ],
             instance_attributes: &[
                 Attribute::new("anchor", AttributeDataType::Short2),
+                Attribute::new("ground_frame", AttributeDataType::Float4),
                 Attribute::new("heading", AttributeDataType::Float2),
                 Attribute::new("pitch", AttributeDataType::Float2),
                 Attribute::new("roll", AttributeDataType::Float2),
@@ -283,12 +387,20 @@ mod tests {
                 Attribute::new("color", AttributeDataType::Float4),
                 Attribute::new("ground_height", AttributeDataType::Float).only_in(GfxVariants::Standing),
             ],
-            textures: &[ProgramTexture {
-                name: "base_color",
-                read: GfxTextureRead::Filtered,
-                stages: Stages::Fragment,
-                variants: GfxVariants::All,
-            }],
+            textures: &[
+                ProgramTexture {
+                    name: "base_color",
+                    read: GfxTextureRead::Filtered,
+                    stages: Stages::Fragment,
+                    variants: GfxVariants::All,
+                },
+                ProgramTexture {
+                    name: "shadow_map",
+                    read: GfxTextureRead::DepthCompare,
+                    stages: Stages::Fragment,
+                    variants: GfxVariants::Defined("SHADOWS"),
+                },
+            ],
             properties: &[
                 Property { name: "heading" },
                 Property { name: "pitch" },
@@ -297,8 +409,12 @@ mod tests {
                 Property { name: "altitude" },
                 Property { name: "color" },
             ],
-            sources: Sources::NONE.glsl(&GLSL_SRC),
+            defines: &["DEPTH_ONLY", "SHADOWS"],
+            sources: Sources::NONE.glsl(&EMPTY_SRC),
         };
+        let glsl_fragment: &'static str =
+            Box::leak(format!("{}{}", mln_plugin::shaders::SHADOW_SAMPLE_GLSL, glsl::FRAGMENT).into_boxed_str());
+        let src = GfxGlslSource { vertex: glsl::VERTEX, fragment: glsl_fragment };
 
         let uniform_all = "#define HAS_UNIFORM_u_heading\n#define HAS_UNIFORM_u_pitch\n#define HAS_UNIFORM_u_roll\n#define HAS_UNIFORM_u_scale\n#define HAS_UNIFORM_u_altitude\n#define HAS_UNIFORM_u_color\n";
         let projection_defines =
@@ -306,12 +422,14 @@ mod tests {
 
         for proj_def in projection_defines {
             for prop_def in ["", uniform_all] {
-                let defines = format!("{proj_def}{prop_def}");
-                for stage in [Stage::Vertex, Stage::Fragment] {
-                    let composed = mln_glsl::compose(&GLSL_SRC, &PROGRAM, stage, &defines)
-                        .unwrap_or_else(|e| panic!("compose failed ({stage:?}, {defines}): {e}"));
-                    mln_glsl::Module::parse(stage, &composed)
-                        .unwrap_or_else(|e| panic!("naga GLSL parse failed ({stage:?}, {defines}):\n{e}"));
+                for mode_def in ["", "#define DEPTH_ONLY\n", "#define SHADOWS\n"] {
+                    let defines = format!("{proj_def}{prop_def}{mode_def}");
+                    for stage in [Stage::Vertex, Stage::Fragment] {
+                        let composed = mln_glsl::compose(&src, &PROGRAM, stage, &defines)
+                            .unwrap_or_else(|e| panic!("compose failed ({stage:?}, {defines}): {e}"));
+                        mln_glsl::Module::parse(stage, &composed)
+                            .unwrap_or_else(|e| panic!("naga GLSL parse failed ({stage:?}, {defines}):\n{e}"));
+                    }
                 }
             }
         }

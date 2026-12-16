@@ -10,6 +10,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use mln_gfx::gpu::Gpu;
 use mln_gfx::types::TexturePixelType;
 use mln_style::bitmap::PremultipliedImage;
+use mln_style::collections::VecSet;
 use mln_style::geometry::Point;
 use mln_style::hash::{HashMap, RandomState};
 use mln_style::image::StyleImage;
@@ -20,16 +21,25 @@ use super::dynamic_texture::QueuedPixels;
 use super::dynamic_texture::{DynamicTexture, DynamicTextureBinId, TextureHandle};
 use crate::draw::context::Context;
 use crate::draw::store::Texture;
-use crate::image::image_store::{ImageMap, ImageType};
+use crate::image::image_store::{ImageDependencies, ImageMap, ImageType};
+use crate::log_target;
 use crate::text::atlas::{ImagePosition, ImagePositions, RectU16};
 use crate::text::glyph::{Glyph, GlyphID, GlyphMap, GlyphPosition, GlyphPositions};
 
 const EXTRA_PADDING: u16 = 1;
 const PADDING: u16 = ImagePosition::PADDING + EXTRA_PADDING;
 const START_SIZE: Size = Size { width: 512, height: 512 };
+/// The largest power of two that a bin's 16-bit coordinates can cover.
+const MAX_SIDE: u32 = 32_768;
 const DUMMY_SIZE: Size = Size { width: 1, height: 1 };
 /// The bin of a 1×1 page: the first of its page.
 const DUMMY_BIN: DynamicTextureBinId = DynamicTextureBinId::first();
+
+/// The size of `image`'s bin, with the padding around it.
+fn padded_size(image: &StyleImage) -> Size {
+    let padding = 2 * u32::from(PADDING);
+    Size::new(image.image.size.width.saturating_add(padding), image.image.size.height.saturating_add(padding))
+}
 
 fn rect_without_extra_padding(rect: RectU16) -> RectU16 {
     RectU16 {
@@ -127,6 +137,49 @@ pub(crate) struct ImagePage {
     pub(crate) lease: AtlasLease,
 }
 
+impl ImagePage {
+    /// The worker needs an answer even for images that exist but don't fit.
+    pub(crate) fn missing(&self, requested: &ImageDependencies) -> VecSet<String> {
+        requested
+            .iter()
+            .filter_map(|(id, kind)| {
+                let positions = match kind {
+                    ImageType::Icon => &self.icons,
+                    ImageType::Pattern => &self.patterns,
+                };
+                (!positions.contains_key(id)).then(|| id.clone())
+            })
+            .collect()
+    }
+}
+
+/// A hold on pattern images packed onto a single RGBA atlas page.
+///
+/// Dropping the lease returns its bins to the atlas on the next pack or upload.
+pub struct PatternLease {
+    positions: ImagePositions,
+    pixel_size: Size,
+    lease: AtlasLease,
+}
+
+impl PatternLease {
+    /// The packed position of pattern `id`, if it was packed onto this page.
+    #[must_use]
+    pub fn position(&self, id: &str) -> Option<&ImagePosition> {
+        self.positions.get(id)
+    }
+
+    /// The pixel dimensions of the atlas page holding these patterns.
+    #[must_use]
+    pub fn pixel_size(&self) -> Size {
+        self.pixel_size
+    }
+
+    pub(crate) fn page(&self) -> PageId {
+        self.lease.page()
+    }
+}
+
 /// Identifies an image's allocation: (page, image revision, usage).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct ImageAllocationKey {
@@ -176,6 +229,7 @@ struct Page {
 /// The pages of the glyphs and images that layouts draw, with their bins
 /// shared and refcounted by glyph or image revision.
 pub(crate) struct DynamicTextureAtlas {
+    max_side: u32,
     pages: Vec<Page>,
     /// A 1×1 page for each pixel type, for layouts with nothing on a page,
     /// while one of them holds it.
@@ -191,8 +245,15 @@ pub(crate) struct DynamicTextureAtlas {
 
 impl Default for DynamicTextureAtlas {
     fn default() -> Self {
+        Self::new(MAX_SIDE)
+    }
+}
+
+impl DynamicTextureAtlas {
+    pub(crate) fn new(max_texture_size: u32) -> Self {
         let (releases, released) = channel();
         DynamicTextureAtlas {
+            max_side: max_texture_size.clamp(1, MAX_SIDE),
             pages: Vec::new(),
             dummies: Vec::new(),
             next_page: 0,
@@ -203,13 +264,6 @@ impl Default for DynamicTextureAtlas {
             releases,
             released,
         }
-    }
-}
-
-impl DynamicTextureAtlas {
-    #[must_use]
-    pub(crate) fn new() -> Self {
-        DynamicTextureAtlas::default()
     }
 
     fn lease(&self, page: &Page, texture_handles: Vec<TextureHandle>, uses: Vec<BinUse>) -> AtlasLease {
@@ -284,7 +338,7 @@ impl DynamicTextureAtlas {
         let (lease, texture_handles) = if drawn.is_empty() {
             (self.dummy_lease(TexturePixelType::Alpha), Vec::new())
         } else {
-            let (index, mut texture_handles) = self.place(TexturePixelType::Alpha, |atlas, page, handles| {
+            let placed = self.place(TexturePixelType::Alpha, |atlas, page, handles| {
                 for (_, glyph) in &drawn {
                     let Some(handle) = atlas.reserve_glyph(page, glyph) else {
                         return false;
@@ -293,6 +347,14 @@ impl DynamicTextureAtlas {
                 }
                 true
             });
+            let Some((index, mut texture_handles)) = placed else {
+                tracing::warn!(target: log_target::RENDER, glyphs = drawn.len(), "A layout's glyphs fit no atlas page");
+                let lease = self.dummy_lease(TexturePixelType::Alpha);
+                // An absent id would ask the worker to request the same glyphs again.
+                let positions =
+                    glyphs.iter().map(|(&stack, font)| (stack, font.keys().map(|&id| (id, None)).collect())).collect();
+                return GlyphPage { positions, lease };
+            };
             let texture = &mut self.pages[index].texture;
             for (tex_handle, (_, glyph)) in texture_handles.iter_mut().zip(&drawn) {
                 if tex_handle.is_upload_needed() {
@@ -330,16 +392,32 @@ impl DynamicTextureAtlas {
             ImagePositions::with_capacity_and_hasher(icons.len(), RandomState::default()),
             ImagePositions::with_capacity_and_hasher(patterns.len(), RandomState::default()),
         );
-        if icons.is_empty() && patterns.is_empty() {
-            let lease = self.dummy_lease(TexturePixelType::Rgba);
-            return ImagePage { icons: positions.0, patterns: positions.1, lease };
-        }
+        // An image larger than the largest page gets no position, like a
+        // missing image.
         let images: Vec<(&Arc<StyleImage>, ImageType)> = icons
             .values()
             .map(|icon| (icon, ImageType::Icon))
             .chain(patterns.values().map(|pattern| (pattern, ImageType::Pattern)))
+            .filter(|(image, _)| {
+                let size = padded_size(image);
+                let fits = size.width <= self.max_side && size.height <= self.max_side;
+                if !fits {
+                    tracing::warn!(
+                        target: log_target::RENDER,
+                        image = %image.id,
+                        width = image.image.size.width,
+                        height = image.image.size.height,
+                        "An image is too large for the atlas and isn't drawn"
+                    );
+                }
+                fits
+            })
             .collect();
-        let (index, mut texture_handles) = self.place(TexturePixelType::Rgba, |atlas, page, handles| {
+        if images.is_empty() {
+            let lease = self.dummy_lease(TexturePixelType::Rgba);
+            return ImagePage { icons: positions.0, patterns: positions.1, lease };
+        }
+        let placed = self.place(TexturePixelType::Rgba, |atlas, page, handles| {
             for (image, kind) in &images {
                 let Some(handle) = atlas.reserve_image(page, image, *kind) else {
                     return false;
@@ -348,6 +426,11 @@ impl DynamicTextureAtlas {
             }
             true
         });
+        let Some((index, mut texture_handles)) = placed else {
+            tracing::warn!(target: log_target::RENDER, images = images.len(), "A layout's images fit no atlas page");
+            let lease = self.dummy_lease(TexturePixelType::Rgba);
+            return ImagePage { icons: positions.0, patterns: positions.1, lease };
+        };
 
         let texture = &mut self.pages[index].texture;
         for (tex_handle, (image, kind)) in texture_handles.iter_mut().zip(&images) {
@@ -369,45 +452,47 @@ impl DynamicTextureAtlas {
     }
 
     /// The index of the first page of `pixel_type` that `reserve` fits on,
-    /// in a new page if none does, and the handles it reserved there. A
-    /// page that `reserve` doesn't fit on gets back what it reserved.
+    /// in a new page if none does, and the handles it reserved there; `None`
+    /// if it fits on no page the device can make. A page that `reserve` doesn't
+    /// fit on gets back what it reserved.
     fn place(
         &mut self,
         pixel_type: TexturePixelType,
         mut reserve: impl FnMut(&mut Self, usize, &mut Vec<TextureHandle>) -> bool,
-    ) -> (usize, Vec<TextureHandle>) {
+    ) -> Option<(usize, Vec<TextureHandle>)> {
         let mut handles = Vec::new();
         for index in 0..self.pages.len() {
             if self.pages[index].texture.pixel_format() != pixel_type {
                 continue;
             }
             if reserve(self, index, &mut handles) {
-                return (index, handles);
+                return Some((index, handles));
             }
             self.release_handles(index, &handles);
             handles.clear();
         }
-        let mut size = START_SIZE;
+        let mut side = START_SIZE.width.min(self.max_side);
         loop {
+            let size = Size::new(side, side);
             let id = self.new_page_id();
             self.pages.push(Page { id, texture: DynamicTexture::new(size, pixel_type) });
             let index = self.pages.len() - 1;
             if reserve(self, index, &mut handles) {
-                return (index, handles);
+                return Some((index, handles));
             }
             self.release_handles(index, &handles);
             handles.clear();
             self.pages.pop();
-            size = Size::new(size.width * 2, size.height * 2);
+            if side == self.max_side {
+                return None;
+            }
+            side = (side * 2).min(self.max_side);
         }
     }
 
     fn reserve_image(&mut self, index: usize, image: &Arc<StyleImage>, kind: ImageType) -> Option<TextureHandle> {
         let page = &mut self.pages[index];
-        let size = Size::new(
-            image.image.size.width + 2 * u32::from(PADDING),
-            image.image.size.height + 2 * u32::from(PADDING),
-        );
+        let size = padded_size(image);
         let key = ImageAllocationKey { page: page.id, image: Arc::as_ptr(image) as usize, kind };
 
         // Reuse the bin of this exact revision; otherwise let the shelf pack
@@ -506,9 +591,32 @@ impl DynamicTextureAtlas {
         }
     }
 
+    /// Packs `patterns` onto one RGBA atlas page and returns a [`PatternLease`]
+    /// holding their bins and positions. Returns `None` if no patterns fit.
+    pub(crate) fn pack_patterns(&mut self, patterns: &[Arc<StyleImage>]) -> Option<PatternLease> {
+        if patterns.is_empty() {
+            return None;
+        }
+        let mut map = ImageMap::default();
+        for image in patterns {
+            map.entry(image.id.clone()).or_insert_with(|| Arc::clone(image));
+        }
+        let page = self.pack_images(&ImageMap::default(), &map);
+        if page.patterns.is_empty() {
+            return None;
+        }
+        let pixel_size = self.page_size(page.lease.page())?;
+        Some(PatternLease { positions: page.patterns, pixel_size, lease: page.lease })
+    }
+
     /// The GPU texture of the page `page`, once the atlas uploaded it.
     pub(crate) fn page_texture(&self, page: PageId) -> Option<&Texture> {
         self.pages.iter().chain(&self.dummies).find(|candidate| candidate.id == page)?.texture.texture()
+    }
+
+    /// The pixel dimensions of `page`.
+    pub(crate) fn page_size(&self, page: PageId) -> Option<Size> {
+        self.pages.iter().chain(&self.dummies).find(|candidate| candidate.id == page).map(|p| p.texture.size())
     }
 
     /// The pages, for tests.

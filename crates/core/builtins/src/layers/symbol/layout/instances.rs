@@ -19,9 +19,10 @@ use mln_style::types::{
 
 use super::shaping::ShapedFeature;
 use super::{CutTransform, SymbolLayout, evaluate_size, feature_context};
+use crate::layers::symbol::alignment::{Alignment, icon_rotation};
 use crate::layers::symbol::anchor::{Anchor, line_around, line_length, point_along};
 use crate::layers::symbol::anchors::{LineAnchor, LineLabel, center_anchor, line_anchors, line_anchors_where};
-use crate::layers::symbol::bucket::{SortKeyRange, icon_rotates_with_map};
+use crate::layers::symbol::bucket::SortKeyRange;
 use crate::layers::symbol::clip_lines::clip_lines;
 use crate::layers::symbol::feature::SymbolFeature;
 use crate::layers::symbol::instance::{
@@ -41,8 +42,7 @@ struct FeatureSymbols<'a> {
     values: &'a SymbolLayoutProperties<Values>,
     icons: &'a ImagePositions,
     text_placement: SymbolPlacementType,
-    /// Whether the feature's icon turns with the map.
-    rotate_icon_with_map: bool,
+    icon_rotation: Alignment,
     has_icon_text_fit: bool,
     allow_vertical_placement: bool,
     overscaling: f32,
@@ -136,7 +136,7 @@ impl FeatureSymbols<'_> {
                 icon_feature(icon, self.values.icon_rotate + VERTICAL_ROTATION, &mut pools.collision_boxes)
             }),
             sdf: icon.image.sdf,
-            rotate_with_map: self.rotate_icon_with_map,
+            rotation: self.icon_rotation,
         });
         LaidOutSymbol {
             symbol: SymbolInstance {
@@ -144,7 +144,6 @@ impl FeatureSymbols<'_> {
                 key: PoolRange::extend(&mut pools.keys, self.key.bytes()),
                 data_feature_index: self.data_feature_index,
                 height_offset: self.height_offset,
-                cross_tile_id: None,
                 text: text_part,
                 icon: icon_part,
             },
@@ -179,7 +178,7 @@ impl SymbolLayout {
             SymbolLayoutProperties::default_text_size(),
         );
         let text_max_box_scale = self.tile_pixel_ratio * text_max_size / GLYPH_SIZE;
-        let symbol_spacing = self.tile_pixel_ratio * *layout.symbol_spacing.uniform();
+        let symbol_spacing = self.tile_pixel_ratio * layout.symbol_spacing.uniform().max(1.0);
         let text_max_angle = layout.text_max_angle.uniform().to_radians();
         let placement = *layout.symbol_placement.uniform();
         let text_placement = if values.text_rotation_alignment == TextRotationAlignmentType::Viewport {
@@ -224,7 +223,7 @@ impl SymbolLayout {
             values: &values,
             icons,
             text_placement,
-            rotate_icon_with_map: icon_rotates_with_map(values.icon_rotation_alignment, placement),
+            icon_rotation: icon_rotation(values.icon_rotation_alignment, placement),
             has_icon_text_fit,
             allow_vertical_placement: self.allow_vertical_placement,
             overscaling: self.overscaling,
@@ -259,7 +258,8 @@ impl SymbolLayout {
             box_scale: text_max_box_scale,
         };
 
-        if let Some(cut) = self.cut
+        if feature.in_ancestor_units
+            && let Some(cut) = self.cut
             && self.add_whole_feature(
                 cut,
                 &symbols,
@@ -564,7 +564,7 @@ mod tests {
         let laid_out = layout.run(data.clone()).expect("the layout's buckets");
         laid_out
             .bucket::<SymbolBucket>(layer)
-            .map_or_else(Vec::new, |bucket| bucket.state.symbol_instances.iter().map(|symbol| symbol.anchor).collect())
+            .map_or_else(Vec::new, |bucket| bucket.symbol_instances.iter().map(|symbol| symbol.anchor).collect())
     }
 
     #[test]

@@ -4,9 +4,11 @@
 // workers lay out, and sessions one after another, each on a new
 // OffscreenCanvas and a device of its own, that render until the canvas
 // shows the layer and then end, once with the sessions on a core worker and
-// once driven by the worker's own services. Fails when a canvas never shows
-// the layer or a session fails, or the library starts no tile worker, or the
-// page or a worker logs an error.
+// once driven by the worker's own services. With WebGL2, a session also
+// loses its context, and a session attached to the same canvas while the
+// context is lost renders once the browser restores it. Fails when a canvas
+// never shows the layer or a session fails, unless it lost its context, or
+// the library starts no tile worker, or the page or a worker logs an error.
 //
 // Usage: node ffi/c/web-check/check.mjs <package dir> <backend>
 // [<test-plugin.wasm>] [--chromium <path>]. Node 24 with no packages. The

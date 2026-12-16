@@ -20,8 +20,8 @@ fn main(in: VertexInput) -> VertexOutput {
     out.position = projectTileWithPoles(pos, pos, projectionVector[globalIndex.value]);
 
     let a_pos = pos;
-    let epsilon = vec2<f32>(1.0, 1.0) / tileProps.dimension;
-    let scale = (tileProps.dimension.x - 2.0) / tileProps.dimension.x;
+    let epsilon = vec2<f32>(2.0, 2.0) / tileProps.dimension;
+    let scale = (tileProps.dimension.x - 4.0) / tileProps.dimension.x;
     out.frag_position = (a_pos / 8192.0) * scale + epsilon;
 
     // Handle poles

@@ -15,23 +15,10 @@
 static mln_status set_style_url(
   mln_map map, const char* url, mln_test_completion* completion
 ) {
-  return mln_map_set_style_url(
-    map, mln_buffer_view_from_cstr(url), &completion->descriptor, NULL
+  return mln_map_set_style(
+    map, MLN_TEST_JSON_URL(mln_buffer_view_from_cstr(url)),
+    &completion->descriptor, NULL
   );
-}
-
-static bool source_exists(mln_map map, const char* id) {
-  mln_test_completion completion =
-    mln_test_completion_default(sizeof(mln_style_source_info));
-  MLN_TEST_OK(mln_map_get_style_source(
-    map, mln_buffer_view_from_cstr(id), &completion.descriptor, NULL
-  ));
-  mln_style_source_info result;
-  bool found = false;
-  MLN_TEST_OK(mln_test_completion_finish_optional(
-    &completion, &result, sizeof(result), &found
-  ));
-  return found;
 }
 
 static void add_source(mln_map map, const char* id) {
@@ -91,17 +78,6 @@ static void expect_style_edits_rejected(mln_map map) {
       &completion.descriptor, NULL
     )
   );
-  const mln_style_transition_options transition = {
-    .size = sizeof(mln_style_transition_options),
-    .fields = MLN_STYLE_TRANSITION_OPTION_DELAY,
-    .delay_ms = 10.0,
-  };
-  MLN_TEST_EXPECT_COMMAND_FAILED(
-    MLN_STATUS_INVALID_STATE, not_loaded,
-    mln_map_set_style_transition_options(
-      map, &transition, &completion.descriptor, NULL
-    )
-  );
   MLN_TEST_EXPECT_COMMAND_FAILED(
     MLN_STATUS_INVALID_STATE, not_loaded,
     mln_map_set_global_state_property(
@@ -109,7 +85,7 @@ static void expect_style_edits_rejected(mln_map map) {
       &completion.descriptor, NULL
     )
   );
-  TEST_ASSERT_FALSE(source_exists(map, "rejected"));
+  TEST_ASSERT_FALSE(mln_test_style_source_exists(map, "rejected"));
 }
 
 static void a_new_map_takes_style_edits_once_a_style_loads(void) {
@@ -119,7 +95,7 @@ static void a_new_map_takes_style_edits_once_a_style_loads(void) {
 
   mln_test_load_style_and_wait(map, mln_test_empty_style_json);
   add_source(map, "accepted");
-  TEST_ASSERT_TRUE(source_exists(map, "accepted"));
+  TEST_ASSERT_TRUE(mln_test_style_source_exists(map, "accepted"));
   mln_test_destroy_map(map);
   mln_test_destroy_runtime(runtime);
 }
@@ -141,7 +117,7 @@ static void a_style_url_load_completes_after_its_style_parses(void) {
   // These edits run after the load started, while the old style still shows,
   // and the parse would replace what they change.
   expect_style_edits_rejected(map);
-  TEST_ASSERT_TRUE(source_exists(map, "before"));
+  TEST_ASSERT_TRUE(mln_test_style_source_exists(map, "before"));
   TEST_ASSERT_FALSE(mln_test_completion_poll(&load));
 
   const mln_resource_response parsed =
@@ -151,10 +127,10 @@ static void a_style_url_load_completes_after_its_style_parses(void) {
   );
   MLN_TEST_OK(mln_test_completion_finish(&load));
   mln_test_completion_destroy(&load);
-  TEST_ASSERT_TRUE(source_exists(map, "from-style"));
-  TEST_ASSERT_FALSE(source_exists(map, "before"));
+  TEST_ASSERT_TRUE(mln_test_style_source_exists(map, "from-style"));
+  TEST_ASSERT_FALSE(mln_test_style_source_exists(map, "before"));
   add_source(map, "after");
-  TEST_ASSERT_TRUE(source_exists(map, "after"));
+  TEST_ASSERT_TRUE(mln_test_style_source_exists(map, "after"));
 
   mln_test_destroy_map(map);
   mln_test_destroy_runtime(runtime);
@@ -264,7 +240,7 @@ static void a_style_url_answered_without_a_style_fails_once(void) {
 
     // Neither a newer load nor the map's release completes it again.
     MLN_TEST_AWAIT_OK(set_style_url(map, replacement_url, &completion));
-    TEST_ASSERT_TRUE(source_exists(map, "replacement"));
+    TEST_ASSERT_TRUE(mln_test_style_source_exists(map, "replacement"));
     mln_test_destroy_map(map);
     expect_failed(&load, cases[index].fragment);
     mln_test_completion_destroy(&load);
@@ -295,12 +271,12 @@ static void a_newer_style_load_cancels_the_pending_one(void) {
   mln_test_completion first = mln_test_completion_default(0);
   MLN_TEST_OK(set_style_url(map, first_url, &first));
   TEST_ASSERT_TRUE(mln_test_provider_wait_for_requests(provider, first_url, 1));
-  MLN_TEST_AWAIT_OK(mln_map_set_style_json(
-    map, MLN_BUFFER_LITERAL(SOURCE_STYLE("inline")), &completion.descriptor,
-    NULL
+  MLN_TEST_AWAIT_OK(mln_map_set_style(
+    map, MLN_TEST_JSON_TEXT(MLN_BUFFER_LITERAL(SOURCE_STYLE("inline"))),
+    &completion.descriptor, NULL
   ));
   expect_cancelled(&first);
-  TEST_ASSERT_TRUE(source_exists(map, "inline"));
+  TEST_ASSERT_TRUE(mln_test_style_source_exists(map, "inline"));
 
   mln_test_completion second = mln_test_completion_default(0);
   MLN_TEST_OK(set_style_url(map, second_url, &second));
@@ -309,7 +285,7 @@ static void a_newer_style_load_cancels_the_pending_one(void) {
   );
   MLN_TEST_AWAIT_OK(set_style_url(map, third_url, &completion));
   expect_cancelled(&second);
-  TEST_ASSERT_TRUE(source_exists(map, "third"));
+  TEST_ASSERT_TRUE(mln_test_style_source_exists(map, "third"));
 
   // The replaced loads no longer wait for their responses.
   const mln_resource_response late =

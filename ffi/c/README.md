@@ -1,7 +1,7 @@
 # mln-rs-c
 
-The MapLibre Native C API: the headers in `include/` define it, and this crate
-implements it as the C library `libmaplibre_native_c`.
+mln-rs's C API: the headers in `include/` define it, and this crate implements
+it as the C library `libmaplibre_native_c`.
 
 [maplibre-native-ffi](https://github.com/maplibre/maplibre-native-ffi) includes
 mln-rs as a submodule: it builds this crate, packages the library for each
@@ -81,8 +81,8 @@ For the prebuilt `c-web` `.wasm` package:
 ### Naming
 
 - Name a function `mln_<owner>_<verb>[_<noun>]`, where the owner is the type of
-  its first parameter: `mln_map_get_style_layer` takes an `mln_map`. A function
-  without a handle parameter starts with its subsystem instead:
+  its first parameter: `mln_map_get_style_layer_json` takes an `mln_map`. A
+  function without a handle parameter starts with its subsystem instead:
   `mln_log_set_callback`.
 - Use `get_` for a function that reads one value, `list_` for one that reads all
   of them, and `is_` for a predicate.
@@ -129,32 +129,40 @@ handle.
 
 ```c
 typedef uint64_t mln_style_expression MLN_BINDING(
-  "kind=handle;release=mln_style_expression_release"
+  "kind=handle;dispose=mln_handle_dispose"
 );
 typedef uint64_t mln_map MLN_BINDING(
-  "kind=handle;release=mln_map_release;dispose=mln_map_dispose"
+  "kind=handle;release=mln_map_release;dispose=mln_handle_dispose"
 );
 
 // A create function writes the handle to an output that must hold the null
 // handle on entry.
 mln_style_expression expression = MLN_HANDLE_NULL;
 mln_style_expression_create(json, NULL, &expression, NULL);
-mln_style_expression_release(expression);
+mln_handle_dispose(expression, NULL);
 ```
 
-Most handles are freed right away, so they have one teardown function,
-`void _release(handle)`. Some handles can't be freed until other work finishes,
-such as a runtime that has to wait for its maps to retire. These have two:
+Every handle is freed by one function,
+`mln_handle_dispose(handle, out_diagnostic)`, which takes a handle of any kind.
+It frees the state right away, or accepts the handle in any state and finishes
+teardown in the background, so it suits destructors and finalizers, which can't
+handle errors. It waits only for work already in flight to finish. Disposing of
+the null handle, or of a handle that was released or disposed of already, does
+nothing.
 
-- `_release(handle, completion)` is for an orderly shutdown. It rejects a handle
-  that isn't ready, such as a runtime that still has maps, and the completion
-  runs once teardown finishes.
-- `_dispose(handle)` is for destructors and finalizers, which can't wait or
-  handle errors. It accepts the handle in any state and finishes teardown in the
-  background.
+Some handles also have an orderly teardown, `_release`, for state that can't be
+freed until other work finishes, such as a runtime that has to wait for its maps
+to retire, or a map that owns an attached render target (`mln_map_attach_target`
+/ `mln_map_detach_target`). `_release(handle, completion)` rejects a handle that
+isn't ready, such as a runtime that still has maps, and the completion runs once
+teardown finishes. An acquired frame's `mln_acquired_frame_release()` takes the
+GPU work to wait for instead of a completion.
 
-Bindings name these `release` and `dispose` in their own case, such as
-`ReleaseAsync` and `Dispose` in .NET, and have no other name for either.
+Each handle type names its functions in its annotation: `dispose=` (or
+`discard=` for handles whose teardown shouldn't run in scoped cleanup, like an
+acquired frame), and `release=` when it has one. Bindings name these `release`
+and `dispose` in their own case, such as `ReleaseAsync` and `Dispose` in .NET,
+and have no other name for either.
 
 ### Types that may grow
 
@@ -227,15 +235,15 @@ options.expected_type.kind = MLN_STYLE_EXPRESSION_TYPE_NUMBER;
 - A member with no sensible default, such as a width or a Vulkan device, is
   required instead. It has no bit and carries `MLN_BINDING("required=true")`.
 - A struct that updates state a handle keeps, such as the one
-  `mln_map_set_viewport_options` takes, changes only the settings whose bits are
-  set. The others keep their current values instead of returning to defaults,
-  and the function's comment says so.
-- A function that reads back the settings of such a struct reports a record that
-  holds every setting, without `size` or `fields`. The record is named for what
-  it holds, without `_options`: `mln_camera` for `mln_camera_options`. A
-  function that writes the record through a pointer wraps it in a struct that
-  begins with `size`, as `mln_map_projection_camera_result` wraps an
-  `mln_camera`.
+  `mln_map_set_options` takes, changes only the settings whose bits are set. The
+  others keep their current values instead of returning to defaults, and the
+  function's comment says so.
+- A function that reads back the settings of such a struct reports records that
+  hold every setting, without `size` or `fields`, as `mln_map_get_snapshot` does
+  for `mln_map_options`. A record is named for what it holds, without
+  `_options`: `mln_camera` for `mln_camera_options`. A function that writes the
+  record through a pointer wraps it in a struct that begins with `size`, as
+  `mln_camera_query_result` wraps an `mln_camera`.
 
 ### Data in and out
 
@@ -262,7 +270,11 @@ void on_complete(void* user_data, const mln_completion_result* result) {
 }
 ```
 
-- Pass text as UTF-8 in an `mln_buffer_view`, not as a NUL-terminated string.
+- Pass borrowed text as UTF-8 in an `mln_buffer_view`, not as a NUL-terminated
+  string. Plain value records that callers copy and keep (such as
+  `mln_diagnostic` and `mln_projection_definition`) hold bounded UTF-8 text in
+  inline fixed-size NUL-terminated `char` arrays instead, since borrowed
+  pointers would not outlive the call.
 - A function that keeps an input copies it before it returns.
 - A synchronous function that returns data of a length the caller can't know
   writes it into a buffer the caller passes, and always reports the full length,
@@ -295,12 +307,23 @@ mln_status mln_log_set_callback(
 );
 ```
 
-- The library calls `release_user_data` once, after the last call to the
-  callback.
+- A rejected registration or completion leaves `user_data` with the caller. An
+  accepted one keeps the data alive through the last callback. For queued
+  callbacks, dispatch also runs `release_user_data` when supplied.
+- Disposing of a queue stops delivery. It neither unregisters callbacks nor
+  waits for their data to be freed. For orderly teardown, keep dispatching until
+  the releases and completions the host needs have run.
+- A binding that needs cleanup after queue disposal supplies
+  `release_abandoned_user_data`. It must be native code that can run on any
+  thread after the host environment is gone. The TypeScript binding, for
+  example, deletes a JavaScript reference during normal dispatch. Its
+  abandonment hook just calls `free` on the native allocation.
 - A registration struct stays a struct even when it holds a single callback, so
   it can gain members without breaking callers.
-- A callback accepts a delivery queue unless the library needs the callback's
-  result before it can continue.
+- Every callback accepts a delivery queue. A callback that the library needs an
+  answer from receives a request handle, which the caller answers now or later
+  from any thread, as `mln_resource_transform_callback` does. The library never
+  waits for a callback to return.
 
 ### Platform-specific APIs
 
@@ -373,20 +396,16 @@ MLN_API mln_status mln_map_remove_style_source(
 ) MLN_NOEXCEPT;
 
 /**
- * Sets the headers of an HTTP request before the library sends it.
+ * Reports that the library no longer needs a resource request.
  *
- * `url` is the request's URL after any resource transform. The request waits
- * for the callback, so return quickly.
- *
- * Threads:
- * Runs on a library thread.
+ * The request no longer accepts an answer, so stop working on it and dispose
+ * of it.
  *
  * Lifetimes:
- * `url` and `out_response` stay valid until the callback returns.
+ * The callback borrows `handle` from its owner.
  */
-MLN_BINDING("failure=MLN_STATUS_NATIVE_ERROR")
-typedef mln_status (*mln_http_header_transform_callback)(
-  void* user_data, mln_resource_kind kind, mln_buffer_view url,
-  mln_http_header_transform_response* out_response MLN_BINDING("direction=out")
+MLN_BINDING("borrowed_owner=handle")
+typedef void (*mln_resource_request_cancel_callback)(
+  void* user_data, mln_resource_request handle
 );
 ```

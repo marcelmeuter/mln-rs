@@ -3,12 +3,13 @@
 
 use std::sync::atomic::Ordering;
 
+use mln_style::MapProjection;
 use mln_style::size::Size;
 use mln_style::tile_id::CanonicalTileID;
-use mln_style::types::ProjectionDefinition;
 
 use super::Frames;
-use crate::tile::OverscaledTileID;
+use crate::camera::ViewProjection;
+use crate::tile::DataTileID;
 
 /// A globe turned to its far side before any tile there has loaded draws the
 /// source's first level in their place, for a first level of one tile or of
@@ -28,53 +29,110 @@ fn globe_far_side_falls_back_to_the_first_level() {
         frames.update(240.0, zoom);
         let loading = frames.pyramid().cover().filter(|tile| !tile.is_renderable()).count();
         assert!(loading > 0, "the far side has tiles to load");
-        assert_eq!(Vec::<OverscaledTileID>::new(), frames.bare_tiles());
+        assert_eq!(Vec::<DataTileID>::new(), frames.bare_tiles());
         assert!(frames.pyramid().rendered().any(|rendered| rendered.id.canonical.z == min_zoom));
     }
 }
 
-/// The tiles past the antimeridian have another wrap than the zoom-0 tile,
-/// which stands in for them all the same, and is drawn once.
+/// On the full globe every rendered tile lives at wrap 0, so the zoom-0 tile
+/// stands in for unloaded tiles past the antimeridian directly, and is drawn
+/// once.
 #[test]
 fn globe_fallback_crosses_the_antimeridian() {
     let mut frames = Frames::new("vertical-perspective", Size::new(512, 512), 0);
     frames.load(90.0, 2.0);
-    assert!(frames.pyramid().rendered().all(|rendered| rendered.id.canonical.z == 2));
+    assert!(frames.pyramid().rendered().all(|rendered| rendered.id.canonical.z == 2 && rendered.id.wrap == 0));
 
     frames.update(150.0, 2.0);
-    let wraps = |renderable: bool| -> Vec<i16> {
-        let mut wraps: Vec<i16> = frames
-            .pyramid()
-            .cover()
-            .filter(|tile| tile.id.canonical.z == 2 && tile.is_renderable() == renderable)
-            .map(|tile| tile.id.wrap)
-            .collect();
-        wraps.dedup();
-        wraps
-    };
-    assert_eq!((vec![0], vec![1]), (wraps(true), wraps(false)));
-    assert_eq!(Vec::<OverscaledTileID>::new(), frames.bare_tiles());
+    assert!(frames.pyramid().rendered().all(|rendered| rendered.id.wrap == 0));
+    assert_eq!(Vec::<DataTileID>::new(), frames.bare_tiles());
     assert_eq!(1, frames.pyramid().rendered().filter(|rendered| rendered.id.canonical.z == 0).count());
 }
 
-/// While the globe blends into Mercator, a tile's flat half is placed by its
-/// wrap, so the tiles past the antimeridian don't take the zoom-0 tile of
-/// the other wrap.
+/// Leaving and re-entering the full globe across a Mercator blend reuses
+/// canonical tiles across wrap changes without reloading them.
 #[test]
-fn globe_fallback_keeps_to_its_wrap_while_blending_into_mercator() {
+fn globe_blend_reuses_loaded_tiles_across_wrap_changes() {
     let mut frames = Frames::new("vertical-perspective", Size::new(512, 512), 0);
-    frames
-        .test
-        .transform
-        .set_projection(ProjectionDefinition::between_names("vertical-perspective", "mercator", 0.5).into());
+    frames.load(179.0, 2.0);
+    assert!(frames.pyramid().rendered().all(|rendered| rendered.id.wrap == 0));
+    let before = frames.requests.load(Ordering::SeqCst);
+
+    frames.test.transform.set_projection(
+        ViewProjection::between(MapProjection::vertical_perspective(), MapProjection::mercator(), 0.5).unwrap(),
+    );
+    frames.update(179.0, 2.0);
+    assert!(frames.pyramid().rendered().any(|rendered| rendered.id.wrap == 1));
+    assert_eq!(before, frames.requests.load(Ordering::SeqCst));
+
+    frames.test.transform.set_projection(ViewProjection::vertical_perspective());
+    frames.update(179.0, 2.0);
+    assert!(frames.pyramid().rendered().all(|rendered| rendered.id.wrap == 0));
+    assert_eq!(before, frames.requests.load(Ordering::SeqCst));
+}
+
+/// In continuous mode with placing layers, moving a globe tile to another wrap
+/// during globe-to-Mercator blending relocates it directly instead of holding
+/// the departed wrap for fade-out alongside the new wrap.
+#[test]
+fn globe_blend_relocates_wraps_without_holding_old_wrap_for_fade() {
+    let mut frames = Frames::new("vertical-perspective", Size::new(512, 512), 0);
+    frames.layers = super::symbol_layers();
+    frames.load(179.0, 2.0);
+    assert!(frames.pyramid().rendered().all(|rendered| rendered.id.wrap == 0 && !rendered.hold_for_fade));
+
+    frames.test.transform.set_projection(
+        ViewProjection::between(MapProjection::vertical_perspective(), MapProjection::mercator(), 0.5).unwrap(),
+    );
+    frames.update(179.0, 2.0);
+    let moved_to_wrap_1: Vec<CanonicalTileID> = frames
+        .pyramid()
+        .rendered()
+        .filter(|rendered| rendered.id.wrap == 1 && !rendered.hold_for_fade)
+        .map(|rendered| rendered.id.canonical)
+        .collect();
+    assert!(!moved_to_wrap_1.is_empty(), "expected tiles east of the antimeridian to move to wrap 1");
+    for canonical in &moved_to_wrap_1 {
+        assert!(
+            !frames.pyramid().rendered().any(|rendered| rendered.id.canonical == *canonical && rendered.id.wrap == 0),
+            "relocated tile {canonical:?} must not leave a held wrap-0 entry alongside wrap 1"
+        );
+    }
+
+    // Transitioning back to the full globe moves those tiles back to wrap 0
+    // without leaving held wrap-1 entries.
+    frames.test.transform.set_projection(ViewProjection::vertical_perspective());
+    frames.update(179.0, 2.0);
+    for canonical in &moved_to_wrap_1 {
+        assert!(
+            !frames.pyramid().rendered().any(|rendered| rendered.id.canonical == *canonical && rendered.id.wrap == 1),
+            "relocated tile {canonical:?} must not leave a held wrap-1 entry alongside wrap 0"
+        );
+    }
+    assert!(frames.pyramid().rendered().all(|rendered| rendered.id.wrap == 0));
+
+    // Genuinely departing tiles (panning away on the globe) are still held for fade.
+    frames.update(0.0, 3.0);
+    assert!(frames.store.has_fading_tiles(), "departing globe tiles should still be held for fade");
+}
+
+/// While the globe blends into Mercator, unloaded tiles past the antimeridian
+/// fall back to the loaded canonical zoom-0 tile rendered at their wrap (1),
+/// not wrap 0.
+#[test]
+fn globe_fallback_places_ancestor_at_targets_wrap_while_blending_into_mercator() {
+    let mut frames = Frames::new("vertical-perspective", Size::new(512, 512), 0);
+    frames.test.transform.set_projection(
+        ViewProjection::between(MapProjection::vertical_perspective(), MapProjection::mercator(), 0.5).unwrap(),
+    );
     frames.load(90.0, 2.0);
     assert_eq!(1, frames.tiles_at(0).len());
 
     frames.update(150.0, 2.0);
-    let bare = frames.bare_tiles();
-    assert_ne!(Vec::<OverscaledTileID>::new(), bare);
-    assert!(bare.iter().all(|id| id.wrap == 1 && id.canonical.z == 2));
-    assert_eq!(0, frames.pyramid().rendered().filter(|rendered| rendered.id.canonical.z == 0).count());
+    assert_eq!(Vec::<DataTileID>::new(), frames.bare_tiles());
+    let fallback_wraps: Vec<i16> =
+        frames.pyramid().rendered().filter(|rendered| rendered.id.canonical.z == 0).map(|r| r.id.wrap).collect();
+    assert_eq!(vec![1], fallback_wraps);
 }
 
 /// The first level costs a source that starts at zoom 1 the tiles of it that
@@ -108,7 +166,7 @@ fn globe_first_level_is_released() {
 
     frames.update(60.0, 3.0);
     assert_eq!(4, frames.tiles_at(1).len());
-    frames.test.transform.set_projection(ProjectionDefinition::from_name("mercator").into());
+    frames.test.transform.set_projection(ViewProjection::mercator());
     frames.update(60.0, 3.0);
     assert_eq!(Vec::<CanonicalTileID>::new(), frames.tiles_at(1));
 }

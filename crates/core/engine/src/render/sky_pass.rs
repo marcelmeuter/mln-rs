@@ -12,7 +12,7 @@ use mln_style::types::LightAnchorType;
 
 use crate::camera::View;
 use crate::draw::context::Context;
-use crate::draw::draws::{Depth, Draw, SingleDraw};
+use crate::draw::draws::{Depth, Draw, SingleDraw, SubLayer};
 use crate::draw::indexes::DrawIndexes;
 use crate::draw::objects::{DrawGeometry, Mesh, Textures, raw_vertices};
 use crate::draw::range::DrawRange;
@@ -60,7 +60,7 @@ fn sun_position(light: &EvaluatedLight, state: &View, blend: f32) -> [f32; 4] {
         let center = state.center(WrapMode::Unwrapped);
         let view_to_globe = DMat3::from_rotation_y(center.longitude() * PI / 180.0)
             * DMat3::from_rotation_x(-center.latitude() * PI / 180.0)
-            * DMat3::from_rotation_z(state.angle())
+            * DMat3::from_rotation_z(-state.bearing_rad())
             * DMat3::from_rotation_x(state.pitch())
             * DMat3::from_rotation_z(-state.roll())
             * DMat3::from_rotation_z(state.north_orientation_angle());
@@ -105,7 +105,7 @@ impl SkyPass {
         parameters: &mut PaintParameters<'_>,
         evaluated: Option<&EvaluatedSky>,
     ) {
-        let state = parameters.view;
+        let state = parameters.view();
         let viewport_size = parameters.renderable_size;
         let pixel_ratio = parameters.pixel_ratio;
         let light = parameters.light;
@@ -124,12 +124,11 @@ impl SkyPass {
 
         let sky = self.sky.get_or_insert_with(|| {
             let shader = context.shader_key(&programs::SKY, Uniforms::default(), ProjectionVariant::Mercator);
-            let depth = Depth::Layer { sub_layer: 0, mask: DepthMaskType::ReadWrite };
+            let depth = Depth::Layer { sub_layer: SubLayer::L0, mask: DepthMaskType::ReadWrite };
             fullscreen_draw(context, shader, "pos", depth)
         });
-        let horizon_distance = state.mercator_horizon() * f64::from(pixel_ratio);
-        let roll = state.roll();
-        let normal = [(-roll.sin()) as f32, roll.cos() as f32];
+        let horizon_distance = state.sky_horizon() * f64::from(pixel_ratio);
+        let normal = state.up_the_map().as_vec2().to_array();
         let horizon = [
             (f64::from(viewport_size.width) * 0.5 + f64::from(normal[0]) * horizon_distance) as f32,
             (f64::from(viewport_size.height) * 0.5 + f64::from(normal[1]) * horizon_distance) as f32,
@@ -203,7 +202,7 @@ impl SkyPass {
 mod tests {
     use approx::assert_abs_diff_eq;
     use glam::Vec3;
-    use mln_style::geo::LatLng;
+    use mln_style::geo::UnwrappedLatLng;
     use mln_style::property::evaluated::Evaluated;
     use mln_style::types::Position;
 
@@ -223,7 +222,7 @@ mod tests {
         };
         let mut state = TransformState::default();
         state.set_size(mln_style::size::Size::new(512, 512));
-        state.set_lat_lng_zoom(&LatLng::new(0.0, 0.0).unwrap(), 1.0);
+        state.set_lat_lng_zoom(&UnwrappedLatLng::new(0.0, 0.0).unwrap(), 1.0);
         state.set_north_orientation(NorthOrientation::Downwards);
         let sun = Vec3::from_slice(&sun_position(&light, state.view(), 1.0));
         assert_abs_diff_eq!(Vec3::new(-1.5, 0.0, 0.0), sun, epsilon = 1e-5);

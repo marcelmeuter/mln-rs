@@ -26,6 +26,7 @@ pub static COLOR_RELIEF: Program = Program {
         ProgramTexture::new("color_stops", Stages::Fragment),
     ],
     properties: &[],
+    defines: &[],
     sources: Sources::NONE
         .wgsl(&wgsl::COLOR_RELIEF)
         .msl(&msl::COLOR_RELIEF)

@@ -1,66 +1,32 @@
 use std::any::Any;
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::thread::ThreadId;
 use std::time::Duration;
 
-use mln_engine::exec::thread::Joined;
+use mln_engine::exec::queue::PostEffect;
+use mln_engine::target::{DemandMode, DemandOrigin, FrameResult, RingState, TargetKind};
 use mln_style::error::Error;
 use mln_style::size::Size;
 use parking_lot::Mutex;
 
-use super::{DemandGuard, RenderSessionCapabilities, RenderSessionState};
-use crate::completion::{Completion, Home, Resolver};
-use crate::frame_pacer::{FramePacer, RefreshWaiter};
+use super::{DemandGuard, RenderSessionState};
+use crate::completion::Resolver;
+use crate::frame_pacer::{FramePacer, PacingController, RefreshWaiter};
 use crate::log_target;
-use crate::map::Map;
-use crate::render::frame::{DemandMode, DemandOrigin, FrameResult};
-use crate::render::target::{DeviceLease, Driver, FrameTexture, GpuSync, Wake};
-use crate::render::worker::{self, SessionQueue, Worker};
-#[cfg(not(target_family = "wasm"))]
-use crate::runtime::DetachedSessions;
+use crate::map::MapShared;
+use crate::render::target::{DeviceLease, Driver, Wake, run_wake};
+#[cfg(target_family = "wasm")]
+use crate::render::worker;
+use crate::render::worker::{SessionQueue, Worker};
 
 /// The ID of a render session, unique in the process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct SessionId(pub(super) u64);
+pub(crate) struct SessionId(pub(crate) u64);
 
-/// A frame of a borrowed ring that the session published, and what the
-/// host waits for before it reads it.
-#[derive(Clone, Debug)]
-pub(crate) struct Published {
-    pub(crate) result: FrameResult,
-    pub(crate) sync: GpuSync,
-    pub(crate) texture: Option<FrameTexture>,
-}
-
-/// One texture of a borrowed ring.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct RingSlot {
-    /// The newest frame rendered into the texture, which the host hasn't
-    /// acquired.
-    pub(crate) frame: Option<Published>,
-    pub(crate) acquired: bool,
-    pub(crate) rendering: bool,
-    /// The host's GPU may still read the texture, so the session renders
-    /// into it no more, even when a new ring has it again, until a release
-    /// of the ring.
-    pub(crate) quarantined: bool,
-    /// The host holds an exported ring's image from before a resize, which
-    /// gave the slot a new one that never reached the host: giving the old
-    /// one up quarantines nothing.
-    pub(crate) retired: bool,
-}
-
-impl RingSlot {
-    pub(crate) fn busy(&self) -> bool {
-        self.acquired || self.rendering || self.quarantined
-    }
-}
-
-/// Work sent to a session's thread, whose completion an abandon can fail at
-/// once instead of waiting for the thread to run it.
+/// Work sent to a session's worker, whose completion an abandon or runtime
+/// stop can fail at once instead of waiting for the worker to run it.
 pub(crate) trait PendingWork: Any + Send {
     fn fail(self: Box<Self>, error: Error);
 }
@@ -71,11 +37,11 @@ impl<T: Send + 'static> PendingWork for Resolver<T> {
     }
 }
 
-/// The ID of a piece of work that waits for a session's thread.
+/// The ID of a piece of work that waits for a session's worker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct WorkId(u64);
 
-/// The state that a session's handle and its thread share.
+/// The state that a session's handle and its worker share.
 pub(crate) struct SessionState {
     pub(crate) lifecycle: RenderSessionState,
     pub(crate) released: bool,
@@ -112,29 +78,31 @@ pub(crate) struct SessionState {
     pub(crate) detach_waiters: Vec<Resolver<()>>,
     /// The completions of the releases on their way.
     pub(crate) release_waiters: Vec<Resolver<()>>,
-    /// The completions of the work that waits for the session's thread.
+    /// The completions of the work that waits for the session's worker.
     pub(super) pending: BTreeMap<WorkId, Box<dyn PendingWork>>,
     pub(super) next_work: u64,
-    /// The session's map, until the session lets go of it.
-    pub(crate) map: Option<Map>,
-    /// What the session's thread builds the renderer from, until it does:
+    /// The target's map, until the target lets go of it.
+    pub(crate) map: Option<Arc<MapShared>>,
+    /// What the session's worker builds the renderer from, until it does:
     /// an [`Init`](crate::render::worker::Init). It is boxed as `Any` so that
     /// the state names no graphics types, whose auto traits are deep to prove
     /// for every type that holds a map handle.
     pub(crate) init: Option<Box<dyn Any + Send>>,
-    /// Counts the resizes sent, which run on the map's thread before they
-    /// reach the session's.
+    /// Counts the resizes sent to the session, which run on the
+    /// map's thread before they reach the session's.
     pub(crate) resizes_sent: u64,
-    /// How many graphics objects the session's thread holds.
+    /// Resizes the map has begun. A draw must wait for the target to catch up.
+    pub(crate) resizes_started: u64,
+    /// How many graphics objects the session's worker holds.
     pub(crate) graphics_objects: u32,
-    /// Whether the session's thread keeps its graphics objects until the
+    /// Whether the session's worker keeps its graphics objects until the
     /// process exits, instead of freeing them, when the session ends.
     pub(crate) keep_graphics: bool,
     /// Whether an abandon keeps the graphics objects on any thread, as
     /// `Device::abandon_keeps_graphics` says of the session's device.
     pub(crate) abandon_keeps_graphics: bool,
-    /// The slots of a borrowed ring, and none for another target.
-    pub(crate) ring: Vec<RingSlot>,
+    /// The slots of a borrowed or exported ring, empty for another target.
+    pub(crate) ring: RingState,
     /// How many of the ring's frames the host holds.
     pub(crate) acquired_frames: u32,
     /// The ring replacements and releases on their way: no frame is
@@ -143,18 +111,31 @@ pub(crate) struct SessionState {
     pub(crate) pending_retargets: u32,
     /// How many views are open on the session's acquired frames.
     pub(crate) views: u32,
-    /// Whether the session's thread keeps graphics objects that the open
-    /// views name, which it lets go of once the last view ends.
+    /// Teardown closed admission before deciding whether to keep the target
+    /// for existing views.
+    pub(crate) views_closed: bool,
+    /// The target was retained for the last view to release. A subsequent
+    /// abandon may change `keep_graphics` after that decision.
     pub(crate) viewed_teardown: bool,
     pub(crate) frame_wake: Option<Wake>,
     pub(crate) redraw_wake: Option<Wake>,
-    /// On a core worker (where `SessionQueue` does not install a driver waker),
-    /// keeps the host's `driver_work_wake` registration alive until teardown.
+    /// A caller-driven session keeps this until it clears the queue waker,
+    /// which can outlive the other wakes while the host holds a view.
     pub(crate) driver_work_wake: Option<Wake>,
 }
 
 impl SessionState {
-    /// Keeps `resolver` until the session's thread takes it.
+    /// A core worker must finish accepted resizes before detaching. A
+    /// caller-thread driver can detach before the map replies to a resize,
+    /// since the host may be holding the runtime thread until detach ends.
+    pub(crate) fn needs_renderer(&self, driver: Driver) -> bool {
+        self.lifecycle == RenderSessionState::Attaching
+            || (driver == Driver::CoreWorker
+                && self.lifecycle == RenderSessionState::Detaching
+                && self.resizes_sent != 0)
+    }
+
+    /// Keeps `resolver` until the session's worker takes it.
     pub(super) fn register<T: Send + 'static>(&mut self, resolver: Resolver<T>) -> WorkId {
         self.next_work += 1;
         let id = WorkId(self.next_work);
@@ -173,9 +154,13 @@ impl SessionState {
     }
 
     /// Retires the host wake registrations so their user data drops during
-    /// teardown even if the caller still holds a `RenderSession` clone.
-    pub(crate) fn take_wakes(&mut self) -> (Option<Wake>, Option<Wake>, Option<Wake>) {
-        (self.frame_wake.take(), self.redraw_wake.take(), self.driver_work_wake.take())
+    /// teardown even if the caller still holds a `Map` clone.
+    pub(crate) fn take_wakes(&mut self, driver: Driver) -> (Option<Wake>, Option<Wake>, Option<Wake>) {
+        let core_wake = match driver {
+            Driver::CoreWorker => self.driver_work_wake.take(),
+            Driver::CallerThread => None,
+        };
+        (self.frame_wake.take(), self.redraw_wake.take(), core_wake)
     }
 }
 
@@ -216,48 +201,30 @@ pub(crate) enum Abandoner {
     Library,
 }
 
-/// Where a paced session is across consecutive display refreshes.
-///
-/// After demanding a frame on a refresh, the session asks the pacer for one
-/// follow-up refresh (`FollowUp`). If that refresh fires before the host's
-/// next update lands (as when host UI and the pacer share a display vsync),
-/// the session holds that refresh's unused slot as `Credit` and schedules one
-/// final refresh. The next redraw wake spends the credit immediately instead
-/// of waiting for the following refresh; if no update arrives before the final
-/// refresh, the credit expires back to `Idle` and the pacer sleeps.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PacingPhase {
-    Idle,
-    FollowUp,
-    Credit,
-}
-
 /// A session's frame pacer, and what waits for its refreshes.
 pub(crate) struct Pacing {
     pub(super) pacer: Arc<FramePacer>,
     /// The session, as the pacer calls it back. Each pacing has its own, so
     /// a refresh that an earlier pacing asked for demands nothing.
     waiter: Arc<dyn RefreshWaiter>,
-    phase: PacingPhase,
+    controller: PacingController,
 }
 
 impl Pacing {
     pub(super) fn new(pacer: Arc<FramePacer>, session: Weak<SessionShared>) -> Self {
-        Self { pacer, waiter: Arc::new(PacedSession(session)), phase: PacingPhase::Idle }
+        Self { pacer, waiter: Arc::new(PacedSession(session)), controller: PacingController::new() }
     }
 
     /// Drops any follow-up or refresh credit so the next update waits for its
     /// own refresh.
     pub(crate) fn clear(&mut self) {
-        self.phase = PacingPhase::Idle;
+        self.controller.clear();
     }
 
     /// Drops an unspent refresh credit without cancelling an already-scheduled
     /// follow-up refresh.
     pub(crate) fn clear_credit(&mut self) {
-        if self.phase == PacingPhase::Credit {
-            self.phase = PacingPhase::Idle;
-        }
+        self.controller.clear_credit();
     }
 
     /// What asks the pacer for a refresh, in place of the redraw wake.
@@ -271,15 +238,34 @@ impl Pacing {
 /// paced session's unspent refresh credit.
 pub(crate) enum RedrawAction {
     Wake(Wake),
-    Demand {
-        mode: DemandMode,
-        origin: DemandOrigin,
-        resizes: u64,
-        sequence: u64,
-        sample: u64,
-        guard: DemandGuard,
-        follow_up: Wake,
-    },
+    Demand { demand: PreparedDemand, follow_up: Wake },
+}
+
+/// A demand and the ordering markers recorded under the session lock.
+pub(crate) struct PreparedDemand {
+    pub(crate) mode: DemandMode,
+    pub(crate) origin: DemandOrigin,
+    /// How many resizes must land before this frame.
+    pub(crate) resizes: u64,
+    /// The last map command sent before the demand.
+    pub(crate) sequence: u64,
+    /// The animation sample the frame needs, or zero if none.
+    pub(crate) sample: u64,
+    _guard: DemandGuard,
+}
+
+/// A demand queues an animation sample, when needed, before the worker task.
+#[must_use]
+pub(super) struct DemandPosts {
+    sample: PostEffect,
+    demand: PostEffect,
+}
+
+impl DemandPosts {
+    pub(super) fn finish(self) {
+        self.sample.finish();
+        self.demand.finish();
+    }
 }
 
 /// A paced session, as its pacer holds it while it waits for a refresh.
@@ -296,60 +282,54 @@ impl RefreshWaiter for PacedSession {
 pub(crate) struct SessionShared {
     pub(crate) id: SessionId,
     pub(crate) driver: Driver,
-    /// The work of the thread that runs the session.
     pub(crate) queue: SessionQueue,
-    /// The thread that runs the session's work, once it is known: a core
-    /// worker's from the attach, and a caller thread's from when the host
-    /// takes the driver work.
-    pub(crate) thread: Arc<OnceLock<ThreadId>>,
-    /// The thread of the map's runtime, which runs the map's side of the
-    /// session's work.
-    pub(super) runtime_thread: ThreadId,
-    /// Where orderly `RenderSession::release` hands a core worker's OS thread
-    /// handle so the runtime thread joins it once it exits (and before orderly
-    /// `Runtime::release` completes).
-    #[cfg(not(target_family = "wasm"))]
-    pub(super) detached_sessions: DetachedSessions,
-    /// Set by the core-worker thread under `detached_sessions`'s lock once its
-    /// queue is closed and its `Worker` has dropped.
-    #[cfg(not(target_family = "wasm"))]
-    pub(super) thread_exited: Arc<AtomicBool>,
+    /// The thread that runs the session's work, once it is known: the
+    /// runtime's thread for a core worker, and the host's graphics thread for
+    /// a caller-driven session once it takes the driver work.
+    pub(crate) thread: OnceLock<ThreadId>,
     pub(crate) state: Mutex<SessionState>,
-    /// Held while the session's thread runs a task, so an abandon waits for
+    /// Held while the session's worker runs a task, so an abandon waits for
     /// the graphics work in progress.
     pub(crate) gate: Mutex<()>,
     /// The session's lease on the host's device, which an abandon revokes,
     /// since graphics objects that it keeps hold the device.
-    pub(super) lease: DeviceLease,
-    /// Held while [`RenderSession::send_then`](super::RenderSession::send_then)
-    /// sends a command and attaches its callback, and while an attach hands
-    /// its completion out, which the session's thread waits for before it
-    /// delivers results.
-    pub(super) sending: Mutex<()>,
-    /// Whether the session's thread is inside a driver call: a core worker
-    /// running a task and delivering what it sent the host, or a service of
-    /// a caller-driven session.
+    pub(crate) lease: DeviceLease,
+    /// Whether the driver is servicing the queue, including its callbacks.
     pub(crate) in_call: AtomicBool,
-    pub(super) capabilities: RenderSessionCapabilities,
-    pub(super) driver_work_taken: AtomicBool,
+    pub(super) kind: TargetKind,
+    /// Runtime service waits for the host to publish this claim. The
+    /// callback may abandon the session, so it must leave the graphics gate free.
+    pub(crate) claim_gate: Mutex<()>,
     /// Whether the driver-work wake may run: from the start of the last
     /// service until it runs.
     pub(crate) driver_armed: Arc<AtomicBool>,
-    /// The first of the map's commands that the session's work waits for,
-    /// or `u64::MAX` for none: the map tells the session's thread when it
-    /// ran a command only from that one on, so a command that no work waits
-    /// for wakes no caller's driver.
+    /// The first of the map's commands that the session's work waits for, or
+    /// `u64::MAX` for none: the map tells the session's thread when it ran a
+    /// command only from that one on, so a command that no work waits for
+    /// wakes neither a caller's driver nor a core worker.
     pub(crate) awaited_command: Arc<AtomicU64>,
-    /// In the browser, whether a caller-driven session waits for the device
+    /// In the browser, whether the session waits for the device
     /// that it asked the browser's WebGPU for: its services build nothing
     /// until the device is there, and the driver-work wake runs then.
     pub(crate) preparing: AtomicBool,
 }
 
 impl SessionShared {
-    /// A completion that the session's thread resolves.
-    pub(super) fn completion<T: Send + 'static>(&self) -> (Completion<T>, Resolver<T>) {
-        Completion::at(Home::Later(Arc::clone(&self.thread), self.runtime_thread))
+    /// Coalesce notifications until the driver has drained its queue.
+    pub(crate) fn set_driver_waker(&self, wake: impl Fn() + Send + Sync + 'static) {
+        let armed = Arc::clone(&self.driver_armed);
+        self.queue.set_waker(Some(Arc::new(move || {
+            if armed.swap(false, Ordering::SeqCst) {
+                wake();
+            }
+        })));
+    }
+
+    /// Retires the driver wake outside the queue and session locks.
+    pub(crate) fn clear_driver_waker(&self) {
+        self.queue.set_waker(None);
+        let wake = self.state.lock().driver_work_wake.take();
+        drop(wake);
     }
 
     /// The completion of the work `id`, unless an end of the session
@@ -359,6 +339,46 @@ impl SessionShared {
         work.downcast::<Resolver<T>>().ok().map(|resolver| *resolver)
     }
 
+    /// The runtime stopped before it could build or finish servicing this
+    /// session. Cancel everything it accepted, including tasks still in the
+    /// map queue, and leave a failed target available for detach or abandon.
+    pub(crate) fn runtime_stopped(&self) {
+        let mut state = self.state.lock();
+        match state.lifecycle {
+            RenderSessionState::Attaching | RenderSessionState::Attached => {
+                state.lifecycle = RenderSessionState::Failed;
+                state.failure = Some(Error::failed("the runtime stopped"));
+            }
+            RenderSessionState::Detaching => state.lifecycle = RenderSessionState::Detached,
+            _ => {}
+        }
+        self.end_without_driver(state, || Error::cancelled("the runtime stopped before the command ran"));
+    }
+
+    /// No driver will drain these tasks. A queued demand holds the session
+    /// alive and locks its state on drop, so close the queue after unlocking.
+    fn end_without_driver(&self, mut state: parking_lot::MutexGuard<'_, SessionState>, lost: impl Fn() -> Error) {
+        let waiters = state.take_waiters();
+        let map = state.map.take();
+        let wakes = state.take_wakes(self.driver);
+        let init = state.init.take();
+        drop(state);
+        #[cfg(target_family = "wasm")]
+        worker::cancel_preparing(self.id);
+        self.clear_driver_waker();
+        self.queue.close();
+        drop((wakes, init));
+        self.lease.revoke();
+        if let Some(map) = map {
+            if self.driver == Driver::CallerThread {
+                map.unbind_session(self.id).finish();
+            }
+            map.release_target_claim(self.id);
+        }
+        waiters.settle(&Ok(()), lost);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn is_released(&self) -> bool {
         self.state.lock().released
     }
@@ -375,22 +395,16 @@ impl SessionShared {
         if !wake {
             return None;
         }
-        if state.pacing.as_ref().is_some_and(|pacing| pacing.phase == PacingPhase::Credit) {
-            if let Ok((resizes, sequence, sample, guard)) = self.prepare_demand_locked(&mut state)
-                && let Some(pacing) = state.pacing.as_mut()
-            {
-                pacing.phase = PacingPhase::FollowUp;
-                return Some(RedrawAction::Demand {
-                    mode: DemandMode::IfChanged,
-                    origin: DemandOrigin::Paced,
-                    resizes,
-                    sequence,
-                    sample,
-                    guard,
-                    follow_up: pacing.request(),
-                });
-            }
-            return None;
+        if state.pacing.as_ref().is_some_and(|pacing| pacing.controller.has_credit()) {
+            let (demand, post) =
+                self.prepare_demand_locked(&mut state, DemandMode::IfChanged, DemandOrigin::Paced).ok()?;
+            let follow_up = state.pacing.as_mut().map(|pacing| {
+                pacing.controller.note_demanded();
+                pacing.request()
+            });
+            drop(state);
+            post.finish();
+            return Some(RedrawAction::Demand { demand, follow_up: follow_up? });
         }
         state.redraw_armed = false;
         match &state.pacing {
@@ -407,15 +421,13 @@ impl SessionShared {
     /// When a paced session holds an unspent refresh credit, this spends it by
     /// queuing the frame demand and returns the follow-up refresh request.
     pub(crate) fn take_redraw_wake(self: &Arc<Self>) -> Option<Wake> {
-        with_unlocked_wakes(|| match self.take_redraw_action()? {
+        match self.take_redraw_action()? {
             RedrawAction::Wake(wake) => Some(wake),
-            RedrawAction::Demand { mode, origin, resizes, sequence, sample, guard, follow_up } => {
-                worker::post(&self.queue, move |worker, outbox| {
-                    worker.demand(mode, origin, resizes, sequence, sample, guard, outbox);
-                });
+            RedrawAction::Demand { demand, follow_up } => {
+                self.queue.post(move |worker, turn| worker.demand(demand, turn));
                 Some(follow_up)
             }
-        })
+        }
     }
 
     /// Records a demand against the session's state and returns its ordering
@@ -423,239 +435,174 @@ impl SessionShared {
     fn prepare_demand_locked(
         self: &Arc<Self>,
         state: &mut SessionState,
-    ) -> Result<(u64, u64, u64, DemandGuard), Error> {
+        mode: DemandMode,
+        origin: DemandOrigin,
+    ) -> Result<(PreparedDemand, PostEffect), Error> {
         check_usable(state)?;
-        if !state.ring.is_empty() && state.ring.iter().all(|slot| slot.quarantined) {
+        if state.ring.all_quarantined() {
             return Err(Error::invalid_state(
                 "every texture of the ring is quarantined: give the session new textures",
             ));
         }
-        let resizes = state.resizes_sent;
-        let (sequence, sample) = state.map.as_ref().map_or((0, 0), |map| (map.sent_sequence(), map.frame_demanded()));
+        let sequence = state.map.as_ref().map_or(0, |map| map.sent_sequence());
+        let (sample, post) = state.map.as_ref().map_or((0, PostEffect::empty()), |map| map.frame_demanded());
         state.redraw_armed = true;
         state.pending_demands += 1;
-        Ok((resizes, sequence, sample, DemandGuard(Arc::clone(self))))
+        let demand = PreparedDemand {
+            mode,
+            origin,
+            resizes: state.resizes_sent,
+            sequence,
+            sample,
+            _guard: DemandGuard(Arc::clone(self)),
+        };
+        Ok((demand, post))
     }
 
-    /// Sends a demand of `origin` in `mode` to the session's thread. The
+    /// Sends a demand of `origin` in `mode` to the session's worker. The
     /// state is locked.
     pub(super) fn demand_locked(
         self: &Arc<Self>,
         state: &mut SessionState,
         mode: DemandMode,
         origin: DemandOrigin,
-    ) -> Result<(), Error> {
-        let (resizes, sequence, sample, guard) = self.prepare_demand_locked(state)?;
-        worker::post(&self.queue, move |worker, outbox| {
-            worker.demand(mode, origin, resizes, sequence, sample, guard, outbox);
-        });
-        Ok(())
+    ) -> Result<DemandPosts, Error> {
+        let (demand, sample) = self.prepare_demand_locked(state, mode, origin)?;
+        let demand = self.queue.post_deferred(move |worker, turn| worker.demand(demand, turn));
+        Ok(DemandPosts { sample, demand })
     }
 
     /// Demands the frame that the map has to draw at `waiter`'s refresh,
     /// unless a demand came first or `waiter`'s pacing ended.
     fn demand_paced(self: &Arc<Self>, waiter: &PacedSession) {
-        with_unlocked_wakes(|| {
-            let next_refresh = {
-                let mut state = self.state.lock();
-                let current = state
-                    .pacing
-                    .as_ref()
-                    .is_some_and(|pacing| core::ptr::addr_eq(Arc::as_ptr(&pacing.waiter), core::ptr::from_ref(waiter)));
-                if !current {
-                    return;
-                }
-                if state.redraw_armed || !state.has_target {
-                    let has_target = state.has_target;
-                    let Some(pacing) = state.pacing.as_mut() else { return };
-                    match pacing.phase {
-                        PacingPhase::FollowUp if has_target => {
-                            pacing.phase = PacingPhase::Credit;
-                            Some(pacing.request())
-                        }
-                        PacingPhase::FollowUp | PacingPhase::Credit | PacingPhase::Idle => {
-                            pacing.phase = PacingPhase::Idle;
-                            None
-                        }
-                    }
-                } else if self.demand_locked(&mut state, DemandMode::IfChanged, DemandOrigin::Paced).is_ok()
-                    && let Some(pacing) = state.pacing.as_mut()
-                {
-                    pacing.phase = PacingPhase::FollowUp;
-                    Some(pacing.request())
-                } else {
-                    state.redraw_armed = true;
-                    None
-                }
-            };
-            if let Some(request) = next_refresh {
-                request();
-            }
-        });
-    }
-
-    /// Starts a detach on the session's thread, after the work sent before.
-    /// The state is locked, and the session usable or failed.
-    pub(super) fn start_detach(&self, state: &mut SessionState) {
-        state.lifecycle = RenderSessionState::Detaching;
-        worker::post(&self.queue, Worker::detach);
-    }
-
-    /// Releases the session without waiting: it detaches, unless it is
-    /// detached or abandoned already, and every call on it fails after. A
-    /// caller-driven session that isn't attached, or whose map was released,
-    /// is abandoned instead, so the release doesn't wait for the host to
-    /// service it.
-    pub(super) fn dispose(self: &Arc<Self>, done: Option<Resolver<()>>) -> Result<(), Error> {
-        with_unlocked_wakes(|| self.dispose_locked(done, None, false))
-    }
-
-    /// Orderly release: rejects while the host holds acquired frames, and
-    /// hands a core worker's thread handle to the runtime so `Runtime::release`
-    /// joins it before completing.
-    pub(super) fn release(self: &Arc<Self>, done: Resolver<()>, thread_end: Option<&Arc<Joined>>) -> Result<(), Error> {
-        with_unlocked_wakes(|| self.dispose_locked(Some(done), thread_end, true))
-    }
-
-    /// Releases the session without waiting and without graphics calls past
-    /// the one in progress: a session that hasn't ended is abandoned, and
-    /// keeps its graphics objects until the process exits.
-    pub(super) fn dispose_keeping_graphics(&self) -> Result<(), Error> {
-        with_unlocked_wakes(|| {
-            {
-                let mut state = self.state.lock();
-                if state.released {
-                    return Err(released());
-                }
-                state.released = true;
-                state.pacing = None;
-                state.keep_graphics = true;
-                if matches!(state.lifecycle, RenderSessionState::Detached | RenderSessionState::Abandoned) {
-                    return Ok(());
-                }
-            }
-            if self.abandon_locked(Abandoner::Library, true).is_err() {
-                // Only the session's own work could hold the gate here: the
-                // session detaches after it, keeping its graphics objects.
-                let mut state = self.state.lock();
-                if !matches!(
-                    state.lifecycle,
-                    RenderSessionState::Detaching | RenderSessionState::Detached | RenderSessionState::Abandoned
-                ) {
-                    self.start_detach(&mut state);
-                }
-            }
-            Ok(())
-        })
-    }
-
-    fn dispose_locked(
-        self: &Arc<Self>,
-        done: Option<Resolver<()>>,
-        thread_end: Option<&Arc<Joined>>,
-        check_frames: bool,
-    ) -> Result<(), Error> {
         let mut state = self.state.lock();
-        if state.released {
-            return Err(released());
+        let current = state
+            .pacing
+            .as_ref()
+            .is_some_and(|pacing| core::ptr::addr_eq(Arc::as_ptr(&pacing.waiter), core::ptr::from_ref(waiter)));
+        if !current {
+            return;
         }
+        let has_target = state.has_target;
+        let (next_refresh, posts) = if state.redraw_armed || !has_target {
+            let Some(pacing) = state.pacing.as_mut() else { return };
+            (pacing.controller.note_quiet_refresh(has_target).then(|| pacing.request()), None)
+        } else if let Ok(posts) = self.demand_locked(&mut state, DemandMode::IfChanged, DemandOrigin::Paced) {
+            let request = state.pacing.as_mut().map(|pacing| {
+                pacing.controller.note_demanded();
+                pacing.request()
+            });
+            (request, Some(posts))
+        } else {
+            state.redraw_armed = true;
+            return;
+        };
+        drop(state);
+        if let Some(request) = next_refresh {
+            run_wake(request);
+        }
+        if let Some(posts) = posts {
+            posts.finish();
+        }
+    }
+
+    /// Starts a detach on the session's worker, after the work sent before.
+    /// The state is locked, and the session usable or failed.
+    pub(super) fn start_detach(&self, mut state: parking_lot::MutexGuard<'_, SessionState>) {
+        if self.thread.get().is_none() {
+            state.lifecycle = RenderSessionState::Detached;
+            return self
+                .end_without_driver(state, || Error::target_lost("the render session ended before it attached"));
+        }
+        state.lifecycle = RenderSessionState::Detaching;
+        if state.map.is_none() {
+            drop(state);
+            return self.runtime_stopped();
+        }
+        #[cfg(target_family = "wasm")]
+        worker::cancel_preparing(self.id);
+        let resizes = state.resizes_sent;
+        let post = match self.driver {
+            Driver::CoreWorker => self.queue.post_deferred(move |worker, turn| {
+                worker.after_earlier_work(resizes, |worker, _, turn| worker.detach(turn), turn);
+            }),
+            // The host may be holding the runtime thread until detach completes.
+            Driver::CallerThread => self.queue.post_deferred(Worker::detach),
+        };
+        drop(state);
+        post.finish();
+    }
+
+    /// Releases the target without waiting: it detaches, unless it is
+    /// detached or abandoned already, and every call on it fails after.
+    pub(crate) fn dispose(self: &Arc<Self>, done: Option<Resolver<()>>) -> Result<(), Error> {
+        {
+            let mut state = self.state.lock();
+            if state.released {
+                return Err(released());
+            }
+            state.released = true;
+            state.pacing = None;
+        }
+        self.finish_release_for_map(done, true, false);
+        Ok(())
+    }
+
+    /// Atomically checks that orderly release is allowed (no acquired frames
+    /// held when `check_frames` is true) and marks the target as released so no
+    /// concurrent `acquire_frame()` can race between checking and teardown.
+    pub(crate) fn reserve_for_map_release(&self, check_frames: bool, keep_graphics: bool) -> Result<(), Error> {
+        let mut state = self.state.lock();
         if check_frames
             && matches!(state.lifecycle, RenderSessionState::Attaching | RenderSessionState::Attached)
             && state.acquired_frames != 0
         {
-            return Err(Error::invalid_state("release every acquired frame before the session is released"));
+            return Err(Error::invalid_state("release every acquired frame before the map is released"));
         }
         state.released = true;
         state.pacing = None;
-        #[cfg(not(target_family = "wasm"))]
-        if done.is_some()
-            && let Some(thread) = thread_end
-        {
-            if self.driver == Driver::CoreWorker && state.views == 0 {
-                if let Some(handle) = thread.take() {
-                    self.detached_sessions.track(handle, &self.thread_exited);
-                }
-            } else {
-                thread.detach();
-            }
+        if keep_graphics {
+            state.keep_graphics = true;
         }
-        #[cfg(target_family = "wasm")]
-        let _ = thread_end;
-        // A released map waits for no service of its session's detach.
-        let map_released = state.map.as_ref().is_some_and(Map::is_released);
-        match state.lifecycle {
-            RenderSessionState::Detached | RenderSessionState::Abandoned => {
-                drop(state);
-                self.queue.set_waker(None);
-                if let Some(done) = done {
-                    done.resolve(Ok(()));
-                }
-                return Ok(());
-            }
-            RenderSessionState::Detaching => {}
-            RenderSessionState::Attaching | RenderSessionState::Failed if self.driver == Driver::CallerThread => {
-                state.release_waiters.extend(done);
-                drop(state);
-                self.abandon_or_detach();
-                return Ok(());
-            }
-            RenderSessionState::Attached if self.driver == Driver::CallerThread && map_released => {
-                state.release_waiters.extend(done);
-                drop(state);
-                self.abandon_or_detach();
-                return Ok(());
-            }
-            RenderSessionState::Attaching | RenderSessionState::Attached | RenderSessionState::Failed => {
-                self.start_detach(&mut state);
-            }
-        }
-        state.release_waiters.extend(done);
         Ok(())
     }
 
-    /// Abandons the released session, or detaches it when its own work
-    /// holds the gate, which only it could here.
-    fn abandon_or_detach(&self) {
-        if self.abandon(Abandoner::Library).is_err() {
-            let mut state = self.state.lock();
-            if state.lifecycle != RenderSessionState::Abandoned {
-                self.start_detach(&mut state);
+    /// Completes teardown of a target already marked released.
+    pub(crate) fn finish_release_for_map(
+        self: &Arc<Self>,
+        done: Option<Resolver<()>>,
+        force_abandon_caller: bool,
+        keep_graphics: bool,
+    ) {
+        let mut state = self.state.lock();
+        if matches!(state.lifecycle, RenderSessionState::Detached | RenderSessionState::Abandoned) {
+            drop(state);
+            if !keep_graphics && self.driver == Driver::CallerThread {
+                self.clear_driver_waker();
             }
+            if let Some(done) = done {
+                done.resolve(Ok(()));
+            }
+            return;
         }
-    }
-
-    /// Stops the session at once, as [`RenderSession::abandon`](super::RenderSession::abandon)
-    /// documents, and returns how many graphics objects it keeps. The library
-    /// may abandon a released session too.
-    pub(crate) fn abandon(&self, by: Abandoner) -> Result<u32, Error> {
-        with_unlocked_wakes(|| self.abandon_locked(by, false))
-    }
-
-    /// Waits for a [`RenderSession::send_then`](super::RenderSession::send_then)
-    /// in progress to attach its callback. The session's thread calls it before
-    /// it delivers what it sent the host, so that a command's result reaches
-    /// the callback there, inside the driver call.
-    pub(crate) fn wait_for_senders(&self) {
-        drop(self.sending.lock());
-    }
-
-    /// Takes the sending lock, which the session's thread waits for before
-    /// it delivers results, unless this thread holds it already: a send
-    /// inside another, such as from a completion that a release settles at
-    /// once on this thread, is delivered after the outer one too.
-    pub(super) fn hold_sending(&self) -> Option<Sending<'_>> {
-        if with_sending(|sending| sending.contains(&self.id)) {
-            return None;
+        state.release_waiters.extend(done);
+        let abandon_caller = self.driver == Driver::CallerThread
+            && (force_abandon_caller
+                || matches!(state.lifecycle, RenderSessionState::Attaching | RenderSessionState::Failed));
+        if keep_graphics || abandon_caller {
+            drop(state);
+            // A driver call on this thread may hold the gate. Detach instead.
+            if self.abandon(Abandoner::Library, keep_graphics).is_ok() {
+                return;
+            }
+            state = self.state.lock();
         }
-        let guard = self.sending.lock();
-        with_sending(|sending| sending.push(self.id));
-        Some(Sending { id: self.id, _guard: guard })
-    }
-
-    /// Marks the session's thread as inside a driver call until the guard
-    /// drops.
-    pub(crate) fn enter_call(&self) -> InCall<'_> {
-        InCall { shared: self, previous: self.in_call.swap(true, Ordering::SeqCst) }
+        if !matches!(
+            state.lifecycle,
+            RenderSessionState::Detaching | RenderSessionState::Detached | RenderSessionState::Abandoned
+        ) {
+            self.start_detach(state);
+        }
     }
 
     /// Abandons the session, which keeps its graphics objects until the
@@ -664,11 +611,12 @@ impl SessionShared {
     /// A driver call can't be waited for on its own thread, where the
     /// session's callbacks run inside it, and a host's service on another
     /// thread is the host's to end, so either is busy. A core worker's call
-    /// on another thread is waited for. A caller-driven session that is
-    /// abandoned off its thread keeps its graphics objects, which only its
-    /// thread may free: once this returns, the host may destroy what they
-    /// were made on.
-    pub(super) fn abandon_locked(&self, by: Abandoner, keep_graphics: bool) -> Result<u32, Error> {
+    /// on another thread is waited for. An unbuilt core-worker session skips
+    /// the teardown wait because it has created no graphics objects.
+    /// A caller-driven session abandoned off its thread keeps its graphics
+    /// objects, which only its thread may free. Once this returns, the host
+    /// may destroy what they were made on.
+    pub(crate) fn abandon(&self, by: Abandoner, keep_graphics: bool) -> Result<u32, Error> {
         let on_driver = self.thread.get() == Some(&std::thread::current().id());
         if self.in_call.load(Ordering::SeqCst) {
             if on_driver {
@@ -684,7 +632,7 @@ impl SessionShared {
         } else {
             self.gate.lock()
         };
-        let (waiters, map, wakes, kept) = {
+        let (waiters, map, wakes, kept, unbuilt) = {
             let mut state = self.state.lock();
             if by == Abandoner::Host && state.released {
                 return Err(released());
@@ -705,43 +653,44 @@ impl SessionShared {
                 return Err(Error::busy("a view is open on one of the render session's acquired frames"));
             }
             state.lifecycle = RenderSessionState::Abandoned;
+            if self.thread.get().is_none() {
+                drop(gate);
+                self.end_without_driver(state, || Error::target_lost("the render session was abandoned"));
+                return Ok(0);
+            }
             state.keep_graphics |= keep_graphics || off_thread || state.abandon_keeps_graphics;
             let kept = if state.keep_graphics { state.graphics_objects } else { 0 };
-            (state.take_waiters(), state.map.take(), state.take_wakes(), kept)
+            (state.take_waiters(), state.map.take(), state.take_wakes(self.driver), kept, state.init.is_some())
         };
-        match &map {
-            // The map unbinds the session before another can attach.
-            Some(map) => {
-                map.unbind_session_then(self.id, self.queue.clone(), Worker::finish);
-                map.release_session_claim(self.id);
-            }
-            None => worker::post(&self.queue, Worker::finish),
-        }
-        // A core worker lets go of its graphics objects at its next task,
-        // which runs before this returns: the host may destroy what they were
-        // made on once it does.
-        // In the browser the session's queue runs on this thread, which runs
-        // that task here instead, unless it is inside the session's work.
         #[cfg(target_family = "wasm")]
-        let run_now = self.driver == Driver::CoreWorker
-            && !self.in_call.load(Ordering::SeqCst)
-            && !with_sending(|sending| sending.contains(&self.id));
-        let torn_down = (self.driver == Driver::CoreWorker && !on_driver).then(|| {
-            let (sender, receiver) = std::sync::mpsc::sync_channel::<()>(1);
-            worker::post(&self.queue, move |_, _| {
-                let _ = sender.send(());
-            });
-            receiver
+        worker::cancel_preparing(self.id);
+        // Order unbinding before another attachment can claim the map.
+        let unbind = map.as_ref().map(|map| map.unbind_session(self.id));
+        // An unbuilt worker skips graphics. Its thread may be waiting for
+        // the very claim callback that is abandoning this target.
+        let (sender, torn_down) = if self.driver == Driver::CoreWorker && !on_driver && !unbuilt {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let post = self.queue.post_deferred(move |worker, outbox| {
+            worker.finish(outbox);
+            if let Some(sender) = sender {
+                outbox.push(move || drop(sender));
+            }
         });
         drop(gate);
-        if let Some(receiver) = torn_down {
-            // A worker that ended drops the task, and the sender with it.
-            let _ = receiver.recv();
+        if let Some(unbind) = unbind {
+            unbind.finish();
         }
-        #[cfg(target_family = "wasm")]
-        if run_now {
-            worker::post(&self.queue, |_, _| {});
-            crate::web::run_session_now(self.id);
+        if let Some(map) = &map {
+            map.release_target_claim(self.id);
+        }
+        post.finish();
+        if let Some(receiver) = torn_down {
+            // Closing the queue also drops the sender if the runtime failed.
+            let _ = receiver.recv();
         }
         // Off the session's thread, the session makes no more graphics
         // calls: a core worker tore down above, and a caller-driven session
@@ -767,25 +716,12 @@ impl SessionShared {
         }
         let lost = || Error::target_lost("the render session was abandoned");
         drop(wakes);
-        if by == Abandoner::Library {
-            self.queue.set_waker(None);
+        if by == Abandoner::Library && self.driver == Driver::CallerThread {
+            self.clear_driver_waker();
         }
         drop(map);
         waiters.settle(&Err(lost()), lost);
         Ok(kept)
-    }
-}
-
-/// Marks a session's thread as inside a driver call, as
-/// [`SessionShared::enter_call`] does.
-pub(crate) struct InCall<'a> {
-    shared: &'a SessionShared,
-    previous: bool,
-}
-
-impl Drop for InCall<'_> {
-    fn drop(&mut self) {
-        self.shared.in_call.store(self.previous, Ordering::SeqCst);
     }
 }
 
@@ -807,72 +743,5 @@ pub(super) fn check_usable(state: &SessionState) -> Result<(), Error> {
         RenderSessionState::Detaching | RenderSessionState::Detached | RenderSessionState::Abandoned => {
             Err(Error::invalid_state("the render session is not attached: it was detached or abandoned"))
         }
-    }
-}
-
-thread_local! {
-    /// The driver wakes that this thread's posts asked for during a handle
-    /// call, which may hold the session's locks.
-    static DEFERRED_WAKES: Cell<Option<Vec<Wake>>> = const { Cell::new(None) };
-    /// The sessions whose sending lock this thread holds.
-    static SENDING: Cell<Vec<SessionId>> = const { Cell::new(Vec::new()) };
-}
-
-fn with_sending<R>(f: impl FnOnce(&mut Vec<SessionId>) -> R) -> R {
-    SENDING.with(|sending| {
-        let mut ids = sending.take();
-        let result = f(&mut ids);
-        sending.set(ids);
-        result
-    })
-}
-
-/// A session's sending lock, which [`SessionShared::hold_sending`] took.
-pub(super) struct Sending<'a> {
-    id: SessionId,
-    _guard: parking_lot::MutexGuard<'a, ()>,
-}
-
-impl Drop for Sending<'_> {
-    fn drop(&mut self) {
-        with_sending(|sending| sending.retain(|id| *id != self.id));
-    }
-}
-
-/// Runs `call`, which may post to a session's queue with the session's locks
-/// held, then the driver wakes that its posts asked for, with nothing locked.
-pub(super) fn with_unlocked_wakes<R>(call: impl FnOnce() -> R) -> R {
-    let outer = DEFERRED_WAKES.with(|deferred| deferred.replace(Some(Vec::new())));
-    let result = call();
-    let wakes = DEFERRED_WAKES.with(|deferred| {
-        let wakes = deferred.take().unwrap_or_default();
-        match outer {
-            // The outer call runs them.
-            Some(mut outer) => {
-                outer.extend(wakes);
-                deferred.set(Some(outer));
-                Vec::new()
-            }
-            None => wakes,
-        }
-    });
-    for wake in wakes {
-        wake();
-    }
-    result
-}
-
-/// Runs `wake` now, or once the handle call on this thread returns.
-pub(super) fn wake_unlocked(wake: &Wake) {
-    let deferred = DEFERRED_WAKES.with(|deferred| match deferred.take() {
-        Some(mut wakes) => {
-            wakes.push(Arc::clone(wake));
-            deferred.set(Some(wakes));
-            true
-        }
-        None => false,
-    });
-    if !deferred {
-        wake();
     }
 }

@@ -43,10 +43,9 @@ use crate::text::glyph::{GlyphID, GlyphPositions};
 use crate::text::glyph_store::{GlyphRanges, ShapeResults};
 use crate::text::tagged_string::font_stack_hash;
 use crate::tile::feature::Feature;
-use crate::tile::{OverscaledTileID, TileData};
+use crate::tile::{DataTileID, OverscaledTileID};
 use crate::tile_store::dem::DemContents;
-use crate::tile_store::raster::{Masking, RasterContents};
-use crate::tile_store::tile_mask::TileMask;
+use crate::tile_store::raster::RasterContents;
 
 /// A layout's buckets, each once, and the bucket of each layer it laid out,
 /// with the values it laid the layer out with. The layers of a layout group
@@ -99,7 +98,7 @@ impl LayoutBuckets {
     /// `hold` makes for the bucket's layer type.
     pub(crate) fn hold_resources(
         &mut self,
-        mut hold: impl FnMut(&'static DynamicLayerType, &[DrawResourceRef]) -> HeldResources,
+        mut hold: impl FnMut(&DynamicLayerType, &[DrawResourceRef]) -> HeldResources,
     ) {
         for laid in &self.laid {
             let Some(bucket) = dynamic_bucket_mut(&mut *self.buckets[laid.bucket]) else { continue };
@@ -204,11 +203,6 @@ impl LayoutBuckets {
     }
 
     /// The bucket at `index`, as [`ErasedLayerBucket::bucket_index`] gives it.
-    pub(crate) fn bucket_mut(&mut self, index: usize) -> Option<&mut dyn ErasedBucket> {
-        Some(&mut **self.buckets.get_mut(index)?)
-    }
-
-    /// The bucket at `index`, as [`ErasedLayerBucket::bucket_index`] gives it.
     pub(crate) fn bucket(&self, index: usize) -> Option<&dyn ErasedBucket> {
         Some(&**self.buckets.get(index)?)
     }
@@ -220,25 +214,6 @@ impl LayoutBuckets {
 
     pub(crate) fn buckets_mut(&mut self) -> impl Iterator<Item = &mut dyn ErasedBucket> + '_ {
         self.buckets.iter_mut().map(|bucket| &mut **bucket)
-    }
-
-    /// A copy of the layers that `keep` keeps, and of their buckets.
-    pub(crate) fn copy_where(&self, mut keep: impl FnMut(&Arc<dyn ErasedEvaluatedLayer>) -> bool) -> Self {
-        let mut copy = LayoutBuckets::with_capacity(self.laid.len());
-        let mut copied: Vec<Option<usize>> = vec![None; self.buckets.len()];
-        for (id, &index) in &self.layers {
-            let laid = &self.laid[index];
-            if !keep(&laid.layer) {
-                continue;
-            }
-            let bucket = *copied[laid.bucket].get_or_insert_with(|| {
-                copy.buckets.push(self.buckets[laid.bucket].clone_bucket());
-                copy.buckets.len() - 1
-            });
-            copy.laid.push(LaidLayer { bucket, layer: Arc::clone(&laid.layer) });
-            copy.layers.insert(id.clone(), copy.laid.len() - 1);
-        }
-        copy
     }
 }
 
@@ -261,7 +236,7 @@ impl LayoutResult {
     #[inline]
     pub(crate) fn layer_bucket(&self, layer_impl: &dyn ErasedLayerStyle) -> Option<ErasedLayerBucket<'_>> {
         let result = self.layer_render_data.get(&layer_impl.base().id)?;
-        if result.layer.style().info().name != layer_impl.info().name {
+        if result.layer.style().type_name() != layer_impl.type_name() {
             return None;
         }
         Some(result)
@@ -464,9 +439,6 @@ pub struct GeometryContents {
     /// The buckets, and the feature index, which holds the data the layout
     /// was built from.
     pub(crate) result: LayoutResult,
-    /// The tileset has no tile here: the tile lays out without data but
-    /// isn't renderable, so a tile of another zoom level draws in its place.
-    pub(crate) missing: bool,
     /// What its glyphs and images resolved to, with the leases on their bins.
     pub(crate) answer: Answer,
     /// What the layout used and asked for.
@@ -487,7 +459,7 @@ pub struct GeometryContents {
 /// change ([`PaintBinders::repaint`](crate::layer::binders::PaintBinders::repaint)):
 /// the tile, the world square, and its source's feature states.
 pub(crate) struct RepaintPlace<'a> {
-    pub(crate) tile: &'a OverscaledTileID,
+    pub(crate) tile: &'a DataTileID,
     pub(crate) world: &'a WorldMapping,
     pub(crate) states: &'a LayerFeatureStates,
 }
@@ -516,13 +488,12 @@ pub(crate) struct RenderedFeatureQuery<'a> {
 }
 
 impl GeometryContents {
-    pub(crate) fn new(result: LayoutResult, missing: bool, answer: Answer, deps: Dependencies) -> Self {
+    pub(crate) fn new(result: LayoutResult, answer: Answer, deps: Dependencies) -> Self {
         let textures = answer.atlases.as_ref().map_or_else(TileAtlasTextures::default, |atlases| {
             TileAtlasTextures::new(atlases.glyphs.page(), atlases.images.page())
         });
         GeometryContents {
             result,
-            missing,
             answer,
             deps: Rc::new(deps),
             textures,
@@ -543,12 +514,11 @@ impl GeometryContents {
 
     /// Readies the buckets that are new or changed since their last upload
     /// for the tile's draws ([`ErasedBucket::upload`]), moving their geometry
-    /// into `context`'s stores, where `copies`, the geometry of the tile's other
-    /// world copies, hasn't some of it.
-    pub(crate) fn upload(&mut self, copies: &[&BucketGeometry], context: &mut Context) {
+    /// into `context`'s stores.
+    pub(crate) fn upload(&mut self, context: &mut Context) {
         for bucket in self.result.layer_render_data.buckets_mut() {
             if bucket.needs_upload() {
-                bucket.upload(&mut self.bucket_geometry, copies, context);
+                bucket.upload(&mut self.bucket_geometry, context);
             }
         }
         self.bucket_geometry.shrink();
@@ -644,7 +614,7 @@ impl GeometryContents {
     /// longitude/latitude as `world`, the map's mapping, gives them.
     pub(crate) fn query_source_features(
         &self,
-        id: &OverscaledTileID,
+        id: &DataTileID,
         result: &mut Vec<Feature>,
         options: &SourceQueryOptions,
         global_state: Option<&GlobalStateMap>,
@@ -653,7 +623,7 @@ impl GeometryContents {
         let Some(data) = self.result.feature_index.data() else {
             return Ok(());
         };
-        if matches!(data, TileData::Features(_)) {
+        if matches!(data, crate::tile::TileData::Features(_) | crate::tile::TileData::Parts(_)) {
             // Ignore the source layer: there is only one.
             if let Some(layer) = data.layer("")? {
                 query_layer_source_features(&layer, result, options, global_state, id, world)?;
@@ -679,39 +649,35 @@ impl GeometryContents {
     }
 }
 
-/// What a tile draws.
+/// What a tile draws. Every variant is renderable; a non-renderable tile has
+/// `Tile::shown == None`.
 pub(crate) enum Contents {
     Geometry(Box<GeometryContents>),
     /// A raster tile's image.
     Raster(RasterContents),
     /// A raster-dem tile's DEM.
     Dem(DemContents),
-    /// A raster tile without data: it draws nothing in its place.
+    /// A tile without data (empty geometry, raster, or raster-dem): it draws
+    /// nothing in its place.
     Empty,
 }
 
 impl Contents {
-    /// Whether the tile draws these contents, rather than a tile of another
-    /// zoom level in their place.
-    pub(crate) fn is_renderable(&self) -> bool {
-        match self {
-            Contents::Geometry(contents) => !contents.missing,
-            Contents::Raster(_) | Contents::Dem(_) | Contents::Empty => true,
-        }
-    }
-
     /// The bucket or the raster or raster-dem contents that these contents
-    /// show at `place`, with the generations of their mask and of their
-    /// DEM's border.
-    pub(crate) fn stamp(&self, place: ViewPlace) -> Option<(SimpleIdentity, [u64; 2])> {
+    /// show at `place`, with their active mask stamp and DEM border generation.
+    pub(crate) fn stamp(
+        &self,
+        place: ViewPlace,
+        mask: &crate::tile_store::tile_mask::TileMask,
+    ) -> Option<(SimpleIdentity, [u64; 2])> {
         match (self, place) {
             (Contents::Geometry(contents), ViewPlace::Laid(index)) => {
                 let bucket = contents.result.layer_render_data.laid(index)?.bucket;
                 let resources = dynamic_bucket(bucket).map_or(0, |bucket| bucket.held.revision());
                 Some((bucket.id(), [resources, 0]))
             }
-            (Contents::Raster(raster), ViewPlace::Own) => Some(raster.stamp()),
-            (Contents::Dem(dem), ViewPlace::Own) => Some(dem.stamp()),
+            (Contents::Raster(raster), ViewPlace::Own) => Some(raster.stamp(mask)),
+            (Contents::Dem(dem), ViewPlace::Own) => Some(dem.stamp(mask)),
             _ => None,
         }
     }
@@ -727,39 +693,6 @@ impl Contents {
         match self {
             Contents::Geometry(contents) => Some(contents),
             Contents::Raster(_) | Contents::Dem(_) | Contents::Empty => None,
-        }
-    }
-
-    /// The parts of a raster or raster-dem tile's extent that it draws.
-    fn masking_mut(&mut self) -> Option<&mut Masking> {
-        match self {
-            Contents::Raster(raster) => Some(&mut raster.masking),
-            Contents::Dem(dem) => Some(&mut dem.masking),
-            Contents::Geometry(_) | Contents::Empty => None,
-        }
-    }
-
-    /// Whether a raster or raster-dem tile is masked: it draws the tiles its
-    /// mask keeps rather than its whole extent.
-    pub(crate) fn is_masked(&self) -> bool {
-        match self {
-            Contents::Raster(raster) => raster.masking.is_masked(),
-            Contents::Dem(dem) => dem.masking.is_masked(),
-            Contents::Geometry(_) | Contents::Empty => false,
-        }
-    }
-
-    /// Masks a raster or raster-dem tile's whole extent again, for a tile
-    /// that stops drawing, so that it draws whole until it is masked anew.
-    pub(crate) fn unmask(&mut self) {
-        if let Some(masking) = self.masking_mut() {
-            masking.unmask();
-        }
-    }
-
-    pub(crate) fn set_mask(&mut self, mask: TileMask) {
-        if let Some(masking) = self.masking_mut() {
-            masking.set(mask);
         }
     }
 
@@ -799,7 +732,7 @@ impl GeometryContents {
         let laid = &self.result.layer_render_data.laid[index];
         // A layer that changed type meanwhile isn't laid out (see
         // `layer_bucket`).
-        if laid.layer.style().info().name != layer_impl.info().name {
+        if laid.layer.style().type_name() != layer_impl.type_name() {
             return LayerUpdate::default();
         }
         let mut update = LayerUpdate { draws: true, ..LayerUpdate::default() };
@@ -889,7 +822,7 @@ pub(crate) fn query_layer_source_features(
     result: &mut Vec<Feature>,
     options: &SourceQueryOptions,
     global_state: Option<&GlobalStateMap>,
-    id: &OverscaledTileID,
+    id: &DataTileID,
     world: &WorldMapping,
 ) -> Result<(), Error> {
     for i in 0..layer.len() {

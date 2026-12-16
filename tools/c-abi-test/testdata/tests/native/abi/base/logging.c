@@ -6,7 +6,7 @@
 #include "support/test_support.h"
 
 static void restore_log_defaults(void) {
-  (void)mln_log_clear_callback(NULL);
+  (void)mln_log_set_callback(NULL, NULL);
   (void)mln_log_set_async_severity_mask(MLN_LOG_SEVERITY_FLAG_DEFAULT, NULL);
 }
 
@@ -64,9 +64,9 @@ LOG_STATE_CASE(log_callback_releases_owned_user_data) {
   TEST_ASSERT_EQUAL_INT(1, first_releases);
   TEST_ASSERT_EQUAL_INT(0, second_releases);
 
-  MLN_TEST_OK(mln_log_clear_callback(NULL));
+  MLN_TEST_OK(mln_log_set_callback(NULL, NULL));
   TEST_ASSERT_EQUAL_INT(1, second_releases);
-  MLN_TEST_OK(mln_log_clear_callback(NULL));
+  MLN_TEST_OK(mln_log_set_callback(NULL, NULL));
   TEST_ASSERT_EQUAL_INT(1, second_releases);
 }
 
@@ -78,7 +78,6 @@ LOG_STATE_CASE(a_rejected_handler_keeps_the_installed_one) {
   );
   MLN_TEST_OK(mln_log_set_callback(&installed, NULL));
 
-  MLN_TEST_INVALID(mln_log_set_callback(NULL, NULL));
   mln_log_handler undersized = log_handler(
     ignore_log_record, &rejected_releases, count_log_callback_release
   );
@@ -104,7 +103,7 @@ LOG_STATE_CASE(a_rejected_handler_keeps_the_installed_one) {
   TEST_ASSERT_EQUAL_INT(0, installed_releases);
   TEST_ASSERT_EQUAL_INT(0, rejected_releases);
 
-  MLN_TEST_OK(mln_log_clear_callback(NULL));
+  MLN_TEST_OK(mln_log_set_callback(NULL, NULL));
   TEST_ASSERT_EQUAL_INT(1, installed_releases);
   TEST_ASSERT_EQUAL_INT(0, rejected_releases);
 }
@@ -165,16 +164,18 @@ LOG_STATE_CASE(a_failed_discarded_command_logs_one_warning) {
   MLN_TEST_OK(mln_log_set_callback(&handler, NULL));
   mln_runtime runtime = mln_test_create_runtime();
   mln_map map = mln_test_create_map(runtime);
-  MLN_TEST_OK(mln_map_end_command_group(map, NULL, NULL));
+  MLN_TEST_OK(
+    mln_map_remove_style_layer(map, MLN_BUFFER_LITERAL("missing"), NULL, NULL)
+  );
   MLN_TEST_OK(mln_test_map_fence(map));
-  MLN_TEST_OK(mln_log_clear_callback(NULL));
+  MLN_TEST_OK(mln_log_set_callback(NULL, NULL));
   TEST_ASSERT_EQUAL_UINT32(1, atomic_load(&probe.warnings));
   TEST_ASSERT_EQUAL_UINT32(MLN_LOG_SEVERITY_WARNING, probe.severity);
   TEST_ASSERT_EQUAL_UINT32(MLN_LOG_EVENT_GENERAL, probe.event);
   char status[32];
   snprintf(status, sizeof(status), "status=%d", MLN_STATUS_INVALID_STATE);
   TEST_ASSERT_NOT_NULL(strstr(probe.message, status));
-  TEST_ASSERT_NOT_NULL(strstr(probe.message, "map has no open command group"));
+  TEST_ASSERT_NOT_NULL(strstr(probe.message, "style is not loaded"));
   mln_test_destroy_map(map);
   mln_test_destroy_runtime(runtime);
 }
@@ -198,7 +199,7 @@ static void clear_from_log_callback(
   reentry_probe* probe = user_data;
   if (message != NULL && strstr(message, "discarded command failed") != NULL) {
     mln_diagnostic diagnostic = {.size = sizeof(diagnostic)};
-    const mln_status status = mln_log_clear_callback(&diagnostic);
+    const mln_status status = mln_log_set_callback(NULL, &diagnostic);
     snprintf(
       probe->diagnostic, sizeof(probe->diagnostic), "%s", diagnostic.message
     );
@@ -208,7 +209,7 @@ static void clear_from_log_callback(
 
 static void clear_from_log_release(void* user_data) {
   reentry_probe* probe = user_data;
-  atomic_store(&probe->release_status, mln_log_clear_callback(NULL));
+  atomic_store(&probe->release_status, mln_log_set_callback(NULL, NULL));
 }
 
 LOG_STATE_CASE(a_log_callback_cannot_call_back_into_the_c_api) {
@@ -222,7 +223,9 @@ LOG_STATE_CASE(a_log_callback_cannot_call_back_into_the_c_api) {
   MLN_TEST_OK(mln_log_set_callback(&handler, NULL));
   mln_runtime runtime = mln_test_create_runtime();
   mln_map map = mln_test_create_map(runtime);
-  MLN_TEST_OK(mln_map_end_command_group(map, NULL, NULL));
+  MLN_TEST_OK(
+    mln_map_remove_style_layer(map, MLN_BUFFER_LITERAL("missing"), NULL, NULL)
+  );
   MLN_TEST_OK(mln_test_map_fence(map));
   mln_test_destroy_map(map);
   mln_test_destroy_runtime(runtime);
@@ -240,103 +243,91 @@ LOG_STATE_CASE(a_log_callback_cannot_call_back_into_the_c_api) {
   );
 }
 
-// The records mln_map_dump_debug_logs writes for a map whose style has no URL
-// and no source: a separator, the empty style URL, and a separator.
-static const char dump_separator[] =
-  "----------------------------------------------------------------------"
-  "----------";
-static const char dump_style_url[] = "styleURL: ";
-#define DUMP_RECORD_COUNT 3
-
 // A marker whose address differs on every thread, which tells the thread that
 // ran a callback apart from the others without a platform thread API.
 static MLN_TEST_THREAD_LOCAL char thread_marker;
 
-typedef struct dump_record {
-  uint32_t severity;
-  uint32_t event;
-  int64_t code;
-  char message[96];
-  const void* thread;
-} dump_record;
-
-typedef struct dump_probe {
-  dump_record records[DUMP_RECORD_COUNT];
+typedef struct warning_probe {
   atomic_int count;
-  atomic_int unexpected;
+  uint32_t severity;
+  const void* thread;
   const void* command_thread;
   atomic_bool command_thread_recorded;
   atomic_int count_at_completion;
   atomic_bool completed;
-} dump_probe;
+} warning_probe;
 
 // A camera command's transition-end handler identifies its runtime worker.
 static void record_command_thread(
   void* user_data, const mln_camera_transition_end* end
 ) {
-  dump_probe* probe = user_data;
+  warning_probe* probe = user_data;
   (void)end;
   probe->command_thread = &thread_marker;
   mln_test_flag_set(&probe->command_thread_recorded);
 }
 
-static bool is_dump_record(const char* message) {
-  return strcmp(message, dump_separator) == 0 ||
-         strncmp(message, dump_style_url, sizeof(dump_style_url) - 1) == 0;
-}
-
-static void record_dump(
+static void record_warning(
   void* user_data, uint32_t severity, uint32_t event, int64_t code,
   mln_buffer_view message_view
 ) {
   const char* message = message_view.data;
-  dump_probe* probe = user_data;
-  if (message == NULL || !is_dump_record(message)) {
+  (void)event;
+  (void)code;
+  warning_probe* probe = user_data;
+  if (message == NULL ||
+      strstr(message, "discarded command failed") == NULL) {
     return;
   }
-  const int index = atomic_fetch_add(&probe->count, 1);
-  if (index >= DUMP_RECORD_COUNT) {
-    atomic_fetch_add(&probe->unexpected, 1);
-  } else {
-    dump_record* record = &probe->records[index];
-    record->severity = severity;
-    record->event = event;
-    record->code = code;
-    record->thread = &thread_marker;
-    const size_t length = strlen(message) < sizeof(record->message) - 1
-                            ? strlen(message)
-                            : sizeof(record->message) - 1;
-    memcpy(record->message, message, length);
-    record->message[length] = '\0';
+  if (atomic_fetch_add(&probe->count, 1) == 0) {
+    probe->severity = severity;
+    probe->thread = &thread_marker;
   }
   mln_test_pulse();
 }
 
-static void record_dump_completion(
+static void record_fence_completion(
   void* user_data, const mln_completion_result* result
 ) {
-  dump_probe* probe = user_data;
+  warning_probe* probe = user_data;
   (void)result;
   atomic_store(&probe->count_at_completion, atomic_load(&probe->count));
   mln_test_flag_set(&probe->completed);
 }
 
+// Sends a command that fails without a completion, which logs one warning,
+// then a command whose completion records how many warnings came before it.
+static void fail_a_discarded_command(mln_map map, warning_probe* probe) {
+  MLN_TEST_OK(
+    mln_map_remove_style_layer(map, MLN_BUFFER_LITERAL("missing"), NULL, NULL)
+  );
+  const mln_completion completion = {
+    .size = sizeof(mln_completion),
+    .callback = record_fence_completion,
+    .user_data = probe,
+  };
+  MLN_TEST_OK(
+    mln_map_remove_style_layer(
+      map, MLN_BUFFER_LITERAL("missing"), &completion, NULL
+    )
+  );
+  TEST_ASSERT_TRUE(mln_test_wait_for_flag(&probe->completed));
+}
+
 // The probe must outlive a failed case: a failed wait leaves the
 // callback registered until restoring_log_state() clears it, and a late
 // record or completion still writes to the probe.
-static void dump_debug_logs(dump_probe* probe) {
+static void log_one_warning(warning_probe* probe) {
   memset(probe, 0, sizeof(*probe));
   atomic_init(&probe->count, 0);
-  atomic_init(&probe->unexpected, 0);
   atomic_init(&probe->command_thread_recorded, false);
   atomic_init(&probe->count_at_completion, -1);
   atomic_init(&probe->completed, false);
-  const mln_log_handler handler = log_handler(record_dump, probe, NULL);
+  const mln_log_handler handler = log_handler(record_warning, probe, NULL);
   MLN_TEST_OK(mln_log_set_callback(&handler, NULL));
 
   mln_runtime runtime = mln_test_create_runtime();
   mln_map map = mln_test_create_map(runtime);
-  MLN_TEST_OK(mln_test_map_set_style_json(map, mln_test_empty_style_json));
   // An empty camera command identifies the worker shared by this map's
   // commands without changing its camera or relying on a completion's thread.
   mln_camera_update update = {
@@ -351,73 +342,50 @@ static void dump_debug_logs(dump_probe* probe) {
     mln_map_update_camera(map, &update, &completion.descriptor, NULL)
   );
   TEST_ASSERT_TRUE(mln_test_wait_for_flag(&probe->command_thread_recorded));
-  const mln_completion completion = {
-    .size = sizeof(mln_completion),
-    .callback = record_dump_completion,
-    .user_data = probe,
-  };
-  MLN_TEST_OK(mln_map_dump_debug_logs(map, &completion, NULL));
-  TEST_ASSERT_TRUE(mln_test_wait_for_flag(&probe->completed));
-  TEST_ASSERT_TRUE(mln_test_wait_for_count(&probe->count, DUMP_RECORD_COUNT));
-  MLN_TEST_OK(mln_log_clear_callback(NULL));
+  fail_a_discarded_command(map, probe);
+  TEST_ASSERT_TRUE(mln_test_wait_for_count(&probe->count, 1));
+  MLN_TEST_OK(mln_log_set_callback(NULL, NULL));
 
   mln_test_destroy_map(map);
   mln_test_destroy_runtime(runtime);
 
-  TEST_ASSERT_EQUAL_INT(0, atomic_load(&probe->unexpected));
-  static const char* const expected[DUMP_RECORD_COUNT] = {
-    dump_separator, dump_style_url, dump_separator
-  };
-  for (size_t index = 0; index < DUMP_RECORD_COUNT; index += 1) {
-    const dump_record* record = &probe->records[index];
-    TEST_ASSERT_EQUAL_UINT32(MLN_LOG_SEVERITY_INFO, record->severity);
-    TEST_ASSERT_EQUAL_UINT32(MLN_LOG_EVENT_GENERAL, record->event);
-    TEST_ASSERT_EQUAL_INT64(INT64_MIN, record->code);
-    TEST_ASSERT_EQUAL_STRING(expected[index], record->message);
-  }
+  TEST_ASSERT_EQUAL_INT(1, atomic_load(&probe->count));
+  TEST_ASSERT_EQUAL_UINT32(MLN_LOG_SEVERITY_WARNING, probe->severity);
 }
 
 LOG_STATE_CASE(a_synchronous_record_arrives_on_the_logging_thread) {
   MLN_TEST_OK(
     mln_log_set_async_severity_mask(MLN_LOG_SEVERITY_FLAG_ERROR, NULL)
   );
-  static dump_probe probe;
-  dump_debug_logs(&probe);
-  TEST_ASSERT_EQUAL_INT(
-    DUMP_RECORD_COUNT, atomic_load(&probe.count_at_completion)
-  );
-  for (size_t index = 0; index < DUMP_RECORD_COUNT; index += 1) {
-    TEST_ASSERT_EQUAL_PTR(probe.command_thread, probe.records[index].thread);
-  }
+  static warning_probe probe;
+  log_one_warning(&probe);
+  TEST_ASSERT_EQUAL_INT(1, atomic_load(&probe.count_at_completion));
+  TEST_ASSERT_EQUAL_PTR(probe.command_thread, probe.thread);
 }
 
-// MapLibre delivers asynchronous records in order on its own log thread.
+// MapLibre delivers asynchronous records on its own log thread.
 LOG_STATE_CASE(an_asynchronous_record_arrives_on_the_log_thread) {
   MLN_TEST_OK(
-    mln_log_set_async_severity_mask(MLN_LOG_SEVERITY_FLAG_INFO, NULL)
+    mln_log_set_async_severity_mask(MLN_LOG_SEVERITY_FLAG_WARNING, NULL)
   );
-  static dump_probe probe;
-  dump_debug_logs(&probe);
-  const void* log_thread = probe.records[0].thread;
-  TEST_ASSERT_NOT_EQUAL(probe.command_thread, log_thread);
-  TEST_ASSERT_NOT_EQUAL(&thread_marker, log_thread);
-  for (size_t index = 1; index < DUMP_RECORD_COUNT; index += 1) {
-    TEST_ASSERT_EQUAL_PTR(log_thread, probe.records[index].thread);
-  }
+  static warning_probe probe;
+  log_one_warning(&probe);
+  TEST_ASSERT_NOT_EQUAL(probe.command_thread, probe.thread);
+  TEST_ASSERT_NOT_EQUAL(&thread_marker, probe.thread);
 }
 
 LOG_STATE_CASE(a_cleared_callback_receives_no_more_records) {
   MLN_TEST_OK(mln_log_set_async_severity_mask(0, NULL));
-  static dump_probe probe;
-  dump_debug_logs(&probe);
+  static warning_probe probe;
+  log_one_warning(&probe);
 
   mln_runtime runtime = mln_test_create_runtime();
   mln_map map = mln_test_create_map(runtime);
-  MLN_TEST_OK(mln_test_map_set_style_json(map, mln_test_empty_style_json));
-  MLN_TEST_AWAIT_OK(mln_map_dump_debug_logs(map, &completion.descriptor, NULL));
+  atomic_store(&probe.completed, false);
+  fail_a_discarded_command(map, &probe);
   mln_test_destroy_map(map);
   mln_test_destroy_runtime(runtime);
-  TEST_ASSERT_EQUAL_INT(DUMP_RECORD_COUNT, atomic_load(&probe.count));
+  TEST_ASSERT_EQUAL_INT(1, atomic_load(&probe.count));
 }
 
 MLN_TEST_GROUP {

@@ -29,11 +29,19 @@ tracing-subscriber.workspace = true
 mln_gfx.workspace = true
 mln_builtins.workspace = true
 mln_debug_overlays.workspace = true
-mln_engine = { workspace = true, features = ["font-face-shaper", "mlt"] }
-# The maps that the tests render, through the runtime's public API, on every
+# The maps that the tests render, through the engine's unified API, on every
 # backend; `testing` puts their tile workers behind the worker codec
-# (`--tile-worker-codec`).
-mln_runtime = { workspace = true, features = ["default", "webgpu", "testing"] }
+# (`--tile-worker-codec`) and holds continuous maps' frame clocks.
+mln_engine = { workspace = true, features = [
+  "font-face-shaper",
+  "mlt",
+  "metal",
+  "vulkan",
+  "d3d12",
+  "gl",
+  "webgpu",
+  "testing",
+] }
 mln_style.workspace = true
 parking_lot.workspace = true
 percent-encoding.workspace = true

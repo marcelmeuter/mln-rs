@@ -1,9 +1,12 @@
 mod camera_fit;
+mod feature_state;
 mod ground;
 mod map_events;
 mod map_snapshot;
 mod map_updates;
 mod registered_projection;
+#[cfg(all(has_any_backend, not(target_family = "wasm")))]
+mod rings;
 mod style_loader;
 mod style_members;
 mod style_sources;
@@ -11,6 +14,8 @@ mod terrain_camera;
 mod terrain_conversions;
 mod terrain_gestures;
 mod terrain_rest;
+#[cfg(not(target_family = "wasm"))]
+mod unified;
 
 use std::sync::Arc;
 

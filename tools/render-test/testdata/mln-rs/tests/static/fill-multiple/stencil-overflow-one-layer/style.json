@@ -1,0 +1,74 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "description": "One half-opaque fill of a polygon over the world, at a pitch of 60 with the tiles' level of detail shifted two zooms up, clips to 328 tiles: more than the stencil buffer has values. Each tile's polygon reaches into its neighbors by the source's buffer, so a tile that draws where another's mask is darkens the fill there.",
+      "width": 1024,
+      "height": 1024,
+      "operations": [
+        [
+          "setTileLodZoomShift",
+          2
+        ]
+      ]
+    }
+  },
+  "center": [
+    0,
+    0
+  ],
+  "zoom": 6,
+  "pitch": 60,
+  "sources": {
+    "world": {
+      "type": "geojson",
+      "buffer": 512,
+      "data": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [
+              -180,
+              -85
+            ],
+            [
+              180,
+              -85
+            ],
+            [
+              180,
+              85
+            ],
+            [
+              -180,
+              85
+            ],
+            [
+              -180,
+              -85
+            ]
+          ]
+        ]
+      }
+    }
+  },
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "white"
+      }
+    },
+    {
+      "id": "world",
+      "type": "fill",
+      "source": "world",
+      "paint": {
+        "fill-color": "#0000ff",
+        "fill-opacity": 0.5,
+        "fill-antialias": false
+      }
+    }
+  ]
+}

@@ -4,7 +4,8 @@
 
 pub mod bindings;
 pub mod block;
+#[cfg(any(feature = "glsl", feature = "glsl-es"))]
+pub mod glsl;
 pub mod layer_ubo;
 pub mod program;
-pub mod program_parameters;
 pub mod source;

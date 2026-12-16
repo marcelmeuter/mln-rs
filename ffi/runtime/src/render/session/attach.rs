@@ -1,128 +1,55 @@
-#[cfg(target_family = "wasm")]
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::thread::ThreadId;
 
-use mln_engine::exec::thread::Joined;
+use mln_engine::camera::LogicalExtent;
+use mln_engine::target::RingState;
 use mln_style::error::Error;
 use parking_lot::Mutex;
 
-use super::shared::{RingSlot, SessionId, SessionShared, SessionState, wake_unlocked, with_unlocked_wakes};
-use super::{RenderSession, RenderSessionCapabilities, RenderSessionState, SessionHandle};
-use crate::completion::Completion;
+use super::RenderSessionState;
+use super::shared::{SessionId, SessionShared, SessionState};
+use crate::completion::Reply;
 use crate::map::Map;
-use crate::render::target::{AttachOptions, Device, Driver, ExportPlan, RenderTarget, SentSurface, SyncKinds};
-use crate::render::worker::{self, Init, SessionQueue, TargetInit};
+use crate::render::target::{AttachOptions, Driver, RenderTarget, SentSurface, run_wake};
+use crate::render::worker::{Init, SessionQueue};
 
-/// Attaches a session to `map`, as [`Map::attach`] documents, and runs `then`
-/// with the session and the attach's completion before the session's thread
-/// may deliver that, as [`Map::attach_then`] documents.
-pub(crate) fn attach<R>(
+/// Attaches a render target to `map`, running `on_claim` with the attachment
+/// ID and claim sequence before a caller-driven target's driver-work wake
+/// is installed. `reply` receives the attach result once the
+/// target builds and binds to the map, and is dropped without running if this
+/// call returns `Err`.
+pub(crate) fn attach(
     map: &Map,
     target: RenderTarget,
     options: AttachOptions,
-    then: impl FnOnce(&RenderSession, Completion<()>) -> R,
-) -> Result<R, Error> {
-    // The wakes that the attach runs, such as a caller-driven session's
-    // driver-work wake, wait for the release of the session's sending lock,
-    // so a host's wake that services the session can't wait for it.
-    with_unlocked_wakes(|| attach_unlocked(map, target, options, then))
-}
-
-fn attach_unlocked<R>(
-    map: &Map,
-    target: RenderTarget,
-    options: AttachOptions,
-    then: impl FnOnce(&RenderSession, Completion<()>) -> R,
-) -> Result<R, Error> {
+    on_claim: impl FnOnce(u64, u64),
+    reply: Reply<()>,
+) -> Result<(), Error> {
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let id = SessionId(NEXT_ID.fetch_add(1, Ordering::Relaxed));
-    let mut ring = None;
-    let mut export_kind = None;
-    let (size, target) = match target {
-        RenderTarget::Offscreen { size, device } => (size, TargetInit::Offscreen(device)),
-        RenderTarget::Surface { size, surface, device } => {
-            if device.is_none() && !surface.needs_no_device() {
-                return Err(Error::invalid_argument("a surface that the host made needs the host's device"));
-            }
-            surface.check_area()?;
-            surface.check_pixel_format(device.as_ref())?;
-            (size, TargetInit::Surface { surface: SentSurface::new(surface, id), device })
-        }
-        RenderTarget::Borrowed { size, ring: borrowed, device } => {
-            let sync = device.borrowed_sync_kinds(&borrowed)?;
-            let picked = options.producer_sync_kinds.pick(sync.producer).ok_or_else(|| {
-                Error::unsupported("render target supports none of the requested producer sync kinds")
-            })?;
-            if borrowed.depth() == 0 || borrowed.physical_size().is_empty() {
-                return Err(Error::invalid_argument("a borrowed ring needs textures of a size"));
-            }
-            ring = Some((borrowed.depth(), picked, sync.consumer));
-            (size, TargetInit::Borrowed { ring: borrowed, device, producer: picked })
-        }
-        RenderTarget::Exported { size, ring: exported, device } => {
-            if exported.depth == 0 {
-                return Err(Error::invalid_argument("an exported ring needs at least one image"));
-            }
-            if exported.kinds.is_empty() {
-                return Err(Error::invalid_argument("an exported ring needs a kind of image to share"));
-            }
-            if size.is_empty() {
-                return Err(Error::invalid_argument("the target's size must not be empty"));
-            }
-            let device = match device {
-                Some(device) => device,
-                None => Device::for_exported_ring(&exported)?,
-            };
-            let ExportPlan { kind, sync } = device.export_plan(&exported)?;
-            let picked = options.producer_sync_kinds.pick(sync.producer).ok_or_else(|| {
-                Error::unsupported("render target supports none of the requested producer sync kinds")
-            })?;
-            ring = Some((exported.depth, picked, sync.consumer));
-            export_kind = Some(kind);
-            (size, TargetInit::Exported { ring: exported, device, kind, producer: picked })
-        }
-    };
-    if size.is_empty() {
-        return Err(Error::invalid_argument("the target's size must not be empty"));
-    }
-    let (target, lease) = target.lease();
-    let presentation = matches!(target, TargetInit::Surface { .. });
-    let queue = SessionQueue::default();
+    let plan = target.plan()?;
+    let size = plan.size();
+    let kind = plan.kind();
+    let (plan, lease) = plan.map_surface(SentSurface::new).lease_devices();
     let driver_armed = Arc::new(AtomicBool::new(true));
-    let driver_work_wake = if options.driver == Driver::CallerThread {
-        if let Some(wake) = options.driver_work_wake {
-            let armed = Arc::clone(&driver_armed);
-            queue.set_waker(Some(Arc::new(move || {
-                if armed.swap(false, Ordering::SeqCst) {
-                    wake_unlocked(&wake);
-                }
-            })));
-        }
-        None
-    } else {
-        options.driver_work_wake
-    };
     let scale_factor = map.scale_factor();
+    let thread = std::sync::OnceLock::new();
+    if options.driver == Driver::CoreWorker {
+        let _ = thread.set(map.runtime_thread());
+    }
     let shared = Arc::new(SessionShared {
         id,
         driver: options.driver,
-        queue: queue.clone(),
-        thread: Arc::default(),
-        runtime_thread: map.runtime_thread(),
-        #[cfg(not(target_family = "wasm"))]
-        detached_sessions: map.detached_sessions(),
-        #[cfg(not(target_family = "wasm"))]
-        thread_exited: Arc::new(AtomicBool::new(false)),
+        queue: SessionQueue::default(),
+        thread,
         state: Mutex::new(SessionState {
             lifecycle: RenderSessionState::Attaching,
             released: false,
             size,
             scale_factor,
             sent_scale_factor: scale_factor,
-            generation: 1,
+            generation: map.shared().next_target_generation(),
             frame_generation: 0,
             failure: None,
             has_target: true,
@@ -136,169 +63,92 @@ fn attach_unlocked<R>(
             release_waiters: Vec::new(),
             pending: BTreeMap::new(),
             next_work: 0,
-            map: Some(map.clone()),
+            map: Some(Arc::clone(map.shared())),
             init: Some(Box::new(Init {
-                target,
-                size,
+                plan,
                 scale_factor,
-                glyph_cache: map.glyph_cache(),
-                font_face_engine: map.font_face_engine(),
-                registry: Arc::clone(map.registry()),
-                #[cfg(target_family = "wasm")]
-                web_plugins: map.web_plugins(),
+                factory: map.renderer_factory(),
                 tile_cache_enabled: map.tile_cache_enabled(),
-                tile_worker_instances: map.tile_worker_instances(),
-                local_glyphs: map.local_glyphs(),
-                text_language: map.text_language(),
                 failure: None,
-                pool: map.pool(),
             })),
             resizes_sent: 0,
+            resizes_started: 0,
             graphics_objects: 0,
             keep_graphics: false,
             abandon_keeps_graphics: false,
-            ring: vec![RingSlot::default(); ring.map_or(0, |(depth, _, _)| depth)],
+            ring: RingState::new(kind.ring().map_or(0, |ring| ring.depth)),
             acquired_frames: 0,
             pending_retargets: 0,
             views: 0,
+            views_closed: false,
             viewed_teardown: false,
             frame_wake: options.frame_wake,
             redraw_wake: options.redraw_wake,
-            driver_work_wake,
+            driver_work_wake: options.driver_work_wake,
         }),
         gate: Mutex::new(()),
         lease,
-        capabilities: RenderSessionCapabilities {
-            driver: options.driver,
-            texture_ring_depth: ring.map_or(1, |(depth, _, _)| depth as u32),
-            frame_acquisition: ring.is_some(),
-            readback: !presentation && ring.is_none(),
-            presentation,
-            producer_sync_kind: ring.map(|(_, producer, _)| producer),
-            consumer_sync_kinds: ring.map_or(SyncKinds::NONE, |(_, _, consumer)| consumer),
-            export_kind,
-        },
-        driver_work_taken: AtomicBool::new(false),
+        kind,
+        claim_gate: Mutex::new(()),
         driver_armed,
         awaited_command: Arc::new(AtomicU64::new(u64::MAX)),
         preparing: AtomicBool::new(false),
         in_call: AtomicBool::new(false),
-        sending: Mutex::new(()),
     });
-    let (completion, resolver) = shared.completion();
-    shared.state.lock().attach = Some(resolver);
-    // Held until `then` returns: the session's thread delivers the attach's
-    // result after, inside its driver call.
-    let sending = Arc::clone(&shared);
-    let held = sending.hold_sending();
-    map.claim_session(id, Arc::downgrade(&shared))?;
-    let mut thread_end = None;
-    if options.driver == Driver::CoreWorker {
-        match start_thread(Arc::clone(&shared)) {
-            Ok((thread, end)) => {
-                let _ = shared.thread.set(thread);
-                thread_end = end.map(Arc::new);
-            }
-            Err(error) => {
-                map.release_session_claim(id);
-                return Err(error);
-            }
+    let commit = || {
+        // An unattached resize may have posted while we made the session.
+        // Read its scale under the same locks that publish this claim.
+        let scale_factor = map.scale_factor();
+        mln_engine::target::physical_size(size, scale_factor)?;
+        let mut state = shared.state.lock();
+        state.scale_factor = scale_factor;
+        state.sent_scale_factor = scale_factor;
+        if let Some(init) = state.init.as_mut().and_then(|init| init.downcast_mut::<Init>()) {
+            init.scale_factor = scale_factor;
         }
-    }
-    let session = RenderSession { handle: Arc::new(SessionHandle { shared, thread_end }) };
-    if let Err(error) = map.bind_session(id, queue, Arc::clone(&session.shared().awaited_command), size) {
-        // The map was released meanwhile: the session lets go of it. Its
-        // drop waits for its thread, which waits for the sending lock.
-        drop(held);
-        drop(session);
-        return Err(error);
-    }
+        state.attach = Some(reply.into_resolver());
+        Ok(LogicalExtent::new(size, scale_factor))
+    };
+    // Keep runtime service behind the claim callback, which can abandon
+    // the unbuilt target without taking the driver's gate.
+    let _claim = (options.driver == Driver::CoreWorker).then(|| shared.claim_gate.lock());
+    let claim_order = map.shared().claim_and_bind_session(Arc::clone(&shared), commit)?;
+    on_claim(id.0, claim_order);
+
+    #[cfg(target_family = "wasm")]
+    prepare_driver(&shared);
+
+    // The caller's first wake publishes work only after the host knows the
+    // attachment. Core drivers start when the runtime binds the session.
     if options.driver == Driver::CallerThread {
-        #[cfg(target_family = "wasm")]
-        prepare_caller_driven(session.shared());
-        // The first service builds the renderer, which is work that is ready
-        // now: this wakes the host, unless the map's first update, posted
-        // from the runtime's thread, woke it already.
-        session.shared().queue.wake();
-    }
-    let attached = then(&session, completion);
-    // Before the session, whose drop may wait for its thread, which waits
-    // for the sending lock.
-    drop(held);
-    Ok(attached)
-}
-
-/// Starts a core worker's thread, which builds the session's renderer, then
-/// runs the session's queue until the session ends.
-#[cfg(not(target_family = "wasm"))]
-fn start_thread(shared: Arc<SessionShared>) -> Result<(ThreadId, Option<Joined>), Error> {
-    struct NotifyExit(crate::runtime::DetachedSessions, Arc<AtomicBool>);
-    impl Drop for NotifyExit {
-        fn drop(&mut self) {
-            self.0.on_thread_exit(&self.1, std::thread::current().id());
+        let mut state = shared.state.lock();
+        if matches!(state.lifecycle, RenderSessionState::Detached | RenderSessionState::Abandoned) {
+            let wake = state.driver_work_wake.take();
+            drop(state);
+            drop(wake);
+        } else if let Some(wake) = &state.driver_work_wake {
+            let registered = Arc::downgrade(wake);
+            shared.set_driver_waker(move || {
+                if let Some(wake) = registered.upgrade() {
+                    run_wake(wake);
+                }
+            });
+            drop(state);
+            shared.queue.wake();
         }
     }
-    let thread = mln_engine::exec::thread::spawn("RenderSession", move || {
-        let _notify_exit = NotifyExit(shared.detached_sessions.clone(), Arc::clone(&shared.thread_exited));
-        let queue = shared.queue.clone();
-        let mut worker = None;
-        worker::build(&shared, &mut worker, &mut None);
-        // The worker holds the session from here on.
-        drop(shared);
-        queue.run(&mut worker);
-        // The session's work that comes from now on drops at once, so tasks
-        // that hold the queue can't keep it alive.
-        queue.close();
-        drop(worker);
-    })
-    .map_err(|error| Error::failed(format!("can't start the render session's thread: {error}")))?;
-    let thread_id = thread.thread().id();
-    // The thread ends by itself once the session ends.
-    Ok((thread_id, Some(Joined::new(thread))))
+    Ok(())
 }
 
-/// Runs a core worker on this thread, the browser's one, in the instance's
-/// pump: it builds the session's renderer once its device is ready, which
-/// may take the browser's WebGPU a while, then runs the session's queue until
-/// the session ends.
+/// Wake the same driver once the browser has supplied its device or
+/// restored its WebGL context.
 #[cfg(target_family = "wasm")]
-#[expect(clippy::unnecessary_wraps, reason = "the threads of other builds can fail to start")]
-fn start_thread(shared: Arc<SessionShared>) -> Result<(ThreadId, Option<Joined>), Error> {
-    let prepared = worker::prepare(&shared);
-    wasm_bindgen_futures::spawn_local(async move {
-        prepared.await;
-        let queue = shared.queue.clone();
-        let mut worker = None;
-        worker::build(&shared, &mut worker, &mut None);
-        let id = shared.id;
-        // The worker holds the session from here on.
-        drop(shared);
-        let worker = Cell::new(worker);
-        crate::web::drive_session(id, queue.clone(), move |deadline| {
-            let mut current = worker.take();
-            if let Some(deadline) = deadline {
-                crate::web::pump::run_queue(&queue, &mut current, deadline);
-            } else {
-                queue.run_once(&mut current);
-            }
-            if queue.is_stopped() && !queue.has_pending() {
-                queue.close();
-                drop(current);
-            } else {
-                worker.set(current);
-            }
-        });
-    });
-    Ok((std::thread::current().id(), None))
-}
-
-/// In the browser, asks for the device that a caller-driven session's build
-/// needs, as a core worker does before it builds, and wakes the host to
-/// service the session once the device is there.
-#[cfg(target_family = "wasm")]
-fn prepare_caller_driven(shared: &Arc<SessionShared>) {
+fn prepare_driver(shared: &Arc<SessionShared>) {
+    if !shared.state.lock().needs_renderer(shared.driver) {
+        return;
+    }
+    let Some(prepared) = crate::render::worker::prepare(shared) else { return };
     shared.preparing.store(true, Ordering::SeqCst);
-    let prepared = worker::prepare(shared);
     let shared = Arc::downgrade(shared);
     wasm_bindgen_futures::spawn_local(async move {
         prepared.await;

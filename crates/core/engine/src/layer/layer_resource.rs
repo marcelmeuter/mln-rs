@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mln_style::error::Error;
+use mln_style::layer::dynamic::UrlOrigin;
 use parking_lot::Mutex;
 
 use crate::layer::dynamic::DynamicLayerType;
@@ -110,7 +111,7 @@ impl ResourceDecodeBuilder {
 /// One decoded resource of one layer type and format `kind`, shared by every
 /// tile (or layer) that uses it.
 pub struct LayerResource {
-    layer_type: &'static DynamicLayerType,
+    layer_type: DynamicLayerType,
     kind: u32,
     url: String,
     state: Mutex<ResourceState>,
@@ -144,10 +145,20 @@ pub struct LayoutResourceKey {
 
 impl LayoutResourceKey {
     #[must_use]
-    pub fn new(layer_type: impl Into<String>, kind: u32, url: impl Into<String>, from_tile_data: bool) -> Self {
+    pub fn new(layer_type: impl Into<String>, kind: u32, url: impl Into<String>, origin: UrlOrigin) -> Self {
         let url = url.into();
-        let refused = from_tile_data && reads_local_files(&url);
+        let refused = origin == UrlOrigin::TileData && reads_local_files(&url);
         LayoutResourceKey { layer_type: layer_type.into(), kind, url, refused }
+    }
+
+    /// The draw resource to load for this key. Its origin is
+    /// [`UrlOrigin::TileData`] for a refused key and [`UrlOrigin::Style`] for
+    /// every other key, including a remote URL that came from tile data, so it
+    /// is for loading and not for deciding trust.
+    #[must_use]
+    pub(crate) fn draw_resource_ref(&self) -> DrawResourceRef {
+        let origin = if self.refused { UrlOrigin::TileData } else { UrlOrigin::Style };
+        DrawResourceRef { kind: self.kind, url: self.url.clone(), origin }
     }
 }
 
@@ -213,7 +224,7 @@ impl std::fmt::Debug for LayerResource {
 }
 
 impl LayerResource {
-    pub(crate) fn new(layer_type: &'static DynamicLayerType, kind: u32, url: String) -> Self {
+    pub(crate) fn new(layer_type: DynamicLayerType, kind: u32, url: String) -> Self {
         LayerResource {
             layer_type,
             kind,
@@ -224,8 +235,8 @@ impl LayerResource {
         }
     }
 
-    pub(crate) fn layer_type(&self) -> &'static DynamicLayerType {
-        self.layer_type
+    pub(crate) fn layer_type(&self) -> &DynamicLayerType {
+        &self.layer_type
     }
 
     #[must_use]
@@ -286,13 +297,12 @@ impl LayerResource {
 }
 
 /// A file that a bucket's features draw with.
-#[derive(Clone, Debug, Default, PartialEq, Eq, mln_wire::Wire)]
+#[derive(Clone, Debug, PartialEq, Eq, mln_wire::Wire)]
 pub struct DrawResourceRef {
     pub kind: u32,
     pub url: String,
-    /// Whether the URL can originate from untrusted tile feature data rather
-    /// than style-authored literals.
-    pub from_tile_data: bool,
+    /// Where the URL comes from.
+    pub origin: UrlOrigin,
 }
 
 /// The resources of a bucket's [`draw_resources`](crate::layer::dynamic::DynamicBucket::draw_resources),

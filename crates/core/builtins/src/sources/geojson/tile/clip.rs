@@ -6,18 +6,22 @@ use std::sync::Arc;
 
 use smallvec::smallvec;
 
-use super::geometry::{Bbox, Feature, Geometry, Line, Parts, Ring, Vertex, X};
+use super::geometry::{Bbox, Feature, Geometry, Line, Parts, Polygon, Ring, Vertex, Whole, X};
 
 /// The parts of `features` between `k1` and `k2` on `AXIS`. `min` and `max`
 /// bound all of them on that axis: if they lie inside, they come back
-/// borrowed. With `line_metrics`, each piece of a cut line becomes a feature
-/// of its own, so that each has its own metrics.
+/// borrowed. A part of a polygon keeps the polygon whole beside it
+/// ([`Polygon::whole`]) if that is less than `whole_under` across, both
+/// ways, and has at most [`WHOLE_POLYGON_POINTS`] points. With
+/// `line_metrics`, each piece of a cut line becomes a feature of its own, so
+/// that each has its own metrics.
 pub(super) fn clip<const AXIS: usize>(
     features: &[Feature],
     k1: f64,
     k2: f64,
     min: f64,
     max: f64,
+    whole_under: f64,
     line_metrics: bool,
 ) -> Cow<'_, [Feature]> {
     if min >= k1 && max < k2 {
@@ -60,17 +64,7 @@ pub(super) fn clip<const AXIS: usize>(
                 Geometry::Lines(pieces)
             }
             Geometry::Polygons(polygons) => Geometry::Polygons(
-                polygons
-                    .iter()
-                    .map(|rings| {
-                        rings
-                            .iter()
-                            .map(|ring| clip_ring::<AXIS>(ring, k1, k2))
-                            .filter(|r| !r.points.is_empty())
-                            .collect()
-                    })
-                    .filter(|rings: &Vec<Ring>| !rings.is_empty())
-                    .collect(),
+                polygons.iter().filter_map(|polygon| clip_polygon::<AXIS>(polygon, k1, k2, whole_under)).collect(),
             ),
         };
         clipped.extend(Feature::new(geometry, Arc::clone(&feature.properties), feature.id.clone()));
@@ -141,6 +135,45 @@ pub(super) fn clip_line<const AXIS: usize>(
     }
 }
 
+/// The most points of a polygon that its parts keep whole beside them: more
+/// than the footprint of a building has. Every tile that a polygon reaches
+/// into holds a copy of what its parts keep, whether or not a layer reads
+/// it, which a coastline's points would make costly.
+const WHOLE_POLYGON_POINTS: usize = 256;
+
+/// What lies of `polygon` between `k1` and `k2`, if anything: its rings cut
+/// along them, with the polygon as it was before any cut, if that is less
+/// than `whole_under` across, both ways, and has at most
+/// [`WHOLE_POLYGON_POINTS`] points.
+fn clip_polygon<const AXIS: usize>(polygon: &Polygon, k1: f64, k2: f64, whole_under: f64) -> Option<Polygon> {
+    let rings: Vec<Ring> = polygon
+        .rings
+        .iter()
+        .map(|ring| clip_ring::<AXIS>(ring, k1, k2))
+        .filter(|ring| !ring.points.is_empty())
+        .collect();
+    if rings.is_empty() {
+        return None;
+    }
+    if polygon.cut {
+        let whole = polygon.whole.clone().filter(|whole| Whole::is_under(whole.bbox, whole_under));
+        return Some(Polygon { rings, cut: true, whole });
+    }
+    let mut bbox = Bbox::EMPTY;
+    for v in polygon.rings.first().into_iter().flat_map(|outer| &outer.points) {
+        bbox.extend(Bbox { min: v.coord(), max: v.coord() });
+    }
+    // A polygon between the lines is all there still.
+    let (min, max) = bbox.range::<AXIS>();
+    if min >= k1 && max <= k2 {
+        return Some(Polygon::new(rings));
+    }
+    let points: usize = polygon.rings.iter().map(|ring| ring.points.len()).sum();
+    let keeps = points <= WHOLE_POLYGON_POINTS && Whole::is_under(bbox, whole_under);
+    let whole = keeps.then(|| Arc::new(Whole { rings: polygon.rings.clone(), bbox }));
+    Some(Polygon { rings, cut: true, whole })
+}
+
 /// What lies of `ring` between `k1` and `k2`: the ring cut along them, and
 /// closed.
 pub(super) fn clip_ring<const AXIS: usize>(ring: &Ring, k1: f64, k2: f64) -> Ring {
@@ -178,6 +211,10 @@ pub(super) fn clip_ring<const AXIS: usize>(ring: &Ring, k1: f64, k2: f64) -> Rin
     Ring { points, area: ring.area }
 }
 
+/// The `whole_under` of [`clip`] that keeps no polygon whole beside its
+/// parts: for a cut at the world's edges, which every tile there shares.
+pub(super) const NONE_WHOLE: f64 = 0.0;
+
 /// How far along the segment from `a` to `b` it crosses `k` on `AXIS`.
 fn progress<const AXIS: usize>(a: Vertex, b: Vertex, k: f64) -> f64 {
     (k - a.get::<AXIS>()) / (b.get::<AXIS>() - a.get::<AXIS>())
@@ -192,14 +229,14 @@ fn intersect<const AXIS: usize>(a: Vertex, b: Vertex, k: f64, t: f64) -> Vertex 
 /// past either side of the world on the other side, so that tiles at the
 /// antimeridian get what crosses it.
 pub(super) fn wrap(features: Vec<Feature>, buffer: f64, line_metrics: bool) -> Vec<Feature> {
-    let left = clip::<X>(&features, -1.0 - buffer, buffer, -1.0, 2.0, line_metrics);
-    let right = clip::<X>(&features, 1.0 - buffer, 2.0 + buffer, -1.0, 2.0, line_metrics);
+    let left = clip::<X>(&features, -1.0 - buffer, buffer, -1.0, 2.0, NONE_WHOLE, line_metrics);
+    let right = clip::<X>(&features, 1.0 - buffer, 2.0 + buffer, -1.0, 2.0, NONE_WHOLE, line_metrics);
     if left.is_empty() && right.is_empty() {
         return features;
     }
     let mut left = left.into_owned();
     let mut right = right.into_owned();
-    let center = clip::<X>(&features, -buffer, 1.0 + buffer, -1.0, 2.0, line_metrics);
+    let center = clip::<X>(&features, -buffer, 1.0 + buffer, -1.0, 2.0, NONE_WHOLE, line_metrics);
 
     for f in &mut left {
         f.shift_x(1.0);
@@ -225,7 +262,7 @@ pub(super) fn clip_to_world<const AXIS: usize>(
         bbox.extend(feature.bbox);
     }
     let (min, max) = bbox.range::<AXIS>();
-    if let Cow::Owned(clipped) = clip::<AXIS>(&features, -buffer, 1.0 + buffer, min, max, line_metrics) {
+    if let Cow::Owned(clipped) = clip::<AXIS>(&features, -buffer, 1.0 + buffer, min, max, NONE_WHOLE, line_metrics) {
         clipped
     } else {
         features

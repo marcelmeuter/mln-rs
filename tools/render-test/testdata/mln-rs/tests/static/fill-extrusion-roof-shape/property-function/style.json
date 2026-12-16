@@ -1,0 +1,415 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 512,
+      "height": 384,
+      "description": "Each of the roof shapes over a rectangle, by a feature property, row by row from the north-west: flat, skillion, gabled, hipped; half_hipped, pyramidal, mansard, gambrel; saltbox, round, dome. The roofs are in the roof color, and the gable walls that rise to meet them in the walls'."
+    }
+  },
+  "sources": {
+    "geojson": {
+      "type": "geojson",
+      "data": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {
+              "shape": "flat"
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -0.00048509,
+                    0.00020212
+                  ],
+                  [
+                    -0.00032339,
+                    0.00020212
+                  ],
+                  [
+                    -0.00032339,
+                    0.00030094
+                  ],
+                  [
+                    -0.00048509,
+                    0.00030094
+                  ],
+                  [
+                    -0.00048509,
+                    0.00020212
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "shape": "skillion"
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -0.0002156,
+                    0.00020212
+                  ],
+                  [
+                    -5.39e-05,
+                    0.00020212
+                  ],
+                  [
+                    -5.39e-05,
+                    0.00030094
+                  ],
+                  [
+                    -0.0002156,
+                    0.00030094
+                  ],
+                  [
+                    -0.0002156,
+                    0.00020212
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "shape": "gabled"
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    5.39e-05,
+                    0.00020212
+                  ],
+                  [
+                    0.0002156,
+                    0.00020212
+                  ],
+                  [
+                    0.0002156,
+                    0.00030094
+                  ],
+                  [
+                    5.39e-05,
+                    0.00030094
+                  ],
+                  [
+                    5.39e-05,
+                    0.00020212
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "shape": "hipped"
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    0.00032339,
+                    0.00020212
+                  ],
+                  [
+                    0.00048509,
+                    0.00020212
+                  ],
+                  [
+                    0.00048509,
+                    0.00030094
+                  ],
+                  [
+                    0.00032339,
+                    0.00030094
+                  ],
+                  [
+                    0.00032339,
+                    0.00020212
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "shape": "half_hipped"
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -0.00048509,
+                    -4.941e-05
+                  ],
+                  [
+                    -0.00032339,
+                    -4.941e-05
+                  ],
+                  [
+                    -0.00032339,
+                    4.941e-05
+                  ],
+                  [
+                    -0.00048509,
+                    4.941e-05
+                  ],
+                  [
+                    -0.00048509,
+                    -4.941e-05
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "shape": "pyramidal"
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -0.0002156,
+                    -4.941e-05
+                  ],
+                  [
+                    -5.39e-05,
+                    -4.941e-05
+                  ],
+                  [
+                    -5.39e-05,
+                    4.941e-05
+                  ],
+                  [
+                    -0.0002156,
+                    4.941e-05
+                  ],
+                  [
+                    -0.0002156,
+                    -4.941e-05
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "shape": "mansard"
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    5.39e-05,
+                    -4.941e-05
+                  ],
+                  [
+                    0.0002156,
+                    -4.941e-05
+                  ],
+                  [
+                    0.0002156,
+                    4.941e-05
+                  ],
+                  [
+                    5.39e-05,
+                    4.941e-05
+                  ],
+                  [
+                    5.39e-05,
+                    -4.941e-05
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "shape": "gambrel"
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    0.00032339,
+                    -4.941e-05
+                  ],
+                  [
+                    0.00048509,
+                    -4.941e-05
+                  ],
+                  [
+                    0.00048509,
+                    4.941e-05
+                  ],
+                  [
+                    0.00032339,
+                    4.941e-05
+                  ],
+                  [
+                    0.00032339,
+                    -4.941e-05
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "shape": "saltbox"
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -0.00048509,
+                    -0.00030094
+                  ],
+                  [
+                    -0.00032339,
+                    -0.00030094
+                  ],
+                  [
+                    -0.00032339,
+                    -0.00020212
+                  ],
+                  [
+                    -0.00048509,
+                    -0.00020212
+                  ],
+                  [
+                    -0.00048509,
+                    -0.00030094
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "shape": "round"
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -0.0002156,
+                    -0.00030094
+                  ],
+                  [
+                    -5.39e-05,
+                    -0.00030094
+                  ],
+                  [
+                    -5.39e-05,
+                    -0.00020212
+                  ],
+                  [
+                    -0.0002156,
+                    -0.00020212
+                  ],
+                  [
+                    -0.0002156,
+                    -0.00030094
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "shape": "dome"
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    5.39e-05,
+                    -0.00030094
+                  ],
+                  [
+                    0.0002156,
+                    -0.00030094
+                  ],
+                  [
+                    0.0002156,
+                    -0.00020212
+                  ],
+                  [
+                    5.39e-05,
+                    -0.00020212
+                  ],
+                  [
+                    5.39e-05,
+                    -0.00030094
+                  ]
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "center": [
+    -6.288207033647028e-05,
+    5.389891743126024e-05
+  ],
+  "zoom": 18.1,
+  "pitch": 50,
+  "bearing": -20,
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "#e8e4dc"
+      }
+    },
+    {
+      "id": "extrusion",
+      "type": "fill-extrusion",
+      "source": "geojson",
+      "paint": {
+        "fill-extrusion-height": 12,
+        "fill-extrusion-color": "#d9cfc0",
+        "fill-extrusion-roof-color": "#b4533a"
+      },
+      "layout": {
+        "fill-extrusion-roof-shape": [
+          "get",
+          "shape"
+        ]
+      }
+    }
+  ]
+}

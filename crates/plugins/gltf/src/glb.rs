@@ -29,7 +29,8 @@ pub(crate) const MAX_NODE_DEPTH: usize = 128;
 pub(crate) const MAX_MODEL_VERTICES: usize = 200_000;
 /// Maximum baked triangle indices per model (200k triangles).
 pub(crate) const MAX_MODEL_INDICES: usize = 600_000;
-/// Maximum emitted draw primitives per model (after `u16` splitting).
+/// Maximum primitives per model: of those its scene's nodes reach, whatever
+/// they yield, and of the draw primitives it emits (after `u16` splitting).
 pub(crate) const MAX_MODEL_PRIMITIVES: usize = 256;
 /// Maximum distinct embedded images decoded per model.
 pub(crate) const MAX_MODEL_IMAGES: usize = 64;
@@ -396,6 +397,9 @@ struct BakeState<'a> {
     vertices: Vec<ModelVertex>,
     indices: Vec<u16>,
     primitives: Vec<DecodedPrimitive>,
+    /// The primitives of the scene's meshes reached so far, whatever they
+    /// yielded.
+    source_primitives: usize,
     images: Vec<&'a [u8]>,
     image_map: BTreeMap<usize, u32>,
 }
@@ -436,6 +440,7 @@ impl<'a> GltfDoc<'a, '_> {
             vertices: Vec::new(),
             indices: Vec::new(),
             primitives: Vec::new(),
+            source_primitives: 0,
             images: Vec::new(),
             image_map: BTreeMap::new(),
         };
@@ -532,6 +537,11 @@ impl<'a> GltfDoc<'a, '_> {
         world: Mat4,
         state: &mut BakeState<'a>,
     ) -> Result<()> {
+        // A primitive that yields nothing still costs reaching it, once for
+        // each node that names its mesh, and reading its accessors if it is
+        // of triangles: it counts toward the cap as one that draws does.
+        state.source_primitives += 1;
+        check_caps(0, 0, state.source_primitives)?;
         // Mode defaults to 4 (TRIANGLES). Non-triangle modes (POINTS/LINES) are skipped.
         let mode = prim.get("mode").and_then(Value::as_u64).unwrap_or(4);
         if !matches!(mode, 4..=6) {
@@ -644,12 +654,7 @@ impl<'a> GltfDoc<'a, '_> {
                     } else {
                         Vec3::Y
                     };
-                    state.vertices.push(ModelVertex {
-                        pos: pos.to_array(),
-                        normal: n.to_array(),
-                        texcoord: uv_at(i),
-                        color: color_at(i),
-                    });
+                    state.vertices.push(ModelVertex::new(pos.to_array(), n.to_array(), uv_at(i), color_at(i)));
                 }
                 for [a, b, c] in triangles {
                     state.indices.push(a as u16);
@@ -706,12 +711,7 @@ impl<'a> GltfDoc<'a, '_> {
                             } else {
                                 Vec3::Y
                             };
-                            state.vertices.push(ModelVertex {
-                                pos: pos.to_array(),
-                                normal: n.to_array(),
-                                texcoord: uv_at(i),
-                                color: color_at(i),
-                            });
+                            state.vertices.push(ModelVertex::new(pos.to_array(), n.to_array(), uv_at(i), color_at(i)));
                             local
                         };
                         state.indices.push(local);
@@ -745,12 +745,7 @@ impl<'a> GltfDoc<'a, '_> {
                     let face_n = (pb - pa).cross(pc - pa).try_normalize().unwrap_or(Vec3::Y).to_array();
                     let base = (t_idx * 3) as u16;
                     for (offset, (i, p)) in [(ia, pa), (ib, pb), (ic, pc)].into_iter().enumerate() {
-                        state.vertices.push(ModelVertex {
-                            pos: p.to_array(),
-                            normal: face_n,
-                            texcoord: uv_at(i),
-                            color: color_at(i),
-                        });
+                        state.vertices.push(ModelVertex::new(p.to_array(), face_n, uv_at(i), color_at(i)));
                         state.indices.push(base + offset as u16);
                     }
                 }
@@ -1281,6 +1276,11 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32> {
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
+/// The `N` bytes of `slice` from `offset`, if it holds them.
+fn bytes_at<const N: usize>(slice: &[u8], offset: usize) -> Option<[u8; N]> {
+    slice.get(offset..)?.first_chunk().copied()
+}
+
 fn read_uint(slice: &[u8], offset: usize, ty: ComponentType) -> Result<u32> {
     match ty {
         ComponentType::U8 => slice
@@ -1289,9 +1289,8 @@ fn read_uint(slice: &[u8], offset: usize, ty: ComponentType) -> Result<u32> {
             .map(u32::from)
             .ok_or_else(|| Error::invalid_argument("unexpected end of u8 buffer")),
         ComponentType::U16 => {
-            let s =
-                slice.get(offset..offset + 2).ok_or_else(|| Error::invalid_argument("unexpected end of u16 buffer"))?;
-            Ok(u32::from(u16::from_le_bytes([s[0], s[1]])))
+            let s = bytes_at(slice, offset).ok_or_else(|| Error::invalid_argument("unexpected end of u16 buffer"))?;
+            Ok(u32::from(u16::from_le_bytes(s)))
         }
         ComponentType::U32 => read_u32_le(slice, offset),
         _ => Err(Error::invalid_argument("expected unsigned integer component type")),
@@ -1309,15 +1308,13 @@ fn read_component_f32(slice: &[u8], offset: usize, ty: ComponentType, normalized
             Ok(if normalized { f32::from(b) / 255.0 } else { f32::from(b) })
         }
         ComponentType::I16 => {
-            let s =
-                slice.get(offset..offset + 2).ok_or_else(|| Error::invalid_argument("unexpected end of i16 buffer"))?;
-            let v = i16::from_le_bytes([s[0], s[1]]);
+            let s = bytes_at(slice, offset).ok_or_else(|| Error::invalid_argument("unexpected end of i16 buffer"))?;
+            let v = i16::from_le_bytes(s);
             Ok(if normalized { (f32::from(v) / 32767.0).max(-1.0) } else { f32::from(v) })
         }
         ComponentType::U16 => {
-            let s =
-                slice.get(offset..offset + 2).ok_or_else(|| Error::invalid_argument("unexpected end of u16 buffer"))?;
-            let v = u16::from_le_bytes([s[0], s[1]]);
+            let s = bytes_at(slice, offset).ok_or_else(|| Error::invalid_argument("unexpected end of u16 buffer"))?;
+            let v = u16::from_le_bytes(s);
             Ok(if normalized { f32::from(v) / 65535.0 } else { f32::from(v) })
         }
         ComponentType::U32 => {
@@ -1325,9 +1322,8 @@ fn read_component_f32(slice: &[u8], offset: usize, ty: ComponentType, normalized
             Ok(v as f32)
         }
         ComponentType::F32 => {
-            let s =
-                slice.get(offset..offset + 4).ok_or_else(|| Error::invalid_argument("unexpected end of f32 buffer"))?;
-            Ok(f32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+            let s = bytes_at(slice, offset).ok_or_else(|| Error::invalid_argument("unexpected end of f32 buffer"))?;
+            Ok(f32::from_le_bytes(s))
         }
     }
 }
@@ -1402,6 +1398,21 @@ mod tests {
 
     use super::*;
 
+    /// A component read past the end of its slice, from any offset, is an
+    /// error.
+    #[test]
+    fn a_component_past_the_end_of_its_slice_is_an_error() {
+        let bytes = [1, 0, 0, 0];
+        assert_eq!(read_uint(&bytes, 0, ComponentType::U16).ok(), Some(1));
+        assert_eq!(read_component_f32(&bytes, 0, ComponentType::U16, false).ok(), Some(1.0));
+        for offset in [3, 4, usize::MAX - 1, usize::MAX] {
+            assert!(read_uint(&bytes, offset, ComponentType::U16).is_err(), "{offset}");
+            for ty in [ComponentType::I16, ComponentType::U16, ComponentType::F32] {
+                assert!(read_component_f32(&bytes, offset, ty, false).is_err(), "{ty:?} at {offset}");
+            }
+        }
+    }
+
     fn single_triangle_glb(extra_root: &Value, node_transform: &Value, material: Option<Value>) -> Vec<u8> {
         let positions: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
         let indices: [u16; 3] = [0, 1, 2];
@@ -1457,7 +1468,7 @@ mod tests {
         assert_eq!(decoded.vertices.len(), 3);
         assert_eq!(decoded.indices, vec![0, 1, 2]);
         for v in &decoded.vertices {
-            assert_abs_diff_eq!(Vec3::from(v.normal), Vec3::Z, epsilon = 1e-5);
+            assert_abs_diff_eq!(Vec3::from(v.normal()), Vec3::Z, epsilon = 1e-5);
             assert_eq!(v.color, [255, 255, 255, 255]);
         }
     }
@@ -1494,9 +1505,9 @@ mod tests {
         let decoded = parse_glb(&bytes).expect("mirrored GLB");
         // Negative determinant swaps indices 1 and 2 so CCW winding is preserved.
         assert_eq!(decoded.indices, vec![0, 2, 1]);
-        assert_abs_diff_eq!(Vec3::from(decoded.vertices[1].pos), Vec3::new(-1.0, 2.0, 0.0), epsilon = 1e-5);
+        assert_abs_diff_eq!(Vec3::from(decoded.vertices[1].pos()), Vec3::new(-1.0, 2.0, 0.0), epsilon = 1e-5);
         // Normal pointing +Z remains +Z under X-reflection (not inverted to -Z!).
-        assert_abs_diff_eq!(Vec3::from(decoded.vertices[0].normal), Vec3::Z, epsilon = 1e-5);
+        assert_abs_diff_eq!(Vec3::from(decoded.vertices[0].normal()), Vec3::Z, epsilon = 1e-5);
     }
 
     #[test]
@@ -1523,8 +1534,8 @@ mod tests {
         });
         let bytes = pack_glb(&root, bin);
         let decoded = parse_glb(&bytes).expect("quantized GLB");
-        assert_abs_diff_eq!(Vec3::from(decoded.vertices[1].pos), Vec3::X, epsilon = 1e-4);
-        assert_abs_diff_eq!(Vec3::from(decoded.vertices[2].pos), Vec3::Y, epsilon = 1e-4);
+        assert_abs_diff_eq!(Vec3::from(decoded.vertices[1].pos()), Vec3::X, epsilon = 1e-4);
+        assert_abs_diff_eq!(Vec3::from(decoded.vertices[2].pos()), Vec3::Y, epsilon = 1e-4);
     }
 
     #[test]
@@ -1676,6 +1687,41 @@ mod tests {
         assert!(parse_glb(&pack_glb(&oob_idx, &oob_bin)).is_err());
     }
 
+    // A primitive that yields no triangles costs reaching it, and reading
+    // its accessors, which cost a file no bytes without a `bufferView`: such
+    // primitives count toward the model's cap as the ones that draw do.
+    #[test]
+    fn primitives_that_draw_nothing_count_toward_the_primitive_cap() {
+        let positions: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let bin: &[u8] = bytemuck::cast_slice(&positions);
+        // One triangle after `count` primitives that draw `nothing`.
+        let glb = |nothing: &Value, count: usize| {
+            let mut primitives = vec![nothing.clone(); count];
+            primitives.push(json!({ "attributes": { "POSITION": 0 } }));
+            let gltf = json!({
+                "asset": { "version": "2.0" },
+                "scene": 0,
+                "scenes": [{ "nodes": [0] }],
+                "nodes": [{ "mesh": 0 }],
+                "meshes": [{ "primitives": primitives }],
+                "buffers": [{ "byteLength": bin.len() }],
+                "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": bin.len() }],
+                "accessors": [
+                    { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+                    { "componentType": 5126, "count": 2, "type": "VEC3" }
+                ]
+            });
+            pack_glb(&gltf, bin)
+        };
+        let triangles_of_two_points = json!({ "attributes": { "POSITION": 1 } });
+        let points = json!({ "mode": 0, "attributes": { "POSITION": 1 } });
+        for nothing in [&triangles_of_two_points, &points] {
+            let fits = glb(nothing, MAX_MODEL_PRIMITIVES - 1);
+            assert!(parse_glb(&fits).is_ok_and(|decoded| decoded.primitives.len() == 1), "{nothing}");
+            assert!(parse_glb(&glb(nothing, MAX_MODEL_PRIMITIVES)).is_err(), "{nothing}");
+        }
+    }
+
     #[test]
     fn splits_primitives_exceeding_u16_vertex_limit() {
         // 70,000 vertices (> 65,535) with u32 indices should cleanly split into 2 chunks.
@@ -1772,6 +1818,6 @@ mod tests {
         assert_eq!(decoded.primitives[0].index_count, 6);
         assert_eq!(decoded.primitives[1].index_count, 6);
         assert_eq!(decoded.primitives[0].unlit, 1);
-        assert!(decoded.vertices.iter().any(|v| (v.pos[1] - 2.0).abs() < 1e-5));
+        assert!(decoded.vertices.iter().any(|v| (v.pos()[1] - 2.0).abs() < 1e-5));
     }
 }

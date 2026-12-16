@@ -2,8 +2,9 @@ use crate::interpolate::Interpolate;
 use crate::math::deg2radf;
 
 /// A spherical position (radial, azimuthal, polar) with its cached cartesian
-/// form.
-#[derive(Clone, Copy, Debug, Default, mln_wire::Wire)]
+/// form. Two are equal when both forms are: an interpolated position has
+/// only the cartesian one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, mln_wire::Wire)]
 pub struct Position {
     radial: f32,
     azimuthal: f32,
@@ -48,14 +49,6 @@ impl Position {
         self.x = self.radial * a.cos() * p.sin();
         self.y = self.radial * a.sin() * p.sin();
         self.z = self.radial * p.cos();
-    }
-}
-
-impl PartialEq for Position {
-    fn eq(&self, other: &Self) -> bool {
-        self.radial == other.radial && self.azimuthal == other.azimuthal && self.polar == other.polar
-        // TODO this doesn't address wrapping, which would be better addressed
-        // by comparing cartesian coordinates but being calculated floats are ont to be trusted.
     }
 }
 

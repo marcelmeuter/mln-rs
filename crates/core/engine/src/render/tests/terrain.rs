@@ -15,9 +15,7 @@ use mln_style::subdivision_granularity::SubdivisionGranularitySetting;
 use mln_style::terrain::Terrain;
 use mln_style::tile_id::CanonicalTileID;
 use mln_style::tileset::{PartialTileset, RasterEncoding};
-use mln_style::types::ProjectionDefinition;
 use mln_style::{Edit, Source, Style};
-use parking_lot::Mutex;
 
 use crate::camera::transform::Transform;
 use crate::camera::{CameraOptions, ConstrainMode, Elevation, ViewProjection};
@@ -28,10 +26,10 @@ use crate::render::terrain::{RenderTerrain, TerrainCover, TerrainElevation};
 use crate::render::update_parameters::UpdateParameters;
 use crate::source::render_source::RenderSource;
 use crate::storage::response::{Reason, ResourceError};
-use crate::storage::{FileSource, Resource, Responder, Response};
+use crate::storage::stub_file_source::{ResponseType, StubFileSource};
+use crate::storage::{FileSource, Resource, Response};
 use crate::tile::OverscaledTileID;
 use crate::tile::dem::{DemCoords, DemUnpack};
-use crate::tile_store::TileLodMode;
 use crate::tile_store::contents::Contents;
 use crate::tile_store::store::{StoreEvent, TileStore};
 use crate::tile_store::tile::Tile;
@@ -124,7 +122,7 @@ fn terrain_draws_from_a_raster_dem_source_whose_tileset_has_loaded() {
     // Tile mode draws it flat; the globe draws it.
     assert_eq!(None, terrain_zooms(style_with(ready.clone()), &transform, MapMode::Tile));
     let mut globe = self::transform();
-    globe.set_projection(ProjectionDefinition::from_name("vertical-perspective").into());
+    globe.set_projection(ViewProjection::vertical_perspective());
     assert!(globe.view().is_globe());
     assert!(terrain_zooms(style_with(ready), &globe, MapMode::Static).is_some());
 }
@@ -132,63 +130,40 @@ fn terrain_draws_from_a_raster_dem_source_whose_tileset_has_loaded() {
 /// A file source whose DEM tile requests wait until the test answers them,
 /// and that can answer a request that stays open again, as the online file
 /// source does to retry an error or revalidate expired data.
-#[derive(Default)]
-struct DemTiles {
-    requested: Mutex<Vec<CanonicalTileID>>,
-    pending: Mutex<Vec<(CanonicalTileID, Responder)>>,
-    answered: Mutex<Vec<(CanonicalTileID, Responder)>>,
-}
-
-impl FileSource for DemTiles {
-    fn load(&self, resource: &Resource, responder: Responder) {
-        let data = resource.tile_data.as_ref().expect("only tiles are requested");
-        let tile = CanonicalTileID::new(data.z as u8, data.x as u32, data.y as u32);
-        self.requested.lock().push(tile);
-        self.pending.lock().push((tile, responder));
-    }
-
-    fn can_request(&self, _resource: &Resource) -> bool {
-        true
-    }
-}
+struct DemTiles(Arc<StubFileSource>);
 
 impl DemTiles {
+    fn new() -> Self {
+        Self(Arc::new(StubFileSource::new(ResponseType::Manual)))
+    }
+
+    fn tile_id(resource: &Resource) -> CanonicalTileID {
+        let data = resource.tile_data.as_ref().expect("only tiles are requested");
+        CanonicalTileID::new(data.z, data.x, data.y)
+    }
+
+    fn file_source(&self) -> Arc<dyn FileSource> {
+        Arc::<StubFileSource>::clone(&self.0)
+    }
+
     /// Answers the waiting requests for which `answer` has a response.
     fn answer(&self, answer: impl Fn(CanonicalTileID) -> Option<Response>) {
-        let pending = std::mem::take(&mut *self.pending.lock());
-        let mut waiting = Vec::new();
-        for (tile, responder) in pending {
-            match answer(tile) {
-                Some(response) => {
-                    responder.send(response);
-                    self.answered.lock().push((tile, responder));
-                }
-                None => waiting.push((tile, responder)),
-            }
-        }
-        self.pending.lock().extend(waiting);
+        self.0.respond_held(|resource| answer(Self::tile_id(resource)));
     }
 
     /// Answers again the answered requests that are still open and for which
     /// `answer` has a response.
     fn answer_again(&self, answer: impl Fn(CanonicalTileID) -> Option<Response>) {
-        let answered = std::mem::take(&mut *self.answered.lock());
-        let open: Vec<_> = answered.into_iter().filter(|(_, responder)| !responder.is_cancelled()).collect();
-        for (tile, responder) in &open {
-            if let Some(response) = answer(*tile) {
-                responder.send(response);
-            }
-        }
-        self.answered.lock().extend(open);
+        self.0.respond_again(|resource| answer(Self::tile_id(resource)));
     }
 
     fn requested(&self) -> BTreeSet<CanonicalTileID> {
-        self.requested.lock().iter().copied().collect()
+        self.0.requests().iter().map(Self::tile_id).collect()
     }
 
     /// How many requests `tile` got.
     fn requests_of(&self, tile: CanonicalTileID) -> usize {
-        self.requested.lock().iter().filter(|&&requested| requested == tile).count()
+        self.0.requests().iter().filter(|resource| Self::tile_id(resource) == tile).count()
     }
 }
 
@@ -199,9 +174,7 @@ fn terrarium_png(height: u16) -> Response {
     for pixel in image.data.as_chunks_mut::<4>().0 {
         *pixel = [hi, lo, 0, 255];
     }
-    let mut response = Response::new();
-    response.data = Some(Arc::new(crate::image::encode_png(&image)));
-    response
+    Response::ok(Arc::new(crate::image::encode_png(&image)))
 }
 
 /// A DEM tile: 16 pixels a side, rising 7 m a pixel eastward and 3 m
@@ -213,21 +186,15 @@ fn terrarium_slope() -> Response {
         let [hi, lo] = (100 + 7 * x + 3 * y + 32768).to_be_bytes();
         *pixel = [hi, lo, 0, 255];
     }
-    let mut response = Response::new();
-    response.data = Some(Arc::new(crate::image::encode_png(&image)));
-    response
+    Response::ok(Arc::new(crate::image::encode_png(&image)))
 }
 
 fn not_found() -> Response {
-    let mut response = Response::new();
-    response.error = Some(Box::new(ResourceError::new(Reason::NotFound, "no such tile")));
-    response
+    Response::not_found("no such tile")
 }
 
 fn connection_error() -> Response {
-    let mut response = Response::new();
-    response.error = Some(Box::new(ResourceError::new(Reason::Connection, "offline")));
-    response
+    Response::error(ResourceError::new(Reason::Connection, "offline"))
 }
 
 /// The terrain of a style whose only source is the raster-dem source
@@ -236,10 +203,10 @@ struct TerrainLoad {
     transform: Transform,
     style: Style,
     source: Source,
-    tiles: Arc<DemTiles>,
+    tiles: DemTiles,
     pool: TaskGroup,
     store: TileStore,
-    render_source: Box<dyn RenderSource>,
+    render_source: RenderSource,
     terrain: RenderTerrain,
     relayout: bool,
     errors: usize,
@@ -274,7 +241,7 @@ impl TerrainLoad {
             transform,
             style,
             source,
-            tiles: Arc::default(),
+            tiles: DemTiles::new(),
             pool,
             store,
             render_source,
@@ -297,7 +264,7 @@ impl TerrainLoad {
     /// One update, as a frame's.
     fn update(&mut self) {
         crate::tests::update(&mut self.store);
-        let file_source: Arc<dyn FileSource> = Arc::<DemTiles>::clone(&self.tiles);
+        let file_source = self.tiles.file_source();
         let parameters = UpdateParameters {
             elevation: self.seen.clone(),
             file_source: Some(Arc::clone(&file_source)),
@@ -317,15 +284,12 @@ impl TerrainLoad {
             mode: MapMode::Static,
             time: None,
             prefetch_zoom_delta: 0,
-            tile_lod_min_radius: 3.0,
-            tile_lod_scale: 1.0,
-            tile_lod_pitch_threshold: mln_style::math::deg2rad(60.0),
+            tile_lod_zoom_tolerance: crate::tile_store::DEFAULT_ZOOM_TOLERANCE,
             tile_lod_zoom_shift: 0.0,
-            tile_lod_mode: TileLodMode::Default,
             subdivision_granularity: SubdivisionGranularitySetting::none(),
             global_state: None,
             font_faces: None,
-            glyph_pbfs: false,
+            glyph_url: "",
             placement_commits: 0,
             terrain: self.terrain.cover(),
         };
@@ -429,7 +393,7 @@ fn a_missing_dem_tile_settles() {
 /// The terrain tile under the view's center, which the camera stands on.
 fn center_tile(load: &TerrainLoad) -> OverscaledTileID {
     let center = load.transform.view().center(WrapMode::Wrapped);
-    let world = crate::geo::projection::Projection::project(&center, 1.0 / mln_style::constants::TILE_SIZE_D);
+    let world = mln_style::crs::MERCATOR.world_from_lat_lng(&center);
     let cover = load.terrain.cover().expect("terrain draws");
     let holds = |id: &OverscaledTileID| {
         let tiles = f64::from(1u32 << id.canonical.z);
@@ -571,6 +535,7 @@ fn the_dem_zoom_stays_within_the_dem_zoom_levels() {
 #[test]
 fn ranges_come_from_the_loaded_dem_tiles() {
     let mut load = TerrainLoad::new((0, 14), 2.0);
+    load.transform.set_limits(crate::camera::CameraLimits::fixed()).unwrap();
     load.transform.resize(Size::new(512, 512)).unwrap();
     load.transform.jump_to(&CameraOptions { zoom: Some(14.0), pitch: Some(60.0), ..Default::default() });
     let flat: Vec<OverscaledTileID> = load.frame().tiles.iter().map(|tile| tile.id).collect();
@@ -589,7 +554,7 @@ fn ranges_come_from_the_loaded_dem_tiles() {
     // Raised ground in front of the camera, below the bottom edge of the
     // view, rises into it.
     let center = LatLng::new(45.0, 10.0).unwrap();
-    let center_y = crate::geo::projection::Projection::project(&center, 1.0 / mln_style::constants::TILE_SIZE_D).y;
+    let center_y = mln_style::crs::MERCATOR.world_from_lat_lng(&center).y;
     let added: Vec<OverscaledTileID> = cover.tiles.iter().map(|tile| tile.id).filter(|id| !flat.contains(id)).collect();
     assert_ne!(Vec::<OverscaledTileID>::new(), added);
     for tile in added {
@@ -616,8 +581,8 @@ fn the_ranges_outlive_the_dem_tiles() {
     load.transform.jump_to(&CameraOptions { center: Some(elsewhere), ..Default::default() });
     load.frame();
     let source = load.store.source(load.render_source.tiles().unwrap()).unwrap();
-    assert!(source.tile(&tile.scaled_to(9)).is_none(), "the source holds the DEM tile");
-    assert!(source.tile(&tile.scaled_to(5)).is_none(), "the source holds the coarse DEM tile");
+    assert!(source.tile(&tile.data_id().scaled_to(9)).is_none(), "the source holds the DEM tile");
+    assert!(source.tile(&tile.data_id().scaled_to(5)).is_none(), "the source holds the coarse DEM tile");
     assert_eq!(Some((850.0, 850.0)), load.frame().ranges.range(tile.canonical));
 
     let exaggerated = |exaggeration| Terrain { exaggeration, ..Terrain::new("dem") };
@@ -691,7 +656,7 @@ fn the_ground_the_map_stands_on_is_the_height_rule_on_the_drawn_dem() {
     let ground = load.ground_events().pop().flatten().expect("the ground");
 
     let center = LatLng::new(45.0, 10.0).unwrap();
-    let world = crate::geo::projection::Projection::project(&center, 1.0 / mln_style::constants::TILE_SIZE_D);
+    let world = mln_style::crs::MERCATOR.world_from_lat_lng(&center);
     let cover = load.terrain.cover().unwrap();
     let (tile, uv) = cover
         .tiles
@@ -724,7 +689,7 @@ fn the_ground_the_map_stands_on_is_the_height_rule_on_the_drawn_dem() {
     assert_eq!(None, ground.surface_at(DVec2::new(world.x - 2.0, world.y)));
     // Ground far from the view, where no tile drew.
     let far = LatLng::new(-45.0, -170.0).unwrap();
-    let far_world = crate::geo::projection::Projection::project(&far, 1.0 / mln_style::constants::TILE_SIZE_D);
+    let far_world = mln_style::crs::MERCATOR.world_from_lat_lng(&far);
     assert_eq!((None, None), (ground.at(far), ground.surface_at(DVec2::new(far_world.x, far_world.y))));
 
     load.seen = Some(ground);
@@ -753,7 +718,7 @@ fn an_update_is_grounded_when_it_carries_the_current_ground() {
     // The tiles draw flat while their DEM loads, and the center stands on
     // what they draw.
     let center = load.transform.view().center(WrapMode::Wrapped);
-    let world = crate::geo::projection::Projection::project(&center, 1.0 / mln_style::constants::TILE_SIZE_D);
+    let world = mln_style::crs::MERCATOR.world_from_lat_lng(&center);
     assert_eq!((Some(0.0), Some(0.0)), (loading.at(center), loading.surface_at(DVec2::new(world.x, world.y))));
     load.seen = Some(Arc::clone(&loading));
     load.frame();
@@ -799,12 +764,12 @@ fn a_camera_below_the_ground_stands_on_the_dem_under_its_center() {
     let cover = load.terrain.cover().unwrap();
     assert!(cover.tiles.is_empty(), "{:?}", cover.tiles);
     let center = cover.center.expect("the tile under the center");
-    assert!(cover.dem_tiles.contains(&center.id.scaled_to(center.id.canonical.z - 1)));
+    assert!(cover.dem_tiles.contains(&center.id.data_id().scaled_to(center.id.canonical.z - 1)));
     let ground = load.ground_events().pop().flatten().expect("the ground");
     let center = LatLng::new(45.0, 10.0).unwrap();
     assert_eq!(Some(3_000_000.0), ground.at(center));
     // No surface drew there.
-    let world = crate::geo::projection::Projection::project(&center, 1.0 / mln_style::constants::TILE_SIZE_D);
+    let world = mln_style::crs::MERCATOR.world_from_lat_lng(&center);
     assert_eq!(None, ground.surface_at(DVec2::new(world.x, world.y)));
 }
 
@@ -819,8 +784,7 @@ fn snapshot(load: &TerrainLoad, exaggeration: f32) -> TerrainElevation {
 /// The location of `world`, a Web Mercator point at zoom 0.
 fn location_of(world: DVec2) -> LatLng {
     let point = mln_style::geometry::Point::new(world.x, world.y);
-    crate::geo::projection::Projection::unproject(&point, 1.0 / mln_style::constants::TILE_SIZE_D, WrapMode::Unwrapped)
-        .unwrap()
+    mln_style::crs::MERCATOR.lat_lng_from_world(&point).unwrap()
 }
 
 /// Points over the tiles of `load`'s cover and the tile under its center,
@@ -1143,7 +1107,7 @@ fn the_skirts_of_a_registered_projection_are_in_its_meters_per_world_unit() {
     let style = style_with(crate::tests::ready(raster_dem_source("dem", None, tileset, 256)));
     for (zoom, skirt) in [(0.0, 36.0), (1.0, 18.0)] {
         let mut transform = transform();
-        transform.set_projection(ViewProjection::Registered(crate::tests::crs::identity()));
+        transform.set_projection(ViewProjection::planar(crate::tests::crs::identity()));
         transform.jump_to(&CameraOptions { zoom: Some(zoom), ..Default::default() });
         let mut terrain = RenderTerrain::default();
         update_terrain(&mut terrain, &update_parameters(style.clone(), &transform, MapMode::Static)).expect("terrain");
@@ -1159,9 +1123,7 @@ fn terrarium_ramp() -> Response {
         let [hi, lo] = ((i % 16) as u16 + 32768).to_be_bytes();
         *pixel = [hi, lo, 0, 255];
     }
-    let mut response = Response::new();
-    response.data = Some(Arc::new(crate::image::encode_png(&image)));
-    response
+    Response::ok(Arc::new(crate::image::encode_png(&image)))
 }
 
 /// In a registered projection, a location's height is read from the DEM at
@@ -1171,7 +1133,7 @@ fn terrarium_ramp() -> Response {
 #[test]
 fn the_ground_of_a_registered_projection_is_read_at_its_place_in_the_projections_world() {
     let mut load = TerrainLoad::new((0, 14), 1.0);
-    load.transform.set_projection(ViewProjection::Registered(crate::tests::crs::identity()));
+    load.transform.set_projection(ViewProjection::planar(crate::tests::crs::identity()));
     load.transform.jump_to(&CameraOptions {
         center: Some(LatLng::new(45.0, 45.0).unwrap()),
         zoom: Some(2.0),
@@ -1213,4 +1175,52 @@ fn the_ground_of_a_registered_projection_is_read_at_its_place_in_the_projections
     // Past the square's east edge, and in a copy of the square beside it.
     assert_eq!(None, ground.at(LatLng::new(50.0, 120.0).unwrap()));
     assert_eq!(None, ground.surface_at(DVec2::new(world.x - 1.0, world.y)));
+}
+
+/// On the full globe, every terrain tile lives at wrap 0, so surface and
+/// ray-cast ground lookups across the antimeridian or after spinning into
+/// another world copy still resolve against the drawn terrain.
+#[test]
+fn full_globe_terrain_surface_lookup_normalizes_world_copies() {
+    let mut load = TerrainLoad::new((0, 14), 1.0);
+    load.transform.set_projection(ViewProjection::vertical_perspective());
+    load.transform.jump_to(&CameraOptions {
+        center: Some(LatLng::new(0.0, 179.0).unwrap()),
+        zoom: Some(2.0),
+        ..Default::default()
+    });
+    load.frame();
+    load.answer(|_| Some(terrarium_png(500)));
+    let cover = load.terrain.cover().unwrap();
+    assert!(cover.full_globe);
+    assert!(cover.tiles.iter().all(|tile| tile.id.wrap == 0));
+
+    let ground = snapshot(&load, 1.0);
+    assert_eq!(Some(500.0), ground.surface_at(DVec2::new(1.01, 0.5)), "east across antimeridian (copy +1)");
+    assert_eq!(Some(500.0), ground.surface_at(DVec2::new(-0.01, 0.5)), "west across antimeridian (copy -1)");
+    assert_eq!(Some(500.0), ground.scanned_surface(DVec2::new(1.01, 0.5)));
+
+    let view = load.transform.view();
+    let across_seam = LatLng::new(0.0, -179.0).unwrap();
+    assert_eq!(Some(500.0), view.drawn_height_at(&across_seam, &ground), "drawn height across the antimeridian");
+    let east_screen = crate::camera::view_converter::pixel_for_lat_lng(view, Some(&ground), &across_seam);
+    let east_hit = view.ground_at_pixel(&east_screen, &ground).expect("ground hit east of antimeridian");
+    assert!(east_hit.world.x > 1.0, "expected world.x in copy +1 across antimeridian, got {}", east_hit.world.x);
+    assert!((east_hit.height - 500.0).abs() < 1.0, "expected 500m hit across antimeridian, got {}", east_hit.height);
+
+    // After spinning into another world copy, center and seam queries still resolve.
+    for step in 1..=3 {
+        load.transform.jump_to(&CameraOptions {
+            center: Some(LatLng::with_mode(0.0, 179.0 + 120.0 * f64::from(step), WrapMode::Unwrapped).unwrap()),
+            zoom: Some(2.0),
+            ..Default::default()
+        });
+    }
+    let spun_view = load.transform.view();
+    assert!(spun_view.center(WrapMode::Unwrapped).longitude() > 500.0);
+    assert_eq!(Some(500.0), spun_view.drawn_height_at(&across_seam, &ground), "drawn height after spinning to wrap +1");
+    let spun_center = crate::geo::ScreenCoordinate::new(512.0, 512.0);
+    let center_hit = spun_view.ground_at_pixel(&spun_center, &ground).expect("ground hit after spinning into wrap +1");
+    assert!(center_hit.world.x > 1.0, "expected world.x in copy +1 after spin, got {}", center_hit.world.x);
+    assert!((center_hit.height - 500.0).abs() < 1.0, "expected 500m hit after spin, got {}", center_hit.height);
 }

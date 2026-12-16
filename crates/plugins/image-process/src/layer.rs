@@ -5,9 +5,9 @@ use std::sync::Arc;
 use mln_plugin::{
     AttributeFormat, Color, ColorMode, CullFaceMode, DepthMode, DrawMode, DrawOptions, DrawRange, Draws, Error,
     EvaluateCx, EvaluatedLayer, Evaluation, Host, LayerDesc, LayerInput, LayerInstance, LayerPlugin, Mesh, MeshDesc,
-    PrepareCx, Program, ProjectionVariant, RenderPasses, Resources, Result, SamplerState, Target, TerrainMode, Texture,
-    TextureChannelType, TextureFilter, TextureFormat, TextureSlot, TextureWrap, TileOrder, Vec2, VertexAttribute,
-    VertexBinding,
+    PrepareCx, Program, ProjectionVariant, RenderPasses, Resources, Result, SamplerState, SubLayer, Target,
+    TerrainMode, Texture, TextureChannelType, TextureFilter, TextureFormat, TextureSlot, TextureWrap, TileOrder, Vec2,
+    VertexAttribute, VertexBinding,
 };
 
 use crate::members::{
@@ -23,8 +23,12 @@ pub const LAYER_TYPE: &str = "org.maplibre.image-process";
 /// onto the map or a shared target at the layer's depth so opaque layers above
 /// can mask it with early-Z.
 const SCRATCH_DRAW: DrawOptions = DrawOptions { order: 0, opaque: false, depth: DepthMode::Off, clip: false };
-const MAIN_DRAW: DrawOptions =
-    DrawOptions { order: 0, opaque: false, depth: DepthMode::Layer { sub_layer: 0, write: false }, clip: false };
+const MAIN_DRAW: DrawOptions = DrawOptions {
+    order: 0,
+    opaque: false,
+    depth: DepthMode::Layer { sub_layer: SubLayer::L0, write: false },
+    clip: false,
+};
 
 /// Layer plugin for `org.maplibre.image-process`.
 #[derive(Debug, Default)]

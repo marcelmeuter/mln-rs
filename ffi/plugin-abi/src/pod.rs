@@ -7,9 +7,7 @@
 
 use crate::AbiError;
 
-// ---------------------------------------------------------------------------
 // Primitive & slice POD helpers
-// ---------------------------------------------------------------------------
 
 #[must_use]
 pub const fn encode_u32(value: u32) -> [u8; 4] {
@@ -49,6 +47,19 @@ pub const fn encode_f32(value: f32) -> [u8; 4] {
 pub fn decode_f32(bytes: &[u8]) -> Result<f32, AbiError> {
     let arr: [u8; 4] = bytes.try_into().map_err(|_| AbiError::InvalidPodLength { expected: 4, actual: bytes.len() })?;
     Ok(f32::from_le_bytes(arr))
+}
+
+#[must_use]
+pub fn encode_f32_pair(a: f32, b: f32) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    out[..4].copy_from_slice(&a.to_le_bytes());
+    out[4..].copy_from_slice(&b.to_le_bytes());
+    out
+}
+
+pub fn decode_f32_pair(bytes: &[u8]) -> Result<(f32, f32), AbiError> {
+    let arr: [u8; 8] = bytes.try_into().map_err(|_| AbiError::InvalidPodLength { expected: 8, actual: bytes.len() })?;
+    Ok((f32::from_le_bytes([arr[0], arr[1], arr[2], arr[3]]), f32::from_le_bytes([arr[4], arr[5], arr[6], arr[7]])))
 }
 
 /// Encodes tightly packed `[f64; 2]` coordinate pairs (e.g. `LatLng` / `CrsPoint`).
@@ -126,9 +137,47 @@ pub fn decode_u16_slice(bytes: &[u8]) -> Result<Vec<u16>, AbiError> {
     Ok(out)
 }
 
-// ---------------------------------------------------------------------------
+/// Encodes packed 2D ground frames (`[east_x, east_y, north_x, north_y]` in
+/// little-endian `f32`, 16 bytes each), writing four NaNs for `None` or any
+/// entry with a non-finite component.
+#[must_use]
+pub fn encode_ground_frames(frames: &[Option<[f32; 4]>]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(frames.len() * 16);
+    for frame in frames {
+        let values = match frame {
+            Some(v) if v.iter().all(|c| c.is_finite()) => *v,
+            _ => [f32::NAN; 4],
+        };
+        for value in values {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Decodes packed 2D ground frames (`[east_x, east_y, north_x, north_y]` in
+/// little-endian `f32`, 16 bytes each), treating four NaNs as `None` and
+/// rejecting partially non-finite entries.
+pub fn decode_ground_frames(bytes: &[u8]) -> Result<Vec<Option<[f32; 4]>>, AbiError> {
+    let (chunks, rem) = bytes.as_chunks::<16>();
+    if !rem.is_empty() {
+        return Err(AbiError::InvalidPayloadStride { stride: 16, actual: bytes.len() });
+    }
+    let mut out = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let values = [read_f32(chunk, 0), read_f32(chunk, 4), read_f32(chunk, 8), read_f32(chunk, 12)];
+        if values.iter().all(|c| c.is_finite()) {
+            out.push(Some(values));
+        } else if values.iter().all(|c| c.is_nan()) {
+            out.push(None);
+        } else {
+            return Err(AbiError::InvalidValue("ground frame has partially non-finite components"));
+        }
+    }
+    Ok(out)
+}
+
 // Internal fixed-offset little-endian read/write helpers
-// ---------------------------------------------------------------------------
 
 #[inline]
 fn read_u32(buf: &[u8], offset: usize) -> u32 {
@@ -219,15 +268,14 @@ fn write_fixed_cstr(buf: &mut [u8], offset: usize, cap: usize, text: &str) -> Re
 
 fn read_fixed_cstr(buf: &[u8], offset: usize, cap: usize) -> Result<String, AbiError> {
     let slice = &buf[offset..offset + cap];
-    let len = slice.iter().position(|&b| b == 0).unwrap_or(cap);
+    // The header's strings end in a NUL within their field.
+    let len = slice.iter().position(|&b| b == 0).ok_or(AbiError::InvalidValue("fixed C string without a NUL"))?;
     std::str::from_utf8(&slice[..len])
         .map(str::to_owned)
         .map_err(|_| AbiError::InvalidValue("invalid UTF-8 in fixed C string"))
 }
 
-// ---------------------------------------------------------------------------
 // Scalar enums matching `maplibre_plugin_abi.h`
-// ---------------------------------------------------------------------------
 
 pub const RENDER_PASS_NONE: u32 = 0;
 pub const RENDER_PASS_OPAQUE: u32 = 1 << 0;
@@ -382,9 +430,7 @@ impl RenderBackendPod {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Evaluation result POD (`mln_plugin_evaluation_result`, 80 bytes)
-// ---------------------------------------------------------------------------
 
 /// `mln_plugin_placement_params` (32 bytes).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -467,6 +513,7 @@ pub struct EvaluationResultPod {
     pub reads_collision_shapes: bool,
     pub reads_backdrop: bool,
     pub blends: bool,
+    pub casts_shadow: bool,
     pub placement: Option<PlacementParamsPod>,
 }
 
@@ -497,6 +544,7 @@ impl EvaluationResultPod {
             buf[40] = 1;
             buf[48..80].copy_from_slice(&placement.to_bytes());
         }
+        buf[41] = u8::from(self.casts_shadow);
         buf
     }
 
@@ -525,14 +573,13 @@ impl EvaluationResultPod {
             reads_collision_shapes: bytes[37] != 0,
             reads_backdrop: bytes[38] != 0,
             blends: bytes[39] != 0,
+            casts_shadow: bytes[41] != 0,
             placement,
         })
     }
 }
 
-// ---------------------------------------------------------------------------
 // Raw GPU lending POD (`mln_plugin_lend_parameters`, 328 bytes)
-// ---------------------------------------------------------------------------
 
 /// `mln_plugin_lend_frame` (208 bytes).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -957,9 +1004,7 @@ impl LendParametersPod {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Flat POD request structs for C-authorable guest callbacks
-// ---------------------------------------------------------------------------
 
 /// `mln_plugin_layer_create_instance_req` (8 bytes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1257,5 +1302,73 @@ impl RouterRouteReqPod {
             return Err(AbiError::InvalidPodLength { expected: Self::BYTE_SIZE, actual: bytes.len() });
         }
         Ok(Self { style_view: read_u64(bytes, 0), routes: read_u64(bytes, 8) })
+    }
+}
+
+/// `mln_plugin_feature_transform_plan_req` (16 bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FeatureTransformPlanReqPod {
+    pub style_view: u64,
+    pub plan: u64,
+}
+
+impl FeatureTransformPlanReqPod {
+    pub const BYTE_SIZE: usize = 16;
+
+    #[must_use]
+    pub fn to_bytes(self) -> [u8; Self::BYTE_SIZE] {
+        let mut buf = [0u8; Self::BYTE_SIZE];
+        write_u64(&mut buf, 0, self.style_view);
+        write_u64(&mut buf, 8, self.plan);
+        buf
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::BYTE_SIZE {
+            return Err(AbiError::InvalidPodLength { expected: Self::BYTE_SIZE, actual: bytes.len() });
+        }
+        Ok(Self { style_view: read_u64(bytes, 0), plan: read_u64(bytes, 8) })
+    }
+}
+
+/// `mln_plugin_feature_transform_run_req` (16 bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FeatureTransformRunReqPod {
+    pub cx: u64,
+    pub builder: u64,
+}
+
+impl FeatureTransformRunReqPod {
+    pub const BYTE_SIZE: usize = 16;
+
+    #[must_use]
+    pub fn to_bytes(self) -> [u8; Self::BYTE_SIZE] {
+        let mut buf = [0u8; Self::BYTE_SIZE];
+        write_u64(&mut buf, 0, self.cx);
+        write_u64(&mut buf, 8, self.builder);
+        buf
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AbiError> {
+        if bytes.len() < Self::BYTE_SIZE {
+            return Err(AbiError::InvalidPodLength { expected: Self::BYTE_SIZE, actual: bytes.len() });
+        }
+        Ok(Self { cx: read_u64(bytes, 0), builder: read_u64(bytes, 8) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fixed C string reads back what was written, and one that fills its
+    /// field without a NUL, which the header doesn't allow, is an error.
+    #[test]
+    fn a_fixed_c_string_ends_in_a_nul_within_its_field() {
+        let mut buf = [0u8; 32];
+        write_fixed_cstr(&mut buf, 0, 32, "rgba8unorm").unwrap();
+        assert_eq!(read_fixed_cstr(&buf, 0, 32).unwrap(), "rgba8unorm");
+        assert!(write_fixed_cstr(&mut buf, 0, 32, &"a".repeat(32)).is_err());
+        assert!(read_fixed_cstr(&[b'a'; 32], 0, 32).is_err());
     }
 }

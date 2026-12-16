@@ -11,26 +11,27 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use mln_style::crs::MERCATOR;
 use mln_style::error::Error;
 use mln_style::geo::{LatLng, WrapMode};
 use mln_style::size::Size;
 use mln_style::time::Instant;
-use mln_style::types::ProjectionDefinition;
 use mln_style::unitbezier::UnitBezier;
 
 use super::{Transform, TransformEvent};
 use crate::camera::{
-    AnimationOptions, CameraLimits, CameraMomentum, CameraOptions, ConstrainMode, MomentumDecay, MomentumDecayModel,
-    MomentumEasing, MomentumGlide, TransformState, TransitionEnd, TransitionOutcome, VerticalPerspectiveProjection,
+    AnimationOptions, CameraDetents, CameraLimits, CameraMomentum, CameraOptions, CameraRelease, ConstrainMode, Detent,
+    MomentumDecay, MomentumDecayModel, MomentumEasing, MomentumGlide, MomentumPlan, PaddingKeep, ProjectionResolver,
+    TransformState, TransitionEnd, TransitionOutcome, VerticalPerspectiveProjection, ViewProjection,
 };
-use crate::geo::projection::Projection;
-use crate::geo::{EdgeInsets, ScreenCoordinate};
+use crate::geo::{EdgeInsets, Focus, ScreenCoordinate, world_size};
 use crate::map::events::{CameraChange, CameraChangeMode, CameraChangeSource, CameraParts};
 
 mod commands;
 mod constraints;
 mod conversions;
 mod deltas;
+mod elastic;
 mod free_camera;
 mod globe;
 mod globe_gestures;
@@ -46,6 +47,14 @@ fn new_transform() -> Transform {
 fn sized(width: u32, height: u32) -> Transform {
     let mut transform = new_transform();
     transform.resize(Size::new(width, height)).unwrap();
+    transform
+}
+
+/// A transform of `width` by `height` pixels with fixed pitch and free bearing
+/// limits, for tests of orthogonal mechanics at low zoom.
+fn fixed_sized(width: u32, height: u32) -> Transform {
+    let mut transform = sized(width, height);
+    transform.set_limits(CameraLimits::fixed()).unwrap();
     transform
 }
 
@@ -70,7 +79,7 @@ fn unwrapped_center(transform: &Transform) -> LatLng {
 }
 
 fn bearing_degrees(transform: &Transform) -> f64 {
-    mln_style::math::rad2deg(-transform.view().angle())
+    mln_style::math::rad2deg(transform.view().bearing_rad())
 }
 
 fn pitch_degrees(transform: &Transform) -> f64 {
@@ -121,8 +130,8 @@ fn square_globe(center: LatLng, zoom: f64) -> Transform {
 }
 
 fn globe_of(width: u32, height: u32, center: LatLng, zoom: f64, bearing: f64, pitch: f64) -> Transform {
-    let mut transform = sized(width, height);
-    transform.set_projection(ProjectionDefinition::from_name("vertical-perspective").into());
+    let mut transform = fixed_sized(width, height);
+    transform.set_projection(ViewProjection::vertical_perspective());
     transform.jump_to(&CameraOptions {
         center: Some(center),
         zoom: Some(zoom),
@@ -131,14 +140,6 @@ fn globe_of(width: u32, height: u32, center: LatLng, zoom: f64, bearing: f64, pi
         ..Default::default()
     });
     transform
-}
-
-/// The globe's radius in pixels for `state`'s camera.
-fn globe_radius(state: &TransformState) -> f64 {
-    VerticalPerspectiveProjection::globe_radius_pixels(
-        Projection::world_size(state.view().scale()),
-        state.view().center(WrapMode::Unwrapped).latitude(),
-    )
 }
 
 /// Finds the ends of the commands with one transition id among what the
@@ -208,11 +209,15 @@ fn zoom_8() -> Transform {
 }
 
 fn change(mode: CameraChangeMode, source: CameraChangeSource) -> CameraChange {
-    CameraChange { mode, source, parts: CameraParts::default() }
+    CameraChange { mode, source, parts: CameraParts::default(), ..CameraChange::default() }
 }
 
 fn moving(mode: CameraChangeMode, source: CameraChangeSource, parts: CameraParts) -> CameraChange {
-    CameraChange { mode, source, parts }
+    CameraChange { mode, source, parts, ..CameraChange::default() }
+}
+
+fn with_motion(change: CameraChange, gesture_in_progress: bool, transition_in_progress: bool) -> CameraChange {
+    CameraChange { gesture_in_progress, transition_in_progress, ..change }
 }
 
 const PAN: CameraParts = CameraParts { pan: true, zoom: false, bearing: false, pitch: false };
@@ -264,6 +269,6 @@ fn plain<T>(velocity: T) -> MomentumGlide<T> {
 }
 
 /// A momentum that only pans, from `velocity` by `decay`.
-fn panning(velocity: ScreenCoordinate, decay: MomentumDecay) -> CameraMomentum {
-    CameraMomentum { pan: Some(glide(velocity, decay)), ..CameraMomentum::default() }
+fn panning(velocity: ScreenCoordinate, decay: MomentumDecay) -> MomentumPlan {
+    MomentumPlan { pan: Some(glide(velocity, decay)), ..MomentumPlan::default() }
 }

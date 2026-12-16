@@ -21,6 +21,8 @@ runs:
           $driverFilter = "opengl32.dll"
           $driverPathPattern = "mesa-llvmpipe-arm64"
         } else {
+          # Stay on 26.0.8: pal1000's 26.2.6 MSVC build omits software WGL
+          # (libgallium_wgl.dll) due to an upstream Mesa d3d12 VA-API regression.
           $mesaVersion = "26.0.8"
           $mesaArchive = Join-Path $env:RUNNER_TEMP "mesa3d-$mesaVersion-release-msvc.7z"
           $mesaRoot = Join-Path $env:RUNNER_TEMP "mesa3d-wgl-$mesaVersion"
@@ -30,10 +32,12 @@ runs:
           $driverPathPattern = "x64"
         }
 
-        Invoke-WebRequest -Uri $mesaUrl -OutFile $mesaArchive -MaximumRetryCount 3 -RetryIntervalSec 5
-        $actualHash = (Get-FileHash $mesaArchive -Algorithm SHA256).Hash
-        if ($actualHash -ne $expectedHash) {
-          throw "Mesa archive hash mismatch: expected $expectedHash, got $actualHash"
+        if (-not (Test-Path $mesaArchive) -or (Get-FileHash $mesaArchive -Algorithm SHA256).Hash -ne $expectedHash) {
+          Invoke-WebRequest -Uri $mesaUrl -OutFile $mesaArchive -MaximumRetryCount 3 -RetryIntervalSec 5
+          $actualHash = (Get-FileHash $mesaArchive -Algorithm SHA256).Hash
+          if ($actualHash -ne $expectedHash) {
+            throw "Mesa archive hash mismatch: expected $expectedHash, got $actualHash"
+          }
         }
         7z x $mesaArchive "-o$mesaRoot" -y | Out-Null
 

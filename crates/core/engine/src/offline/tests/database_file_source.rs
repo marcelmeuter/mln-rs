@@ -7,15 +7,15 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use httpmock::MockServer;
 use mln_style::geo::{LatLng, LatLngBounds};
 
-use crate::offline::database_file_source::{DatabaseFileSourceExt, RegionDatabase, region_database};
-use crate::storage::file_source::FileSource;
+use crate::resources::CacheDatabaseOperation;
 use crate::storage::offline::{
     OfflineRegion, OfflineRegionDefinition, OfflineRegionDownloadState, OfflineRegionObserver, OfflineRegionStatus,
     OfflineTilePyramidRegionDefinition,
 };
 use crate::storage::offline_database::{DatabaseError, OfflineDatabase};
+use crate::storage::stub_file_source::{ResponseType, StubFileSource};
 use crate::storage::tests::{TempPath, temp_path};
-use crate::storage::{OnlineFileSource, Resource, Responder, Response};
+use crate::storage::{DatabaseFileSource, OnlineFileSource, Response};
 
 /// A style without subresources.
 const STYLE: &str = r#"{"version":8,"sources":{},"layers":[]}"#;
@@ -28,8 +28,12 @@ fn wait<T: Send + 'static>(operation: impl FnOnce(Box<dyn FnOnce(T) + Send>)) ->
 }
 
 /// A database file source with its database at `path`.
-fn database_file_source(path: &TempPath) -> RegionDatabase {
-    region_database(path, Some(Arc::new(OnlineFileSource::new(Arc::default()))), crate::tests::registry())
+fn database_file_source(path: &TempPath) -> DatabaseFileSource {
+    DatabaseFileSource::with_offline(
+        path,
+        Some(Arc::new(OnlineFileSource::new(Arc::default()))),
+        crate::tests::registry(),
+    )
 }
 
 fn definition(style_url: &str) -> OfflineRegionDefinition {
@@ -47,19 +51,6 @@ fn style_server() -> MockServer {
     server
 }
 
-/// A network that hands each request it gets to the test to answer.
-struct HeldNetwork(Sender<Responder>);
-
-impl FileSource for HeldNetwork {
-    fn load(&self, _resource: &Resource, responder: Responder) {
-        let _ = self.0.send(responder);
-    }
-
-    fn can_request(&self, _resource: &Resource) -> bool {
-        true
-    }
-}
-
 /// Sends every status the region reports.
 struct StatusObserver(Sender<OfflineRegionStatus>);
 
@@ -69,7 +60,7 @@ impl OfflineRegionObserver for StatusObserver {
     }
 }
 
-fn observe(source: &RegionDatabase, region: &OfflineRegion) -> Receiver<OfflineRegionStatus> {
+fn observe(source: &DatabaseFileSource, region: &OfflineRegion) -> Receiver<OfflineRegionStatus> {
     let (tx, rx) = channel();
     wait(|done| source.set_offline_region_observer(region.id, Some(Box::new(StatusObserver(tx))), done)).unwrap();
     rx
@@ -130,31 +121,65 @@ fn a_region_lives_from_creation_to_deletion() {
     assert!(not_found(wait(|done| source.invalidate_offline_region(id, done))));
     assert!(not_found(wait(|done| source.delete_offline_region(id, done))));
     assert!(not_found(wait(|done| source.update_offline_metadata(id, &Vec::new(), done)).map(|_| ())));
+    assert!(not_found(
+        wait(|done| source.update_offline_region(
+            id,
+            Some(Vec::new()),
+            None,
+            Some(OfflineRegionDownloadState::Active),
+            done
+        ))
+        .map(|_| ())
+    ));
 }
 
 #[test]
 fn a_deleted_region_stops_downloading() {
     let path = temp_path("cache.db");
-    let (network, requests) = channel();
-    let source = region_database(&path, Some(Arc::new(HeldNetwork(network))), crate::tests::registry());
+    let network = Arc::new(StubFileSource::new(ResponseType::Manual));
+    let source =
+        DatabaseFileSource::with_offline(&path, Some(Arc::<StubFileSource>::clone(&network)), crate::tests::registry());
     let region =
         wait(|done| source.create_offline_region(&definition("http://example.com/style.json"), &Vec::new(), done))
             .unwrap();
     let statuses = observe(&source, &region);
     wait(|done| source.set_offline_region_download_state(region.id, OfflineRegionDownloadState::Active, done)).unwrap();
-    let style = requests.recv().unwrap();
+    let (_, style) = network.wait_for_held();
     wait(|done| source.delete_offline_region(region.id, done)).unwrap();
     assert!(statuses.try_iter().all(|status| !status.complete()));
 
     // The style answers after the deletion; the download it belonged to is
     // gone, so the observer hears nothing more, once what the answer sent
     // to the database's thread has run.
-    let mut response = Response::new();
-    response.data = Some(Arc::new(STYLE.as_bytes().to_vec()));
+    let response = Response::ok(Arc::new(STYLE.as_bytes().to_vec()));
     style.send(response);
     wait(|done| source.list_offline_regions(done)).unwrap();
     assert!(statuses.try_recv().is_err());
-    assert!(requests.try_recv().is_err());
+    assert!(network.take_first(|_| true).is_none());
+}
+
+#[test]
+fn resetting_the_database_stops_downloads_before_region_ids_are_reused() {
+    let path = temp_path("cache.db");
+    let network = Arc::new(StubFileSource::new(ResponseType::Manual));
+    let source =
+        DatabaseFileSource::with_offline(&path, Some(Arc::<StubFileSource>::clone(&network)), crate::tests::registry());
+    let create = |url: &str| wait(|done| source.create_offline_region(&definition(url), &Vec::new(), done)).unwrap();
+    let start = |id| {
+        wait(|done| source.set_offline_region_download_state(id, OfflineRegionDownloadState::Active, done)).unwrap();
+        network.wait_for_held()
+    };
+
+    let old = create("https://example.com/old");
+    let (_, request) = start(old.id);
+    wait(|done| source.maintain(CacheDatabaseOperation::Reset, done)).unwrap();
+    assert!(request.is_cancelled());
+
+    let new = create("https://example.com/new");
+    assert_eq!(new.id, old.id);
+    let status = wait(|done| source.get_offline_region_status(new.id, done)).unwrap();
+    assert_eq!(status.download_state, OfflineRegionDownloadState::Inactive);
+    assert_eq!(start(new.id).0.url, "https://example.com/new");
 }
 
 /// A download after invalidating the region revalidates the style with the

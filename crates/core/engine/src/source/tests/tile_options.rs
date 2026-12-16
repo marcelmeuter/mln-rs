@@ -10,10 +10,12 @@ use std::sync::Arc;
 use mln_style::size::Size;
 use mln_style::tileset::PartialTileset;
 
-use super::{PendingTileSource, SourceTest, Tiled, tiles_tileset};
+use super::{SourceTest, Tiled, requested_tiles, tiles_tileset};
 use crate::camera::CameraOptions;
 use crate::map::{Map, MapMode, MapOptions, TileSettings};
 use crate::render::update_parameters::UpdateParameters;
+use crate::storage::FileSource;
+use crate::storage::stub_file_source::{ResponseType, StubFileSource};
 use crate::tile_store::tile_parameters::TileParameters;
 
 /// The update that a map of `size` pixels square in `mode` publishes for a
@@ -28,7 +30,7 @@ fn map_update(
     camera: &CameraOptions,
 ) -> Arc<UpdateParameters> {
     let options = MapOptions { map_mode: mode, size: Size::new(size, size), ..MapOptions::default() };
-    let file_source = Arc::new(PendingTileSource::default());
+    let file_source: Arc<dyn FileSource> = Arc::new(StubFileSource::new(ResponseType::Manual));
     let mut map =
         Map::with_file_source(file_source, options, crate::tests::registry(), &crate::tests::pool()).expect("map");
     crate::tests::hold_clock(&map.frame_clock());
@@ -38,37 +40,39 @@ fn map_update(
     let mut settings = map.snapshot().tile;
     tile(&mut settings);
     map.set_tile_settings(&settings);
+    map.set_camera_settings(&crate::camera::CameraSettingsOptions {
+        max_pitch: Some(crate::camera::PitchLimit::Fixed(60.0)),
+        bearing: Some(crate::camera::BearingLimit::Free),
+        ..Default::default()
+    })
+    .unwrap();
     map.jump_to(camera);
     if mode != MapMode::Continuous {
-        map.render_still().expect("a still image");
+        map.request_still_image().expect("a still image");
     }
     map.update_reader().latest().expect("an update").parameters
 }
 
 /// The tiles, as zoom, x and y, that one update of a fresh `kind` source of
 /// `tileset` requests for the frame of `update`.
-fn requested(update: &UpdateParameters, kind: Tiled, tileset: PartialTileset) -> Vec<(i8, i32, i32)> {
+fn requested(update: &UpdateParameters, kind: Tiled, tileset: PartialTileset) -> Vec<(u8, u32, u32)> {
     let test = SourceTest::new();
-    let file_source = Arc::new(PendingTileSource::default());
-    let requested = Arc::clone(&file_source.requested);
+    let file_source = Arc::new(StubFileSource::new(ResponseType::Manual));
     let parameters = TileParameters {
         pixel_ratio: update.pixel_ratio,
         view: &update.view,
         min_zoom: update.min_zoom,
         max_zoom: update.max_zoom,
-        file_source: Some(file_source),
+        file_source: Some(Arc::<StubFileSource>::clone(&file_source)),
         mode: update.mode,
         time: update.time_point,
         prefetch_zoom_delta: update.prefetch_zoom_delta,
-        tile_lod_min_radius: update.tile_lod_min_radius,
-        tile_lod_scale: update.tile_lod_scale,
-        tile_lod_pitch_threshold: update.tile_lod_pitch_threshold,
+        tile_lod_zoom_tolerance: update.tile_lod_zoom_tolerance,
         tile_lod_zoom_shift: update.tile_lod_zoom_shift,
-        tile_lod_mode: update.tile_lod_mode,
         subdivision_granularity: update.subdivision_granularity,
         global_state: None,
         font_faces: None,
-        glyph_pbfs: true,
+        glyph_url: "glyphs/{fontstack}/{range}.pbf",
         placement_commits: 0,
         terrain: None,
     };
@@ -76,59 +80,53 @@ fn requested(update: &UpdateParameters, kind: Tiled, tileset: PartialTileset) ->
     let mut store = test.store();
     let mut render_source = crate::tests::create_render_source(&source, &mut store);
     render_source.update(&mut store, source.clone(), &kind.layers(), true, true, &parameters);
-    requested.lock().clone()
+    requested_tiles(&file_source.requests())
 }
 
 /// The level of detail options decide how many tiles a 256 pixel still
 /// image over the equator requests from a vector source of zooms 0 to 18:
-/// the zoom shift moves the cover's zoom, and past the pitch threshold, in
-/// degrees, the radius and scale decide how far from the camera the cover
-/// keeps its zoom.
+/// the zoom shift moves the cover's zoom, and the zoom tolerance decides how
+/// much of a pitched view keeps it.
 #[test]
 fn the_level_of_detail_options_pick_the_tiles_a_source_requests() {
-    struct Lod {
-        min_radius: f64,
-        scale: f64,
-        pitch_threshold: f64,
-        zoom_shift: f64,
-    }
-    const DEFAULT: Lod = Lod { min_radius: 3.0, scale: 1.0, pitch_threshold: 60.0, zoom_shift: 0.0 };
-    // A threshold below any pitch: the levels of detail apply to a view
-    // from straight above too.
-    const ANY_PITCH: f64 = -1.0;
+    const DEFAULT: f64 = crate::tile_store::DEFAULT_ZOOM_TOLERANCE;
     let cases = [
-        ("a threshold past any pitch", 10.0, 0.0, Lod { pitch_threshold: 180.0, ..DEFAULT }, 4),
-        ("a shift of four zooms in", 12.0, 0.0, Lod { zoom_shift: 4.0, ..DEFAULT }, 100),
-        ("a shift of four zooms out", 12.0, 0.0, Lod { zoom_shift: -4.0, ..DEFAULT }, 4),
-        (
-            "a pitch below the threshold",
-            10.0,
-            44.0,
-            Lod { min_radius: 1.0, scale: 1.0, pitch_threshold: 45.0, zoom_shift: 4.0 },
-            142,
-        ),
-        (
-            "a pitch past the threshold",
-            10.0,
-            46.0,
-            Lod { min_radius: 1.0, scale: 1.0, pitch_threshold: 45.0, zoom_shift: 4.0 },
-            40,
-        ),
-        ("a scale", 0.0, 0.0, Lod { min_radius: 1.0, scale: 0.4, pitch_threshold: ANY_PITCH, zoom_shift: 5.0 }, 132),
-        ("a radius", 0.0, 0.0, Lod { min_radius: 5.0, scale: 1.0, pitch_threshold: ANY_PITCH, zoom_shift: 5.0 }, 192),
+        ("a shift of four zooms in", 12.0, 0.0, DEFAULT, 4.0, 100),
+        ("a shift of four zooms out", 12.0, 0.0, DEFAULT, -4.0, 4),
+        ("a pitched view at the default tolerance", 10.0, 60.0, DEFAULT, 4.0, 328),
+        ("a pitched view at a tolerance of a level", 10.0, 60.0, 1.0, 4.0, 150),
+        ("a pitched view at no tolerance", 10.0, 60.0, 0.0, 4.0, 70),
     ];
-    for (name, zoom, pitch, lod, tiles) in cases {
+    for (name, zoom, pitch, tolerance, zoom_shift, tiles) in cases {
         let tile = |settings: &mut TileSettings| {
             settings.prefetch_zoom_delta = 0;
-            settings.lod_min_radius = lod.min_radius;
-            settings.lod_scale = lod.scale;
-            settings.lod_pitch_threshold = lod.pitch_threshold;
-            settings.lod_zoom_shift = lod.zoom_shift;
+            settings.lod_zoom_tolerance = tolerance;
+            settings.lod_zoom_shift = zoom_shift;
         };
         let camera = CameraOptions { zoom: Some(zoom), pitch: Some(pitch), ..CameraOptions::default() };
         let update = map_update(MapMode::Static, 256, "mercator", tile, &camera);
         let tileset = PartialTileset { max_zoom: Some(18), ..tiles_tileset() };
         assert_eq!(tiles, requested(&update, Tiled::Vector, tileset).len(), "{name}");
+    }
+}
+
+/// A view just below a source's lowest zoom requests the source's tiles
+/// where the camera magnifies them to that zoom, and none where it doesn't:
+/// on a flat map, pitched, with each tile at the zoom its size on screen
+/// calls for. At the default tolerance every tile keeps the view's zoom,
+/// which the source has no tiles of.
+#[test]
+fn a_view_below_a_sources_lowest_zoom_requests_the_tiles_it_magnifies() {
+    for (tolerance, zooms) in [(0.0, [14].as_slice()), (crate::tile_store::DEFAULT_ZOOM_TOLERANCE, &[])] {
+        let tile = |settings: &mut TileSettings| {
+            settings.prefetch_zoom_delta = 0;
+            settings.lod_zoom_tolerance = tolerance;
+        };
+        let camera = CameraOptions { zoom: Some(13.9), pitch: Some(60.0), ..CameraOptions::default() };
+        let update = map_update(MapMode::Static, 512, "mercator", tile, &camera);
+        let tileset = PartialTileset { min_zoom: Some(14), max_zoom: Some(18), ..tiles_tileset() };
+        let requested: BTreeSet<u8> = requested(&update, Tiled::Vector, tileset).iter().map(|&(z, ..)| z).collect();
+        assert_eq!(BTreeSet::from_iter(zooms.iter().copied()), requested, "tolerance {tolerance}");
     }
 }
 
@@ -154,7 +152,7 @@ fn the_prefetch_zoom_delta_requests_a_coarser_zoom_down_to_the_minzoom() {
         let camera = CameraOptions { center: Some(center), zoom: Some(8.0), ..CameraOptions::default() };
         let update = map_update(MapMode::Continuous, 512, projection, tile, &camera);
         let tileset = PartialTileset { min_zoom: Some(min_zoom), ..tiles_tileset() };
-        let requested: BTreeSet<i8> = requested(&update, Tiled::Vector, tileset).iter().map(|&(z, ..)| z).collect();
+        let requested: BTreeSet<u8> = requested(&update, Tiled::Vector, tileset).iter().map(|&(z, ..)| z).collect();
         assert_eq!(
             BTreeSet::from_iter(zooms.iter().copied()),
             requested,
@@ -174,4 +172,22 @@ fn tile_mode_requests_one_tile_of_the_registered_projections_grid() {
     let update = map_update(MapMode::Tile, 512, "identity", |_| {}, &camera);
     assert_eq!("identity", update.view.world().name());
     assert_eq!(vec![(1, 1, 0)], requested(&update, Tiled::Raster, tiles_tileset()));
+}
+
+/// On the globe near a pole, a zoomed-out view whose Mercator zoom is below
+/// `min_zoom` (0) keeps its negative zoom instead of clamping up to 0 and
+/// inflating equatorial detail.
+#[test]
+fn a_polar_globe_view_below_zoom_zero_does_not_inflate_equatorial_detail() {
+    let center = mln_style::geo::LatLng::new(85.0, 0.0).unwrap();
+    // Equatorial zoom ~0.5: at 85° N, view.zoom() is around -3.0.
+    let zoom = 0.5 + crate::camera::ViewProjection::vertical_perspective().zoom_delta_for_latitudes(0.0, 85.0);
+    let camera = CameraOptions { center: Some(center), zoom: Some(zoom), ..CameraOptions::default() };
+    let tile = |settings: &mut TileSettings| {
+        settings.prefetch_zoom_delta = 0;
+    };
+    let update = map_update(MapMode::Static, 512, "vertical-perspective", tile, &camera);
+    assert!(update.view.zoom() < -2.0, "expected negative polar zoom, got {}", update.view.zoom());
+    let tiles = requested(&update, Tiled::Vector, tiles_tileset());
+    assert_eq!(vec![(0, 0, 0)], tiles);
 }

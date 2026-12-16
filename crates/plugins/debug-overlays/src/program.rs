@@ -2,8 +2,8 @@
 //! vertices are in logical pixels from the view's top-left corner.
 
 use mln_plugin::{
-    AttributeDesc, AttributeFormat, GlslEsSource, GlslSource, Host, MslSource, Program, ProgramDesc, ProjectionMode,
-    Result, ShaderStages, WgslSource,
+    AttributeDesc, AttributeFormat, GlslEsSource, GlslSource, Host, MslSource, Program, ProgramDesc,
+    ProjectionUniforms, Result, ShaderStages, WgslSource,
 };
 
 const WGSL_VERTEX: &str = r"
@@ -80,7 +80,7 @@ pub(crate) fn create_program(host: &Host<'_>, name: &str) -> Result<Program> {
         name,
         buffers: &[],
         paint_params: Some(ShaderStages::Vertex),
-        projection: ProjectionMode::None,
+        projection: ProjectionUniforms::None,
         attributes: &attributes,
         instance_attributes: &[],
         textures: &[],

@@ -1,0 +1,119 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 256,
+      "height": 192,
+      "description": "Only a flat roof's extrusion has rounded corners: the hipped one's stay sharp."
+    }
+  },
+  "sources": {
+    "geojson": {
+      "type": "geojson",
+      "data": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {
+              "shape": "flat"
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -0.00019763,
+                    -6.288e-05
+                  ],
+                  [
+                    -3.593e-05,
+                    -6.288e-05
+                  ],
+                  [
+                    -3.593e-05,
+                    6.288e-05
+                  ],
+                  [
+                    -0.00019763,
+                    6.288e-05
+                  ],
+                  [
+                    -0.00019763,
+                    -6.288e-05
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "shape": "hipped"
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    3.593e-05,
+                    -6.288e-05
+                  ],
+                  [
+                    0.00019763,
+                    -6.288e-05
+                  ],
+                  [
+                    0.00019763,
+                    6.288e-05
+                  ],
+                  [
+                    3.593e-05,
+                    6.288e-05
+                  ],
+                  [
+                    3.593e-05,
+                    -6.288e-05
+                  ]
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "center": [
+    0.0,
+    5.389891743126024e-05
+  ],
+  "zoom": 18,
+  "pitch": 50,
+  "bearing": -20,
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "#e8e4dc"
+      }
+    },
+    {
+      "id": "extrusion",
+      "type": "fill-extrusion",
+      "source": "geojson",
+      "paint": {
+        "fill-extrusion-height": 12,
+        "fill-extrusion-color": "#d9cfc0",
+        "fill-extrusion-roof-color": "#b4533a"
+      },
+      "layout": {
+        "fill-extrusion-roof-shape": [
+          "get",
+          "shape"
+        ],
+        "fill-extrusion-rounded-corner-distance": 4
+      }
+    }
+  ]
+}

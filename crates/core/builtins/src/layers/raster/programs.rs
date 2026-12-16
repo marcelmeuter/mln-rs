@@ -21,5 +21,6 @@ pub static RASTER: Program = Program {
     instance_attributes: &[],
     textures: &[ProgramTexture::new("image0", Stages::Fragment), ProgramTexture::new("image1", Stages::Fragment)],
     properties: &[],
+    defines: &[],
     sources: Sources::NONE.wgsl(&wgsl::RASTER).msl(&msl::RASTER).glsl(&glsl::RASTER).glsl_es(&glsl::RASTER_ES),
 };

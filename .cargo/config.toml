@@ -1,0 +1,7 @@
+# The MinGW LLVM targets link LLVM's libunwind into each binary, so the C
+# library's DLL loads without a libunwind.dll beside it, which Windows lacks.
+[target.aarch64-pc-windows-gnullvm]
+rustflags = ["-Ctarget-feature=+crt-static"]
+
+[target.x86_64-pc-windows-gnullvm]
+rustflags = ["-Ctarget-feature=+crt-static"]

@@ -7,7 +7,7 @@ static void submit_queued_command(
   mln_runtime runtime, mln_delivery_queue queue, void* user_data
 ) {
   const mln_completion completion = mln_test_queue_completion(queue, user_data);
-  MLN_TEST_OK(mln_runtime_clear_resource_transform(runtime, &completion, NULL));
+  MLN_TEST_OK(mln_runtime_set_resource_transform(runtime, NULL, &completion, NULL));
 }
 
 static void the_wake_fires_once_per_empty_to_nonempty_transition(void) {
@@ -21,8 +21,8 @@ static void the_wake_fires_once_per_empty_to_nonempty_transition(void) {
     mln_test_queue_completion(queue.handle, (void*)1);
   const mln_completion second =
     mln_test_queue_completion(queue.handle, (void*)2);
-  MLN_TEST_OK(mln_map_cancel_camera_transitions(map, &first, NULL));
-  MLN_TEST_OK(mln_map_cancel_camera_transitions(map, &second, NULL));
+  MLN_TEST_OK(mln_map_cancel_camera_transitions(map, NULL, &first, NULL));
+  MLN_TEST_OK(mln_map_cancel_camera_transitions(map, NULL, &second, NULL));
   MLN_TEST_OK(mln_test_map_fence(map));
   TEST_ASSERT_EQUAL_INT(1, atomic_load(&queue.wakes));
 
@@ -35,7 +35,7 @@ static void the_wake_fires_once_per_empty_to_nonempty_transition(void) {
   // The dispatch re-armed the wake.
   const mln_completion third =
     mln_test_queue_completion(queue.handle, (void*)3);
-  MLN_TEST_OK(mln_map_cancel_camera_transitions(map, &third, NULL));
+  MLN_TEST_OK(mln_map_cancel_camera_transitions(map, NULL, &third, NULL));
   MLN_TEST_OK(mln_test_map_fence(map));
   TEST_ASSERT_EQUAL_INT(2, atomic_load(&queue.wakes));
 
@@ -98,7 +98,7 @@ static void concurrent_dispatches_run_each_call_exactly_once(void) {
       .queue = queue.handle,
     };
     MLN_TEST_OK(
-      mln_runtime_clear_resource_transform(runtime, &completion, NULL)
+      mln_runtime_set_resource_transform(runtime, NULL, &completion, NULL)
     );
   }
   for (size_t index = 0; index < concurrent_dispatchers; index += 1) {
@@ -141,7 +141,7 @@ typedef struct releasing_wake {
 static void release_queue_from_wake(void* user_data) {
   releasing_wake* wake = user_data;
   if (atomic_fetch_add(&wake->calls, 1) == 0) {
-    mln_delivery_queue_release(wake->queue);
+    mln_handle_dispose(wake->queue, NULL);
   }
   mln_test_pulse();
 }
@@ -175,7 +175,7 @@ static void releasing_from_the_wake_neither_deadlocks_nor_wakes_again(void) {
   const mln_completion rejected = mln_test_queue_completion(wake.queue, NULL);
   MLN_TEST_STATUS(
     MLN_STATUS_INVALID_STATE,
-    mln_runtime_clear_resource_transform(runtime, &rejected, NULL)
+    mln_runtime_set_resource_transform(runtime, NULL, &rejected, NULL)
   );
   TEST_ASSERT_EQUAL_INT(1, atomic_load(&wake.calls));
   mln_test_destroy_runtime(runtime);
@@ -191,20 +191,20 @@ static void null_options_make_a_queue_without_a_wake(void) {
   mln_map map = mln_test_create_map(runtime);
 
   const mln_completion completion = mln_test_queue_completion(queue, (void*)1);
-  MLN_TEST_OK(mln_map_cancel_camera_transitions(map, &completion, NULL));
+  MLN_TEST_OK(mln_map_cancel_camera_transitions(map, NULL, &completion, NULL));
   MLN_TEST_OK(mln_test_map_fence(map));
   TEST_ASSERT_EQUAL_size_t(0, mln_test_calls.count);
   MLN_TEST_OK(mln_delivery_queue_dispatch(queue, NULL));
   TEST_ASSERT_EQUAL_size_t(1, mln_test_calls.count);
   TEST_ASSERT_EQUAL_PTR((void*)1, mln_test_call_at(0)->user_data);
 
-  mln_delivery_queue_release(queue);
+  mln_handle_dispose(queue, NULL);
   mln_test_destroy_map(map);
   mln_test_destroy_runtime(runtime);
 }
 
 static void handles_report_their_status(void) {
-  mln_delivery_queue_release(MLN_HANDLE_NULL);
+  mln_handle_dispose(MLN_HANDLE_NULL, NULL);
 
   mln_delivery_queue unused = MLN_HANDLE_NULL;
   mln_delivery_queue_options options = {.size = 1};
@@ -220,8 +220,8 @@ static void handles_report_their_status(void) {
   MLN_TEST_OK(mln_delivery_queue_create(&options, &queue, NULL));
   mln_delivery_queue occupied = queue;
   MLN_TEST_INVALID(mln_delivery_queue_create(&options, &occupied, NULL));
-  mln_delivery_queue_release(queue);
-  mln_delivery_queue_release(queue);
+  mln_handle_dispose(queue, NULL);
+  mln_handle_dispose(queue, NULL);
 }
 
 MLN_TEST_GROUP {

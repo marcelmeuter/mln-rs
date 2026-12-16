@@ -1,16 +1,17 @@
 use std::collections::BTreeSet;
 
 use mln_engine::draw::globe::{NORTH_POLE_Y, tile_mesh};
-use mln_engine::layer::RasterLayoutVertex;
+use mln_engine::layer::{RasterLayoutVertex, TileMask};
 use mln_gfx::projection_variant::ProjectionVariant;
 use mln_style::constants::EXTENT;
 use mln_style::geometry::Point;
 use mln_style::subdivision_granularity::SubdivisionGranularitySetting;
 use mln_style::tile_id::CanonicalTileID;
+use rstest::rstest;
 
 use super::{
-    GlobeTileMeshCache, MAX_SEGMENT_VERTICES, MaskedTileGeometry, TileMask, globe_mesh_data, mask_quads,
-    pulled_quads_ranges, quads_ranges,
+    GlobeTileMeshCache, MAX_SEGMENT_VERTICES, MaskedTileGeometry, globe_mesh_data, mask_quads, pulled_quads_ranges,
+    quads_ranges,
 };
 use crate::layers::test_support::with_resources;
 
@@ -25,7 +26,7 @@ fn mask(parts: &[(u8, u32, u32)]) -> TileMask {
 fn a_masked_globe_mesh_keeps_the_uncovered_parts_gridded_like_their_tiles() {
     let tile = CanonicalTileID::new(1, 0, 0);
     let masked = globe_mesh_data(&tile, &mask(&[(1, 1, 0), (1, 0, 1), (1, 1, 1)]));
-    let child = globe_mesh_data(&CanonicalTileID::new(2, 0, 0), &mask(&[(0, 0, 0)]));
+    let child = globe_mesh_data(&CanonicalTileID::new(2, 0, 0), &TileMask::Whole);
     let vertices = &masked.vertices;
     let indices = &masked.indices;
     assert_eq!(1, masked.segments.len());
@@ -67,7 +68,7 @@ fn a_masked_globe_mesh_keeps_the_uncovered_parts_gridded_like_their_tiles() {
     }
     assert_eq!(33, north_pole);
 
-    let full = globe_mesh_data(&tile, &mask(&[(0, 0, 0)]));
+    let full = globe_mesh_data(&tile, &TileMask::Whole);
     let grid = tile_mesh(&tile, false, SubdivisionGranularitySetting::globe().tile);
     assert_eq!(grid.vertices.len(), full.vertices.len());
     for (grid, vertex) in grid.vertices.iter().zip(&full.vertices) {
@@ -75,7 +76,7 @@ fn a_masked_globe_mesh_keeps_the_uncovered_parts_gridded_like_their_tiles() {
     }
     assert_eq!(grid.triangles.as_flattened(), full.indices);
 
-    assert_eq!(globe_mesh_data(&tile, &TileMask::new()).vertices.len(), 0);
+    assert_eq!(globe_mesh_data(&tile, &TileMask::Empty).vertices.len(), 0);
 }
 
 // However many masks the tiles go through while they load, a layer's cache of
@@ -101,7 +102,7 @@ fn globe_mesh_cache_keeps_the_meshes_in_use() {
     with_resources(|res| {
         let mut cache = GlobeTileMeshCache::new();
         let tile = CanonicalTileID::new(3, 2, 2);
-        let whole = mask(&[(0, 0, 0)]);
+        let whole = TileMask::Whole;
         let vertices = cache.get(res, &tile, &whole).vertices.clone();
         for i in 0..256u32 {
             cache.get(res, &tile, &mask(&[(4, i % 16, i / 16)]));
@@ -110,38 +111,34 @@ fn globe_mesh_cache_keeps_the_meshes_in_use() {
     });
 }
 
-#[test]
-fn a_mask_draws_a_quad_for_each_of_its_parts() {
+#[rstest]
+#[case::no_parts(&[], &[])]
+#[case::the_whole_tile_draws_the_tiles_own_quad(&[(0, 0, 0)], &[])]
+#[case::two_quarters(&[(1, 0, 0), (1, 1, 1)], &[(0, 0, 4096, 4096), (4096, 4096, 8192, 8192)])]
+#[case::parts_of_three_zooms(
+    &[(1, 0, 1), (1, 1, 0), (2, 2, 3), (2, 3, 2), (3, 6, 7), (3, 7, 6)],
+    &[
+        (0, 4096, 4096, 8192),
+        (4096, 0, 8192, 4096),
+        (4096, 6144, 6144, 8192),
+        (6144, 4096, 8192, 6144),
+        (6144, 7168, 7168, 8192),
+        (7168, 6144, 8192, 7168),
+    ],
+)]
+fn a_mask_draws_a_quad_for_each_of_its_parts(#[case] parts: &[(u8, u32, u32)], #[case] quads: &[(i16, i16, i16, i16)]) {
     // The rectangles of the quads, left, top, right and bottom.
-    for (parts, quads) in [
-        (&[][..], &[][..]),
-        // The whole tile draws the tile's own quad.
-        (&[(0, 0, 0)], &[]),
-        (&[(1, 0, 0), (1, 1, 1)], &[(0, 0, 4096, 4096), (4096, 4096, 8192, 8192)]),
-        (
-            &[(1, 0, 1), (1, 1, 0), (2, 2, 3), (2, 3, 2), (3, 6, 7), (3, 7, 6)],
-            &[
-                (0, 4096, 4096, 8192),
-                (4096, 0, 8192, 4096),
-                (4096, 6144, 6144, 8192),
-                (6144, 4096, 8192, 6144),
-                (6144, 7168, 7168, 8192),
-                (7168, 6144, 8192, 7168),
-            ],
-        ),
-    ] {
-        let (vertices, indices, segments) = mask_quads(&mask(parts));
-        let corner = |x: i16, y: i16| RasterLayoutVertex::new(Point::new(x, y), Point::new(x as u16, y as u16));
-        let expected: Vec<RasterLayoutVertex> =
-            quads.iter().flat_map(|&(l, t, r, b)| [corner(l, t), corner(r, t), corner(l, b), corner(r, b)]).collect();
-        assert_eq!(vertices, expected, "{parts:?}");
-        let expected: Vec<u16> = (0..quads.len() as u16).flat_map(|q| [0, 1, 2, 1, 2, 3].map(|i| 4 * q + i)).collect();
-        assert_eq!(indices, expected, "{parts:?}");
-        let segments: Vec<_> =
-            segments.iter().map(|s| (s.vertex_offset, s.index_offset, s.vertex_length, s.index_length)).collect();
-        let expected = if quads.is_empty() { vec![] } else { vec![(0, 0, 4 * quads.len(), 6 * quads.len())] };
-        assert_eq!(segments, expected, "{parts:?}");
-    }
+    let (vertices, indices, segments) = mask_quads(&mask(parts));
+    let corner = |x: i16, y: i16| RasterLayoutVertex::new(Point::new(x, y), Point::new(x as u16, y as u16));
+    let expected: Vec<RasterLayoutVertex> =
+        quads.iter().flat_map(|&(l, t, r, b)| [corner(l, t), corner(r, t), corner(l, b), corner(r, b)]).collect();
+    assert_eq!(vertices, expected);
+    let expected: Vec<u16> = (0..quads.len() as u16).flat_map(|q| [0, 1, 2, 1, 2, 3].map(|i| 4 * q + i)).collect();
+    assert_eq!(indices, expected);
+    let segments: Vec<_> =
+        segments.iter().map(|s| (s.vertex_offset, s.index_offset, s.vertex_length, s.index_length)).collect();
+    let expected = if quads.is_empty() { vec![] } else { vec![(0, 0, 4 * quads.len(), 6 * quads.len())] };
+    assert_eq!(segments, expected);
 }
 
 #[test]
@@ -156,6 +153,19 @@ fn a_mask_draws_its_quads_the_whole_tile_or_nothing() {
         assert_eq!(draws(&[(1, 0, 0), (1, 1, 1)]), (8, 1), "the mask's quads");
         assert_eq!(draws(&[(0, 0, 0)]), (4, 1), "the whole tile draws the tile's quad");
         assert_eq!(draws(&[]), (0, 0), "a covered tile draws nothing");
+    });
+}
+
+// A covered tile's draw on the globe binds indexes that upload: the tile's
+// quad's, as in Mercator, not a grid of no triangles.
+#[test]
+fn a_covered_tile_draws_nothing_from_the_quad_on_the_globe() {
+    with_resources(|res| {
+        let mut geometry = MaskedTileGeometry::new();
+        let tile = CanonicalTileID::new(3, 1, 2);
+        let covered = geometry.of_mask(res, ProjectionVariant::Globe, &tile, &TileMask::Empty);
+        assert_eq!((covered.vertex_count, covered.ranges.len()), (0, 0));
+        assert_eq!(covered.indexes, geometry.quad(res).indexes);
     });
 }
 

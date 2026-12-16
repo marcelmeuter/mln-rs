@@ -13,12 +13,12 @@
 use std::sync::Arc;
 
 use mln_builtins::bench::{SymbolIndex, SymbolView};
-use mln_engine::UpdateParameters;
 use mln_engine::bench::LaidOut;
 use mln_engine::camera::TransformState;
 use mln_engine::map::MapMode;
-use mln_engine::tile_store::TileLodMode;
+use mln_engine::{UpdateId, UpdateParameters};
 use mln_style::Style;
+use mln_style::geo::UnwrappedLatLng;
 use mln_style::size::Size;
 use mln_style::time::Instant;
 
@@ -140,7 +140,7 @@ fn view(style: &Style, symbols: &LaidOut, tile: StreetTile, zoom: u8) -> SymbolV
     let (z, x, y) = tile.id;
     let mut state = TransformState::default();
     state.set_size(Size::new(VIEW.0, VIEW.1));
-    state.set_lat_lng_zoom(&tile_center(z, x, y), f64::from(zoom));
+    state.set_lat_lng_zoom(&UnwrappedLatLng::as_given(tile_center(z, x, y)), f64::from(zoom));
     SymbolView::new("openmaptiles", &[symbols], update(style, &state)).unwrap_or_else(|error| panic!("{error}"))
 }
 
@@ -163,19 +163,15 @@ fn update(style: &Style, state: &TransformState) -> UpdateParameters {
         host_expression_epochs: Arc::default(),
         file_source: None,
         prefetch_zoom_delta: 0,
-        still_image_request: false,
-        still_image_request_id: 0,
-        update_id: 0,
+        still_image: None,
+        update_id: UpdateId::default(),
         cross_source_collisions: true,
         fade_duration: None,
         fades: true,
         terrain: mln_engine::map::TerrainOptions::default(),
         elevation: None,
-        tile_lod_min_radius: 3.0,
-        tile_lod_scale: 1.0,
-        tile_lod_pitch_threshold: 60.0 * std::f64::consts::PI / 180.0,
+        tile_lod_zoom_tolerance: mln_engine::tile_store::DEFAULT_ZOOM_TOLERANCE,
         tile_lod_zoom_shift: 0.0,
-        tile_lod_mode: TileLodMode::Default,
         subdivision_granularity: style.projection().subdivision_granularity(),
     }
 }

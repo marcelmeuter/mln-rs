@@ -1,7 +1,7 @@
 //! Shared host-side C API harness for end-to-end Plugin ABI validation tests.
 //!
 //! Talks to `libmaplibre_native_c` strictly through its public C API headers
-//! (`registry.h`, `plugin_source.h`, `map.h`, `runtime.h`, `render_session.h`)
+//! (`registry.h`, `plugin_source.h`, `map.h`, `runtime.h`, `render_target.h`)
 //! and loads Rust plugins via `mln_registry_builder_load_plugin` using
 //! `MLN_PLUGIN_MODULE_KIND_ENTRY_POINT` and
 //! `MLN_PLUGIN_MODULE_KIND_LIBRARY_PATH`.
@@ -36,14 +36,13 @@ use mln_plugin_c::abi::raw::{
 #[expect(
     non_camel_case_types,
     unreachable_pub,
-    reason = "matches MapLibre Native C headers inside private test helper module"
+    reason = "matches the C API's headers inside private test helper module"
 )]
 mod c_abi {
     use super::*;
 
     pub type mln_runtime = u64;
     pub type mln_map = u64;
-    pub type mln_render_session = u64;
     pub type mln_gpu_device = u64;
     pub type mln_delivery_queue = u64;
     pub type mln_registry_builder = u64;
@@ -65,8 +64,8 @@ mod c_abi {
     pub const MLN_PLUGIN_SOURCE_KIND_RASTER: u32 = 2;
     pub const MLN_PLUGIN_SOURCE_KIND_RASTER_DEM: u32 = 3;
 
-    pub const MLN_PLUGIN_TILE_SCHEME_XYZ: u32 = 0;
-    pub const MLN_PLUGIN_TILE_SCHEME_TMS: u32 = 1;
+    pub const MLN_STYLE_TILE_SCHEME_XYZ: u32 = 0;
+    pub const MLN_STYLE_TILE_SCHEME_TMS: u32 = 1;
 
     pub const MLN_PLUGIN_TILE_NECESSITY_REQUIRED: u32 = 0;
 
@@ -156,6 +155,25 @@ mod c_abi {
         pub z: u32,
         pub x: u32,
         pub y: u32,
+    }
+
+    pub const MLN_SOURCE_TILE_SELECTION_KIND_ALL: u32 = 1;
+    pub const MLN_SOURCE_TILE_SELECTION_KIND_TILE: u32 = 2;
+    pub const MLN_SOURCE_TILE_SELECTION_KIND_REGION: u32 = 3;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub union mln_source_tile_selection_data {
+        pub tile: mln_canonical_tile_id,
+        pub region: mln_lat_lng_bounds,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct mln_source_tile_selection {
+        pub size: u32,
+        pub kind: u32,
+        pub data: mln_source_tile_selection_data,
     }
 
     #[repr(C)]
@@ -385,7 +403,7 @@ mod c_abi {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
-    pub struct mln_map_options {
+    pub struct mln_map_create_options {
         pub size: u32,
         pub fields: u32,
         pub initial_extent: mln_logical_extent,
@@ -411,7 +429,7 @@ mod c_abi {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
-    pub struct mln_render_session_attach_options_padded {
+    pub struct mln_render_attach_options_padded {
         pub size: u32,
         pub driver: u32,
         pub _pad: [u64; 32],
@@ -483,6 +501,17 @@ mod c_abi {
         pub info: mln_texture_image_info,
     }
 
+    pub const MLN_JSON_DOCUMENT_KIND_TEXT: u32 = 2;
+
+    /// `mln_json_document`, of only the text kind that the tests load.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct mln_json_document {
+        pub size: u32,
+        pub kind: u32,
+        pub text: BufferView,
+    }
+
     #[repr(C)]
     #[derive(Clone, Copy)]
     pub struct mln_premultiplied_rgba8_image {
@@ -522,14 +551,11 @@ mod c_abi {
 
     unsafe extern "C" {
         pub fn mln_registry_builder_create(
+            include_builtins: bool,
             out_builder: *mut mln_registry_builder,
             out_diagnostic: *mut Diagnostic,
         ) -> RawStatus;
-        pub fn mln_registry_builder_release(builder: mln_registry_builder);
-        pub fn mln_registry_builder_register_builtins(
-            builder: mln_registry_builder,
-            out_diagnostic: *mut Diagnostic,
-        ) -> RawStatus;
+        pub fn mln_handle_dispose(handle: u64, out_diagnostic: *mut Diagnostic) -> RawStatus;
         pub fn mln_registry_builder_load_plugin(
             builder: mln_registry_builder,
             plugin: *const mln_plugin_module,
@@ -546,32 +572,17 @@ mod c_abi {
             out_registry: *mut mln_registry,
             out_diagnostic: *mut Diagnostic,
         ) -> RawStatus;
-        pub fn mln_registry_release(registry: mln_registry);
 
         pub fn mln_tile_request_deliver(
             request: mln_tile_request,
             response: *const mln_plugin_tile_response,
             out_diagnostic: *mut Diagnostic,
         ) -> RawStatus;
-        pub fn mln_tile_request_release(request: mln_tile_request);
 
-        pub fn mln_map_invalidate_source_tile(
+        pub fn mln_map_invalidate_source_tiles(
             map: mln_map,
             source_id: BufferView,
-            tile_id: mln_canonical_tile_id,
-            completion: *const mln_completion,
-            out_diagnostic: *mut Diagnostic,
-        ) -> RawStatus;
-        pub fn mln_map_invalidate_source_region(
-            map: mln_map,
-            source_id: BufferView,
-            bounds: mln_lat_lng_bounds,
-            completion: *const mln_completion,
-            out_diagnostic: *mut Diagnostic,
-        ) -> RawStatus;
-        pub fn mln_map_clear_source_tiles(
-            map: mln_map,
-            source_id: BufferView,
+            tiles: *const mln_source_tile_selection,
             completion: *const mln_completion,
             out_diagnostic: *mut Diagnostic,
         ) -> RawStatus;
@@ -595,14 +606,14 @@ mod c_abi {
         ) -> RawStatus;
         pub fn mln_runtime_create_map(
             runtime: mln_runtime,
-            options: *const mln_map_options,
+            options: *const mln_map_create_options,
             out_map: *mut mln_map,
             completion: *const mln_completion,
             out_diagnostic: *mut Diagnostic,
         ) -> RawStatus;
-        pub fn mln_map_set_style_json(
+        pub fn mln_map_set_style(
             map: mln_map,
-            json: BufferView,
+            style: *const mln_json_document,
             completion: *const mln_completion,
             out_diagnostic: *mut Diagnostic,
         ) -> RawStatus;
@@ -616,22 +627,21 @@ mod c_abi {
             completion: *const mln_completion,
             out_diagnostic: *mut Diagnostic,
         ) -> RawStatus;
-        pub fn mln_map_attach(
+        pub fn mln_map_attach_target(
             map: mln_map,
             target: *const mln_render_target_offscreen,
             device: mln_gpu_device,
-            options: *const mln_render_session_attach_options_padded,
-            out_session: *mut mln_render_session,
+            options: *const mln_render_attach_options_padded,
             completion: *const mln_completion,
             out_diagnostic: *mut Diagnostic,
         ) -> RawStatus;
-        pub fn mln_render_session_read_texture(
-            session: mln_render_session,
+        pub fn mln_map_read_texture(
+            map: mln_map,
             completion: *const mln_completion,
             out_diagnostic: *mut Diagnostic,
         ) -> RawStatus;
-        pub fn mln_render_session_query_rendered_features(
-            session: mln_render_session,
+        pub fn mln_map_query_rendered_features(
+            map: mln_map,
             geometry: *const mln_rendered_query_geometry,
             options: *const mln_rendered_feature_query_options,
             completion: *const mln_completion,
@@ -643,7 +653,6 @@ mod c_abi {
             out_diagnostic: *mut Diagnostic,
         ) -> RawStatus;
         pub fn mln_delivery_queue_dispatch(queue: mln_delivery_queue, out_diagnostic: *mut Diagnostic) -> RawStatus;
-        pub fn mln_delivery_queue_release(queue: mln_delivery_queue);
         pub fn mln_map_remove_style_layer(
             map: mln_map,
             layer_id: BufferView,
@@ -658,8 +667,8 @@ mod c_abi {
             completion: *const mln_completion,
             out_diagnostic: *mut Diagnostic,
         ) -> RawStatus;
-        pub fn mln_render_session_release(
-            session: mln_render_session,
+        pub fn mln_map_detach_target(
+            map: mln_map,
             completion: *const mln_completion,
             out_diagnostic: *mut Diagnostic,
         ) -> RawStatus;
@@ -734,29 +743,32 @@ impl Registry {
 impl Drop for Registry {
     fn drop(&mut self) {
         if self.raw != c_abi::MLN_HANDLE_NULL {
-            unsafe { c_abi::mln_registry_release(self.raw) };
+            unsafe { c_abi::mln_handle_dispose(self.raw, core::ptr::null_mut()) };
         }
     }
 }
 
 impl RegistryBuilder {
+    /// A builder that starts with the style spec's built-ins.
+    pub fn with_builtins() -> Result<Self> {
+        Self::create(true)
+    }
+
+    /// A builder that starts empty.
     pub fn new() -> Result<Self> {
+        Self::create(false)
+    }
+
+    fn create(include_builtins: bool) -> Result<Self> {
         let mut raw = c_abi::MLN_HANDLE_NULL;
         let mut diag = new_diag();
-        let st = unsafe { c_abi::mln_registry_builder_create(&raw mut raw, &raw mut diag) };
+        let st = unsafe { c_abi::mln_registry_builder_create(include_builtins, &raw mut raw, &raw mut diag) };
         check_status(st, &diag)?;
         Ok(Self { raw })
     }
 
     pub const fn raw(&self) -> c_abi::mln_registry_builder {
         self.raw
-    }
-
-    pub fn register_builtins(&mut self) -> Result<&mut Self> {
-        let mut diag = new_diag();
-        let st = unsafe { c_abi::mln_registry_builder_register_builtins(self.raw, &raw mut diag) };
-        check_status(st, &diag)?;
-        Ok(self)
     }
 
     /// Loads an in-process Rust registration closure via
@@ -954,8 +966,8 @@ impl RegistryBuilder {
             max_zoom: opts.max_zoom.unwrap_or(22.0),
             tile_size: opts.tile_size.unwrap_or(512),
             scheme: match opts.scheme.unwrap_or(TileScheme::Xyz) {
-                TileScheme::Xyz => c_abi::MLN_PLUGIN_TILE_SCHEME_XYZ,
-                TileScheme::Tms => c_abi::MLN_PLUGIN_TILE_SCHEME_TMS,
+                TileScheme::Xyz => c_abi::MLN_STYLE_TILE_SCHEME_XYZ,
+                TileScheme::Tms => c_abi::MLN_STYLE_TILE_SCHEME_TMS,
             },
             bounds,
             attribution: opts.attribution.map_or_else(view_empty, view_from_str),
@@ -999,7 +1011,7 @@ impl RegistryBuilder {
 impl Drop for RegistryBuilder {
     fn drop(&mut self) {
         if self.raw != c_abi::MLN_HANDLE_NULL {
-            unsafe { c_abi::mln_registry_builder_release(self.raw) };
+            unsafe { c_abi::mln_handle_dispose(self.raw, core::ptr::null_mut()) };
         }
     }
 }
@@ -1095,7 +1107,7 @@ impl TileRequestBackend for CTileRequestBackend {
 impl Drop for CTileRequestBackend {
     fn drop(&mut self) {
         if self.raw != c_abi::MLN_HANDLE_NULL {
-            unsafe { c_abi::mln_tile_request_release(self.raw) };
+            unsafe { c_abi::mln_handle_dispose(self.raw, core::ptr::null_mut()) };
         }
     }
 }
@@ -1315,7 +1327,7 @@ impl CDeliveryQueue {
 impl Drop for CDeliveryQueue {
     fn drop(&mut self) {
         if self.raw != c_abi::MLN_HANDLE_NULL {
-            unsafe { c_abi::mln_delivery_queue_release(self.raw) };
+            unsafe { c_abi::mln_handle_dispose(self.raw, core::ptr::null_mut()) };
         }
     }
 }
@@ -1324,7 +1336,6 @@ impl Drop for CDeliveryQueue {
 pub struct CMapHost {
     runtime: c_abi::mln_runtime,
     map: c_abi::mln_map,
-    session: c_abi::mln_render_session,
 }
 
 impl CMapHost {
@@ -1346,8 +1357,8 @@ impl CMapHost {
         let st = unsafe { c_abi::mln_runtime_create(&raw const rt_opts, &raw mut runtime, &raw mut diag) };
         assert_eq!(st, STATUS_OK, "mln_runtime_create failed: {}", diag_str(&diag));
 
-        let map_opts = c_abi::mln_map_options {
-            size: size_of::<c_abi::mln_map_options>() as u32,
+        let map_opts = c_abi::mln_map_create_options {
+            size: size_of::<c_abi::mln_map_create_options>() as u32,
             fields: 0,
             initial_extent: c_abi::mln_logical_extent { width, height, scale_factor: 1.0 },
             map_mode: c_abi::MLN_MAP_MODE_STATIC,
@@ -1375,29 +1386,27 @@ impl CMapHost {
             logical_size: c_abi::mln_logical_size { width, height },
             _pad: [0; 32],
         };
-        let attach_opts = c_abi::mln_render_session_attach_options_padded {
-            size: size_of::<c_abi::mln_render_session_attach_options_padded>() as u32,
+        let attach_opts = c_abi::mln_render_attach_options_padded {
+            size: size_of::<c_abi::mln_render_attach_options_padded>() as u32,
             driver: c_abi::MLN_RENDER_DRIVER_CORE_WORKER,
             _pad: [0; 32],
         };
         let (comp, rx) = completion_channel::<(RawStatus, String)>(on_status_done);
-        let mut session = c_abi::MLN_HANDLE_NULL;
         let st = unsafe {
-            c_abi::mln_map_attach(
+            c_abi::mln_map_attach_target(
                 map,
                 &raw const target,
                 c_abi::MLN_HANDLE_NULL,
                 &raw const attach_opts,
-                &raw mut session,
                 &raw const comp,
                 &raw mut diag,
             )
         };
-        assert_eq!(st, STATUS_OK, "mln_map_attach failed: {}", diag_str(&diag));
+        assert_eq!(st, STATUS_OK, "mln_map_attach_target failed: {}", diag_str(&diag));
         let (cst, cmsg) = rx.recv().expect("attach completion");
         assert_eq!(cst, STATUS_OK, "attach completed with error: {cmsg}");
 
-        Self { runtime, map, session }
+        Self { runtime, map }
     }
 
     pub const fn raw_map(&self) -> c_abi::mln_map {
@@ -1407,10 +1416,13 @@ impl CMapHost {
     pub fn set_style_json(&self, style_json: &str) {
         let mut diag = new_diag();
         let (comp, rx) = completion_channel::<(RawStatus, String)>(on_status_done);
-        let st = unsafe {
-            c_abi::mln_map_set_style_json(self.map, view_from_str(style_json), &raw const comp, &raw mut diag)
+        let style = c_abi::mln_json_document {
+            size: size_of::<c_abi::mln_json_document>() as u32,
+            kind: c_abi::MLN_JSON_DOCUMENT_KIND_TEXT,
+            text: view_from_str(style_json),
         };
-        assert_eq!(st, STATUS_OK, "mln_map_set_style_json failed: {}", diag_str(&diag));
+        let st = unsafe { c_abi::mln_map_set_style(self.map, &raw const style, &raw const comp, &raw mut diag) };
+        assert_eq!(st, STATUS_OK, "mln_map_set_style failed: {}", diag_str(&diag));
         let (cst, cmsg) = rx.recv().expect("set_style_json completion");
         assert_eq!(cst, STATUS_OK, "set_style_json completed with error: {cmsg}");
     }
@@ -1501,27 +1513,16 @@ impl CMapHost {
     }
 
     pub fn invalidate_source_tile(&self, source_id: &str, tile_id: CanonicalTileId) {
-        let mut diag = new_diag();
-        let (comp, rx) = completion_channel::<(RawStatus, String)>(on_status_done);
-        let raw_id = c_abi::mln_canonical_tile_id { z: tile_id.z, x: tile_id.x, y: tile_id.y };
-        let st = unsafe {
-            c_abi::mln_map_invalidate_source_tile(
-                self.map,
-                view_from_str(source_id),
-                raw_id,
-                &raw const comp,
-                &raw mut diag,
-            )
-        };
-        assert_eq!(st, STATUS_OK, "mln_map_invalidate_source_tile failed: {}", diag_str(&diag));
-        let (cst, cmsg) = rx.recv().expect("invalidate_source_tile completion");
-        assert_eq!(cst, STATUS_OK, "invalidate_source_tile completed with error: {cmsg}");
+        let tile = c_abi::mln_canonical_tile_id { z: tile_id.z, x: tile_id.x, y: tile_id.y };
+        self.invalidate_source_tiles(
+            source_id,
+            c_abi::MLN_SOURCE_TILE_SELECTION_KIND_TILE,
+            c_abi::mln_source_tile_selection_data { tile },
+        );
     }
 
     pub fn invalidate_source_region(&self, source_id: &str, bounds: LatLngBounds) {
-        let mut diag = new_diag();
-        let (comp, rx) = completion_channel::<(RawStatus, String)>(on_status_done);
-        let raw_bounds = c_abi::mln_lat_lng_bounds {
+        let region = c_abi::mln_lat_lng_bounds {
             southwest: c_abi::mln_lat_lng {
                 latitude: bounds.southwest.latitude,
                 longitude: bounds.southwest.longitude,
@@ -1531,29 +1532,39 @@ impl CMapHost {
                 longitude: bounds.northeast.longitude,
             },
         };
+        self.invalidate_source_tiles(
+            source_id,
+            c_abi::MLN_SOURCE_TILE_SELECTION_KIND_REGION,
+            c_abi::mln_source_tile_selection_data { region },
+        );
+    }
+
+    pub fn clear_source_tiles(&self, source_id: &str) {
+        let tile = c_abi::mln_canonical_tile_id { z: 0, x: 0, y: 0 };
+        self.invalidate_source_tiles(
+            source_id,
+            c_abi::MLN_SOURCE_TILE_SELECTION_KIND_ALL,
+            c_abi::mln_source_tile_selection_data { tile },
+        );
+    }
+
+    fn invalidate_source_tiles(&self, source_id: &str, kind: u32, data: c_abi::mln_source_tile_selection_data) {
+        let mut diag = new_diag();
+        let (comp, rx) = completion_channel::<(RawStatus, String)>(on_status_done);
+        let tiles =
+            c_abi::mln_source_tile_selection { size: size_of::<c_abi::mln_source_tile_selection>() as u32, kind, data };
         let st = unsafe {
-            c_abi::mln_map_invalidate_source_region(
+            c_abi::mln_map_invalidate_source_tiles(
                 self.map,
                 view_from_str(source_id),
-                raw_bounds,
+                &raw const tiles,
                 &raw const comp,
                 &raw mut diag,
             )
         };
-        assert_eq!(st, STATUS_OK, "mln_map_invalidate_source_region failed: {}", diag_str(&diag));
-        let (cst, cmsg) = rx.recv().expect("invalidate_source_region completion");
-        assert_eq!(cst, STATUS_OK, "invalidate_source_region completed with error: {cmsg}");
-    }
-
-    pub fn clear_source_tiles(&self, source_id: &str) {
-        let mut diag = new_diag();
-        let (comp, rx) = completion_channel::<(RawStatus, String)>(on_status_done);
-        let st = unsafe {
-            c_abi::mln_map_clear_source_tiles(self.map, view_from_str(source_id), &raw const comp, &raw mut diag)
-        };
-        assert_eq!(st, STATUS_OK, "mln_map_clear_source_tiles failed: {}", diag_str(&diag));
-        let (cst, cmsg) = rx.recv().expect("clear_source_tiles completion");
-        assert_eq!(cst, STATUS_OK, "clear_source_tiles completed with error: {cmsg}");
+        assert_eq!(st, STATUS_OK, "mln_map_invalidate_source_tiles failed: {}", diag_str(&diag));
+        let (cst, cmsg) = rx.recv().expect("invalidate_source_tiles completion");
+        assert_eq!(cst, STATUS_OK, "invalidate_source_tiles completed with error: {cmsg}");
     }
 
     pub fn invalidate_expression_functions(&self, names: &[&str]) {
@@ -1572,8 +1583,8 @@ impl CMapHost {
     pub fn read_image(&self) -> ReadbackImage {
         let mut diag = new_diag();
         let (comp, rx) = completion_channel::<(RawStatus, Option<ReadbackImage>)>(on_readback_done);
-        let st = unsafe { c_abi::mln_render_session_read_texture(self.session, &raw const comp, &raw mut diag) };
-        assert_eq!(st, STATUS_OK, "mln_render_session_read_texture failed: {}", diag_str(&diag));
+        let st = unsafe { c_abi::mln_map_read_texture(self.map, &raw const comp, &raw mut diag) };
+        assert_eq!(st, STATUS_OK, "mln_map_read_texture failed: {}", diag_str(&diag));
         let (cst, img) = rx.recv().expect("read_texture completion");
         assert_eq!(cst, STATUS_OK, "read_texture completed with error {cst}");
         img.expect("readback image")
@@ -1595,8 +1606,8 @@ impl CMapHost {
         };
         let (comp, rx) = completion_channel::<(RawStatus, Vec<QueriedFeature>)>(on_query_done);
         let st = unsafe {
-            c_abi::mln_render_session_query_rendered_features(
-                self.session,
+            c_abi::mln_map_query_rendered_features(
+                self.map,
                 &raw const geom,
                 &raw const opts,
                 &raw const comp,
@@ -1613,12 +1624,6 @@ impl CMapHost {
 impl Drop for CMapHost {
     fn drop(&mut self) {
         let mut diag = new_diag();
-        if self.session != c_abi::MLN_HANDLE_NULL {
-            let (comp, rx) = completion_channel::<(RawStatus, String)>(on_status_done);
-            if unsafe { c_abi::mln_render_session_release(self.session, &raw const comp, &raw mut diag) } == STATUS_OK {
-                let _ = rx.recv();
-            }
-        }
         if self.map != c_abi::MLN_HANDLE_NULL {
             let (comp, rx) = completion_channel::<(RawStatus, String)>(on_status_done);
             if unsafe { c_abi::mln_map_release(self.map, &raw const comp, &raw mut diag) } == STATUS_OK {

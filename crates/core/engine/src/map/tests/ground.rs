@@ -2,6 +2,7 @@
 //! map's updates carry that ground back to the renderer, which completes a
 //! frame only of an update whose camera stands as it would on its newest.
 
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,11 +11,16 @@ use glam::DVec2;
 use mln_style::Edit;
 use mln_style::geo::{LatLng, WrapMode};
 
-use crate::camera::{AnimationOptions, BoundOptions, CameraOptions, CameraUpdate, CameraUpdateMode, Elevation};
+use super::terrain_camera::{map_over, pixel, start};
+use crate::camera::{
+    AnimationOptions, CameraOptions, CameraSettingsOptions, CameraUpdate, CameraUpdateMode, Elevation, PaddingKeep,
+    ViewportOptions,
+};
 use crate::exec::queue::Queue;
+use crate::geo::{EdgeInsets, ScreenCoordinate};
 use crate::map::{Map, MapEvent, MapMode, MapOptions};
 use crate::storage::stub_file_source::{ResponseType, StubFileSource};
-use crate::{RenderMode, RendererEvent};
+use crate::{RenderMode, RendererEvent, Repaint, StillImageId, UpdateId};
 
 pub(super) const STYLE: &str = r#"{
     "version": 8,
@@ -143,13 +149,17 @@ pub(super) fn pitchable(style: &str, run_loop: &Queue<()>) -> Map {
     let mut map = super::test_map(file_source, options);
     map.load_style_json(style);
     map.process_events();
-    map.set_bounds(&BoundOptions { max_pitch: Some(180.0), ..Default::default() }).unwrap();
+    map.set_camera_settings(&CameraSettingsOptions {
+        max_pitch: Some(crate::camera::PitchLimit::Fixed(180.0)),
+        ..Default::default()
+    })
+    .unwrap();
     map
 }
 
 /// Where `location` is in Web Mercator at zoom 0.
 pub(super) fn world(location: &LatLng) -> DVec2 {
-    let point = crate::geo::projection::Projection::project(location, 1.0 / mln_style::constants::TILE_SIZE_D);
+    let point = mln_style::crs::MERCATOR.world_from_lat_lng(location);
     DVec2::new(point.x, point.y)
 }
 
@@ -175,19 +185,23 @@ fn carries(map: &Map, elevation: Option<&Arc<dyn Elevation>>) -> bool {
 }
 
 /// The `update_id` of the map's latest update.
-fn latest_update(map: &Map) -> u64 {
-    map.update_reader().latest().map_or(0, |update| update.parameters.update_id)
+fn latest_update(map: &Map) -> UpdateId {
+    map.update_reader().latest().map_or(UpdateId::default(), |update| update.parameters.update_id)
+}
+
+/// The still image request numbered `n`.
+fn still(n: u64) -> StillImageId {
+    StillImageId::new(NonZeroU64::new(n).expect("requests number from 1"))
 }
 
 /// The report of a frame in `mode` of the update `update_id`, of the still
-/// image `still_image_request_id`, or of none with 0.
-fn frame(mode: RenderMode, still_image_request_id: u64, update_id: u64) -> RendererEvent {
+/// image `still_image`, or of none.
+fn frame(mode: RenderMode, still_image: Option<StillImageId>, update_id: UpdateId) -> RendererEvent {
     RendererEvent::RenderFrameFinished {
         mode,
-        needs_repaint: false,
-        repaint_at: None,
+        repaint: Repaint::Idle,
         placement_changed: false,
-        still_image_request_id,
+        still_image,
         update_id,
         stats: Arc::default(),
         error: None,
@@ -195,10 +209,10 @@ fn frame(mode: RenderMode, still_image_request_id: u64, update_id: u64) -> Rende
 }
 
 /// Reports a frame of the map's latest update in `mode`, of the still image
-/// `still_image_request_id`, or of none with 0.
-fn report_frame(map: &mut Map, mode: RenderMode, still_image_request_id: u64) {
+/// `still_image`, or of none.
+fn report_frame(map: &mut Map, mode: RenderMode, still_image: Option<StillImageId>) {
     let update_id = latest_update(map);
-    report(map, frame(mode, still_image_request_id, update_id));
+    report(map, frame(mode, still_image, update_id));
 }
 
 fn camera_events(events: &[MapEvent]) -> usize {
@@ -288,7 +302,7 @@ fn each_ground_gets_an_update_that_carries_it() {
     for mode in [MapMode::Continuous, MapMode::Static] {
         let mut map = map(mode, &run_loop);
         if mode == MapMode::Static {
-            map.render_still().unwrap();
+            map.request_still_image().unwrap();
         }
         let first = flat(Some(500.0), 300.0);
         report(&mut map, ground_event(&first));
@@ -328,6 +342,32 @@ fn an_unclamped_center_keeps_its_altitude() {
     assert_eq!((500.0, Some(300.0)), ground(&map));
 }
 
+/// A change of the padding that keeps the picture, over terrain that clamps
+/// the center, makes the ground drawn at the new focal point the center: it
+/// stays where it drew, and the center stands on it.
+#[test]
+fn a_padding_change_that_keeps_the_picture_centers_the_ground_drawn_at_the_new_focal_point() {
+    let run_loop = Queue::<()>::new();
+    let slope: Arc<dyn Elevation> = Arc::new(Slope { x: world(&start()).x, height: 1000.0, rise: 1e7 });
+    let (mut map, _) = map_over(Some(&slope), &run_loop);
+    // The visible area is 312 by 412 pixels, 200 from the left edge.
+    let focal = ScreenCoordinate::new(200.0 + 0.5 * 312.0, 0.5 * 412.0);
+    let view = map.transform_state().view();
+    let hit = view.ground_at_pixel(&focal, &*slope).expect("ground at the new focal point");
+    assert!(hit.height > view.center_altitude() + 100.0, "the ground there rises above the center");
+
+    map.set_viewport_options(&ViewportOptions {
+        padding: Some(EdgeInsets::new(0.0, 200.0, 100.0, 0.0)),
+        padding_keep: PaddingKeep::Picture,
+        ..Default::default()
+    });
+    let view = map.transform_state().view();
+    let drawn = pixel(view, hit.world, hit.height);
+    assert_abs_diff_eq!(focal.x, drawn.x, epsilon = 1e-6);
+    assert_abs_diff_eq!(focal.y, drawn.y, epsilon = 1e-6);
+    assert_eq!(slope.at(view.center(WrapMode::Wrapped)).unwrap(), view.center_altitude());
+}
+
 /// Once terrain stops drawing, the planes fit the flat map and a clamped
 /// center goes back to sea level, once: an altitude the camera takes while
 /// the clamp is off stays once it is on again.
@@ -365,7 +405,7 @@ fn a_still_map_between_images_stands_on_the_ground() {
     let ground_ = flat(Some(500.0), 300.0);
     report(&mut map, ground_event(&ground_));
     assert_eq!((500.0, Some(300.0)), ground(&map));
-    map.render_still().unwrap();
+    map.request_still_image().unwrap();
     assert!(carries(&map, Some(&ground_)));
     report(&mut map, RendererEvent::TerrainElevation(None));
     assert_eq!((0.0, None), ground(&map));
@@ -378,18 +418,18 @@ fn a_still_map_between_images_stands_on_the_ground() {
 fn a_partial_frame_ends_no_still_and_no_idle() {
     let run_loop = Queue::<()>::new();
     let mut map = map(MapMode::Static, &run_loop);
-    map.render_still().unwrap();
-    report_frame(&mut map, RenderMode::Partial, 1);
+    map.request_still_image().unwrap();
+    report_frame(&mut map, RenderMode::Partial, Some(still(1)));
     assert_eq!(None, map.take_still_image());
-    report_frame(&mut map, RenderMode::Full, 1);
+    report_frame(&mut map, RenderMode::Full, Some(still(1)));
     assert_eq!(Some(Ok(())), map.take_still_image());
 
     let mut map = self::map(MapMode::Continuous, &run_loop);
     map.drain_events();
     let idle = |events: Vec<MapEvent>| events.iter().any(|event| matches!(event, MapEvent::Idle));
-    report_frame(&mut map, RenderMode::Partial, 0);
+    report_frame(&mut map, RenderMode::Partial, None);
     assert!(!idle(map.drain_events()));
-    report_frame(&mut map, RenderMode::Full, 0);
+    report_frame(&mut map, RenderMode::Full, None);
     assert!(idle(map.drain_events()));
 }
 
@@ -406,16 +446,16 @@ fn a_continuous_map_goes_idle_only_on_a_frame_of_its_last_update() {
     for (what, taken_in) in
         [("new ground", ground_event(&flat(Some(0.0), 0.0))), ("a late wake", RendererEvent::Invalidate)]
     {
-        report_frame(&mut map, RenderMode::Full, 0);
+        report_frame(&mut map, RenderMode::Full, None);
         assert_eq!(1, idle(&mut map), "the map isn't idle before {what}");
         let drawn = latest_update(&map);
         map.renderer_events().push(taken_in);
-        map.renderer_events().push(frame(RenderMode::Full, 0, drawn));
+        map.renderer_events().push(frame(RenderMode::Full, None, drawn));
         map.process_events();
         assert_ne!(drawn, latest_update(&map), "the map answers {what} with an update");
         assert_eq!(0, idle(&mut map), "idle on a frame before the answer to {what}");
         let answer = latest_update(&map);
-        report_frame(&mut map, RenderMode::Full, 0);
+        report_frame(&mut map, RenderMode::Full, None);
         assert_eq!(1, idle(&mut map), "the answer to {what} leaves the map idle");
         assert_eq!(answer, latest_update(&map), "the idle map asks for another frame after {what}");
     }
@@ -428,7 +468,7 @@ fn a_continuous_map_goes_idle_only_on_a_frame_of_its_last_update() {
 fn a_still_image_stops_following_ground_that_never_settles() {
     let run_loop = Queue::<()>::new();
     let mut map = map(MapMode::Static, &run_loop);
-    map.render_still().unwrap();
+    map.request_still_image().unwrap();
     let mut altitudes = Vec::new();
     for n in 0..20 {
         let updates = map.update_generation();
@@ -441,11 +481,11 @@ fn a_still_image_stops_following_ground_that_never_settles() {
     let mut moves = [100.0, 200.0].repeat(4);
     moves.extend([200.0; 12]);
     assert_eq!(moves, altitudes);
-    report_frame(&mut map, RenderMode::Full, 1);
+    report_frame(&mut map, RenderMode::Full, Some(still(1)));
     assert_eq!(Some(Ok(())), map.take_still_image());
 
     // The next still image follows the ground again.
-    map.render_still().unwrap();
+    map.request_still_image().unwrap();
     report(&mut map, ground_event(&restless(0)));
     assert_eq!(100.0, ground(&map).0);
 }
@@ -457,7 +497,7 @@ fn a_still_image_stops_following_ground_that_never_settles() {
 fn a_style_without_terrain_lets_go_of_the_ground() {
     let run_loop = Queue::<()>::new();
     let mut map = map(MapMode::Static, &run_loop);
-    map.render_still().unwrap();
+    map.request_still_image().unwrap();
     let ground_ = flat(Some(500.0), 300.0);
     report(&mut map, ground_event(&ground_));
     assert_eq!((500.0, Some(300.0)), ground(&map));
@@ -478,7 +518,7 @@ fn a_style_without_terrain_lets_go_of_the_ground() {
 fn the_camera_returns_to_sea_level_after_a_still_image_used_its_moves() {
     let run_loop = Queue::<()>::new();
     let mut map = map(MapMode::Static, &run_loop);
-    map.render_still().unwrap();
+    map.request_still_image().unwrap();
     for n in 0..10 {
         report(&mut map, ground_event(&restless(n)));
     }
@@ -536,7 +576,7 @@ fn a_jump_below_sea_level_before_any_ground_looks_from_sea_level() {
         center_altitude: Some(0.0),
         ..Default::default()
     });
-    let camera = map.transform_state().camera_options(None);
+    let camera = map.transform_state().camera_options();
     assert_abs_diff_eq!(90.0, camera.pitch.unwrap(), epsilon = 1e-9);
     assert_abs_diff_eq!(13.0 + (1.0 / 95f64.to_radians().sin()).log2(), camera.zoom.unwrap(), epsilon = 1e-9);
     let moved = map.transform_state().view().center(WrapMode::Unwrapped);
@@ -583,7 +623,7 @@ fn a_jump_into_raised_ground_keeps_the_eye_above_it() {
     for point in view.near_plane_points() {
         assert!(point.z >= surface(point) - tolerance, "the near plane at {point}");
     }
-    let camera = map.transform_state().camera_options(None);
+    let camera = map.transform_state().camera_options();
     assert!(camera.pitch.unwrap() < 70.0 && camera.zoom.unwrap() < 14.0, "{camera:?}");
     let moved = view.center(WrapMode::Unwrapped);
     assert_abs_diff_eq!(center.latitude(), moved.latitude(), epsilon = 1e-9);
@@ -600,8 +640,8 @@ fn without_terrain_a_pitch_95_jump_stays_at_95() {
     let mut map = pitchable(r#"{"version": 8, "sources": {}, "layers": []}"#, &run_loop);
     map.jump_to(&CameraOptions { zoom: Some(13.0), pitch: Some(95.0), ..Default::default() });
     assert!(map.transform_state().view().eye_position().z < 0.0);
-    assert_abs_diff_eq!(95.0, map.transform_state().camera_options(None).pitch.unwrap(), epsilon = 1e-9);
-    assert_eq!(Some(13.0), map.transform_state().camera_options(None).zoom);
+    assert_abs_diff_eq!(95.0, map.transform_state().camera_options().pitch.unwrap(), epsilon = 1e-9);
+    assert_eq!(Some(13.0), map.transform_state().camera_options().zoom);
 }
 
 /// Ground that loads above the eye of a camera at rest, or above its near
@@ -617,7 +657,7 @@ fn ground_that_loads_over_a_resting_eye_raises_it() {
         let mut map = pitchable(STYLE, &run_loop);
         if mode == MapMode::Static {
             map = self::map(mode, &run_loop);
-            map.render_still().unwrap();
+            map.request_still_image().unwrap();
         }
         let center = LatLng::new(20.0, 10.0).unwrap();
         map.jump_to(&CameraOptions {
@@ -643,7 +683,7 @@ fn ground_that_loads_over_a_resting_eye_raises_it() {
             assert!(point.z >= surface(point) - tolerance, "{mode:?}: the near plane at {point}");
         }
         assert_abs_diff_eq!(eye.truncate(), raised.truncate(), epsilon = 1e-12);
-        let camera = map.transform_state().camera_options(None);
+        let camera = map.transform_state().camera_options();
         assert!(camera.pitch.unwrap() < 60.0 && camera.zoom.unwrap() < 14.0, "{mode:?}: {camera:?}");
         assert_abs_diff_eq!(30.0, camera.bearing.unwrap(), epsilon = 1e-9);
         let moved = view.center(WrapMode::Unwrapped);
@@ -675,9 +715,19 @@ fn a_raised_resting_eye_lowers_again_once_the_ground_clears_it() {
     };
     for mode in [MapMode::Continuous, MapMode::Static] {
         let new_map = || {
-            let mut map = if mode == MapMode::Static { map(mode, &run_loop) } else { pitchable(STYLE, &run_loop) };
+            let mut map = if mode == MapMode::Static {
+                let mut map = map(mode, &run_loop);
+                map.set_camera_settings(&CameraSettingsOptions {
+                    max_pitch: Some(crate::camera::PitchLimit::Fixed(60.0)),
+                    ..Default::default()
+                })
+                .unwrap();
+                map
+            } else {
+                pitchable(STYLE, &run_loop)
+            };
             if mode == MapMode::Static {
-                map.render_still().unwrap();
+                map.request_still_image().unwrap();
             }
             map.jump_to(&camera);
             map
@@ -689,13 +739,13 @@ fn a_raised_resting_eye_lowers_again_once_the_ground_clears_it() {
         let mut map = new_map();
         let plateau: Arc<dyn Elevation> = Arc::new(Plateau { y: world(&center).y + 1e-6, height: 4000.0 });
         report(&mut map, ground_event(&plateau));
-        let raised = map.transform_state().camera_options(None);
+        let raised = map.transform_state().camera_options();
         assert!(raised.pitch.unwrap() < 60.0 && raised.zoom.unwrap() < 14.0, "{mode:?}: {raised:?}");
 
         // The center's ground lands on the plateau too, with the eye clear
         // of it at the camera that was asked for.
         report(&mut map, ground_event(&landed));
-        let lowered = map.transform_state().camera_options(None);
+        let lowered = map.transform_state().camera_options();
         assert_abs_diff_eq!(60.0, lowered.pitch.unwrap(), epsilon = 1e-9);
         assert_abs_diff_eq!(14.0, lowered.zoom.unwrap(), epsilon = 1e-9);
         assert_eq!(4000.0, lowered.center_altitude.unwrap(), "{mode:?}");
@@ -748,12 +798,12 @@ fn a_raised_resting_eye_is_placed_again_once_the_ground_stops_drawing() {
     map.jump_to(&CameraOptions { center: Some(center), zoom: Some(14.0), pitch: Some(60.0), ..Default::default() });
     let ledge: Arc<dyn Elevation> = Arc::new(Ledge { y: world(&center).y + 1e-6, height: 500.0, plateau: 4500.0 });
     report(&mut map, ground_event(&ledge));
-    let raised = map.transform_state().camera_options(None);
+    let raised = map.transform_state().camera_options();
     assert!(raised.zoom.unwrap() < 14.0, "{raised:?}");
     assert_eq!(500.0, raised.center_altitude.unwrap());
 
     report(&mut map, RendererEvent::TerrainElevation(None));
-    let placed = map.transform_state().camera_options(None);
+    let placed = map.transform_state().camera_options();
     assert_eq!(0.0, placed.center_altitude.unwrap());
     assert_abs_diff_eq!(14.0, placed.zoom.unwrap(), epsilon = 1e-9);
     assert_abs_diff_eq!(60.0, placed.pitch.unwrap(), epsilon = 1e-9);
@@ -790,14 +840,14 @@ fn raised_by_a_plateau(run_loop: &Queue<()>) -> (Map, (f64, f64)) {
     map.jump_to(&CameraOptions { center: Some(center), zoom: Some(14.0), pitch: Some(60.0), ..Default::default() });
     let plateau: Arc<dyn Elevation> = Arc::new(Plateau { y: world(&center).y + 1e-6, height: 4000.0 });
     report(&mut map, ground_event(&plateau));
-    let raised = map.transform_state().camera_options(None);
+    let raised = map.transform_state().camera_options();
     assert!(raised.zoom.unwrap() < 14.0 && raised.pitch.unwrap() < 60.0, "{raised:?}");
     (map, (raised.zoom.unwrap(), raised.pitch.unwrap()))
 }
 
 /// The zoom and pitch of `map`'s camera.
 fn zoom_and_pitch(map: &Map) -> (f64, f64) {
-    let camera = map.transform_state().camera_options(None);
+    let camera = map.transform_state().camera_options();
     (camera.zoom.unwrap(), camera.pitch.unwrap())
 }
 
@@ -840,6 +890,7 @@ fn unclamping_a_raised_resting_eye_keeps_the_raise_its_ground_needs() {
 fn a_raised_resting_eye_lowers_once_the_terrain_goes() {
     let run_loop = Queue::<()>::new();
     let (mut map, _) = raised_by_a_plateau(&run_loop);
+    map.set_size(mln_style::size::Size::new(513, 512)).unwrap();
     map.edit_style(|style| style.apply(Edit::SetTerrain(None))).unwrap();
     let (zoom, pitch) = zoom_and_pitch(&map);
     assert_abs_diff_eq!(14.0, zoom, epsilon = 1e-9);

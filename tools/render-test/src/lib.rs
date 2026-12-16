@@ -5,7 +5,7 @@
 //! The tests are in the format of the MapLibre Style Spec's shared render
 //! suite (testdata/style-spec/README.md). [`manifest`] describes how a run
 //! finds them and what it expects of them. A test renders on a
-//! [`TestMap`](test_map::TestMap): [`map`]'s draws through `mln_runtime`.
+//! [`TestMap`](test_map::TestMap): [`map`]'s draws through `mln_engine`.
 
 mod cli;
 mod compare;

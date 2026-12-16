@@ -13,6 +13,7 @@ use mln_wire::{Context, Reader, Request, Wire, Writer};
 
 use crate::Registry;
 use crate::layer::bucket::ErasedBucket;
+use crate::layer::feature_transform::SourceTransforms;
 use crate::layer::layer_resource::LayoutResource;
 use crate::layer::layer_type::ErasedEvaluatedLayer;
 use crate::query::feature_index::FeatureIndex;
@@ -29,7 +30,7 @@ impl shared::Kind for SharedEvaluatedLayer {
     type Value = dyn ErasedEvaluatedLayer;
 
     fn write(layer: &dyn ErasedEvaluatedLayer, w: &mut Writer<'_>) {
-        mln_wire::write_str(w, layer.style().info().name);
+        mln_wire::write_str(w, layer.style().type_name());
         layer.write(w);
     }
 
@@ -60,25 +61,28 @@ impl shared::Kind for SharedSourceStyle {
         for layer in &style.layers {
             shared::write::<SharedEvaluatedLayer>(layer, w);
         }
+        style.transforms.write(w);
         style.global_state.write(w);
         style.font_faces.write(w);
-        style.glyph_pbfs.write(w);
+        style.glyph_url.write(w);
         style.world.write(w);
     }
 
     fn read(r: &mut Reader<'_>) -> Option<Arc<SourceStyle>> {
         let version = u64::read(r)?;
         let len = r.length()?;
-        let mut layers = Vec::with_capacity(len.min(r.rest().len()));
+        let mut layers = Vec::with_capacity(len);
         for _ in 0..len {
             layers.push(shared::read::<SharedEvaluatedLayer>(r)?);
         }
+        let transforms = Arc::new(SourceTransforms::read(r)?);
         Some(Arc::new(SourceStyle {
             version,
             layers,
+            transforms,
             global_state: Wire::read(r)?,
             font_faces: Wire::read(r)?,
-            glyph_pbfs: Wire::read(r)?,
+            glyph_url: Wire::read(r)?,
             world: Wire::read(r)?,
             layer_groups: std::sync::OnceLock::new(),
         }))
@@ -251,7 +255,7 @@ impl Wire for LayoutResult {
         let buckets = r.length()?;
         for _ in 0..buckets {
             let len = r.length()?;
-            let mut layers = Vec::with_capacity(len.min(r.rest().len()));
+            let mut layers = Vec::with_capacity(len);
             for _ in 0..len {
                 layers.push((String::read(r)?, shared::read::<SharedEvaluatedLayer>(r)?));
             }

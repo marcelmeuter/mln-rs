@@ -39,7 +39,6 @@ use mln_gfx::gpu::{
 use mln_gfx::projection_variant::ProjectionVariant;
 use mln_gfx::shaders::bindings::{BufferBinding, PROJECTION_ID};
 use mln_gfx::shaders::layer_ubo::ProjectionUBO;
-use mln_gfx::shaders::program_parameters::ProgramParameters;
 use mln_gfx::stencil_mode::StencilMode;
 use mln_gfx::types::CompareFunction;
 use mln_gfx::{Error, FramePixels, RendererBackend as _, Rgba, Size};
@@ -201,8 +200,7 @@ impl Scene {
     fn new(backend: &mut Window) -> Scene {
         let gpu = backend.backend.gpu();
         let program = &BACKGROUND;
-        let parameters = ProgramParameters::new(1.0);
-        let key = program.variant_key(&parameters, [], ProjectionVariant::Mercator);
+        let key = program.variant_key([], ProjectionVariant::Mercator);
         let shader = gpu.create_shader(&key).expect("the shader");
         let location = program.location("pos") as u32;
         let layouts = [VertexBufferLayout {
@@ -345,6 +343,7 @@ fn render_frame(
         }
         draw = Some(scene.draw(gpu, image.size, image.targets));
     }
+    let serial_before = gpu.last_serial();
     gpu.begin_pass(&PassDesc {
         label: "main buffer",
         color: Some(ColorAttachment { texture: image.color, load: LoadOp::Clear(clear) }),
@@ -355,8 +354,10 @@ fn render_frame(
         gpu.draw(&draw).expect("the draw");
     }
     gpu.end_pass().expect("the pass's end");
-    gpu.flush(false).expect("the flush");
     target.end_frame(gpu).expect("the frame");
+    if !read {
+        assert_eq!(gpu.last_serial(), serial_before + 1, "a presented frame submits once");
+    }
 
     let image = backend.take_readback();
     assert_eq!(image.is_some(), read, "a frame is read back when asked, once");
@@ -525,6 +526,27 @@ fn resize_rebuilds_the_swapchain() {
     backend.set_framebuffer_size(Size::new(10, 10));
     backend.set_framebuffer_size(Size::new(80, 20));
     draw(&mut backend, Size::new(80, 20), true);
+}
+
+// A frame whose render returned before it drew stays begun, and the next
+// render draws into its image: one of the swapchain made before a resize
+// that came between them.
+#[test]
+fn a_frame_begun_before_a_resize_is_of_its_swapchains_size() {
+    let (old, new) = (Size::new(64, 32), Size::new(96, 48));
+    let Some(mut backend) = surface_backend(old, true) else {
+        return;
+    };
+    let scene = Scene::new(&mut backend);
+    let (clear, red, green) = (color(0.2, 0.4, 0.6), color(1.0, 0.0, 0.0), color(0.0, 1.0, 0.0));
+    let set = |color: Rgba| Change { color: Some(color), right: Some(true) };
+
+    assert!(backend.acquire_next_texture());
+    backend.set_framebuffer_size(new);
+    let image = render_frame(&mut backend, Some(&scene), set(red), clear, true).unwrap();
+    check_halves(&image, old, clear, red, "the frame begun before the resize");
+    let image = render_frame(&mut backend, Some(&scene), set(green), clear, true).unwrap();
+    check_halves(&image, new, clear, green, "the frame after it");
 }
 
 #[test]

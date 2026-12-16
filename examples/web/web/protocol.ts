@@ -1,16 +1,11 @@
-// The messages between the page (main.ts), the map's Web Worker
-// (map-worker.ts), the style picker's previews' (preview-worker.ts) and the
-// tile workers' Web Workers (tile-worker.ts).
-//
-// Each tile workers' Web Worker has a control port to the map's: the map's
-// runtime connects each of its render sessions to it there, with a port of
-// its own (TileWorkerConnect), and the Web Worker reports there
-// (TileWorkerReport).
+// The messages between the page (main.tsx), the map's Web Worker
+// (map-worker.ts), the style picker's previews' (preview-worker.ts), and
+// their nested tile workers' Web Workers (tile-worker.ts).
 
 import type { Terrain } from "./styles.ts";
 
 /** A projection type of the style spec. */
-export type ProjectionType = "mercator" | "vertical-perspective" | "globe";
+export type ProjectionType = "mercator" | "globe";
 
 /** One segment in a segmented control. */
 export interface SegmentOption {
@@ -113,7 +108,8 @@ export interface ActiveShowcase {
 }
 
 export interface ToolState {
-  tile_grid: boolean;
+  tile_borders: boolean;
+  tile_colors: boolean;
   label_boxes: boolean;
   inspect: boolean;
 }
@@ -129,6 +125,10 @@ export interface MapPopup {
 export interface LabSnapshot {
   showcases: ShowcaseListItem[];
   active: ActiveShowcase | null;
+  /** The Camera popover's controls, independent of the active showcase. */
+  camera: LabControl[];
+  /** The Level of detail popover's controls, as independent of it. */
+  lod: LabControl[];
   tools: ToolState;
   popup?: MapPopup;
 }
@@ -146,8 +146,10 @@ export type CameraFull = [
 
 /** Host-level effect emitted by the Rust Lab inside the map worker. */
 export type WebLabHostEffect =
+  | { type: "hover"; popup: MapPopup | null }
   | { type: "syncClock"; unix_seconds: number }
   | { type: "fetchJson"; request_id: number; url: string }
+  | { type: "loadStyleImage"; probe: string; id: string; file: string }
   | { type: "loadCatalogStyle"; key: string }
   | { type: "restoreCatalogStyle" }
   | { type: "probeStyleDark"; dark: boolean }
@@ -203,7 +205,15 @@ export type Input =
       modifiers: number;
       time: number;
     }
-  | { kind: "pointer_move"; id: number; x: number; y: number; time: number }
+  | {
+      kind: "pointer_move";
+      id: number;
+      x: number;
+      y: number;
+      time: number;
+      hovering: boolean;
+    }
+  | { kind: "pointer_leave"; time: number }
   | { kind: "pointer_up"; id: number; x: number; y: number; time: number }
   | { kind: "pointer_cancel"; id: number; time: number }
   // `wheel` is WebMap::wheel's kind: WHEEL_NOTCHES or WHEEL_PIXELS.
@@ -240,8 +250,8 @@ export interface Start {
   type: "start";
   module: WebAssembly.Module;
   canvas: OffscreenCanvas;
-  /** One per tile workers' Web Worker: its control port. */
-  tileWorkers: MessagePort[];
+  /** Number of nested tile workers' Web Workers to start. */
+  tileWorkers: number;
   /** CSS pixels. */
   width: number;
   height: number;
@@ -259,14 +269,20 @@ export interface Start {
   localIdeographs: boolean;
   /** Whether to enable the demo's optional terrain drape GPU memory cap. */
   capDrapeMemory: boolean;
+  /** Whether to start with fixed pitch and free bearing limits (for check/check.mjs). */
+  fixedLimits: boolean;
   /** A message to panic with once the map exists, for check/check.mjs. */
   panic: string | undefined;
+  /** A message to panic tile worker 0 with once it starts, for check/check.mjs. */
+  panicTile: string | undefined;
 }
 
 /** From the page to the map's Web Worker. */
 export type ToMap =
   | { type: "preload"; style: StyleSource; ratio: number; zoom: number }
   | Start
+  | { type: "ping"; id: number }
+  | { type: "ensureTileWorkers" }
   | { type: "readPixels" }
   // Run mln_engine's conformance cases of writes from JS arrays, and of
   // writes while the instance's memory grows, on a GPU of the map's backend
@@ -277,7 +293,12 @@ export type ToMap =
   | { type: "nextFrame" }
   | { type: "resize"; width: number; height: number }
   | { type: "pixelRatio"; ratio: number }
-  | { type: "style"; style: StyleSource; terrain: Terrain | undefined }
+  | {
+      type: "style";
+      seq: number;
+      style: StyleSource;
+      terrain: Terrain | undefined;
+    }
   | { type: "jumpTo"; camera: Camera }
   | { type: "resetNorth" }
   // The projection the map draws with in place of the style's
@@ -301,6 +322,8 @@ export type ToMap =
   | { type: "labSelectProbe"; id: string | null }
   | { type: "labDismissStyleProbe"; nextCamera?: Camera }
   | { type: "labControl"; id: string; value: LabControlValue }
+  | { type: "labCameraControl"; id: string; value: LabControlValue }
+  | { type: "labLodControl"; id: string; value: LabControlValue }
   | { type: "labTool"; id: string; on: boolean }
   | { type: "labClearPopup" };
 
@@ -348,6 +371,12 @@ export interface DebugStats {
   loadedMs: number | null;
 }
 
+/** Where true geographic North points on screen at the camera's center. */
+export type NorthDirection =
+  | { kind: "angle"; degrees: number }
+  | { kind: "atPole"; pole: "north" | "south" }
+  | { kind: "unavailable" };
+
 /** From the map's Web Worker to the page. */
 export type FromMap =
   | { type: "status"; text: string }
@@ -370,9 +399,17 @@ export type FromMap =
   | { type: "notch" }
   // A primary single-tap occurred on the map (never on drags or right-clicks).
   | { type: "mapTap" }
-  | { type: "camera"; camera: Camera; full: CameraFull }
+  | {
+      type: "camera";
+      camera: Camera;
+      full: CameraFull;
+      northDirection: NorthDirection;
+    }
   | { type: "attribution"; attribution: string[] }
-  | { type: "styleName"; name: string }
+  | { type: "styleName"; seq: number; name: string }
+  // Whether the loaded style can be drawn in another projection: its own puts
+  // its features on the Earth.
+  | { type: "projectionOverridable"; seq: number; overridable: boolean }
   // While the page shows its debug overlay.
   | { type: "frame"; sample: FrameSample }
   | { type: "stats"; stats: DebugStats }
@@ -384,32 +421,34 @@ export type FromMap =
   // The map didn't start: the browser's API couldn't draw it.
   | { type: "unsupported"; message: string }
   // The map lost its device, as when the browser's GPU process restarts.
-  | { type: "lost"; message: string };
+  | { type: "lost"; message: string }
+  // Liveness reply to `{ type: "ping", id }`.
+  | { type: "pong"; id: number };
 
-/** A style's preview in the style picker (picker.ts). */
+/** A style's preview in the style picker (previews.ts). */
 export interface Preview {
+  id: string;
   canvas: OffscreenCanvas;
   style: StyleSource;
   /** The terrain the map adds to the style (styles.ts). */
   terrain: Terrain | undefined;
+  /** Initial camera for this preview. */
+  camera: Camera;
 }
 
 /**
- * What starts the style picker's previews, a map each, in a Web Worker of
- * their own (preview-worker.ts).
+ * Starts the style picker's preview Web Worker (preview-worker.ts). Individual
+ * previews are attached lazily via `add` as cards enter the viewport.
  */
 export interface StartPreviews {
   type: "start";
   module: WebAssembly.Module;
-  /** One per tile workers' Web Worker of the previews: its control port. */
-  tileWorkers: MessagePort[];
-  previews: Preview[];
+  /** Number of nested tile workers' Web Workers to start. */
+  tileWorkers: number;
   /** Every preview's size, in CSS pixels. */
   width: number;
   height: number;
   ratio: number;
-  /** Each preview's camera, in `previews`'s order. */
-  cameras: Camera[];
   /** The projection in place of the styles' own, as ToMap's. */
   projection: ProjectionType | null;
   /** As Start's. */
@@ -420,54 +459,43 @@ export interface StartPreviews {
 /** From the page to the previews' Web Worker. */
 export type ToPreviews =
   | StartPreviews
-  // Each preview's camera, in `previews`'s order, from its next frame on.
-  | { type: "camera"; cameras: Camera[] }
+  | { type: "ping"; id: number }
+  | { type: "ensureTileWorkers" }
+  | { type: "add"; preview: Preview }
+  | { type: "remove"; id: string }
+  | { type: "visibility"; id: string; visible: boolean }
+  // Updated cameras keyed by preview `id`, applied on the next visible frame.
+  | { type: "cameras"; cameras: Record<string, Camera> }
   | { type: "projection"; projection: ProjectionType | null }
   | { type: "resize"; width: number; height: number }
   | { type: "pixelRatio"; ratio: number };
 
 /**
- * From the previews' Web Worker to the page: the previews stopped, on a
- * panic or because the browser's API couldn't draw them.
+ * From the previews' Web Worker to the page: the previews stopped, or a
+ * liveness reply.
  */
-export interface FromPreviews {
-  type: "fatal";
-  message: string;
-}
+export type FromPreviews =
+  | { type: "fatal"; message: string }
+  | { type: "pong"; id: number };
 
-/** From the page to a tile workers' Web Worker. */
-export interface StartTileWorker {
-  module: WebAssembly.Module;
-  /** The control port, whose other end is the map's Web Worker. */
-  control: MessagePort;
-  /** A message to panic with once the instance starts, for check/check.mjs. */
-  panic: string | undefined;
-}
+/** Messages sent directly to a nested tile worker over `Worker.postMessage`. */
+export type ToTileWorker =
+  | {
+      session: number;
+      module: WebAssembly.Module;
+      dataCacheBytes: number;
+    }
+  | [number, unknown]
+  | { ping: number }
+  | { type: "syncClock"; unixSeconds: number; seq: number }
+  | { type: "panic"; message: string };
 
-/**
- * From the map's runtime (or Lab clock sync) to a tile workers' Web Worker
- * over its control port.
- */
-export type TileWorkerConnect =
-  | { module: WebAssembly.Module; port: MessagePort; dataCacheBytes: number }
-  | { type: "syncClock"; unixSeconds: number; seq: number };
-
-/**
- * From a tile workers' Web Worker to the map's, over its control port: how
- * many replies it sent in a batch, a clock-sync acknowledgement, or that its
- * instance panicked.
- */
-export type TileWorkerReport =
-  | { replies: number }
-  | { clockAck: number }
+/** Messages sent back by a tile worker over `Worker.postMessage`. */
+export type FromTileWorker =
+  | [number, (Uint8Array | ImageBitmap)[][]]
+  | { pong: number }
+  | { type: "clockAck"; seq: number }
   | { fatal: string };
-
-/**
- * From a tile worker to the map's runtime, over a session's port: a batch of
- * replies, each its bytes and its payloads (raster tiles' images as the
- * bitmaps the browser decoded), or that its instance panicked.
- */
-export type FromTileWorker = (Uint8Array | ImageBitmap)[][] | { fatal: string };
 
 declare global {
   /** The message of the panic that aborted this instance (src/lib.rs). */

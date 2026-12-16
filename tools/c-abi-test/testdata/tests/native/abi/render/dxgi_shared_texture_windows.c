@@ -21,19 +21,23 @@ static mln_status start_attach(
       .export_kinds = MLN_GPU_EXPORT_KIND_FLAG_DXGI_SHARED_HANDLE,
     },
   };
-  mln_render_session_attach_options options = {
-    .size = sizeof(mln_render_session_attach_options),
+  mln_render_attach_options options = {
+    .size = sizeof(mln_render_attach_options),
     .driver = driver,
     .producer_sync_kinds =
       MLN_GPU_SYNC_KIND_FLAG_D3D12_FENCE | MLN_GPU_SYNC_KIND_FLAG_CPU_COMPLETE,
   };
   options.frame_wake = mln_test_pulse_wake();
+  fixture->map = map;
   fixture->driver = driver;
-  const mln_status status = mln_map_attach(
-    map, &target, MLN_HANDLE_NULL, &options, &fixture->session,
-    &completion->descriptor, MLN_TEST_DIAGNOSTIC
+  const mln_status status = mln_map_attach_target(
+    map, &target, MLN_HANDLE_NULL, &options, &completion->descriptor,
+    MLN_TEST_DIAGNOSTIC
   );
-  if (status != MLN_STATUS_OK) mln_test_completion_reject(completion);
+  if (status != MLN_STATUS_OK) {
+    fixture->map = MLN_HANDLE_NULL;
+    mln_test_completion_reject(completion);
+  }
   return status;
 }
 
@@ -56,7 +60,7 @@ static void expect_attach_unsupported(mln_render_driver_kind driver) {
       MLN_STATUS_UNSUPPORTED, start_attach(map, driver, &completion, &fixture)
     );
     mln_test_completion_destroy(&completion);
-    TEST_ASSERT_EQUAL_UINT64(MLN_HANDLE_NULL, fixture.session);
+    TEST_ASSERT_EQUAL_UINT64(MLN_HANDLE_NULL, fixture.map);
   }
   destroy_map_and_runtime(map, runtime);
 }
@@ -74,19 +78,9 @@ static void an_opengl_build_renders_into_no_dxgi_shared_textures(void) {
 }
 #endif
 
-static void getting_a_dxgi_shared_texture_needs_a_live_frame(void) {
-  mln_dxgi_shared_texture_frame texture = {
-    .size = sizeof(mln_dxgi_shared_texture_frame)
-  };
-  MLN_TEST_INVALID(
-    mln_acquired_frame_get_dxgi_shared_texture(MLN_HANDLE_NULL, &texture, NULL)
-  );
-}
-
 MLN_TEST_GROUP {
   RUN_TEST(a_dxgi_shared_texture_ring_rejects_the_callers_graphics_thread);
 #if defined(MLN_FFI_TEST_BACKEND_OPENGL)
   RUN_TEST(an_opengl_build_renders_into_no_dxgi_shared_textures);
 #endif
-  RUN_TEST(getting_a_dxgi_shared_texture_needs_a_live_frame);
 }

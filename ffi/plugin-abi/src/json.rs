@@ -14,9 +14,7 @@ const fn default_meters_per_unit() -> f64 {
     1.0
 }
 
-// ---------------------------------------------------------------------------
 // Layer registration (`HOST_OP_REGISTER_LAYER`)
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -25,6 +23,7 @@ pub enum LayerInputJson {
     Frame,
     ViewportTiles,
     GeometryTiles,
+    GeometryData,
     RasterTiles,
     RasterDemTiles,
     SourceTiles,
@@ -186,9 +185,7 @@ pub struct LayerDescJson {
     pub participates_in_placement: bool,
 }
 
-// ---------------------------------------------------------------------------
 // Shader program creation (`HOST_OP_PROGRAM_CREATE`)
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -319,6 +316,7 @@ pub enum TextureReadJson {
     Filtered,
     Unfiltered,
     Texels,
+    DepthCompare,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -423,9 +421,7 @@ pub struct ProgramDescJson {
     pub glsl_es: Option<GlslEsSourceJson>,
 }
 
-// ---------------------------------------------------------------------------
 // Expression function registration (`HOST_OP_REGISTER_EXPRESSION`)
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -475,9 +471,7 @@ pub struct ExprFunctionDescJson {
     pub overloads: Vec<ExprOverloadDescJson>,
 }
 
-// ---------------------------------------------------------------------------
 // Projection registration (`HOST_OP_REGISTER_PROJECTION`)
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CrsPointJson {
@@ -544,9 +538,7 @@ pub struct ProjectionDescJson {
     pub distance_metric: DistanceMetricJson,
 }
 
-// ---------------------------------------------------------------------------
 // Style extension member & router registration
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -566,5 +558,11 @@ pub struct MemberDescJson {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouterDescJson {
     #[serde(default)]
+    pub name: String,
+}
+
+/// Descriptor for `HOST_OP_REGISTER_FEATURE_TRANSFORM`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeatureTransformDescJson {
     pub name: String,
 }

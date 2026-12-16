@@ -1,52 +1,35 @@
-//! `style.h`: the sources, layers, images, light, global state and
-//! transitions of a map's style.
+//! `style.h`: the sources, layers, images, light and global state of a map's
+//! style.
 
 use std::sync::Arc;
-use std::time::Duration;
 
-use ::mln_runtime::{Applied, GeoJsonSourceOptions, LayerInfo, SourceInfo};
+use ::mln_runtime::{Applied, ImageSourceContent, LayerInfo, SourceOptions};
 use mln_style::bitmap::PremultipliedImage;
-use mln_style::expression::Functions;
 use mln_style::geo::{LatLng, LatLngBounds};
 use mln_style::image::{ImageContent, StyleImage, TextFit};
 use mln_style::size::Size;
-use mln_style::source::StyleSourceType;
-use mln_style::sources::{GeoJsonSourceType, ImageSourceType, RasterDemSourceType, RasterSourceType, VectorSourceType};
-use mln_style::tile_id::CanonicalTileID;
-use mln_style::tileset::{RasterEncoding, Scheme, VectorEncoding};
-use mln_style::{HostTransitionSettings, PropertyTransition};
 
 use crate::buffer::LentText;
-use crate::completion::{self, CompletionValue, PendingCompletion, Plain};
+use crate::completion::{self, CompletionValue, PendingCompletion};
 use crate::error::Error;
 use crate::generated::abi::{
-    KNOWN_GEO_JSON_SOURCE_OPTION_FIELDS, KNOWN_STYLE_IMAGE_OPTION_FIELDS, KNOWN_STYLE_TRANSITION_OPTION_FIELDS,
+    KNOWN_IMAGE_SOURCE_OPTION_FIELDS, KNOWN_STYLE_IMAGE_OPTION_FIELDS, KNOWN_STYLE_SOURCE_OPTION_FIELDS,
 };
 use crate::generated::types::{
-    MLN_GEO_JSON_SOURCE_OPTION_BUFFER, MLN_GEO_JSON_SOURCE_OPTION_CLUSTER, MLN_GEO_JSON_SOURCE_OPTION_CLUSTER_MAX_ZOOM,
-    MLN_GEO_JSON_SOURCE_OPTION_CLUSTER_MIN_POINTS, MLN_GEO_JSON_SOURCE_OPTION_CLUSTER_RADIUS,
-    MLN_GEO_JSON_SOURCE_OPTION_LINE_METRICS, MLN_GEO_JSON_SOURCE_OPTION_MAX_ZOOM, MLN_GEO_JSON_SOURCE_OPTION_MIN_ZOOM,
-    MLN_GEO_JSON_SOURCE_OPTION_TOLERANCE, MLN_STYLE_IMAGE_INFO_CONTENT, MLN_STYLE_IMAGE_INFO_TEXT_FIT_HEIGHT,
-    MLN_STYLE_IMAGE_INFO_TEXT_FIT_WIDTH, MLN_STYLE_IMAGE_OPTION_CONTENT, MLN_STYLE_IMAGE_OPTION_KEEP_UNUSED,
-    MLN_STYLE_IMAGE_OPTION_PIXEL_RATIO, MLN_STYLE_IMAGE_OPTION_SDF, MLN_STYLE_IMAGE_OPTION_STRETCH_X,
-    MLN_STYLE_IMAGE_OPTION_STRETCH_Y, MLN_STYLE_IMAGE_OPTION_TEXT_FIT_HEIGHT, MLN_STYLE_IMAGE_OPTION_TEXT_FIT_WIDTH,
+    MLN_IMAGE_SOURCE_OPTION_COORDINATES, MLN_IMAGE_SOURCE_OPTION_IMAGE, MLN_IMAGE_SOURCE_OPTION_URL,
+    MLN_STYLE_IMAGE_INFO_CONTENT, MLN_STYLE_IMAGE_INFO_TEXT_FIT_HEIGHT, MLN_STYLE_IMAGE_INFO_TEXT_FIT_WIDTH,
+    MLN_STYLE_IMAGE_OPTION_CONTENT, MLN_STYLE_IMAGE_OPTION_KEEP_UNUSED, MLN_STYLE_IMAGE_OPTION_PIXEL_RATIO,
+    MLN_STYLE_IMAGE_OPTION_SDF, MLN_STYLE_IMAGE_OPTION_STRETCH_X, MLN_STYLE_IMAGE_OPTION_STRETCH_Y,
+    MLN_STYLE_IMAGE_OPTION_TEXT_FIT_HEIGHT, MLN_STYLE_IMAGE_OPTION_TEXT_FIT_WIDTH,
     MLN_STYLE_IMAGE_TEXT_FIT_PROPORTIONAL, MLN_STYLE_IMAGE_TEXT_FIT_STRETCH_ONLY,
     MLN_STYLE_IMAGE_TEXT_FIT_STRETCH_OR_SHRINK, MLN_STYLE_LAYER_VISIBILITY_NONE, MLN_STYLE_LAYER_VISIBILITY_VISIBLE,
-    MLN_STYLE_RASTER_DEM_ENCODING_MAPBOX, MLN_STYLE_RASTER_DEM_ENCODING_TERRARIUM, MLN_STYLE_SOURCE_INFO_BOUNDS,
-    MLN_STYLE_SOURCE_INFO_GEO_JSON, MLN_STYLE_SOURCE_INFO_RASTER_ENCODING, MLN_STYLE_SOURCE_INFO_TILE_JSON,
-    MLN_STYLE_SOURCE_INFO_TILE_SIZE, MLN_STYLE_SOURCE_INFO_VECTOR_ENCODING, MLN_STYLE_SOURCE_TYPE_GEO_JSON,
-    MLN_STYLE_SOURCE_TYPE_IMAGE, MLN_STYLE_SOURCE_TYPE_RASTER, MLN_STYLE_SOURCE_TYPE_RASTER_DEM,
-    MLN_STYLE_SOURCE_TYPE_UNKNOWN, MLN_STYLE_SOURCE_TYPE_VECTOR, MLN_STYLE_TILE_SCHEME_TMS, MLN_STYLE_TILE_SCHEME_XYZ,
-    MLN_STYLE_TRANSITION_OPTION_DELAY, MLN_STYLE_TRANSITION_OPTION_DURATION, MLN_STYLE_TRANSITION_OPTION_EASING,
-    MLN_STYLE_TRANSITION_OPTION_ENABLE_PLACEMENT_TRANSITIONS, MLN_STYLE_VECTOR_TILE_ENCODING_MLT,
-    MLN_STYLE_VECTOR_TILE_ENCODING_MVT, mln_buffer_view, mln_canonical_tile_id, mln_completion, mln_diagnostic,
-    mln_geo_json_source_options, mln_image_content, mln_image_stretch, mln_lat_lng, mln_lat_lng_bounds, mln_map,
-    mln_premultiplied_rgba8_image, mln_status, mln_style_image_info, mln_style_image_options, mln_style_image_text_fit,
-    mln_style_layer_info, mln_style_source_info, mln_style_source_tile_info, mln_style_source_type,
-    mln_style_transition_options, mln_style_vector_tile_encoding, mln_unit_bezier,
+    MLN_STYLE_SOURCE_OPTION_SYNCHRONOUS_TILING, MLN_STYLE_SOURCE_OPTION_VOLATILE, mln_buffer_view, mln_completion,
+    mln_diagnostic, mln_image_content, mln_image_source_options, mln_image_stretch, mln_json_document, mln_lat_lng,
+    mln_lat_lng_bounds, mln_map, mln_premultiplied_rgba8_image, mln_status, mln_style_image_info,
+    mln_style_image_options, mln_style_image_text_fit, mln_style_layer_info, mln_style_source_options,
 };
-use crate::map::{self, command, query};
-use crate::{abi, buffer, geo, parse_thread};
+use crate::map::{self, JsonDocument, command, query};
+use crate::{abi, buffer, geo};
 
 // MARK: - Inputs
 
@@ -87,11 +70,9 @@ pub(crate) unsafe fn fail_in_order(map: mln_map, completion: *const mln_completi
     let object = map::resolve(map)?;
     // SAFETY: the caller's contract.
     let pending = unsafe { PendingCompletion::optional(completion) }?;
-    let sent = object.map.with_core(|_| ())?;
     let handle = object.map.clone();
-    completion::forward(sent, pending.map(PendingCompletion::accept), move |_| {
-        (Err::<(), _>(error), map::snapshot_generations(&handle))
-    });
+    let reply = completion::reply(pending, move |_| (Err::<(), _>(error), map::snapshot_generations(&handle)));
+    object.map.with_core(|_| (), reply)?;
     Ok(())
 }
 
@@ -101,28 +82,17 @@ pub(crate) unsafe fn fail_in_order(map: mln_map, completion: *const mln_completi
 /// # Safety
 ///
 /// `completion` is null or points to a readable completion descriptor.
-unsafe fn command_with<T>(
+pub(crate) unsafe fn command_with<T>(
     map: mln_map,
     completion: *const mln_completion,
     checked: Result<T, Error>,
-    send: impl FnOnce(&::mln_runtime::Map, T) -> Result<::mln_runtime::Completion<Applied>, mln_style::error::Error>,
+    send: impl FnOnce(&::mln_runtime::Map, T, ::mln_runtime::Reply<Applied>) -> Result<(), mln_style::error::Error>,
 ) -> Result<(), Error> {
     match checked {
         // SAFETY: the caller's contract.
-        Ok(value) => unsafe { command(map, completion, |map| send(map, value)) },
+        Ok(value) => unsafe { command(map, completion, |map, reply| send(map, value, reply)) },
         // SAFETY: the caller's contract.
         Err(error) => unsafe { fail_in_order(map, completion, error) },
-    }
-}
-
-/// A tile ID within its zoom level, checked in the command.
-pub(crate) fn tile_id(tile: mln_canonical_tile_id) -> Result<CanonicalTileID, Error> {
-    let z = u8::try_from(tile.z).ok().filter(|z| *z <= 32);
-    match z {
-        Some(z) if u64::from(tile.x) < 1u64 << z && u64::from(tile.y) < 1u64 << z => {
-            Ok(CanonicalTileID::new(z, tile.x, tile.y))
-        }
-        _ => Err(Error::invalid_argument("tile_id must be a tile within zoom bounds, with z at most 32")),
     }
 }
 
@@ -147,8 +117,16 @@ unsafe fn image(image: *const mln_premultiplied_rgba8_image) -> Result<Premultip
     if image.is_null() {
         return Err(Error::invalid_argument("image must not be null"));
     }
-    // SAFETY: the caller's contract.
-    let image = unsafe { abi::read_sized(image) }?;
+    // SAFETY: the caller's contract, for the struct and its pixels.
+    unsafe { packed_image(abi::read_sized(image)?) }
+}
+
+/// A copy of `image`, a caller's image, with its rows packed.
+///
+/// # Safety
+///
+/// `image.pixels` is null or holds `byte_length` readable bytes.
+unsafe fn packed_image(image: mln_premultiplied_rgba8_image) -> Result<PremultipliedImage, Error> {
     if image.width == 0 || image.height == 0 {
         return Err(Error::invalid_argument("image dimensions must be positive"));
     }
@@ -188,11 +166,7 @@ unsafe fn corners(coordinates: *const mln_lat_lng, count: usize) -> Result<[LatL
     }
     // SAFETY: the caller's contract.
     let corners = unsafe { geo::lat_lngs(coordinates, count) }?;
-    let corners: [LatLng; 4] = corners.try_into().map_err(|_| Error::invalid_argument("coordinates must be 4"))?;
-    if corners.iter().all(|corner| *corner == corners[0]) {
-        return Err(Error::invalid_argument("image source coordinates must not all match"));
-    }
-    Ok(corners)
+    corners.try_into().map_err(|_| Error::invalid_argument("image source coordinate_count must be 4"))
 }
 
 fn text_fit(value: mln_style_image_text_fit, name: &str) -> Result<TextFit, Error> {
@@ -317,249 +291,79 @@ unsafe fn style_image(
     Ok(image)
 }
 
-/// A whole zoom level from 0 to `maximum`.
-pub(crate) fn whole_zoom(zoom: f64, maximum: u8, name: &str) -> Result<u8, Error> {
-    if zoom.is_finite() && (0.0..=f64::from(maximum)).contains(&zoom) && zoom.fract() == 0.0 {
-        Ok(zoom as u8)
-    } else {
-        Err(Error::invalid_argument(format!("{name} must be an integer within [0, {maximum}]")))
-    }
-}
-
-pub(crate) fn tolerance(tolerance: f64) -> Result<f64, Error> {
-    if tolerance.is_finite() && tolerance >= 0.0 {
-        Ok(tolerance)
-    } else {
-        Err(Error::invalid_argument("tolerance must be finite and non-negative"))
-    }
-}
-
-/// A zoom level as a whole number, which saturates at the largest `u8`, so
-/// that the runtime reports a level past its limit.
-fn whole_zoom_level(zoom: f64, name: &str) -> Result<u8, Error> {
-    if zoom.is_finite() && zoom >= 0.0 && zoom.fract() == 0.0 {
-        Ok(zoom.min(f64::from(u8::MAX)) as u8)
-    } else {
-        Err(Error::invalid_argument(format!("{name} must be a whole zoom level")))
-    }
-}
-
-/// The options of a GeoJSON source, with the defaults for the fields that
-/// `options` leaves unset, or for all of them when it is null. Its cluster
-/// properties are checked against `functions`.
+/// The settings that a caller's source options set.
 ///
 /// # Safety
 ///
-/// `options` is null or valid for the header's use of it.
-unsafe fn geojson_options(
-    options: *const mln_geo_json_source_options,
-    functions: &Arc<Functions>,
-) -> Result<GeoJsonSourceOptions, Error> {
-    let mut result = GeoJsonSourceOptions::default();
-    if options.is_null() {
-        return Ok(result);
-    }
+/// `options` is null or points to a readable struct of the size it declares,
+/// whose members that `fields` marks are initialized.
+unsafe fn source_options(options: *const mln_style_source_options) -> Result<SourceOptions, Error> {
     // SAFETY: the caller's contract.
-    let options = unsafe { abi::read_sized(options) }?;
-    let fields =
-        abi::Fields::new(options.fields, KNOWN_GEO_JSON_SOURCE_OPTION_FIELDS, "mln_geo_json_source_options.fields")?;
-    if let Some(zoom) = fields.get(MLN_GEO_JSON_SOURCE_OPTION_MAX_ZOOM, options.max_zoom) {
-        result.max_zoom = whole_zoom_level(zoom, "max_zoom")?;
+    let raw = unsafe { abi::read_sized_uninit(options) }?;
+    let options = raw.as_ptr();
+    // SAFETY: `size` and `fields` are initialized in every caller's struct,
+    // and each member below is read only when its bit marks it initialized.
+    unsafe {
+        let fields = abi::Fields::new(
+            (&raw const (*options).fields).read(),
+            KNOWN_STYLE_SOURCE_OPTION_FIELDS,
+            "mln_style_source_options.fields",
+        )?;
+        Ok(SourceOptions {
+            volatile: fields.read(MLN_STYLE_SOURCE_OPTION_VOLATILE, &raw const (*options).is_volatile),
+            synchronous_tiling: fields
+                .read(MLN_STYLE_SOURCE_OPTION_SYNCHRONOUS_TILING, &raw const (*options).synchronous_tiling),
+        })
     }
-    if let Some(zoom) = fields.get(MLN_GEO_JSON_SOURCE_OPTION_MIN_ZOOM, options.min_zoom) {
-        result.min_zoom = whole_zoom_level(zoom, "min_zoom")?;
-    }
-    if let Some(zoom) = fields.get(MLN_GEO_JSON_SOURCE_OPTION_CLUSTER_MAX_ZOOM, options.cluster_max_zoom) {
-        result.cluster_max_zoom = whole_zoom_level(zoom, "cluster_max_zoom")?;
-    }
-    if let Some(value) = fields.get(MLN_GEO_JSON_SOURCE_OPTION_TOLERANCE, options.tolerance) {
-        result.tolerance = value;
-    }
-    // A width past the runtime's limit saturates, and the runtime reports it.
-    if let Some(buffer) = fields.get(MLN_GEO_JSON_SOURCE_OPTION_BUFFER, options.buffer) {
-        result.buffer = u16::try_from(buffer).unwrap_or(u16::MAX);
-    }
-    if let Some(radius) = fields.get(MLN_GEO_JSON_SOURCE_OPTION_CLUSTER_RADIUS, options.cluster_radius) {
-        result.cluster_radius = u16::try_from(radius).unwrap_or(u16::MAX);
-    }
-    if let Some(points) = fields.get(MLN_GEO_JSON_SOURCE_OPTION_CLUSTER_MIN_POINTS, options.cluster_min_points) {
-        result.cluster_min_points = usize::try_from(points)
-            .map_err(|_| Error::invalid_argument(format!("cluster_min_points must be at most {}", usize::MAX)))?;
-    }
-    result.line_metrics = fields.get(MLN_GEO_JSON_SOURCE_OPTION_LINE_METRICS, options.line_metrics).unwrap_or(false);
-    result.cluster = fields.get(MLN_GEO_JSON_SOURCE_OPTION_CLUSTER, options.cluster).unwrap_or(false);
+}
+
+/// The corners and image that a caller's image source options set.
+///
+/// # Safety
+///
+/// `options` is null or points to a readable struct of the size it declares,
+/// whose members that `fields` marks are initialized and valid for the
+/// header's use of them.
+unsafe fn image_source_options(
+    options: *const mln_image_source_options,
+) -> Result<(Option<[LatLng; 4]>, Option<ImageSourceContent>), Error> {
     // SAFETY: the caller's contract.
-    let properties = unsafe { buffer::text(options.cluster_properties, "cluster_properties") }?;
-    if !properties.is_empty() {
-        result.cluster_properties = Some(properties.to_owned());
-        // The header rejects malformed cluster properties from the call
-        // itself, so they parse here first, on the parse thread.
-        let (checked, functions) = (result.clone(), Arc::clone(functions));
-        parse_thread::run(move || checked.check_cluster_properties(&functions))??;
-    }
-    Ok(result)
+    let raw = unsafe { abi::read_sized_uninit(options) }?;
+    let options = raw.as_ptr();
+    // SAFETY: `size` and `fields` are initialized in every caller's struct,
+    // and each member below is read only when its bit marks it initialized.
+    let (coordinates, url, image) = unsafe {
+        let fields = abi::Fields::new(
+            (&raw const (*options).fields).read(),
+            KNOWN_IMAGE_SOURCE_OPTION_FIELDS,
+            "mln_image_source_options.fields",
+        )?;
+        let coordinates = fields
+            .read(MLN_IMAGE_SOURCE_OPTION_COORDINATES, &raw const (*options).coordinates)
+            .zip(fields.read(MLN_IMAGE_SOURCE_OPTION_COORDINATES, &raw const (*options).coordinate_count));
+        let url = fields.read(MLN_IMAGE_SOURCE_OPTION_URL, &raw const (*options).url);
+        let image = fields.read(MLN_IMAGE_SOURCE_OPTION_IMAGE, &raw const (*options).image);
+        (coordinates, url, image)
+    };
+    let coordinates = match coordinates {
+        // SAFETY: the caller's contract.
+        Some((coordinates, count)) => Some(unsafe { corners(coordinates, count) }?),
+        None => None,
+    };
+    let content = match (url, image) {
+        (Some(_), Some(_)) => {
+            return Err(Error::invalid_argument("image source options must not set both a url and an image"));
+        }
+        // SAFETY: the caller's contract.
+        (Some(url), None) => Some(ImageSourceContent::Url(unsafe { required_text(url, "url") }?)),
+        // SAFETY: the caller's contract.
+        (None, Some(image)) => Some(ImageSourceContent::Image(unsafe { packed_image(image) }?)),
+        (None, None) => None,
+    };
+    Ok((coordinates, content))
 }
 
 // MARK: - Results
-
-/// The header's type of sources of the type `name`.
-fn source_type(name: &str) -> mln_style_source_type {
-    [
-        (VectorSourceType::INFO, MLN_STYLE_SOURCE_TYPE_VECTOR),
-        (RasterSourceType::INFO, MLN_STYLE_SOURCE_TYPE_RASTER),
-        (RasterDemSourceType::INFO, MLN_STYLE_SOURCE_TYPE_RASTER_DEM),
-        (GeoJsonSourceType::INFO, MLN_STYLE_SOURCE_TYPE_GEO_JSON),
-        (ImageSourceType::INFO, MLN_STYLE_SOURCE_TYPE_IMAGE),
-    ]
-    .into_iter()
-    .find_map(|(info, kind)| (info.name == name).then_some(kind))
-    .unwrap_or(MLN_STYLE_SOURCE_TYPE_UNKNOWN)
-}
-
-const fn vector_encoding(encoding: VectorEncoding) -> mln_style_vector_tile_encoding {
-    match encoding {
-        VectorEncoding::Mapbox => MLN_STYLE_VECTOR_TILE_ENCODING_MVT,
-        VectorEncoding::Mlt => MLN_STYLE_VECTOR_TILE_ENCODING_MLT,
-    }
-}
-
-/// A GeoJSON source's options with every field set.
-fn from_geojson_options(
-    options: &GeoJsonSourceOptions,
-    cluster_properties: mln_buffer_view,
-) -> mln_geo_json_source_options {
-    mln_geo_json_source_options {
-        size: size_of::<mln_geo_json_source_options>() as u32,
-        fields: KNOWN_GEO_JSON_SOURCE_OPTION_FIELDS,
-        min_zoom: options.min_zoom.into(),
-        max_zoom: options.max_zoom.into(),
-        tolerance: options.tolerance,
-        cluster_max_zoom: options.cluster_max_zoom.into(),
-        cluster_properties,
-        buffer: options.buffer.into(),
-        cluster_radius: options.cluster_radius.into(),
-        cluster_min_points: options.cluster_min_points as u64,
-        line_metrics: options.line_metrics,
-        cluster: options.cluster,
-    }
-}
-
-/// A source and the text its `mln_style_source_info` lends.
-struct LentSource {
-    info: SourceInfo,
-    kind: mln_style_source_type,
-    id: LentText,
-    attribution: LentText,
-    url: LentText,
-    tile_urls: Vec<LentText>,
-    cluster_properties: LentText,
-}
-
-impl LentSource {
-    fn new(info: SourceInfo) -> Self {
-        Self {
-            kind: source_type(info.source_type),
-            id: LentText::new(&info.id),
-            attribution: LentText::new(info.attribution.as_deref().unwrap_or_default()),
-            url: LentText::new(info.url.as_deref().unwrap_or_default()),
-            tile_urls: info.tiles.iter().flat_map(|tiles| &tiles.urls).map(|url| LentText::new(url)).collect(),
-            cluster_properties: LentText::new(
-                info.geojson.as_ref().and_then(|geojson| geojson.cluster_properties.as_deref()).unwrap_or_default(),
-            ),
-            info,
-        }
-    }
-
-    /// The C view, valid while `self` and `tile_urls`, the views of its
-    /// tile URLs, are.
-    fn item(&self, tile_urls: &[mln_buffer_view]) -> mln_style_source_info {
-        let info = &self.info;
-        let mut fields = 0;
-        let mut tile_json = mln_style_source_tile_info {
-            tile_urls: core::ptr::null(),
-            tile_url_count: 0,
-            min_zoom: 0.0,
-            max_zoom: 0.0,
-            scheme: MLN_STYLE_TILE_SCHEME_XYZ,
-        };
-        let mut area = mln_lat_lng_bounds {
-            southwest: mln_lat_lng { latitude: 0.0, longitude: 0.0 },
-            northeast: mln_lat_lng { latitude: 0.0, longitude: 0.0 },
-        };
-        let mut raster_encoding = MLN_STYLE_RASTER_DEM_ENCODING_MAPBOX;
-        if let Some(tiles) = &info.tiles {
-            fields |= MLN_STYLE_SOURCE_INFO_TILE_JSON;
-            tile_json = mln_style_source_tile_info {
-                tile_urls: if tile_urls.is_empty() { core::ptr::null() } else { tile_urls.as_ptr() },
-                tile_url_count: tile_urls.len(),
-                min_zoom: tiles.zoom_range.min.into(),
-                max_zoom: tiles.zoom_range.max.into(),
-                scheme: match tiles.scheme {
-                    Scheme::Xyz => MLN_STYLE_TILE_SCHEME_XYZ,
-                    Scheme::Tms => MLN_STYLE_TILE_SCHEME_TMS,
-                },
-            };
-            if let Some(bounds) = tiles.bounds {
-                fields |= MLN_STYLE_SOURCE_INFO_BOUNDS;
-                area = mln_lat_lng_bounds {
-                    southwest: geo::from_lat_lng(bounds.southwest()),
-                    northeast: geo::from_lat_lng(bounds.northeast()),
-                };
-            }
-            // The C API has no value for a custom encoding, so it reports none.
-            let c_encoding = match tiles.raster_encoding {
-                Some(RasterEncoding::Mapbox) => Some(MLN_STYLE_RASTER_DEM_ENCODING_MAPBOX),
-                Some(RasterEncoding::Terrarium) => Some(MLN_STYLE_RASTER_DEM_ENCODING_TERRARIUM),
-                Some(RasterEncoding::Custom { .. }) | None => None,
-            };
-            if let Some(encoding) = c_encoding {
-                fields |= MLN_STYLE_SOURCE_INFO_RASTER_ENCODING;
-                raster_encoding = encoding;
-            }
-        }
-        if info.tile_size.is_some() {
-            fields |= MLN_STYLE_SOURCE_INFO_TILE_SIZE;
-        }
-        if info.vector_encoding.is_some() {
-            fields |= MLN_STYLE_SOURCE_INFO_VECTOR_ENCODING;
-        }
-        let geo_json = match &info.geojson {
-            Some(geojson) => {
-                fields |= MLN_STYLE_SOURCE_INFO_GEO_JSON;
-                from_geojson_options(geojson, self.cluster_properties.view())
-            }
-            // SAFETY: zeros are valid options, which report no fields.
-            None => unsafe { core::mem::zeroed() },
-        };
-        mln_style_source_info {
-            id: self.id.view(),
-            type_: self.kind,
-            fields,
-            is_volatile: info.is_volatile,
-            attribution: self.attribution.view(),
-            url: self.url.view(),
-            tile_json,
-            bounds: area,
-            tile_size: info.tile_size.map_or(0, u32::from),
-            vector_encoding: info.vector_encoding.map_or(MLN_STYLE_VECTOR_TILE_ENCODING_MVT, vector_encoding),
-            raster_encoding,
-            geo_json,
-        }
-    }
-}
-
-struct LentSources(Vec<LentSource>);
-
-impl CompletionValue for LentSources {
-    type Item = mln_style_source_info;
-
-    fn lend<R>(&self, f: impl FnOnce(&[mln_style_source_info]) -> R) -> R {
-        let urls: Vec<Vec<mln_buffer_view>> =
-            self.0.iter().map(|source| source.tile_urls.iter().map(LentText::view).collect()).collect();
-        let items: Vec<_> = self.0.iter().zip(&urls).map(|(source, urls)| source.item(urls)).collect();
-        f(&items)
-    }
-}
 
 /// A layer and the text its `mln_style_layer_info` lends.
 struct LentLayer {
@@ -574,7 +378,7 @@ impl LentLayer {
     fn new(info: LayerInfo) -> Self {
         Self {
             id: LentText::new(&info.id),
-            layer_type: LentText::new(info.layer_type),
+            layer_type: LentText::new(&info.layer_type),
             source_id: LentText::new(info.source_id.as_deref().unwrap_or_default()),
             source_layer: LentText::new(info.source_layer.as_deref().unwrap_or_default()),
             info,
@@ -708,7 +512,7 @@ pub(crate) unsafe extern "C" fn mln_map_set_global_state_property(
         let (name, value) =
             unsafe { (buffer::text(property_name, "property_name")?.to_owned(), required_text(value, "value")?) };
         // SAFETY: the caller's contract.
-        unsafe { command(map, completion, |map| map.set_global_state_property(name, value)) }
+        unsafe { command(map, completion, |map, reply| map.set_global_state_property(name, value, reply)) }
     })
 }
 
@@ -749,7 +553,7 @@ pub(crate) unsafe extern "C" fn mln_map_add_style_source_json(
         let (id, json) =
             unsafe { (required_text(source_id, "source_id")?, required_text(source_json, "source_json")?) };
         // SAFETY: the caller's contract.
-        unsafe { command(map, completion, |map| map.add_style_source_json(id, json)) }
+        unsafe { command(map, completion, |map, reply| map.add_style_source_json(id, json, reply)) }
     })
 }
 
@@ -769,17 +573,17 @@ pub(crate) unsafe extern "C" fn mln_map_remove_style_source(
         // SAFETY: the caller's contract.
         let id = unsafe { required_text(source_id, "source_id") }?;
         // SAFETY: the caller's contract.
-        unsafe { command(map, completion, |map| map.remove_style_source(id)) }
+        unsafe { command(map, completion, |map, reply| map.remove_style_source(id, reply)) }
     })
 }
 
-/// `mln_map_get_style_source()`.
+/// `mln_map_get_style_source_json()`.
 ///
 /// # Safety
 ///
 /// Each pointer is null or valid for the header's use of it.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_map_get_style_source(
+pub(crate) unsafe extern "C" fn mln_map_get_style_source_json(
     map: mln_map,
     source_id: mln_buffer_view,
     completion: *const mln_completion,
@@ -793,31 +597,10 @@ pub(crate) unsafe extern "C" fn mln_map_get_style_source(
             query(
                 map,
                 completion,
-                |map| map.style_source(id),
-                |info| LentSources(info.into_iter().map(LentSource::new).collect()),
+                |map, reply| map.style_source_json(id, reply),
+                |text| optional_text_value(text.as_deref()),
             )
         }
-    })
-}
-
-/// `mln_map_set_style_source_volatile()`.
-///
-/// # Safety
-///
-/// Each pointer is null or valid for the header's use of it.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_map_set_style_source_volatile(
-    map: mln_map,
-    source_id: mln_buffer_view,
-    is_volatile: bool,
-    completion: *const mln_completion,
-    out_diagnostic: *mut mln_diagnostic,
-) -> mln_status {
-    export!(out_diagnostic, {
-        // SAFETY: the caller's contract.
-        let id = unsafe { required_text(source_id, "source_id") }?;
-        // SAFETY: the caller's contract.
-        unsafe { command(map, completion, |map| map.set_style_source_volatile(id, is_volatile)) }
     })
 }
 
@@ -834,66 +617,32 @@ pub(crate) unsafe extern "C" fn mln_map_list_style_sources(
 ) -> mln_status {
     export!(out_diagnostic, {
         // SAFETY: the caller's contract.
-        unsafe {
-            query(map, completion, ::mln_runtime::Map::style_sources, |sources| {
-                LentSources(sources.into_iter().map(LentSource::new).collect())
-            })
-        }
+        unsafe { query(map, completion, ::mln_runtime::Map::style_sources_json, |json| LentText::new(&json)) }
+    })
+}
+
+/// `mln_map_set_style_source_options()`.
+///
+/// # Safety
+///
+/// Each pointer is null or valid for the header's use of it.
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn mln_map_set_style_source_options(
+    map: mln_map,
+    source_id: mln_buffer_view,
+    options: *const mln_style_source_options,
+    completion: *const mln_completion,
+    out_diagnostic: *mut mln_diagnostic,
+) -> mln_status {
+    export!(out_diagnostic, {
+        // SAFETY: the caller's contract, for each input.
+        let (id, options) = unsafe { (required_text(source_id, "source_id")?, source_options(options)?) };
+        // SAFETY: the caller's contract.
+        unsafe { command(map, completion, |map, reply| map.set_style_source_options(id, options, reply)) }
     })
 }
 
 // MARK: - GeoJSON sources
-
-/// `mln_map_add_geo_json_source()`.
-///
-/// # Safety
-///
-/// Each pointer is null or valid for the header's use of it.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_map_add_geo_json_source(
-    map: mln_map,
-    source_id: mln_buffer_view,
-    options: *const mln_geo_json_source_options,
-    attribution: mln_buffer_view,
-    completion: *const mln_completion,
-    out_diagnostic: *mut mln_diagnostic,
-) -> mln_status {
-    export!(out_diagnostic, {
-        let functions = Arc::clone(map::resolve(map)?.map.registry().functions());
-        // SAFETY: the caller's contract, for each input.
-        let (id, attribution, mut options) = unsafe {
-            (
-                required_text(source_id, "source_id")?,
-                optional_text(attribution, "attribution")?,
-                geojson_options(options, &functions)?,
-            )
-        };
-        options.attribution = attribution;
-        // SAFETY: the caller's contract.
-        unsafe { command(map, completion, |map| map.add_geojson_source(id, options)) }
-    })
-}
-
-/// `mln_map_set_geo_json_source_url()`.
-///
-/// # Safety
-///
-/// Each pointer is null or valid for the header's use of it.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_map_set_geo_json_source_url(
-    map: mln_map,
-    source_id: mln_buffer_view,
-    url: mln_buffer_view,
-    completion: *const mln_completion,
-    out_diagnostic: *mut mln_diagnostic,
-) -> mln_status {
-    export!(out_diagnostic, {
-        // SAFETY: the caller's contract, for each view.
-        let (id, url) = unsafe { (required_text(source_id, "source_id")?, required_text(url, "url")?) };
-        // SAFETY: the caller's contract.
-        unsafe { command(map, completion, |map| map.set_geojson_source_url(id, url)) }
-    })
-}
 
 /// `mln_map_set_geo_json_source_data()`.
 ///
@@ -904,45 +653,33 @@ pub(crate) unsafe extern "C" fn mln_map_set_geo_json_source_url(
 pub(crate) unsafe extern "C" fn mln_map_set_geo_json_source_data(
     map: mln_map,
     source_id: mln_buffer_view,
-    data: mln_buffer_view,
+    data: *const mln_json_document,
     completion: *const mln_completion,
     out_diagnostic: *mut mln_diagnostic,
 ) -> mln_status {
     export!(out_diagnostic, {
-        // SAFETY: the caller's contract, for each view.
-        let id = unsafe { required_text(source_id, "source_id") }?;
-        if data.size == 0 {
-            return Err(Error::invalid_argument("data must not be empty"));
+        // SAFETY: the caller's contract, for each input.
+        let (id, data) = unsafe { (required_text(source_id, "source_id")?, map::json_document(data, "data")?) };
+        match data {
+            // SAFETY: the caller's contract.
+            JsonDocument::Url(url) => unsafe {
+                command(map, completion, |map, reply| map.set_geojson_source_url(id, url, reply))
+            },
+            JsonDocument::Text(text) => {
+                // SAFETY: the caller's contract.
+                let bytes = unsafe { buffer::bytes(text, "data") }?;
+                // Text that isn't UTF-8 isn't JSON, which the command reports.
+                let checked = core::str::from_utf8(bytes)
+                    .map(str::to_owned)
+                    .map_err(|error| Error::invalid_argument(format!("GeoJSON data is not valid JSON: {error}")));
+                // SAFETY: the caller's contract.
+                unsafe {
+                    command_with(map, completion, checked, |map, json, reply| {
+                        map.set_geojson_source_data(id, json, reply)
+                    })
+                }
+            }
         }
-        // SAFETY: the caller's contract.
-        let bytes = unsafe { buffer::bytes(data, "data") }?;
-        // Text that isn't UTF-8 isn't JSON, which the command reports.
-        let checked = core::str::from_utf8(bytes)
-            .map(str::to_owned)
-            .map_err(|error| Error::invalid_argument(format!("GeoJSON data is not valid JSON: {error}")));
-        // SAFETY: the caller's contract.
-        unsafe { command_with(map, completion, checked, |map, json| map.set_geojson_source_data(id, json)) }
-    })
-}
-
-/// `mln_map_set_geo_json_source_synchronous_tiling()`.
-///
-/// # Safety
-///
-/// Each pointer is null or valid for the header's use of it.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_map_set_geo_json_source_synchronous_tiling(
-    map: mln_map,
-    source_id: mln_buffer_view,
-    enabled: bool,
-    completion: *const mln_completion,
-    out_diagnostic: *mut mln_diagnostic,
-) -> mln_status {
-    export!(out_diagnostic, {
-        // SAFETY: the caller's contract.
-        let id = unsafe { required_text(source_id, "source_id") }?;
-        // SAFETY: the caller's contract.
-        unsafe { command(map, completion, |map| map.set_geojson_source_synchronous_tiling(id, enabled)) }
     })
 }
 
@@ -966,7 +703,7 @@ pub(crate) unsafe extern "C" fn mln_map_set_style_image(
         // SAFETY: the caller's contract, for each input.
         let image = unsafe { style_image(required_text(image_id, "image_id")?, image, options) }?;
         // SAFETY: the caller's contract.
-        unsafe { command(map, completion, |map| map.set_style_image(image)) }
+        unsafe { command(map, completion, |map, reply| map.set_style_image(image, reply)) }
     })
 }
 
@@ -986,7 +723,7 @@ pub(crate) unsafe extern "C" fn mln_map_remove_style_image(
         // SAFETY: the caller's contract.
         let id = unsafe { required_text(image_id, "image_id") }?;
         // SAFETY: the caller's contract.
-        unsafe { command(map, completion, |map| map.remove_style_image(id)) }
+        unsafe { command(map, completion, |map, reply| map.remove_style_image(id, reply)) }
     })
 }
 
@@ -1006,121 +743,38 @@ pub(crate) unsafe extern "C" fn mln_map_get_style_image(
         // SAFETY: the caller's contract.
         let id = unsafe { required_text(image_id, "image_id") }?;
         // SAFETY: the caller's contract.
-        unsafe { query(map, completion, |map| map.style_image(id), |image| LentImages(image.map(LentImage::new))) }
+        unsafe {
+            query(
+                map,
+                completion,
+                |map, reply| map.style_image(id, reply),
+                |image| LentImages(image.map(LentImage::new)),
+            )
+        }
     })
 }
 
 // MARK: - Image sources
 
-/// `mln_map_add_image_source_image()`.
+/// `mln_map_update_image_source()`.
 ///
 /// # Safety
 ///
 /// Each pointer is null or valid for the header's use of it.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_map_add_image_source_image(
+pub(crate) unsafe extern "C" fn mln_map_update_image_source(
     map: mln_map,
     source_id: mln_buffer_view,
-    coordinates: *const mln_lat_lng,
-    coordinate_count: usize,
-    image: *const mln_premultiplied_rgba8_image,
+    options: *const mln_image_source_options,
     completion: *const mln_completion,
     out_diagnostic: *mut mln_diagnostic,
 ) -> mln_status {
     export!(out_diagnostic, {
         // SAFETY: the caller's contract, for each input.
-        let (id, corners, image) = unsafe {
-            (required_text(source_id, "source_id")?, corners(coordinates, coordinate_count)?, self::image(image)?)
-        };
+        let (id, (coordinates, content)) =
+            unsafe { (required_text(source_id, "source_id")?, image_source_options(options)?) };
         // SAFETY: the caller's contract.
-        unsafe { command(map, completion, |map| map.add_image_source(id, corners, image)) }
-    })
-}
-
-/// `mln_map_set_image_source_url()`.
-///
-/// # Safety
-///
-/// Each pointer is null or valid for the header's use of it.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_map_set_image_source_url(
-    map: mln_map,
-    source_id: mln_buffer_view,
-    url: mln_buffer_view,
-    completion: *const mln_completion,
-    out_diagnostic: *mut mln_diagnostic,
-) -> mln_status {
-    export!(out_diagnostic, {
-        // SAFETY: the caller's contract, for each view.
-        let (id, url) = unsafe { (required_text(source_id, "source_id")?, required_text(url, "url")?) };
-        // SAFETY: the caller's contract.
-        unsafe { command(map, completion, |map| map.set_image_source_url(id, url)) }
-    })
-}
-
-/// `mln_map_set_image_source_image()`.
-///
-/// # Safety
-///
-/// Each pointer is null or valid for the header's use of it.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_map_set_image_source_image(
-    map: mln_map,
-    source_id: mln_buffer_view,
-    image: *const mln_premultiplied_rgba8_image,
-    completion: *const mln_completion,
-    out_diagnostic: *mut mln_diagnostic,
-) -> mln_status {
-    export!(out_diagnostic, {
-        // SAFETY: the caller's contract, for each input.
-        let (id, image) = unsafe { (required_text(source_id, "source_id")?, self::image(image)?) };
-        // SAFETY: the caller's contract.
-        unsafe { command(map, completion, |map| map.set_image_source_image(id, image)) }
-    })
-}
-
-/// `mln_map_set_image_source_coordinates()`.
-///
-/// # Safety
-///
-/// Each pointer is null or valid for the header's use of it.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_map_set_image_source_coordinates(
-    map: mln_map,
-    source_id: mln_buffer_view,
-    coordinates: *const mln_lat_lng,
-    coordinate_count: usize,
-    completion: *const mln_completion,
-    out_diagnostic: *mut mln_diagnostic,
-) -> mln_status {
-    export!(out_diagnostic, {
-        // SAFETY: the caller's contract, for each input.
-        let (id, corners) =
-            unsafe { (required_text(source_id, "source_id")?, corners(coordinates, coordinate_count)?) };
-        // SAFETY: the caller's contract.
-        unsafe { command(map, completion, |map| map.set_image_source_coordinates(id, corners)) }
-    })
-}
-
-/// `mln_map_get_image_source_coordinates()`.
-///
-/// # Safety
-///
-/// Each pointer is null or valid for the header's use of it.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_map_get_image_source_coordinates(
-    map: mln_map,
-    source_id: mln_buffer_view,
-    completion: *const mln_completion,
-    out_diagnostic: *mut mln_diagnostic,
-) -> mln_status {
-    export!(out_diagnostic, {
-        // SAFETY: the caller's contract.
-        let id = unsafe { required_text(source_id, "source_id") }?;
-        // SAFETY: the caller's contract.
-        unsafe {
-            query(map, completion, |map| map.image_source_coordinates(id), |corners| corners.map(geo::from_lat_lng))
-        }
+        unsafe { command(map, completion, |map, reply| map.update_image_source(id, coordinates, content, reply)) }
     })
 }
 
@@ -1144,7 +798,7 @@ pub(crate) unsafe extern "C" fn mln_map_add_style_layer_json(
         let (json, before) =
             unsafe { (required_text(layer_json, "layer_json")?, optional_text(before_layer_id, "before_layer_id")?) };
         // SAFETY: the caller's contract.
-        unsafe { command(map, completion, |map| map.add_style_layer_json(json, before)) }
+        unsafe { command(map, completion, |map, reply| map.add_style_layer_json(json, before, reply)) }
     })
 }
 
@@ -1164,34 +818,7 @@ pub(crate) unsafe extern "C" fn mln_map_remove_style_layer(
         // SAFETY: the caller's contract.
         let id = unsafe { required_text(layer_id, "layer_id") }?;
         // SAFETY: the caller's contract.
-        unsafe { command(map, completion, |map| map.remove_style_layer(id)) }
-    })
-}
-
-/// `mln_map_get_style_layer()`.
-///
-/// # Safety
-///
-/// Each pointer is null or valid for the header's use of it.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_map_get_style_layer(
-    map: mln_map,
-    layer_id: mln_buffer_view,
-    completion: *const mln_completion,
-    out_diagnostic: *mut mln_diagnostic,
-) -> mln_status {
-    export!(out_diagnostic, {
-        // SAFETY: the caller's contract.
-        let id = unsafe { required_text(layer_id, "layer_id") }?;
-        // SAFETY: the caller's contract.
-        unsafe {
-            query(
-                map,
-                completion,
-                |map| map.style_layer(id),
-                |layer| LentLayers(layer.into_iter().map(LentLayer::new).collect()),
-            )
-        }
+        unsafe { command(map, completion, |map, reply| map.remove_style_layer(id, reply)) }
     })
 }
 
@@ -1234,7 +861,7 @@ pub(crate) unsafe extern "C" fn mln_map_move_style_layer(
         let (id, before) =
             unsafe { (required_text(layer_id, "layer_id")?, optional_text(before_layer_id, "before_layer_id")?) };
         // SAFETY: the caller's contract.
-        unsafe { command(map, completion, |map| map.move_style_layer(id, before)) }
+        unsafe { command(map, completion, |map, reply| map.move_style_layer(id, before, reply)) }
     })
 }
 
@@ -1254,7 +881,14 @@ pub(crate) unsafe extern "C" fn mln_map_get_style_layer_json(
         // SAFETY: the caller's contract.
         let id = unsafe { required_text(layer_id, "layer_id") }?;
         // SAFETY: the caller's contract.
-        unsafe { query(map, completion, |map| map.style_layer_json(id), |text| optional_text_value(text.as_deref())) }
+        unsafe {
+            query(
+                map,
+                completion,
+                |map, reply| map.style_layer_json(id, reply),
+                |text| optional_text_value(text.as_deref()),
+            )
+        }
     })
 }
 
@@ -1282,7 +916,7 @@ pub(crate) unsafe extern "C" fn mln_map_set_style_layer_property(
             )
         };
         // SAFETY: the caller's contract.
-        unsafe { command(map, completion, |map| map.set_style_layer_property(id, name, value)) }
+        unsafe { command(map, completion, |map, reply| map.set_style_layer_property(id, name, value, reply)) }
     })
 }
 
@@ -1308,7 +942,7 @@ pub(crate) unsafe extern "C" fn mln_map_get_style_layer_property(
             query(
                 map,
                 completion,
-                |map| map.style_layer_property(id, name),
+                |map, reply| map.style_layer_property(id, name, reply),
                 |text| optional_text_value(text.as_deref()),
             )
         }
@@ -1334,7 +968,7 @@ pub(crate) unsafe extern "C" fn mln_map_set_style_root_property(
         // SAFETY: the caller's contract, for each view.
         let (name, value) = unsafe { (required_text(property_name, "property_name")?, required_text(value, "value")?) };
         // SAFETY: the caller's contract.
-        unsafe { command(map, completion, |map| map.set_style_root_property(name, value)) }
+        unsafe { command(map, completion, |map, reply| map.set_style_root_property(name, value, reply)) }
     })
 }
 
@@ -1355,103 +989,12 @@ pub(crate) unsafe extern "C" fn mln_map_get_style_root_property(
         let name = unsafe { required_text(property_name, "property_name") }?;
         // SAFETY: the caller's contract.
         unsafe {
-            query(map, completion, |map| map.style_root_property(name), |text| optional_text_value(text.as_deref()))
-        }
-    })
-}
-
-// MARK: - Transitions
-
-fn transition_options(
-    options: &mln_style_transition_options,
-) -> Result<(PropertyTransition, HostTransitionSettings), Error> {
-    let fields =
-        abi::Fields::new(options.fields, KNOWN_STYLE_TRANSITION_OPTION_FIELDS, "mln_style_transition_options.fields")?;
-    let duration = fields
-        .get(MLN_STYLE_TRANSITION_OPTION_DURATION, options.duration_ms)
-        .map(|duration| abi::duration_ms(duration, "transition duration_ms"))
-        .transpose()?;
-    let delay = fields
-        .get(MLN_STYLE_TRANSITION_OPTION_DELAY, options.delay_ms)
-        .map(|delay| abi::duration_ms(delay, "transition delay_ms"))
-        .transpose()?;
-    let placement_transitions = fields
-        .get(MLN_STYLE_TRANSITION_OPTION_ENABLE_PLACEMENT_TRANSITIONS, options.enable_placement_transitions)
-        .unwrap_or(true);
-    let easing = fields
-        .get(MLN_STYLE_TRANSITION_OPTION_EASING, options.easing)
-        .map(|easing| abi::unit_bezier(easing, "transition easing"))
-        .transpose()?;
-    Ok((PropertyTransition { duration, delay }, HostTransitionSettings { easing, placement_transitions }))
-}
-
-fn from_transition_options(
-    (transition, host): (PropertyTransition, HostTransitionSettings),
-) -> mln_style_transition_options {
-    let milliseconds = |duration: Duration| duration.as_nanos() as f64 / 1e6;
-    mln_style_transition_options {
-        size: size_of::<mln_style_transition_options>() as u32,
-        // The style always holds whether placements fade.
-        fields: MLN_STYLE_TRANSITION_OPTION_ENABLE_PLACEMENT_TRANSITIONS
-            | transition.duration.map_or(0, |_| MLN_STYLE_TRANSITION_OPTION_DURATION)
-            | transition.delay.map_or(0, |_| MLN_STYLE_TRANSITION_OPTION_DELAY)
-            | host.easing.map_or(0, |_| MLN_STYLE_TRANSITION_OPTION_EASING),
-        duration_ms: transition.duration.map_or(0.0, milliseconds),
-        delay_ms: transition.delay.map_or(0.0, milliseconds),
-        enable_placement_transitions: host.placement_transitions,
-        easing: host.easing.map_or(mln_unit_bezier { x1: 0.0, y1: 0.0, x2: 0.0, y2: 0.0 }, |easing| {
-            let [x1, y1, x2, y2] = easing.into();
-            mln_unit_bezier { x1, y1, x2, y2 }
-        }),
-    }
-}
-
-/// `mln_map_set_style_transition_options()`.
-///
-/// # Safety
-///
-/// Each pointer is null or valid for the header's use of it.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_map_set_style_transition_options(
-    map: mln_map,
-    options: *const mln_style_transition_options,
-    completion: *const mln_completion,
-    out_diagnostic: *mut mln_diagnostic,
-) -> mln_status {
-    export!(out_diagnostic, {
-        if options.is_null() {
-            return Err(Error::invalid_argument("options must not be null"));
-        }
-        // SAFETY: the caller's contract.
-        let options = unsafe { abi::read_sized(options) }?;
-        // The header has the command, not the call, refuse what the fields
-        // hold.
-        // SAFETY: the caller's contract.
-        unsafe {
-            command_with(map, completion, transition_options(&options), |map, (transition, host)| {
-                map.set_style_transition_options(transition, host)
-            })
-        }
-    })
-}
-
-/// `mln_map_get_style_transition_options()`.
-///
-/// # Safety
-///
-/// Each pointer is null or valid for the header's use of it.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_map_get_style_transition_options(
-    map: mln_map,
-    completion: *const mln_completion,
-    out_diagnostic: *mut mln_diagnostic,
-) -> mln_status {
-    export!(out_diagnostic, {
-        // SAFETY: the caller's contract.
-        unsafe {
-            query(map, completion, ::mln_runtime::Map::style_transition_options, |options| {
-                Plain(from_transition_options(options))
-            })
+            query(
+                map,
+                completion,
+                |map, reply| map.style_root_property(name, reply),
+                |text| optional_text_value(text.as_deref()),
+            )
         }
     })
 }
@@ -1506,69 +1049,10 @@ mod tests {
     }
 
     #[test]
-    fn tile_ids_and_bounds_stay_on_the_globe() {
-        assert!(tile_id(mln_canonical_tile_id { z: 1, x: 1, y: 1 }).is_ok());
-        let outside = tile_id(mln_canonical_tile_id { z: 1, x: 2, y: 0 }).unwrap_err();
-        assert!(outside.message().contains("within zoom bounds"));
+    fn bounds_stay_on_the_globe() {
         let point = |latitude, longitude| mln_lat_lng { latitude, longitude };
         assert!(bounds(mln_lat_lng_bounds { southwest: point(-1.0, -1.0), northeast: point(1.0, 1.0) }).is_ok());
         let inverted = bounds(mln_lat_lng_bounds { southwest: point(1.0, 1.0), northeast: point(-1.0, -1.0) });
         assert!(inverted.unwrap_err().message().contains("southwest must be less than or equal"));
-    }
-
-    #[test]
-    fn transitions_round_trip_in_milliseconds_and_with_their_easing() {
-        let options = mln_style_transition_options {
-            size: size_of::<mln_style_transition_options>() as u32,
-            fields: MLN_STYLE_TRANSITION_OPTION_DURATION
-                | MLN_STYLE_TRANSITION_OPTION_DELAY
-                | MLN_STYLE_TRANSITION_OPTION_EASING,
-            duration_ms: 250.0,
-            delay_ms: 0.5,
-            enable_placement_transitions: false,
-            easing: mln_unit_bezier { x1: 0.1, y1: -0.5, x2: 0.25, y2: 1.5 },
-        };
-        let read = from_transition_options(transition_options(&options).unwrap());
-        assert_eq!((read.duration_ms, read.delay_ms, read.enable_placement_transitions), (250.0, 0.5, true));
-        let easing = read.easing;
-        assert_eq!([easing.x1, easing.y1, easing.x2, easing.y2], [0.1, -0.5, 0.25, 1.5]);
-        assert_eq!(read.fields, options.fields | MLN_STYLE_TRANSITION_OPTION_ENABLE_PLACEMENT_TRANSITIONS);
-        for easing in [
-            mln_unit_bezier { x1: -0.1, ..options.easing },
-            mln_unit_bezier { x2: 1.1, ..options.easing },
-            mln_unit_bezier { y1: f64::NAN, ..options.easing },
-        ] {
-            let error = transition_options(&mln_style_transition_options { easing, ..options }).unwrap_err();
-            assert!(error.message().contains("easing"), "{error}");
-        }
-        for (duration_ms, delay_ms, name) in
-            [(-1.0, 0.0, "duration_ms"), (0.0, f64::INFINITY, "delay_ms"), (1e20, 0.0, "duration_ms")]
-        {
-            let error =
-                transition_options(&mln_style_transition_options { duration_ms, delay_ms, ..options }).unwrap_err();
-            assert!(error.message().contains(name), "{error}");
-        }
-        let unknown = mln_style_transition_options { fields: 1 << 31, ..options };
-        assert!(transition_options(&unknown).unwrap_err().message().contains("unknown bits"));
-    }
-
-    #[test]
-    fn geojson_options_reject_malformed_cluster_properties_at_once() {
-        let options = |properties: &'static str| mln_geo_json_source_options {
-            size: size_of::<mln_geo_json_source_options>() as u32,
-            cluster_properties: mln_buffer_view { data: properties.as_ptr().cast(), size: properties.len() },
-            // SAFETY: zeros are valid options, which set no fields.
-            ..unsafe { core::mem::zeroed() }
-        };
-        let check = |properties| {
-            // SAFETY: local options, whose text outlives the call.
-            unsafe { geojson_options(&options(properties), &Functions::with_builtins()) }
-        };
-        let parsed = check(r#"{"total":["+",["get","weight"]]}"#).unwrap();
-        assert_eq!(parsed.cluster_properties.as_deref(), Some(r#"{"total":["+",["get","weight"]]}"#));
-        assert!(check("[]").unwrap_err().message().contains("must contain a JSON object"));
-        assert!(check(r#"{"total":5}"#).unwrap_err().message().contains("GeoJSON source options"));
-        assert!(check(r#"{"total":NaN}"#).unwrap_err().message().contains("cluster_properties"));
-        assert_eq!(check("").unwrap(), GeoJsonSourceOptions::default());
     }
 }

@@ -161,8 +161,16 @@ pub(crate) fn overlay_camera_state(frame: Frame<'_>) -> (CameraBasis, VolumeLatt
 
     let zoom_u = u32::from(vinfo.integer_zoom);
     let tiles = f64::from(1u32 << zoom_u);
-    let (center_unwrapped_wx, center_wy) = view.world_from_lat_lng(vinfo.center).unwrap_or((0.5, 0.5));
-    let wrap = center_unwrapped_wx.floor().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i32;
+    let (center_unwrapped_wx, center_wy) = view
+        .world_from_lat_lng(vinfo.center)
+        .ok()
+        .filter(|&(wx, wy)| wx.is_finite() && wy.is_finite())
+        .unwrap_or((0.5, 0.5));
+    let wrap = if vinfo.world_wraps {
+        center_unwrapped_wx.floor().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i32
+    } else {
+        0
+    };
     let center_wx = center_unwrapped_wx - f64::from(wrap);
     let last = tiles as u32 - 1;
     let cx = ((center_wx * tiles).max(0.0) as u32).min(last);
@@ -171,7 +179,7 @@ pub(crate) fn overlay_camera_state(frame: Frame<'_>) -> (CameraBasis, VolumeLatt
 
     let eye = view.eye_world();
     let world_size = TILE_SIZE * 2f64.powf(vinfo.zoom);
-    let m_per_world = view.ground_meters_per_world_unit_at(vinfo.center).max(1e-6);
+    let m_per_world = view.height_meters_per_world_unit().max(1e-6);
     let meters_per_px = (m_per_world / world_size).max(1e-9);
     let box_px = vinfo.camera_to_center_distance.max(viewport_w.max(viewport_h)).max(256.0);
 

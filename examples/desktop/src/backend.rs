@@ -1,31 +1,27 @@
-// The window's render session: Metal on macOS, Vulkan elsewhere than on
+// The window's render target: Metal on macOS, Vulkan elsewhere than on
 // Apple's platforms, D3D12 on Windows, OpenGL ES on Linux, and WebGPU
 // (through wgpu) everywhere, picked with --backend and switched in the
-// controls. Without --backend, the session renders on the device that the
-// library picks (`Device::new`). Each backend renders in a session of its
-// own, on a device of its own, which the render thread drives
-// (`Driver::CallerThread`) so that the controls' overlay (overlay.rs) draws
-// over each frame on that thread. On macOS both backends present to the window's one CAMetalLayer
-// (metal_layer.rs). Elsewhere each makes its own surface of the window, which
-// takes one session's frames at a time: the session that goes gives it up
-// before the next one takes it.
+// controls. Without --backend, the map renders on the device that the
+// library picks (`Device::new`). Each backend renders on a device of its own
+// on the render thread so that the controls' overlay (overlay.rs) draws
+// over each frame on that thread. On macOS both backends present to the
+// window's one CAMetalLayer (metal_layer.rs). Elsewhere each makes its own
+// surface of the window, which takes one target's frames at a time: the
+// target that goes gives it up before the next one takes it.
 //
 // OpenGL ES is Linux's only: EGL is no system library on Windows, and macOS
 // has neither it nor OpenGL ES.
 
+#[cfg(not(target_os = "macos"))]
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mln_engine::RenderMode;
-use mln_runtime::{
-    AttachOptions, BackendType, Completion, DemandMode, Device, DeviceOptions, Driver, DriverWork, FrameDemand,
-    FrameDisposition, Map, RenderSession, RenderTarget, ServiceOutcome, Surface, SurfaceOverlay,
-};
+use mln_engine::target::{BackendType, DemandMode, Device, DeviceOptions, FrameDisposition, Surface, SurfaceOverlay};
+use mln_engine::{Map, MapTarget, RenderMode};
 use mln_style::bitmap::PremultipliedImage;
 use mln_style::error::Error;
 use mln_style::size::Size;
 
-use crate::host::Inbox;
 use crate::overlay::{Paint, SharedPaint};
 
 /// A backend --backend names.
@@ -213,166 +209,88 @@ impl WindowSurfaces {
     }
 }
 
-/// Runs `driver`'s work that is ready. Fails once its session ended.
-fn service(driver: &DriverWork) -> Result<(), Error> {
-    match driver.service()? {
-        ServiceOutcome::Ran => Ok(()),
-        ServiceOutcome::Ended => Err(Error::invalid_state("the render session ended")),
+/// Attaches a surface target of `kind` to `map`, on `device` or a new device
+/// of the backend, presenting to the window at `size` logical pixels with the
+/// controls' `paint` over each frame.
+pub(crate) fn attach_surface(
+    map: &mut Map,
+    kind: Kind,
+    device: Option<Device>,
+    surfaces: &WindowSurfaces,
+    size: Size,
+    paint: SharedPaint,
+) -> Result<(), Error> {
+    let device = match device {
+        Some(device) => device,
+        None => Device::with_backend(kind.backend_type(), DeviceOptions::default())?,
+    };
+    let mut surface = surfaces.surface(kind, &device)?;
+    if !surfaces.cap_frame_rate {
+        surface = surface.without_frame_rate_cap();
+    }
+    map.set_overlay(Some(kind.overlay(paint)));
+    map.set_target(MapTarget::Surface { size, surface, device: Some(device) })
+}
+
+/// The GPU and how the map renders on it, for the status line. OpenGL names
+/// its GPU only in a context, which the controls' overlay has.
+pub(crate) fn adapter_name(kind: Kind, device: &Device, paint: &Paint) -> String {
+    match device {
+        Device::WebGpu(device) => {
+            let info = device.adapter_info();
+            format!("{} (wgpu {:?})", info.name, info.backend)
+        }
+        #[cfg(target_os = "macos")]
+        Device::Metal(device) => format!("{} (Metal)", device.name()),
+        #[cfg(not(target_vendor = "apple"))]
+        Device::Vulkan(device) => format!("{} (Vulkan)", crate::vulkan_overlay::device_name(device)),
+        #[cfg(windows)]
+        Device::D3d12(device) => format!("{} (D3D12)", crate::d3d12_overlay::device_name(device)),
+        _ => match &paint.renderer {
+            Some(renderer) => format!("{renderer} ({})", kind.name()),
+            None => kind.name().to_owned(),
+        },
     }
 }
 
-/// Services `driver` until `completion` completes, and returns its result.
-fn serviced<T: Send + 'static>(driver: &DriverWork, completion: Completion<T>) -> Result<T, Error> {
-    while !completion.is_complete() {
-        service(driver)?;
-        if !completion.is_complete() {
+/// Renders `map` at `size` logical pixels into an offscreen target on `device`
+/// once everything it shows has loaded or `timeout` passed, reads the frame's
+/// pixels, and detaches the offscreen target.
+pub(crate) fn read_offscreen(
+    map: &mut Map,
+    device: Device,
+    size: Size,
+    timeout: Duration,
+) -> Result<PremultipliedImage, Error> {
+    map.set_target(MapTarget::Offscreen { size, device: Some(device) })?;
+    let deadline = Instant::now() + timeout;
+    // The first frame draws what the renderer has; subsequent iterations wait
+    // for updates or label fades to settle.
+    let mut mode = DemandMode::Force;
+    loop {
+        map.process_events();
+        let result = match map.render(mode) {
+            Ok(result) => result,
+            Err(error) => {
+                map.clear_target();
+                return Err(error);
+            }
+        };
+        if result.disposition == FrameDisposition::Rendered {
+            // Labels fade in after the frame that has everything loaded.
+            if result.mode == RenderMode::Full && !result.needs_repaint {
+                break;
+            }
+            mode = DemandMode::IfChanged;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        if !map.has_pending_update() {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
-    completion.wait()
-}
-
-/// The attach options of a session that the render thread drives, which
-/// wakes it through `inbox`.
-fn attach_options(inbox: &Arc<Inbox>) -> AttachOptions {
-    let work = Arc::clone(inbox);
-    let results = Arc::clone(inbox);
-    let redraw = Arc::clone(inbox);
-    AttachOptions {
-        driver: Driver::CallerThread,
-        driver_work_wake: Some(Arc::new(move || work.wake())),
-        frame_wake: Some(Arc::new(move || results.wake())),
-        redraw_wake: Some(Arc::new(move || redraw.wake_for_redraw())),
-        ..AttachOptions::default()
-    }
-}
-
-/// The map's render session on the window, with one backend.
-pub(crate) struct WindowSession {
-    kind: Kind,
-    device: Device,
-    session: RenderSession,
-    driver: DriverWork,
-}
-
-impl WindowSession {
-    /// Attaches a session of `kind` to `map`, on `device` or a new device of
-    /// the backend, that presents to the window at `size` logical pixels with
-    /// the controls' `paint` over each frame, and wakes the render thread
-    /// through `inbox`.
-    pub(crate) fn attach(
-        kind: Kind,
-        device: Option<Device>,
-        map: &Map,
-        surfaces: &WindowSurfaces,
-        size: Size,
-        paint: SharedPaint,
-        inbox: &Arc<Inbox>,
-    ) -> Result<WindowSession, Error> {
-        let device = match device {
-            Some(device) => device,
-            None => Device::with_backend(kind.backend_type(), DeviceOptions::default())?,
-        };
-        let mut surface = surfaces.surface(kind, &device)?;
-        if !surfaces.cap_frame_rate {
-            surface = surface.without_frame_rate_cap();
-        }
-        let target = RenderTarget::Surface { size, surface, device: Some(device.clone()) };
-        let (session, attached) = map.attach(target, attach_options(inbox))?;
-        let driver = session.take_driver_work()?;
-        driver.set_overlay(kind.overlay(paint));
-        // A session that failed to attach lets go of what it made as its
-        // driver work drops.
-        serviced(&driver, attached)?;
-        Ok(WindowSession { kind, device, session, driver })
-    }
-
-    pub(crate) fn kind(&self) -> Kind {
-        self.kind
-    }
-
-    pub(crate) fn device(&self) -> &Device {
-        &self.device
-    }
-
-    pub(crate) fn session(&self) -> &RenderSession {
-        &self.session
-    }
-
-    /// Runs the session's work that is ready: its frames among it.
-    pub(crate) fn service(&self) -> Result<(), Error> {
-        service(&self.driver)
-    }
-
-    /// The GPU and how the map renders on it, for the status line. OpenGL
-    /// names its GPU only in a context, which the controls' overlay has.
-    pub(crate) fn adapter(&self, paint: &Paint) -> String {
-        match &self.device {
-            Device::WebGpu(device) => {
-                let info = device.adapter_info();
-                format!("{} (wgpu {:?})", info.name, info.backend)
-            }
-            #[cfg(target_os = "macos")]
-            Device::Metal(device) => format!("{} (Metal)", device.name()),
-            #[cfg(not(target_vendor = "apple"))]
-            Device::Vulkan(device) => format!("{} (Vulkan)", crate::vulkan_overlay::device_name(device)),
-            #[cfg(windows)]
-            Device::D3d12(device) => format!("{} (D3D12)", crate::d3d12_overlay::device_name(device)),
-            _ => match &paint.renderer {
-                Some(renderer) => format!("{renderer} ({})", self.kind.name()),
-                None => self.kind.name().to_owned(),
-            },
-        }
-    }
-
-    /// Releases the session, servicing it until it has let go of the
-    /// window's surface and its graphics objects.
-    pub(crate) fn close(self) {
-        let released = self.session.release().and_then(|released| serviced(&self.driver, released));
-        if let Err(e) = released {
-            tracing::warn!(error = %e, "The render session didn't end cleanly");
-        }
-    }
-}
-
-/// Renders `map` at `size` logical pixels in an offscreen session on
-/// `device`, once everything it shows has loaded or `timeout` passed, and
-/// reads the frame's pixels. The map has no other session meanwhile.
-pub(crate) fn read_offscreen(
-    map: &Map,
-    device: Device,
-    size: Size,
-    inbox: &Arc<Inbox>,
-    timeout: Duration,
-) -> Result<PremultipliedImage, Error> {
-    let target = RenderTarget::Offscreen { size, device: Some(device) };
-    let (session, attached) = map.attach(target, attach_options(inbox))?;
-    let driver = session.take_driver_work()?;
-    serviced(&driver, attached)?;
-    let deadline = Instant::now() + timeout;
-    // The first frame draws what the session has; the next ones wait for the
-    // map's updates as the session's tiles load.
-    let mut mode = DemandMode::Force;
-    loop {
-        session.demand_frame(FrameDemand::new(mode, 0))?;
-        mode = DemandMode::WaitForUpdate;
-        let mut results = Vec::new();
-        while results.is_empty() && Instant::now() < deadline {
-            service(&driver)?;
-            results = session.drain_frame_results()?;
-            if results.is_empty() {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        }
-        // Labels fade in after the frame that has everything loaded.
-        let settled = results.iter().any(|result| {
-            result.disposition == FrameDisposition::Rendered && result.mode == RenderMode::Full && !result.needs_repaint
-        });
-        if settled || Instant::now() >= deadline {
-            break;
-        }
-    }
-    let image = serviced(&driver, session.read_texture()?);
-    serviced(&driver, session.release()?)?;
+    let image = map.read_pixels();
+    map.clear_target();
     image
 }

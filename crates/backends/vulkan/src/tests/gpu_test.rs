@@ -8,7 +8,6 @@ use mln_gfx::gpu::{
     ColorAttachment, Gpu as _, GpuError, LoadOp, PassDesc, TextureDesc, TextureFormat, TextureRegion, TextureUsage,
     read_texels,
 };
-use mln_gfx::shaders::program_parameters::ProgramParameters;
 use mln_gfx::{Rgba, Size};
 
 use crate::{ImportedImage, VulkanGpu};
@@ -23,7 +22,8 @@ fn the_backend_passes_the_conformance_checks() {
 }
 
 // The pipelines that a device's backends made are in the disk cache once the
-// device drops, for the next process on the GPU to start from.
+// device drops, for the next process on the GPU to start from, unless the
+// driver keeps caches per device (MoltenVK).
 #[test]
 fn a_dropped_device_leaves_its_pipelines_in_the_disk_cache() {
     let Some(device) = super::device() else {
@@ -33,7 +33,12 @@ fn a_dropped_device_leaves_its_pipelines_in_the_disk_cache() {
     mln_gfx::disk_cache::set_directory(Some(dir.path().to_owned()));
     assert_checks_pass(&[("wall_quads", wall_quads)], || Some(VulkanGpu::new(&device).expect("VulkanGpu")));
     let properties = *device.shared.properties();
+    let driver = crate::device::driver_id(device.shared.instance(), device.shared.physical_device(), &properties, None);
     drop(device);
+    if driver == Some(vk::DriverId::MOLTENVK) {
+        assert!(crate::pipeline_cache::stored(&properties).is_none());
+        return;
+    }
     let data = crate::pipeline_cache::stored(&properties).expect("the pipeline cache's entry");
     // VkPipelineCacheHeaderVersionOne: its length, its version, the vendor
     // ID and the device ID.
@@ -94,11 +99,10 @@ fn every_program_compiles_for_gpu() {
         return;
     };
     let mut gpu = VulkanGpu::new(&device).expect("VulkanGpu");
-    let parameters = ProgramParameters::new(1.0);
     for program in every_program().filter(|program| program.sources.glsl.is_some()) {
         for &variant in projection_variants(program) {
             for uniforms in [&[][..], program.properties] {
-                let key = program.variant_key(&parameters, uniforms, variant);
+                let key = program.variant_key(uniforms, variant);
                 if let Err(error) = gpu.create_shader(&key) {
                     panic!("{key:?}: {error}");
                 }

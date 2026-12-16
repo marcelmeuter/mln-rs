@@ -5,17 +5,16 @@ use crate::expression::type_::Type;
 use crate::expression::{Dependency, Functions, ParsingContext, Value, ValueConverter, is_expression};
 use crate::property::expression::{PropertyExpression, PropertyExpressionBase};
 use crate::property::function::{has_tokens, parse_converted, parse_function, token_string_expression};
+use crate::property::table::PropertyInfo;
 use crate::property::value::PropertyValue;
 
 /// Converts a property's value: a constant, an expression, or a legacy
-/// function or (with `convert_tokens`) `{token}` string, which become the
-/// expressions they stand for. Expressions parse against `functions`.
+/// function or (with `options.convert_tokens`) `{token}` string, which become
+/// the expressions they stand for. Expressions parse against `functions`.
 pub fn convert_property_value<T>(
     value: &Convertible<'_>,
     error: &mut Error,
-    allow_data_expressions: bool,
-    convert_tokens: bool,
-    interpolated: bool,
+    options: ParseOptions,
     functions: &Arc<Functions>,
 ) -> Option<PropertyValue<T>>
 where
@@ -24,7 +23,6 @@ where
     if value.is_undefined() {
         return Some(PropertyValue::Undefined);
     }
-    let options = ParseOptions { allow_data_expressions, convert_tokens, interpolated };
     let convert_default =
         |value: &Convertible<'_>, error: &mut Error| convert::<T>(value, error).map(|d| d.to_expression_value());
     match parse_property_value(value, T::expression_type, convert_default, options, functions, error)? {
@@ -39,11 +37,25 @@ where
     }
 }
 
-#[derive(Clone, Copy)]
-struct ParseOptions {
-    allow_data_expressions: bool,
-    convert_tokens: bool,
-    interpolated: bool,
+/// How [`convert_property_value`] reads a property's value.
+#[derive(Clone, Copy, Debug)]
+pub struct ParseOptions {
+    /// Whether the value may be an expression that reads the feature.
+    pub allow_data_expressions: bool,
+    /// Whether a string constant's `{token}`s become an expression.
+    pub convert_tokens: bool,
+    /// Whether a legacy function for this property may interpolate between stops.
+    pub interpolated: bool,
+}
+
+impl From<&PropertyInfo> for ParseOptions {
+    fn from(info: &PropertyInfo) -> Self {
+        ParseOptions {
+            allow_data_expressions: info.data_driven,
+            convert_tokens: info.tokens,
+            interpolated: info.interpolated,
+        }
+    }
 }
 
 /// A property's value as [`parse_property_value`] leaves it for

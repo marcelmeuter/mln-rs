@@ -1,0 +1,87 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 256,
+      "height": 256,
+      "description": "A completely buried extrusion casts no ground ambient occlusion on z = 0, while one rising through ground level does."
+    }
+  },
+  "center": [
+    0,
+    0
+  ],
+  "pitch": 50,
+  "bearing": -20,
+  "zoom": 18,
+  "sources": {
+    "geojson": {
+      "type": "geojson",
+      "data": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {
+              "base": -12,
+              "height": -4,
+              "color": "#c9a882"
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [-0.00022, -0.00008],
+                  [-0.00004, -0.00008],
+                  [-0.00004, 0.00010],
+                  [-0.00022, 0.00010],
+                  [-0.00022, -0.00008]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "base": -10,
+              "height": 15,
+              "color": "#f4f1ea"
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [0.00004, -0.00008],
+                  [0.00022, -0.00008],
+                  [0.00022, 0.00010],
+                  [0.00004, 0.00010],
+                  [0.00004, -0.00008]
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "#e6e9ec"
+      }
+    },
+    {
+      "id": "extrusion",
+      "type": "fill-extrusion",
+      "source": "geojson",
+      "paint": {
+        "fill-extrusion-base": ["get", "base"],
+        "fill-extrusion-height": ["get", "height"],
+        "fill-extrusion-color": ["get", "color"],
+        "fill-extrusion-ambient-occlusion-ground-intensity": 0.8
+      }
+    }
+  ]
+}

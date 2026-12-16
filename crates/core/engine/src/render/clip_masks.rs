@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 
+use glam::{Mat4, Vec3};
 use mln_gfx::gpu::{
-    BindGroupEntry, BindingsDesc, BindingsId, BufferSlice, BufferUsage, DepthState, Draw, DynamicState, FixedState,
-    GeometryDesc, GeometryId, Gpu, GpuError, PipelineId, PipelineKey, Scissor, ShaderId, ShaderKey, StencilState,
-    TargetFormats, VertexAttribute, VertexBufferBinding, VertexBufferLayout, VertexStep,
+    BindGroupEntry, BindingsDesc, BindingsId, BufferSlice, BufferUsage, CompileJob, DepthState, Draw, DynamicState,
+    FixedState, GeometryDesc, GeometryId, Gpu, GpuError, PipelineId, PipelineKey, ShaderId, ShaderKey,
+    StencilClearMethod, StencilState, TargetFormats, VertexAttribute, VertexBufferBinding, VertexBufferLayout,
+    VertexStep,
 };
 use mln_gfx::projection_variant::ProjectionVariant;
 use mln_gfx::shaders::bindings::{BlockBinding, PROJECTION_ID};
@@ -11,6 +13,7 @@ use mln_gfx::shaders::layer_ubo::ProjectionUBO;
 use mln_gfx::stencil_mode::Test;
 use mln_gfx::types::StencilOpType;
 use mln_gfx::{AttributeDataType, ColorMode, CullFaceMode, DepthMode, DrawModeType, StencilMode};
+use mln_style::constants::EXTENT;
 use mln_style::subdivision_granularity::SubdivisionGranularitySetting;
 
 use crate::draw::buffer::Buffer;
@@ -86,6 +89,37 @@ impl Mesh {
     }
 }
 
+/// What clears the stencil by drawing ([`StencilClearMethod::Draw`]): the
+/// square of a Mercator mask, which its projection stretches over the whole
+/// of clip space, so that it covers the target whatever the frame's
+/// projection, and every mask drawn into it.
+struct Clear {
+    /// The Mercator clipping mask shader.
+    shader: ShaderKey,
+    mesh: Mesh,
+    /// The projection that takes the square to clip space's.
+    projection: Buffer,
+    /// The bindings of `projection`, and the epoch of the global buffers
+    /// they were made at.
+    bindings: Option<(u64, Owned<BindingsId>)>,
+}
+
+impl Clear {
+    fn new(gpu: &mut dyn Gpu, context: &mut Context) -> Option<Clear> {
+        let shader = context.shader_key(&programs::CLIPPING_MASK, Uniforms::default(), ProjectionVariant::Mercator);
+        let mesh =
+            Mesh::new(gpu, context, &RenderStaticData::tile_vertices(), &RenderStaticData::quad_triangle_indices())?;
+        // From the square's corners, 0 and `EXTENT`, to clip space's, -1 and 1.
+        let scale = 2.0 / EXTENT as f32;
+        let matrix =
+            Mat4::from_translation(Vec3::new(-1.0, -1.0, 0.0)) * Mat4::from_scale(Vec3::new(scale, scale, 1.0));
+        let ubo = ProjectionUBO { matrix: matrix.to_cols_array(), ..ProjectionUBO::default() };
+        let mut projection = None;
+        context.device().write_uniforms(gpu, &mut projection, bytemuck::bytes_of(&ubo), false);
+        Some(Clear { shader, mesh, projection: projection?, bindings: None })
+    }
+}
+
 /// The tile clipping masks: for each tile that the frame's draw groups can
 /// clip to, a mesh of the clipping mask shader that writes a stencil value
 /// over the tile and nothing else.
@@ -111,6 +145,8 @@ pub(crate) struct ClipMasks {
     bindings: Vec<Owned<BindingsId>>,
     bindings_made: Option<u64>,
     pipelines: Vec<(TargetFormats, PipelineId)>,
+    /// What clears the stencil, where the backend clears it by drawing.
+    clear: Option<Clear>,
 }
 
 impl ClipMasks {
@@ -126,7 +162,10 @@ impl ClipMasks {
         projection: impl Fn(&UnwrappedTileID) -> ProjectionUBO,
     ) {
         if globe != self.globe {
-            *self = ClipMasks { globe, ..ClipMasks::default() };
+            *self = ClipMasks { globe, clear: self.clear.take(), ..ClipMasks::default() };
+        }
+        if self.clear.is_none() && context.caps().stencil_clear == StencilClearMethod::Draw {
+            self.clear = Clear::new(gpu, context);
         }
         self.shader.get_or_insert_with(|| {
             let variant = if globe { ProjectionVariant::Globe } else { ProjectionVariant::Mercator };
@@ -204,6 +243,42 @@ impl ClipMasks {
         }
     }
 
+    /// Starts compiling, through `gpu`, the pipeline of the masks of the
+    /// frame's tiles in a pass into `targets`, where the frame has masks to
+    /// draw, as [`Context::prepare_pipeline`] does: their draw takes what
+    /// the compile made. Makes their shader.
+    pub(crate) fn prepare_pipeline(
+        &mut self,
+        gpu: &mut dyn Gpu,
+        context: &mut Context,
+        targets: TargetFormats,
+        spawn: &mut dyn FnMut(CompileJob),
+    ) {
+        let Some(shader) = self.shader.as_ref().filter(|_| !self.masks.is_empty()) else {
+            return;
+        };
+        if self.pipelines.iter().any(|(cached, _)| *cached == targets) {
+            return;
+        }
+        let shader_id = match self.shader_id {
+            Some(id) => id,
+            None => match context.shader(gpu, shader) {
+                Ok(id) => *self.shader_id.insert(id),
+                // A shader that fails here fails again in the draw.
+                Err(_) => return,
+            },
+        };
+        if let Some(id) = context.prepare_pipeline(gpu, pipeline_key(shader_id, self.cull(), targets), spawn) {
+            self.pipelines.push((targets, id));
+        }
+    }
+
+    /// How the masks cull: the far side of a limb tile projects inside the
+    /// disc; culled, it doesn't overwrite the tile in front.
+    fn cull(&self) -> CullFaceMode {
+        if self.globe { CullFaceMode::back_ccw() } else { CullFaceMode::disabled() }
+    }
+
     fn draw_in(
         &mut self,
         gpu: &mut dyn Gpu,
@@ -214,86 +289,39 @@ impl ClipMasks {
         let (Some(shader), Some(projections)) = (&self.shader, &self.projections) else {
             return Ok(());
         };
-        let DrawTarget { size, targets, scissor } = target;
+        let targets = target.targets;
         let shader_id = match self.shader_id {
             Some(id) => id,
             None => *self.shader_id.insert(context.shader(gpu, shader)?),
+        };
+
+        // The pipeline before the bindings, which can cost less after it
+        // (`Gpu::create_bindings`).
+        let pipeline = if let Some(&(_, id)) = self.pipelines.iter().find(|(cached, _)| *cached == targets) {
+            id
+        } else {
+            let id = context.pipeline(gpu, &pipeline_key(shader_id, self.cull(), targets))?;
+            self.pipelines.push((targets, id));
+            id
         };
 
         let made = context.global_uniform_buffers().epoch();
         if self.bindings_made != Some(made) || self.bindings.len() < self.masks.len() {
             self.bindings.clear();
             self.bindings_made = None;
-            let global = context.global_uniform_buffers();
-            let size = size_of::<ProjectionUBO>();
-            let stride = size.next_multiple_of(context.caps().buffer_offset_alignment as usize);
+            let stride = size_of::<ProjectionUBO>().next_multiple_of(context.caps().buffer_offset_alignment as usize);
             for slot in 0..projections.size() / stride {
-                let mut entries = Entries::new();
-                for id in BlockBinding::all() {
-                    let (buffer, offset, size) = if id == PROJECTION_ID {
-                        (projections, (slot * stride) as u64, size as u64)
-                    } else if let Some(buffer) = global.get(id) {
-                        (buffer, 0, buffer.size() as u64)
-                    } else {
-                        continue;
-                    };
-                    entries.push(BindGroupEntry::Buffer { id: id.into(), buffer: buffer.id(), offset, size });
-                }
-                let bindings = gpu.create_bindings(&BindingsDesc {
-                    label: "clipping mask",
-                    shader: shader_id,
-                    entries: entries.as_slice(),
-                })?;
-                self.bindings.push(context.own(bindings, Vec::new()));
+                self.bindings.push(bindings(gpu, context, shader_id, projections, (slot * stride) as u64)?);
             }
             self.bindings_made = Some(made);
         }
 
-        let stencil = StencilMode {
-            test: Test::Always,
-            ref_: 0,
-            mask: 0xFF,
-            fail: StencilOpType::Keep,
-            depth_fail: StencilOpType::Keep,
-            pass: StencilOpType::Replace,
-        };
-        let pipeline = if let Some(&(_, id)) = self.pipelines.iter().find(|(cached, _)| *cached == targets) {
-            id
-        } else {
-            let disabled = ColorMode::disabled();
-            let key = PipelineKey {
-                shader: shader_id,
-                vertex_buffers: vec![layout()],
-                state: FixedState {
-                    primitive: DrawModeType::Triangles,
-                    // The far side of a limb tile projects inside the disc;
-                    // cull it or it overwrites the tile in front.
-                    cull: if self.globe { CullFaceMode::back_ccw() } else { CullFaceMode::disabled() },
-                    blend: disabled.blend_function,
-                    color_mask: disabled.mask,
-                    depth: DepthState::from(&DepthMode::disabled()),
-                    stencil: StencilState::from(&stencil),
-                },
-                targets,
-            };
-            let id = context.pipeline(gpu, &key)?;
-            self.pipelines.push((targets, id));
-            id
-        };
-
-        let full = Scissor { x: 0, y: 0, width: size.width, height: size.height };
-        let dynamic = DynamicState {
-            depth_range: DepthMode::disabled().range,
-            scissor: scissor.unwrap_or(full),
-            stencil_reference: 0,
-            blend_constant: ColorMode::disabled().blend_color,
-            line_width: 1.0,
-        };
+        let dynamic = dynamic_state(&target);
         // On the globe each mask is drawn with a border first, then exactly:
         // where a tile meets finer ones, its coarser edge leaves a sliver
         // between the masks that only a neighbor's border covers.
         let passes = if self.globe { 2 } else { 1 };
-        let mut draws = 0;
+        let mut draws = 0u32;
         for pass in 0..passes {
             for (tile, stencil_ref) in masks {
                 let Some((slot, keys)) = self.masks.get(tile) else {
@@ -320,9 +348,114 @@ impl ClipMasks {
                 draws += 1;
             }
         }
-        let stats = context.rendering_stats();
-        stats.num_draw_calls += draws;
-        stats.total_draw_calls += draws;
+        context.rendering_stats().count_draws(draws);
         Ok(())
+    }
+
+    /// Clears the stencil of `target` to zero, but for what its scissor
+    /// leaves out, by drawing, where the backend clears it so
+    /// ([`StencilClearMethod::Draw`]).
+    pub(crate) fn clear(&mut self, gpu: &mut dyn Gpu, target: DrawTarget, context: &mut Context) {
+        if let Err(error) = self.clear_in(gpu, target, context) {
+            context.fail(format!("Clearing the stencil failed: {error}"));
+        }
+    }
+
+    fn clear_in(&mut self, gpu: &mut dyn Gpu, target: DrawTarget, context: &mut Context) -> Result<(), GpuError> {
+        let Some(clear) = &mut self.clear else {
+            return Ok(());
+        };
+        let shader = context.shader(gpu, &clear.shader)?;
+        // Before the bindings, as in `draw_in`.
+        let pipeline = context.pipeline(gpu, &pipeline_key(shader, CullFaceMode::disabled(), target.targets))?;
+        let made = context.global_uniform_buffers().epoch();
+        let bindings = match &clear.bindings {
+            Some((epoch, bindings)) if *epoch == made => bindings.id(),
+            _ => {
+                let bindings = bindings(gpu, context, shader, &clear.projection, 0)?;
+                clear.bindings.insert((made, bindings)).1.id()
+            }
+        };
+        let geometry = clear.mesh.geometry(gpu, context, shader)?;
+        gpu.draw(&Draw {
+            pipeline,
+            bindings,
+            geometry,
+            first_index: 0,
+            index_count: clear.mesh.index_count,
+            base_vertex: 0,
+            first_instance: 0,
+            instance_count: 1,
+            global_index: 0,
+            dynamic: dynamic_state(&target),
+        })?;
+        context.rendering_stats().count_draws(1);
+        Ok(())
+    }
+}
+
+/// The bindings of the clipping mask `shader`: the projection at `offset`
+/// of `projections`, and the global buffers.
+fn bindings(
+    gpu: &mut dyn Gpu,
+    context: &Context,
+    shader: ShaderId,
+    projections: &Buffer,
+    offset: u64,
+) -> Result<Owned<BindingsId>, GpuError> {
+    let global = context.global_uniform_buffers();
+    let mut entries = Entries::new();
+    for id in BlockBinding::all() {
+        let (buffer, offset, size) = if id == PROJECTION_ID {
+            (projections, offset, size_of::<ProjectionUBO>() as u64)
+        } else if let Some(buffer) = global.get(id) {
+            (buffer, 0, buffer.size() as u64)
+        } else {
+            continue;
+        };
+        entries.push(BindGroupEntry::Buffer { id: id.into(), buffer: buffer.id(), offset, size });
+    }
+    let bindings =
+        gpu.create_bindings(&BindingsDesc { label: "clipping mask", shader, entries: entries.as_slice() })?;
+    Ok(context.own(bindings, Vec::new()))
+}
+
+/// The pipeline of the clipping mask `shader` into `targets`, which writes
+/// the draw's stencil reference over every pixel it covers, and nothing
+/// else.
+fn pipeline_key(shader: ShaderId, cull: CullFaceMode, targets: TargetFormats) -> PipelineKey {
+    let stencil = StencilMode {
+        test: Test::Always,
+        ref_: 0,
+        mask: 0xFF,
+        fail: StencilOpType::Keep,
+        depth_fail: StencilOpType::Keep,
+        pass: StencilOpType::Replace,
+    };
+    let disabled = ColorMode::disabled();
+    PipelineKey {
+        shader,
+        vertex_buffers: vec![layout()],
+        state: FixedState {
+            primitive: DrawModeType::Triangles,
+            cull,
+            blend: disabled.blend_function,
+            color_mask: disabled.mask,
+            depth: DepthState::from(&DepthMode::disabled()),
+            stencil: StencilState::from(&stencil),
+        },
+        targets,
+    }
+}
+
+/// The dynamic state of a draw into `target`, with a stencil reference of
+/// zero.
+fn dynamic_state(target: &DrawTarget) -> DynamicState {
+    DynamicState {
+        depth_range: DepthMode::disabled().range,
+        scissor: target.scissor,
+        stencil_reference: 0,
+        blend_constant: ColorMode::disabled().blend_color,
+        line_width: 1.0,
     }
 }

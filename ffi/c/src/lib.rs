@@ -1,4 +1,4 @@
-//! The MapLibre Native C API, as a C library (`libmaplibre_native_c`, shared
+//! mln-rs's C API, as a C library (`libmaplibre_native_c`, shared
 //! and static). The README says who uses it and how to change it.
 //!
 //! The headers in `include/` define the API. `src/generated` comes
@@ -64,7 +64,6 @@ mod parse_thread;
 mod plugin_host;
 mod plugin_source;
 mod process_exit;
-mod projection;
 mod query;
 mod registry;
 mod render_session;
@@ -75,7 +74,7 @@ mod style;
 mod style_expression;
 mod texture;
 mod transforms;
-mod url_rules;
+mod view;
 mod web;
 #[cfg(test)]
 #[cfg(windows)]
@@ -112,7 +111,6 @@ pub fn extract_registry(handle: u64) -> Option<ExtractedRegistry> {
 /// `mln_c` reports it under (`mln_c::logging`).
 mod log_target {
     pub(crate) const GENERAL: &str = "mln_c::general";
-    pub(crate) const CRASH: &str = "mln_c::crash";
 }
 
 #[rustfmt::skip]

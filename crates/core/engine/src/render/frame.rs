@@ -7,6 +7,7 @@ use mln_style::time::Instant;
 
 use crate::camera::View;
 use crate::placement::TestedShape;
+use crate::render::events::Repaint;
 use crate::render::light::EvaluatedLight;
 use crate::render::paint_parameters::TransformParameters;
 use crate::render::sky::EvaluatedSky;
@@ -29,12 +30,10 @@ pub(crate) struct Frame {
     /// bottom layer is a solid background.
     pub(crate) background_color: Color,
     pub(crate) symbol_fade_change: f32,
-    /// Whether a transition or a fade still runs, which the next frame
-    /// continues.
-    pub(crate) needs_repaint: bool,
-    /// When, without `needs_repaint`, the map changes next on its own: a
+    /// [`Repaint::Now`] while a transition or a fade still runs, which the
+    /// next frame continues, or when the map changes next on its own: a
     /// symbol placement that isn't due yet.
-    pub(crate) repaint_at: Option<Instant>,
+    pub(crate) repaint: Repaint,
     /// Whether every source, image and tile the frame needs had loaded.
     pub(crate) loaded: bool,
     pub(crate) placement_changed: bool,
@@ -62,8 +61,7 @@ impl Frame {
             terrain: false,
             background_color: Color::default(),
             symbol_fade_change: 0.0,
-            needs_repaint: false,
-            repaint_at: None,
+            repaint: Repaint::Idle,
             loaded: false,
             placement_changed: false,
             layers: Vec::new(),

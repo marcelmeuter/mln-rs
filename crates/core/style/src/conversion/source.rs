@@ -10,23 +10,23 @@ use crate::sources::geojson::{GeoJSONOptions, GeoJsonSourceOptions, GeoJsonSourc
 use crate::sources::image::{ImageSourceOptions, ImageSourceType};
 
 /// A GeoJSON source's data from its style JSON: its options, and its
-/// GeoJSON or the URL it loads it from.
+/// GeoJSON or the URL it loads it from, if the JSON gives either.
 pub(crate) fn convert_geojson_source(
     value: &Convertible<'_>,
     functions: &Arc<Functions>,
     error: &mut Error,
 ) -> Option<SourceData<GeoJsonSourceType>> {
-    let Some(data_value) = value.object_member("data") else {
-        error.message = "GeoJSON source must have a data value".to_owned();
-        return None;
-    };
-
     let mut options = GeoJSONOptions::default_options();
     if let Some(converted) = convert_geojson_options(value, functions, error) {
         options = Arc::new(converted);
     }
 
     let mut options = GeoJsonSourceOptions::new(options);
+
+    // A source without data starts empty, until it gets data or a URL.
+    let Some(data_value) = value.object_member("data") else {
+        return Some(SourceData::new(options));
+    };
 
     if data_value.is_object() {
         // GeoJSON that doesn't convert fails the source as it loads, not

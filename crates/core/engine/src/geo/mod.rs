@@ -1,26 +1,32 @@
-//! The map's geometry: the camera's screen coordinates, edge insets and
-//! orientation; spherical Mercator ([`projection`]); the camera's frustum
-//! and the bounding volumes it culls (`bounding_volumes`); intersection
-//! tests, point math, and the Earth's size ([`constants`]). How lng/lat maps
-//! to the world square is [`mln_style::crs::WorldMapping`].
+//! The map's geometry: the camera's screen coordinates, edge insets, focus and
+//! orientation; the camera's frustum and the bounding volumes it culls
+//! (`bounding_volumes`); intersection tests, point math, and the Earth's size
+//! ([`constants`]). How lng/lat maps to the world square is
+//! [`mln_style::crs::WorldMapping`].
 
 pub(crate) mod bounding_volumes;
 pub mod constants;
 pub mod intersection_tests;
 pub mod math;
-pub mod projection;
 
 #[cfg(test)]
 #[path = "world_test.rs"]
 mod world_test;
 
-use mln_style::geo::LatLng;
+use mln_style::constants::TILE_SIZE_D;
 use mln_style::geometry::Point;
-use mln_style::size::Size;
 
+/// Logical pixels from the top left of the view, with x right and y down.
 pub type ScreenCoordinate = Point<f64>;
 
-/// Determines the orientation of the map.
+/// Logical pixel width of tile `0/0/0`'s world square at `scale` (`2^zoom`).
+#[must_use]
+pub(crate) fn world_size(scale: f64) -> f64 {
+    scale * TILE_SIZE_D
+}
+
+/// The screen direction that north points to when the bearing is 0. In a
+/// registered projection, the direction that its y axis points to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NorthOrientation {
     #[default]
@@ -51,6 +57,13 @@ impl EdgeInsets {
         EdgeInsets { top, left, bottom, right }
     }
 
+    /// Whether every inset is finite and at least 0, as the viewport's
+    /// padding and frustum offset must be.
+    #[must_use]
+    pub(crate) fn is_valid(&self) -> bool {
+        [self.top, self.left, self.bottom, self.right].iter().all(|value| value.is_finite() && *value >= 0.0)
+    }
+
     #[must_use]
     pub fn top(&self) -> f64 {
         self.top
@@ -66,16 +79,6 @@ impl EdgeInsets {
     #[must_use]
     pub fn right(&self) -> f64 {
         self.right
-    }
-
-    /// The center of the area these insets leave in a viewport of `size`, in
-    /// pixels from its top left.
-    #[must_use]
-    pub(crate) fn center_in(&self, size: Size) -> ScreenCoordinate {
-        Point::new(
-            (f64::from(size.width) - self.left() - self.right()) / 2.0 + self.left(),
-            (f64::from(size.height) - self.top() - self.bottom()) / 2.0 + self.top(),
-        )
     }
 }
 
@@ -96,19 +99,33 @@ impl std::ops::Add for EdgeInsets {
     }
 }
 
-/// The latitudes of the north and the south edges of `id`, in degrees, by
-/// which the hillshade shader undoes Mercator's stretch of slopes: `[0, 0]`,
-/// no correction, in a registered projection's `world`, which draws in its own
-/// units.
-#[must_use]
-pub fn lat_range(id: &crate::tile::UnwrappedTileID, world: &mln_style::crs::WorldMapping) -> [f32; 2] {
-    if !world.is_mercator() {
-        return [0.0, 0.0];
+/// A point in the visible area, the view less the viewport's padding, as a
+/// fraction of its size: `x` from its left edge (0) to its right (1), and `y`
+/// from its top (0) to its bottom (1). The default is its middle,
+/// (0.5, 0.5).
+///
+/// A valid focus is finite and within 0 to 1 on both axes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Focus {
+    pub x: f64,
+    pub y: f64,
+}
+
+impl Focus {
+    #[must_use]
+    pub const fn new(x: f64, y: f64) -> Self {
+        Focus { x, y }
     }
-    let canonical = id.canonical;
-    let north = LatLng::from_unwrapped_tile(canonical.z, canonical.x, canonical.y, id.wrap);
-    // The south edge is the north edge of the row below, which for the
-    // bottom row is past the last tile, at the world's south edge.
-    let south = LatLng::from_unwrapped_tile(canonical.z, canonical.x, canonical.y + 1, id.wrap);
-    [north.latitude() as f32, south.latitude() as f32]
+
+    /// Whether both fractions are within 0 to 1, which NaN isn't.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        (0.0..=1.0).contains(&self.x) && (0.0..=1.0).contains(&self.y)
+    }
+}
+
+impl Default for Focus {
+    fn default() -> Self {
+        Focus::new(0.5, 0.5)
+    }
 }

@@ -13,31 +13,34 @@
 //!
 //! The host's headers (`TransferRequest::headers`) go with the request too.
 //! The session's delegate drops them from a redirect that leaves the origin,
-//! restoring the transport's default `User-Agent`. It keeps the request's
-//! `Accept`, which may be the host's in place of the transport's, as one of
-//! its own.
+//! rebuilding the transport's own headers (including default `Accept` and
+//! `User-Agent`) from the resource.
 
 #![expect(unsafe_code, reason = "Foundation through objc2 is the FFI here")]
 
 use std::sync::Arc;
 
-use block2::{DynBlock, RcBlock};
+use block2::DynBlock;
+use mln_style::hash::HashMap;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use objc2_foundation::{
-    NSData, NSError, NSHTTPURLResponse, NSInteger, NSMutableURLRequest, NSString, NSURL, NSURLErrorBadServerResponse,
-    NSURLErrorCallIsActive, NSURLErrorCannotConnectToHost, NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed,
-    NSURLErrorDataNotAllowed, NSURLErrorInternationalRoamingOff, NSURLErrorNetworkConnectionLost,
-    NSURLErrorNotConnectedToInternet, NSURLErrorTimedOut, NSURLRequest, NSURLRequestCachePolicy, NSURLResponse,
-    NSURLSession, NSURLSessionConfiguration, NSURLSessionDataTask, NSURLSessionDelegate, NSURLSessionTask,
+    NSData, NSError, NSHTTPURLResponse, NSInteger, NSMutableURLRequest, NSString, NSUInteger, NSURL,
+    NSURLErrorBadServerResponse, NSURLErrorCallIsActive, NSURLErrorCannotConnectToHost, NSURLErrorCannotFindHost,
+    NSURLErrorDNSLookupFailed, NSURLErrorDataNotAllowed, NSURLErrorInternationalRoamingOff,
+    NSURLErrorNetworkConnectionLost, NSURLErrorNotConnectedToInternet, NSURLErrorTimedOut, NSURLRequest,
+    NSURLRequestCachePolicy, NSURLResponse, NSURLSession, NSURLSessionConfiguration, NSURLSessionDataDelegate,
+    NSURLSessionDataTask, NSURLSessionDelegate, NSURLSessionResponseDisposition, NSURLSessionTask,
     NSURLSessionTaskDelegate,
 };
 use parking_lot::Mutex;
 
-use crate::storage::chrono::rfc1123;
-use crate::storage::http_file_source::{
-    HttpTransport, Transfer, TransferRequest, accept_header, range_header, same_origin, user_agent_header,
+use crate::exec::panic;
+use crate::log_target;
+use crate::storage::http_transport::{
+    HttpTransport, RawResponse, TransferRequest, build_request_headers, range_ignored, range_not_supported_error,
+    same_origin,
 };
 use crate::storage::response::{Reason, ResourceError};
 
@@ -62,66 +65,219 @@ const RESPONSE_HEADERS: [&str; 9] = [
     "Content-Type",
 ];
 
-/// The request headers this transport copies across a cross-origin redirect.
-/// `User-Agent` is restored separately to the transport's default so a host's
-/// per-request `User-Agent` does not cross origins.
-const OWN_HEADERS: [&str; 5] = ["Range", "Accept-Encoding", "If-None-Match", "If-Modified-Since", "Accept"];
+/// State for one in-flight `NSURLSessionDataTask`, tracked by its
+/// `taskIdentifier` across the delegate's callbacks.
+struct ActiveTask {
+    request: TransferRequest,
+    status: Option<i64>,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    /// Set when `didReceiveResponse` cancels the task; `didCompleteWithError`
+    /// delivers this error instead of the resulting `NSURLErrorCancelled`.
+    rejected: Option<Box<ResourceError>>,
+}
+
+impl ActiveTask {
+    fn new(request: TransferRequest) -> Self {
+        Self { request, status: None, headers: Vec::new(), body: Vec::new(), rejected: None }
+    }
+}
+
+type TaskMap = Arc<Mutex<HashMap<NSUInteger, ActiveTask>>>;
+
+struct DelegateState {
+    user_agent: Arc<str>,
+    tasks: TaskMap,
+}
 
 define_class!(
-    /// The session's delegate: drops the host's headers from a redirect to
-    /// another origin and restores the transport's default `User-Agent`.
+    /// The session's delegate: drops the host's headers on a cross-origin
+    /// redirect (restoring the default `User-Agent`), cancels a ranged
+    /// request whose response is 200 before the body transfers, and buffers
+    /// the body of allowed responses.
     #[unsafe(super(NSObject))]
-    #[ivars = Arc<str>]
-    struct RedirectDelegate;
+    #[ivars = DelegateState]
+    struct SessionDelegate;
 
-    unsafe impl NSObjectProtocol for RedirectDelegate {}
+    unsafe impl NSObjectProtocol for SessionDelegate {}
 
-    unsafe impl NSURLSessionDelegate for RedirectDelegate {}
+    unsafe impl NSURLSessionDelegate for SessionDelegate {}
 
-    unsafe impl NSURLSessionTaskDelegate for RedirectDelegate {
+    unsafe impl NSURLSessionTaskDelegate for SessionDelegate {
         #[unsafe(method(URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:))]
         fn will_perform_http_redirection(
             &self,
             _session: &NSURLSession,
-            _task: &NSURLSessionTask,
+            task: &NSURLSessionTask,
             response: &NSHTTPURLResponse,
             request: &NSURLRequest,
             completion_handler: &DynBlock<dyn Fn(*mut NSURLRequest)>,
         ) {
-            let absolute =
-                |url: Option<Retained<NSURL>>| url.and_then(|url| url.absoluteString()).map(|url| url.to_string());
-            let (from, to) = (absolute(response.URL()), absolute(request.URL()));
-            if let (Some(from), Some(to)) = (&from, &to)
-                && same_origin(from, to)
-            {
-                completion_handler.call((std::ptr::from_ref(request).cast_mut(),));
-                return;
+            enum Redirect {
+                Original,
+                Rewritten(Retained<NSMutableURLRequest>),
+                Stop,
             }
-            match request.URL() {
-                Some(url) => {
-                    let redirect = NSMutableURLRequest::requestWithURL(&url);
-                    for name in OWN_HEADERS {
-                        let name = NSString::from_str(name);
-                        if let Some(value) = request.valueForHTTPHeaderField(&name) {
-                            redirect.setValue_forHTTPHeaderField(Some(&value), &name);
+
+            let redirect = match panic::catch(|| {
+                let absolute =
+                    |url: Option<Retained<NSURL>>| url.and_then(|url| url.absoluteString()).map(|url| url.to_string());
+                let (from, to) = (absolute(response.URL()), absolute(request.URL()));
+                if let (Some(from), Some(to)) = (&from, &to)
+                    && same_origin(from, to)
+                {
+                    return Redirect::Original;
+                }
+                match request.URL() {
+                    Some(url) => {
+                        let headers = {
+                            let tasks = self.ivars().tasks.lock();
+                            let Some(active) = tasks.get(&task.taskIdentifier()) else {
+                                return Redirect::Stop;
+                            };
+                            build_request_headers(active.request.resource(), &[], Some(&self.ivars().user_agent))
+                        };
+                        let redirect = NSMutableURLRequest::requestWithURL(&url);
+                        for (name, value) in &headers {
+                            redirect.setValue_forHTTPHeaderField(
+                                Some(&NSString::from_str(value)),
+                                &NSString::from_str(name),
+                            );
                         }
+                        Redirect::Rewritten(redirect)
                     }
-                    redirect.setValue_forHTTPHeaderField(
-                        Some(&NSString::from_str(self.ivars())),
-                        &NSString::from_str("User-Agent"),
+                    // Nil: the task finishes with the redirect itself.
+                    None => Redirect::Stop,
+                }
+            }) {
+                Ok(redirect) => redirect,
+                Err(message) => {
+                    tracing::error!(
+                        target: log_target::HTTP_REQUEST,
+                        error = %message,
+                        "NSURLSession redirect callback panicked"
                     );
+                    Redirect::Stop
+                }
+            };
+            match redirect {
+                Redirect::Original => completion_handler.call((std::ptr::from_ref(request).cast_mut(),)),
+                Redirect::Rewritten(redirect) => {
                     completion_handler.call((Retained::as_ptr(&redirect).cast::<NSURLRequest>().cast_mut(),));
                 }
-                // Nil: the task finishes with the redirect itself.
-                None => completion_handler.call((std::ptr::null_mut(),)),
+                Redirect::Stop => completion_handler.call((std::ptr::null_mut(),)),
+            }
+        }
+
+        #[unsafe(method(URLSession:task:didCompleteWithError:))]
+        fn did_complete_with_error(&self, _session: &NSURLSession, task: &NSURLSessionTask, error: Option<&NSError>) {
+            if let Err(message) = panic::catch(|| {
+                let Some(active) = self.ivars().tasks.lock().remove(&task.taskIdentifier()) else {
+                    return;
+                };
+                let result = if let Some(error) = active.rejected {
+                    Err(error)
+                } else if let Some(error) = error {
+                    Err(Box::new(ResourceError::new(reason(error.code()), error.localizedDescription().to_string())))
+                } else if let Some(status) = active.status {
+                    Ok(RawResponse { status, headers: active.headers, body: Ok(active.body), stale: false })
+                } else {
+                    Err(Box::new(ResourceError::new(Reason::Other, "Response class is not NSHTTPURLResponse")))
+                };
+                // After a caller cancel (NSURLErrorCancelled), `finish` drops
+                // the result.
+                active.request.finish(result);
+            }) {
+                tracing::error!(
+                    target: log_target::HTTP_REQUEST,
+                    error = %message,
+                    "NSURLSession completion callback panicked"
+                );
+            }
+        }
+    }
+
+    unsafe impl NSURLSessionDataDelegate for SessionDelegate {
+        #[unsafe(method(URLSession:dataTask:didReceiveResponse:completionHandler:))]
+        fn did_receive_response(
+            &self,
+            _session: &NSURLSession,
+            data_task: &NSURLSessionDataTask,
+            response: &NSURLResponse,
+            completion_handler: &DynBlock<dyn Fn(NSURLSessionResponseDisposition)>,
+        ) {
+            let disposition = match panic::catch(|| {
+                let mut tasks = self.ivars().tasks.lock();
+                if let Some(active) = tasks.get_mut(&data_task.taskIdentifier()) {
+                    if let Some(http) = response.downcast_ref::<NSHTTPURLResponse>() {
+                        let status = i64::try_from(http.statusCode()).unwrap_or(0);
+                        if range_ignored(active.request.resource(), status) {
+                            active.rejected = Some(Box::new(range_not_supported_error()));
+                            NSURLSessionResponseDisposition::Cancel
+                        } else {
+                            active.status = Some(status);
+                            active.headers = response_headers(http);
+                            active.body.clear();
+                            NSURLSessionResponseDisposition::Allow
+                        }
+                    } else {
+                        active.rejected = Some(Box::new(ResourceError::new(
+                            Reason::Other,
+                            "Response class is not NSHTTPURLResponse",
+                        )));
+                        NSURLSessionResponseDisposition::Cancel
+                    }
+                } else {
+                    NSURLSessionResponseDisposition::Cancel
+                }
+            }) {
+                Ok(disposition) => disposition,
+                Err(message) => {
+                    tracing::error!(
+                        target: log_target::HTTP_REQUEST,
+                        error = %message,
+                        "NSURLSession response callback panicked"
+                    );
+                    NSURLSessionResponseDisposition::Cancel
+                }
+            };
+            completion_handler.call((disposition,));
+        }
+
+        #[unsafe(method(URLSession:dataTask:didReceiveData:))]
+        fn did_receive_data(&self, _session: &NSURLSession, data_task: &NSURLSessionDataTask, data: &NSData) {
+            if let Err(message) = panic::catch(|| {
+                let mut tasks = self.ivars().tasks.lock();
+                if let Some(active) = tasks.get_mut(&data_task.taskIdentifier())
+                    && matches!(active.status, Some(200 | 206))
+                {
+                    if active.body.try_reserve(data.len()).is_err() {
+                        active.rejected =
+                            Some(Box::new(ResourceError::new(Reason::Other, "Out of memory reading HTTP response")));
+                        drop(tasks);
+                        data_task.cancel();
+                        return;
+                    }
+                    // SAFETY: `body` is pre-reserved so `extend_from_slice`
+                    // doesn't allocate while the slice borrows `data`, and
+                    // `NSURLSession` doesn't mutate `data` during this callback.
+                    active.body.extend_from_slice(unsafe { data.as_bytes_unchecked() });
+                }
+            }) {
+                tracing::error!(
+                    target: log_target::HTTP_REQUEST,
+                    error = %message,
+                    "NSURLSession data callback panicked"
+                );
+                data_task.cancel();
             }
         }
     }
 );
 
-impl RedirectDelegate {
-    fn new(user_agent: Arc<str>) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(user_agent);
+impl SessionDelegate {
+    fn new(user_agent: Arc<str>, tasks: TaskMap) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(DelegateState { user_agent, tasks });
         // SAFETY: NSObject's designated initializer.
         unsafe { msg_send![super(this), init] }
     }
@@ -132,6 +288,7 @@ impl RedirectDelegate {
 /// flight finish, then releases the session.
 pub(crate) struct NSURLSessionTransport {
     session: Retained<NSURLSession>,
+    tasks: TaskMap,
     user_agent: Arc<str>,
 }
 
@@ -143,9 +300,10 @@ impl NSURLSessionTransport {
             configuration.setRequestCachePolicy(NSURLRequestCachePolicy::ReloadIgnoringLocalCacheData);
             configuration.setTimeoutIntervalForRequest(IDLE_TIMEOUT_SECONDS);
             configuration.setHTTPMaximumConnectionsPerHost(MAXIMUM_CONNECTIONS_PER_HOST);
-            let delegate = RedirectDelegate::new(Arc::clone(&user_agent));
+            let tasks: TaskMap = Arc::default();
+            let delegate = SessionDelegate::new(Arc::clone(&user_agent), Arc::clone(&tasks));
             // SAFETY: the session makes its own serial delegate queue, on
-            // which the delegate and the completion handlers run.
+            // which every delegate callback runs.
             let session = unsafe {
                 NSURLSession::sessionWithConfiguration_delegate_delegateQueue(
                     &configuration,
@@ -153,7 +311,7 @@ impl NSURLSessionTransport {
                     None,
                 )
             };
-            NSURLSessionTransport { session, user_agent }
+            NSURLSessionTransport { session, tasks, user_agent }
         })
     }
 }
@@ -177,7 +335,7 @@ impl HttpTransport for NSURLSessionTransport {
             };
 
             // The task, for the cancel handler, which has to be set before
-            // the completion block takes `request`.
+            // `tasks` takes `request`.
             let slot = Arc::new(Mutex::new(TaskSlot::default()));
             request.set_cancel_handler({
                 let slot = Arc::clone(&slot);
@@ -190,31 +348,17 @@ impl HttpTransport for NSURLSessionTransport {
                 }
             });
 
-            // The block is `Fn`, but the request finishes once.
-            let pending = Mutex::new(Some(request));
-            let completion =
-                RcBlock::new(move |data: *mut NSData, response: *mut NSURLResponse, error: *mut NSError| {
-                    let Some(request) = pending.lock().take() else {
-                        return;
-                    };
-                    // SAFETY: NSURLSession passes each object, or nil, valid
-                    // for the duration of the call.
-                    let (data, response, error) = unsafe { (data.as_ref(), response.as_ref(), error.as_ref()) };
-                    // After a cancel (NSURLErrorCancelled), `finish` drops
-                    // the result.
-                    request.finish(transfer(data, response, error));
-                });
-            // SAFETY: the block is Send, as NSURLSession calls it on its
-            // delegate queue: it holds a `Mutex` of a `TransferRequest`.
-            let task = unsafe { self.session.dataTaskWithRequest_completionHandler(&url_request, &completion) };
+            let task = self.session.dataTaskWithRequest(&url_request);
+            let task_id = task.taskIdentifier();
+            self.tasks.lock().insert(task_id, ActiveTask::new(request));
             {
                 let mut slot = slot.lock();
                 if slot.cancelled {
-                    // Calls the completion block with NSURLErrorCancelled.
+                    self.tasks.lock().remove(&task_id);
                     task.cancel();
-                } else {
-                    slot.task = Some(task.clone());
+                    return;
                 }
+                slot.task = Some(task.clone());
             }
             task.resume();
         });
@@ -231,58 +375,23 @@ struct TaskSlot {
 /// The request for `request`'s resource, with the headers it sends. `None`
 /// when NSURL can't parse the URL.
 fn url_request(request: &TransferRequest, user_agent: &str) -> Option<Retained<NSMutableURLRequest>> {
-    let resource = request.resource();
-    let url = NSURL::URLWithString(&NSString::from_str(&resource.url))?;
+    let url = NSURL::URLWithString(&NSString::from_str(&request.resource().url))?;
     let url_request = NSMutableURLRequest::requestWithURL(&url);
-    let set_header = |name: &str, value: &str| {
-        url_request.setValue_forHTTPHeaderField(Some(&NSString::from_str(value)), &NSString::from_str(name));
-    };
-    if let Some(range) = range_header(resource) {
-        set_header("Range", &range);
-        set_header("Accept-Encoding", "identity");
-    }
-    // If there's already a response, set the correct etags/modified headers to
-    // make sure we are getting a 304 response if possible. This avoids
-    // redownloading unchanged data.
-    if let Some(prior_etag) = &resource.prior_etag {
-        set_header("If-None-Match", prior_etag);
-    } else if let Some(prior_modified) = resource.prior_modified {
-        set_header("If-Modified-Since", &rfc1123(prior_modified));
-    }
-    if let Some(accept) = accept_header(resource, request.headers()) {
-        set_header("Accept", accept);
-    }
-    if let Some(user_agent) = user_agent_header(user_agent, request.headers()) {
-        set_header("User-Agent", user_agent);
-    }
-    for (name, value) in request.headers() {
-        set_header(name, value);
+    for (name, value) in build_request_headers(request.resource(), request.headers(), Some(user_agent)) {
+        url_request.setValue_forHTTPHeaderField(Some(&NSString::from_str(&value)), &NSString::from_str(&name));
     }
     Some(url_request)
 }
 
-/// The `Transfer` for what `NSURLSession`'s completion handler got.
-fn transfer(
-    data: Option<&NSData>,
-    response: Option<&NSURLResponse>,
-    error: Option<&NSError>,
-) -> Result<Transfer, Box<ResourceError>> {
-    if let Some(error) = error {
-        return Err(Box::new(ResourceError::new(reason(error.code()), error.localizedDescription().to_string())));
-    }
-    let Some(response) = response.and_then(|response| response.downcast_ref::<NSHTTPURLResponse>()) else {
-        return Err(Box::new(ResourceError::new(Reason::Other, "Response class is not NSHTTPURLResponse")));
-    };
-    let headers = RESPONSE_HEADERS
+/// The response headers a `Response` reads, from `response`.
+fn response_headers(response: &NSHTTPURLResponse) -> Vec<(String, String)> {
+    RESPONSE_HEADERS
         .iter()
         .filter_map(|&name| {
             let value = response.valueForHTTPHeaderField(&NSString::from_str(name))?;
             Some((name.to_owned(), value.to_string()))
         })
-        .collect();
-    let status = i64::try_from(response.statusCode()).unwrap_or(0);
-    let body = Ok(data.map(NSData::to_vec).unwrap_or_default());
-    Ok(Transfer { status, headers, body, stale: false })
+        .collect()
 }
 
 /// The `NSURLErrorDomain` codes that are `Reason::Connection`s.

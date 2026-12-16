@@ -193,7 +193,8 @@ pub(crate) struct Ground {
     point: [f64; 2],
     height: f64,
     pixel: f64,
-    meter: f64,
+    east: [f64; 2],
+    north: [f64; 2],
     lift: [f64; 2],
     heading: (f64, f64),
 }
@@ -215,7 +216,8 @@ impl Ground {
             point: anchor.point,
             height: anchor.height,
             pixel,
-            meter: anchor.tile_units_per_meter,
+            east: anchor.east,
+            north: anchor.north,
             lift: [up.sin() * lift, -up.cos() * lift],
             heading: bearing_deg.to_radians().sin_cos(),
         }
@@ -229,12 +231,25 @@ impl Ground {
             Place::Lifted => [x + dx, y + dy],
             Place::Dropped => [x - dx, y - dy],
         };
-        let radius = match part.radius {
-            Radius::Pixels(r) => f64::from(r) * self.pixel,
-            Radius::Meters(r) => f64::from(r) * self.meter,
-        };
-        let (sin, cos) = if part.turns { self.heading } else { (0.0, 1.0) };
-        [center, [cos * radius, sin * radius], [-sin * radius, cos * radius]]
+        match part.radius {
+            Radius::Meters(r) => {
+                let r = f64::from(r);
+                [center, [self.east[0] * r, self.east[1] * r], [-self.north[0] * r, -self.north[1] * r]]
+            }
+            Radius::Pixels(r) => {
+                let radius = f64::from(r) * self.pixel;
+                // Project the geographic heading through the ground frame so
+                // pixel-sized arrows and sectors point along the projected
+                // direction without stretching their shape.
+                let (sin, cos) = if part.turns { self.heading } else { (0.0, 1.0) };
+                let fwd = [sin * self.east[0] + cos * self.north[0], sin * self.east[1] + cos * self.north[1]];
+                let len = fwd[0].hypot(fwd[1]);
+                let fwd_dir = if len > 0.0 && len.is_finite() { [fwd[0] / len, fwd[1] / len] } else { [sin, -cos] };
+                let axis_x = [-fwd_dir[1] * radius, fwd_dir[0] * radius];
+                let axis_y = [-fwd_dir[0] * radius, -fwd_dir[1] * radius];
+                [center, axis_x, axis_y]
+            }
+        }
     }
 
     pub(crate) fn draw(&self, part: &Part, pixel_ratio: f32) -> PartDraw {

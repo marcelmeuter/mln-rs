@@ -76,8 +76,9 @@ static void style_commands_reject_invalid_inputs(void) {
   static const char nul_json[] = "{\0}";
   EXPECT_REFUSED(
     "must not contain embedded NUL",
-    mln_map_set_style_json(
-      map, mln_test_buffer_view(nul_json, sizeof(nul_json) - 1),
+    mln_map_set_style(
+      map,
+      MLN_TEST_JSON_TEXT(mln_test_buffer_view(nul_json, sizeof(nul_json) - 1)),
       &completion.descriptor, &diagnostic
     )
   );
@@ -110,9 +111,16 @@ static void source_commands_fail_on_the_wrong_source_type(void) {
       &completion.descriptor, NULL
     )
   );
+  const mln_image_source_options image_url = {
+    .size = sizeof(mln_image_source_options),
+    .fields = MLN_IMAGE_SOURCE_OPTION_URL,
+    .url = png,
+  };
   MLN_TEST_EXPECT_COMMAND_FAILED(
     MLN_STATUS_INVALID_ARGUMENT, "not an image source",
-    mln_map_set_image_source_url(map, taken, png, &completion.descriptor, NULL)
+    mln_map_update_image_source(
+      map, taken, &image_url, &completion.descriptor, NULL
+    )
   );
 
   // A URL update and the synchronous tiling override belong to GeoJSON
@@ -128,8 +136,8 @@ static void source_commands_fail_on_the_wrong_source_type(void) {
   ));
   MLN_TEST_EXPECT_COMMAND_FAILED(
     MLN_STATUS_INVALID_ARGUMENT, "not a GeoJSON source",
-    mln_map_set_geo_json_source_url(
-      map, image, geojson_url, &completion.descriptor, NULL
+    mln_map_set_geo_json_source_data(
+      map, image, MLN_TEST_JSON_URL(geojson_url), &completion.descriptor, NULL
     )
   );
   const mln_buffer_view vector = MLN_BUFFER_LITERAL("vector");
@@ -142,8 +150,9 @@ static void source_commands_fail_on_the_wrong_source_type(void) {
   ));
   MLN_TEST_EXPECT_COMMAND_FAILED(
     MLN_STATUS_INVALID_ARGUMENT, "not a GeoJSON source",
-    mln_map_set_geo_json_source_synchronous_tiling(
-      map, vector, true, &completion.descriptor, NULL
+    mln_map_set_style_source_options(
+      map, vector, MLN_TEST_SYNCHRONOUS_TILING(true), &completion.descriptor,
+      NULL
     )
   );
   mln_test_destroy_map(map);

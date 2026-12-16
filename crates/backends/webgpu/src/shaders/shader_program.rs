@@ -7,6 +7,7 @@ use std::borrow::Cow;
 
 use mln_gfx::color_mode::BlendFunction;
 use mln_gfx::gfx_types::{AttributeDataType, DrawModeType};
+use mln_gfx::gpu::validation::ShaderBinding;
 use mln_gfx::gpu::{FixedState, GpuError, ShaderKey, VertexBufferLayout, VertexStep};
 use mln_gfx::shaders::program::Program;
 use mln_gfx::shaders::source::WgslSource;
@@ -15,37 +16,14 @@ use mln_gfx::types::{
 };
 use mln_gfx::util_hash::HashMap;
 
-use crate::shaders::declaration::Declaration;
+use crate::shaders::declaration::{BUFFER_GROUP, Declaration, TEXTURE_GROUP};
 use crate::shaders::prelude::PRELUDE;
 use crate::shaders::wgsl_preprocessor::{is_space, preprocess_wgsl};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BindingType {
-    UniformBuffer,
-    ReadOnlyStorageBuffer,
-    Sampler,
-    /// The sampler of an unfilterable texture.
-    NonFilteringSampler,
-    Texture,
-    /// A texture whose format can't be filtered, or that the shader only
-    /// reads with `textureLoad`.
-    UnfilterableTexture,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct BindingInfo {
-    pub(crate) group: u32,
-    pub(crate) binding: u32,
-    pub(crate) kind: BindingType,
-    pub(crate) visibility: wgpu::ShaderStages,
-    /// The bytes of a buffer that the shaders read: of one that ends in an
-    /// array of any length, up to its first element. 0 for a texture or a
-    /// sampler.
-    pub(crate) min_size: u64,
-}
-
 /// Runs `create` inside error scopes for validation, out-of-memory, and
-/// internal errors and returns the first error caught. On a browser's WebGPU
+/// internal errors and returns the error caught, out of memory first: what
+/// a device fails to make for lack of memory, the calls after it that use
+/// it fail to validate. On a browser's WebGPU
 /// the scopes are skipped here: popping them waits for the browser, which in
 /// the middle of a frame expires the canvas texture. Errors there reach
 /// per-submit async scopes or the device's uncaptured-error callback instead.
@@ -68,10 +46,18 @@ pub(crate) fn validated<T>(device: &wgpu::Device, create: impl FnOnce() -> T) ->
         let validation = pollster::block_on(validation.pop());
         let internal = pollster::block_on(internal.pop());
         let oom = pollster::block_on(oom.pop());
-        match validation.or(internal).or(oom) {
+        match oom.or(validation).or(internal) {
             None => Ok(value),
             Some(error) => Err(error),
         }
+    }
+}
+
+/// The error of the call that `what` names, which failed with `error`.
+pub(crate) fn wgpu_error(what: &str, error: &wgpu::Error) -> GpuError {
+    match error {
+        wgpu::Error::OutOfMemory { .. } => GpuError::OutOfMemory(format!("{what}: {error}")),
+        _ => GpuError::Invalid(format!("{what}: {error}")),
     }
 }
 
@@ -116,6 +102,7 @@ fn webgpu_blend_operation(equation: ColorBlendEquationType) -> wgpu::BlendOperat
         ColorBlendEquationType::Add => wgpu::BlendOperation::Add,
         ColorBlendEquationType::Subtract => wgpu::BlendOperation::Subtract,
         ColorBlendEquationType::ReverseSubtract => wgpu::BlendOperation::ReverseSubtract,
+        ColorBlendEquationType::Max => wgpu::BlendOperation::Max,
     }
 }
 
@@ -151,7 +138,7 @@ fn to_primitive_topology(draw_mode_type: DrawModeType) -> Option<wgpu::Primitive
     })
 }
 
-fn compare_function(func: CompareFunction) -> wgpu::CompareFunction {
+pub(crate) fn compare_function(func: CompareFunction) -> wgpu::CompareFunction {
     use CompareFunction as C;
     match func {
         C::Never => wgpu::CompareFunction::Never,
@@ -236,19 +223,19 @@ pub(crate) fn vertex_format(kind: AttributeDataType) -> Option<wgpu::VertexForma
 /// A WGSL program: its vertex and fragment modules, and its bind group
 /// layouts as its declaration has them.
 pub(crate) struct ShaderProgram {
-    shader_name: String,
     device: wgpu::Device,
     vertex_shader_module: wgpu::ShaderModule,
     fragment_shader_module: wgpu::ShaderModule,
-    bind_group_layouts: Vec<wgpu::BindGroupLayout>,
-    bind_group_order: Vec<u32>,
+    buffers: Option<wgpu::BindGroupLayout>,
+    textures: Option<wgpu::BindGroupLayout>,
+    buffer_count: usize,
+    pub(crate) reads: Vec<ShaderBinding>,
     /// The group that holds only `globalIndex` (see
     /// [`index_group`](Self::index_group)).
     index_group: Option<u32>,
     pipeline_layout: wgpu::PipelineLayout,
     program: &'static Program,
-    bindings_per_group: Vec<Vec<BindingInfo>>,
-    /// The value of the `DEVICE_PIXEL_RATIO` override, for each stage that
+    /// The values of the numeric overrides for each stage that
     /// declares it.
     vertex_constants: Vec<(String, f64)>,
     fragment_constants: Vec<(String, f64)>,
@@ -256,8 +243,8 @@ pub(crate) struct ShaderProgram {
 
 /// The constants a stage of `source` overrides, of `values`, the numeric
 /// defines of the program's key: WGSL reads no define's value, so a stage
-/// that needs one declares it as `override NAME: <type>`, as the pixel ratio
-/// is `override DEVICE_PIXEL_RATIO: f32`. A pipeline may set only the
+/// that needs one declares it as `override NAME: <type>`, such as
+/// `override ROW_QUADS: u32`. A pipeline may set only the
 /// constants its stage declares.
 fn constants(source: &str, values: &[(String, f64)]) -> Vec<(String, f64)> {
     values.iter().filter(|(name, _)| source.contains(&format!("override {name}:"))).cloned().collect()
@@ -298,63 +285,67 @@ impl ShaderProgram {
                     source: shader_source(source),
                 })
             })
-            .map_err(|error| GpuError::Invalid(format!("shader {name}'s {stage} stage: {error}")))
+            .map_err(|error| wgpu_error(&format!("shader {name}'s {stage} stage"), &error))
         };
         let vertex_shader_module = create_module("vertex", vertex_source)?;
         let fragment_shader_module = create_module("fragment", fragment_source)?;
 
         let index_group = declaration.index_group;
-        let groups = BindGroups::new(device, declaration.bindings, index_group, index_layout);
-        // A group that holds no binding, below one that does, has no layout.
-        let mut layouts: Vec<Option<&wgpu::BindGroupLayout>> = Vec::new();
-        for (&group, layout) in groups.order.iter().zip(&groups.layouts) {
-            layouts.resize(group as usize, None);
-            layouts.push(Some(layout));
-        }
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some(name),
-            bind_group_layouts: &layouts,
-            immediate_size: 0,
-        });
+        // The layouts are device objects too, which a device out of memory
+        // fails to make.
+        let (buffers, textures, pipeline_layout) = validated(device, || {
+            let layout = |label, entries: &[wgpu::BindGroupLayoutEntry]| {
+                (!entries.is_empty()).then(|| {
+                    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries })
+                })
+            };
+            let buffers = layout("Shader buffers", &declaration.buffers);
+            let textures = layout("Shader textures", &declaration.textures);
+            // A texture-only shader leaves group zero empty. The index follows
+            // the last occupied group, so it can take the texture group's slot.
+            let mut layouts = [buffers.as_ref(), textures.as_ref(), None];
+            if let Some(group) = index_group {
+                layouts[group as usize] = Some(index_layout);
+            }
+            let count = layouts.iter().rposition(Option::is_some).map_or(0, |i| i + 1);
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(name),
+                bind_group_layouts: &layouts[..count],
+                immediate_size: 0,
+            });
+            (buffers, textures, pipeline_layout)
+        })
+        .map_err(|error| wgpu_error(&format!("shader {name}'s layouts"), &error))?;
 
         Ok(ShaderProgram {
-            shader_name: name.to_owned(),
             device: device.clone(),
             vertex_shader_module,
             fragment_shader_module,
-            bind_group_layouts: groups.layouts,
-            bind_group_order: groups.order,
+            buffers,
+            textures,
+            buffer_count: declaration.buffers.len(),
+            reads: declaration.reads,
             index_group,
             pipeline_layout,
             program,
-            bindings_per_group: groups.bindings,
             vertex_constants: constants(vertex_source, values),
             fragment_constants: constants(fragment_source, values),
         })
     }
 
-    /// How many storage buffers the vertex stage reads.
-    #[cfg(test)]
-    pub(crate) fn vertex_storage_buffers(&self) -> u32 {
-        let storage = |info: &&BindingInfo| {
-            info.kind == BindingType::ReadOnlyStorageBuffer && info.visibility.contains(wgpu::ShaderStages::VERTEX)
-        };
-        self.bindings_per_group.iter().flatten().filter(storage).count() as u32
+    /// The groups a draw supplies, with their logical reads in declaration order.
+    pub(crate) fn groups(&self) -> impl Iterator<Item = (u32, &wgpu::BindGroupLayout, &[ShaderBinding])> {
+        let (buffers, textures) = self.reads.split_at(self.buffer_count);
+        [
+            self.buffers.as_ref().map(|layout| (BUFFER_GROUP, layout, buffers)),
+            self.textures.as_ref().map(|layout| (TEXTURE_GROUP, layout, textures)),
+        ]
+        .into_iter()
+        .flatten()
     }
 
-    /// The bindings of `group`, by binding.
-    pub(crate) fn binding_infos(&self, group: u32) -> &[BindingInfo] {
-        self.bind_group_order.iter().position(|&g| g == group).map_or(&[], |i| &self.bindings_per_group[i])
-    }
-
-    pub(crate) fn bind_group_layout(&self, group: u32) -> Option<&wgpu::BindGroupLayout> {
-        self.bind_group_order.iter().position(|&g| g == group).map(|i| &self.bind_group_layouts[i])
-    }
-
-    /// The groups that hold bindings, in order: each binds at the pipeline
-    /// layout's slot of its number.
-    pub(crate) fn bind_group_order(&self) -> &[u32] {
-        &self.bind_group_order
+    pub(crate) fn sampled(&self, slot: mln_gfx::shaders::bindings::TextureSlot) -> bool {
+        self.program.textures[slot.index()].sampled()
     }
 
     /// The group that holds only `globalIndex`, the index of the draw's
@@ -367,7 +358,7 @@ impl ShaderProgram {
     }
 
     pub(crate) fn name(&self) -> &str {
-        &self.shader_name
+        self.program.name
     }
 
     /// The shader location of the program's attribute at `location`, if it
@@ -472,7 +463,7 @@ impl ShaderProgram {
         let device = &self.device;
         validated(device, || {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(&self.shader_name),
+                label: Some(self.program.name),
                 layout: Some(&self.pipeline_layout),
                 vertex: wgpu::VertexState {
                     module: &self.vertex_shader_module,
@@ -499,85 +490,7 @@ impl ShaderProgram {
                 cache: None,
             })
         })
-        .map_err(|error| GpuError::Invalid(format!("{} pipeline: {error}", self.shader_name)))
-    }
-}
-
-/// A program's bind group layouts, in the order of its pipeline layout's
-/// slots, with the group and the bindings of each.
-struct BindGroups {
-    layouts: Vec<wgpu::BindGroupLayout>,
-    order: Vec<u32>,
-    bindings: Vec<Vec<BindingInfo>>,
-}
-
-impl BindGroups {
-    /// The groups of `binding_infos`, with `index_layout` for `index_group`.
-    fn new(
-        device: &wgpu::Device,
-        binding_infos: Vec<BindingInfo>,
-        index_group: Option<u32>,
-        index_layout: &wgpu::BindGroupLayout,
-    ) -> BindGroups {
-        let mut binding_infos = binding_infos;
-        binding_infos.sort_by_key(|info| (info.group, info.binding));
-        let mut grouped: Vec<(u32, Vec<BindingInfo>)> = Vec::new();
-        for info in binding_infos {
-            match grouped.last_mut() {
-                Some((group, infos)) if *group == info.group => infos.push(info),
-                _ => grouped.push((info.group, vec![info])),
-            }
-        }
-        if let Some(group) = index_group
-            && let Err(at) = grouped.binary_search_by_key(&group, |&(group, _)| group)
-        {
-            grouped.insert(at, (group, Vec::new()));
-        }
-
-        let mut groups = BindGroups { layouts: Vec::new(), order: Vec::new(), bindings: Vec::new() };
-        for (group, infos) in grouped {
-            let layout = if Some(group) == index_group {
-                index_layout.clone()
-            } else {
-                let entries: Vec<wgpu::BindGroupLayoutEntry> = infos
-                    .iter()
-                    .map(|info| wgpu::BindGroupLayoutEntry {
-                        binding: info.binding,
-                        visibility: info.visibility,
-                        ty: info.kind.layout_type(),
-                        count: None,
-                    })
-                    .collect();
-                let label = format!("Shader Bind Group {group}");
-                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some(&label),
-                    entries: &entries,
-                })
-            };
-            groups.order.push(group);
-            groups.bindings.push(infos);
-            groups.layouts.push(layout);
-        }
-        groups
-    }
-}
-
-impl BindingType {
-    fn layout_type(self) -> wgpu::BindingType {
-        let buffer = |ty| wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None };
-        let texture = |filterable| wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable },
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        };
-        match self {
-            BindingType::UniformBuffer => buffer(wgpu::BufferBindingType::Uniform),
-            BindingType::ReadOnlyStorageBuffer => buffer(wgpu::BufferBindingType::Storage { read_only: true }),
-            BindingType::Sampler => wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-            BindingType::NonFilteringSampler => wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
-            BindingType::Texture => texture(true),
-            BindingType::UnfilterableTexture => texture(false),
-        }
+        .map_err(|error| wgpu_error(&format!("{} pipeline", self.program.name), &error))
     }
 }
 
@@ -598,14 +511,19 @@ pub(crate) fn compile(
     let vertex_input = &declaration.vertex_input;
     let vertex = format!("{PRELUDE}\n{declarations}{vertex_input}{shader_prelude}{}", source.vertex.unwrap_or(""));
     let fragment = format!("{PRELUDE}\n{declarations}{shader_prelude}{}", source.fragment.unwrap_or(""));
-    // WGSL reads no define's value; the pixel ratio's is an override's.
-    let defines: HashMap<String, bool> = key.define_values().map(|(name, _)| (name.to_owned(), true)).collect();
+    // WGSL's preprocessor supports only flag defines (`#ifdef NAME`), not
+    // macro value substitution.
+    let mut defines = HashMap::default();
+    for (name, value) in key.define_values() {
+        if !value.is_empty() && !key.row_layout().iter().any(|(field, _)| name == format!("ROW_{field}")) {
+            return Err(GpuError::Unsupported(format!("WGSL shaders do not support valued define `{name}={value}`")));
+        }
+        defines.insert(name.into_owned(), true);
+    }
     let vertex_source = preprocess_wgsl(&vertex, &defines);
     let fragment_source = preprocess_wgsl(&fragment, &defines);
-    let values: Vec<(String, f64)> = key
-        .define_values()
-        .filter_map(|(name, value)| Some((name.to_owned(), value.trim_end_matches('u').parse::<f64>().ok()?)))
-        .collect();
+    let values: Vec<_> =
+        key.row_layout().iter().map(|&(name, value)| (format!("ROW_{name}"), f64::from(value))).collect();
 
     ShaderProgram::new(device, index_layout, &vertex_source, &fragment_source, key.program(), declaration, &values)
 }

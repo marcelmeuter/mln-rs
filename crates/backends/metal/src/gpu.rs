@@ -1,5 +1,8 @@
 //! The [`Gpu`] interface on Metal.
 
+mod conv;
+mod reflect;
+
 use std::any::Any;
 use std::collections::VecDeque;
 use std::ptr::NonNull;
@@ -9,48 +12,53 @@ use block2::RcBlock;
 use mln_gfx::Size;
 use mln_gfx::color_mode::{BlendFunction, Mask};
 use mln_gfx::cull_face_mode::CullFaceMode;
-use mln_gfx::gfx_types::{AttributeDataType, DrawModeType};
+use mln_gfx::gfx_types::DrawModeType;
 use mln_gfx::gpu::validation::{
-    self, BindingsTags, BufferInfo, Dependents, GeometryTags, LayoutTags, Lookup, PipelineTags, ShaderBinding,
-    TextureInfo, no_pass, open_pass,
+    self, BindingsTags, BufferInfo, Dependents, GeometryTags, LayoutTags, Lookup, PipelineTags, SamplerInfo,
+    ShaderBinding, TextureInfo, no_pass, open_pass,
 };
 use mln_gfx::gpu::{
     BindingsDesc, BindingsId, BufferDesc, BufferId, BufferRange, BufferUsage, BufferWindows, Caps, ClipDepthRange,
-    DepthState, Draw, DrawOffsets, FixedState, GeometryDesc, GeometryId, Gpu, GpuError, LoadOp, PassDesc, PassState,
-    PipelineDesc, PipelineId, ReadbackId, ResourceId, SamplerId, ShaderId, ShaderKey, SlotMap, StagingPages,
-    StencilClearMethod, StencilState, StoreOp, TargetFormats, TextureDesc, TextureFormat, TextureId, TextureRegion,
-    TextureUsage, VertexAttribute as GpuVertexAttribute, VertexBufferLayout, VertexStep, WindowRing,
+    CompileJob, DepthState, Draw, DrawOffsets, FixedState, FramebufferOrigin, GeometryDesc, GeometryId, Gpu, GpuError,
+    LoadOp, PageSlot, Pages, PassDesc, PassState, PipelineDesc, PipelineId, ReadbackId, ResourceId, SamplerId,
+    ShaderId, ShaderKey, SlotMap, StagingPages, StencilClearMethod, StencilState, TargetFormats, TextureDesc,
+    TextureFormat, TextureId, TextureRegion, TextureUsage, VertexStep, WindowRing,
 };
-use mln_gfx::shaders::bindings::{BufferBinding, GLOBAL_INDEX_ID, TextureSlot};
+use mln_gfx::prepared::Prepared;
+use mln_gfx::shaders::bindings::{BufferBinding, TextureSlot};
 use mln_gfx::shaders::program::Program;
 use mln_gfx::stencil_mode::StencilMode;
 use mln_gfx::texture2d::SamplerState;
-use mln_gfx::types::{
-    ColorBlendEquationType, ColorBlendFactorType, CompareFunction, CullFaceSideType, CullFaceWindingType,
-    StencilOpType, TextureFilterType, TextureWrapType,
-};
+use mln_gfx::types::{CompareFunction, TextureFilterType, TextureWrapType};
 use mln_gfx::util_hash::HashMap;
+use objc2::Message;
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::{NSObject, NSObjectProtocol as _, ProtocolObject};
-use objc2::{Message, sel};
-use objc2_foundation::{NSDictionary, NSString};
+use objc2::runtime::ProtocolObject;
+use objc2_foundation::{NSError, NSString};
 use objc2_metal::{
-    MTLBinding, MTLBindingType, MTLBlendFactor, MTLBlendOperation, MTLBlitCommandEncoder, MTLBuffer, MTLBufferBinding,
-    MTLClearColor, MTLColorWriteMask, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
-    MTLCompareFunction, MTLCompileOptions, MTLCullMode, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice,
-    MTLDrawable, MTLEvent, MTLFunction, MTLGPUFamily, MTLIndexType, MTLLanguageVersion, MTLLibrary, MTLLoadAction,
-    MTLOrigin, MTLPipelineOption, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
-    MTLRenderPipelineDescriptor, MTLRenderPipelineReflection, MTLRenderPipelineState, MTLResource, MTLResourceOptions,
-    MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerState,
-    MTLScissorRect, MTLSize, MTLStencilDescriptor, MTLStencilOperation, MTLStorageMode, MTLStoreAction, MTLTexture,
-    MTLTextureDescriptor, MTLTextureUsage, MTLVertexDescriptor, MTLVertexFormat, MTLVertexStepFunction, MTLViewport,
-    MTLWinding,
+    MTLBlitCommandEncoder, MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandBufferError,
+    MTLCommandBufferErrorDomain, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCullMode,
+    MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLDrawable, MTLEvent, MTLFunction, MTLGPUFamily,
+    MTLIndexType, MTLLoadAction, MTLOrigin, MTLPipelineOption, MTLPixelFormat, MTLPrimitiveType,
+    MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResource,
+    MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter,
+    MTLSamplerState, MTLScissorRect, MTLSize, MTLStencilDescriptor, MTLStorageMode, MTLStoreAction, MTLTexture,
+    MTLTextureUsage, MTLViewport, MTLWinding,
 };
 use parking_lot::{Condvar, Mutex};
 
+use self::conv::{has_stencil, pixel_format, store_action};
+pub(crate) use self::conv::{
+    map_compare_func, map_cull_mode, map_operation, map_winding_mode, primitive_type, set_color_target,
+    texture_descriptor, texture_format,
+};
+#[cfg(test)]
+use self::reflect::reflected_arguments;
+use self::reflect::{
+    Functions, active_attributes, compile_shader, reflected, reflection_layouts, shader_bindings, vertex_descriptor,
+};
 use crate::custom_layer::{AttachmentFormats, CustomLayerEncoder, CustomLayerPass};
 use crate::readback::{buffer_bytes, encode_region_copy};
-use crate::shaders::shader_source::{compose, first_vertex_buffer};
 use crate::{Device, Id};
 
 /// The entries of a stage's buffer argument table.
@@ -64,15 +72,34 @@ const BUFFER_OFFSET_ALIGNMENT: u32 = 256;
 /// flight: those of the drawables of a `CAMetalLayer`.
 const WINDOWS: usize = 3;
 
+/// Size of each shared-memory page suballocated to small uniform and storage
+/// buffers (covering all `WINDOWS` copies).
+const SHARED_PAGE: usize = 256 << 10;
+
+/// Size of each private-memory page suballocated to small vertex and index
+/// buffers.
+const PRIVATE_PAGE: usize = 1 << 20;
+
+/// Which page pool a suballocated buffer belongs to.
+#[derive(Clone, Copy)]
+enum PageKind {
+    Shared,
+    Private,
+}
+
 /// A buffer, and what the checks read of it.
 struct Buffer {
     buffer: Id<dyn MTLBuffer>,
+    /// Where this buffer starts in `buffer` (0 for dedicated allocations).
+    offset: usize,
     usage: BufferUsage,
     /// The size asked for, rounded up to a multiple of 4.
     size: u64,
     /// The windows of a uniform or storage buffer, which is in shared
     /// memory; other buffers are private.
     windows: Option<BufferWindows>,
+    /// The page pool and slot when suballocated out of a shared page.
+    slot: Option<(PageKind, PageSlot)>,
 }
 
 /// Copies `bytes` into the shared `buffer` at `offset`.
@@ -109,13 +136,15 @@ struct Shader {
 
 /// Where a shader's functions read what they read, and what the checks
 /// read of it.
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct ShaderTable {
-    bindings: Vec<Binding>,
+    bindings: Vec<(Resource, Slot)>,
     reads: Vec<ShaderBinding>,
 }
 
 /// What a shader reads from its bindings.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 enum Resource {
     /// `globalIndex`, set with `setVertexBytes`.
     GlobalIndex,
@@ -125,15 +154,6 @@ enum Resource {
     Texture(TextureSlot),
     /// The sampler of the texture at a slot of the program.
     Sampler(TextureSlot),
-}
-
-/// A resource that a pipeline's shader reads at argument table index
-/// `index` of its vertex stage, its fragment stage or both.
-struct Binding {
-    resource: Resource,
-    index: usize,
-    vertex: bool,
-    fragment: bool,
 }
 
 struct Pipeline {
@@ -147,6 +167,7 @@ struct Pipeline {
 
 /// Where a stage's argument table takes a resource.
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct Slot {
     index: usize,
     vertex: bool,
@@ -161,7 +182,7 @@ struct Bindings {
     textures: Vec<(Slot, Id<dyn MTLTexture>)>,
     samplers: Vec<(Slot, Id<dyn MTLSamplerState>)>,
     /// Where the functions read `globalIndex`.
-    global_index: Vec<Slot>,
+    global_index: Option<Slot>,
     tags: BindingsTags,
 }
 
@@ -169,6 +190,9 @@ struct Bindings {
 struct VertexBuffer {
     index: usize,
     buffer: Id<dyn MTLBuffer>,
+    /// Where the logical buffer starts in `buffer`.
+    base: usize,
+    /// Where the vertex slice starts in the logical buffer.
     offset: usize,
     stride: usize,
     step: VertexStep,
@@ -182,12 +206,12 @@ fn shifted_offset(vb: &VertexBuffer, offsets: DrawOffsets) -> Result<usize, GpuE
         VertexStep::Instance => i64::from(offsets.first_instance),
     };
     if first == 0 {
-        return Ok(vb.offset);
+        return Ok(vb.base + vb.offset);
     }
     i64::try_from(vb.offset)
         .ok()
-        .and_then(|base| i64::try_from(vb.stride).ok()?.checked_mul(first)?.checked_add(base))
-        .and_then(|start| usize::try_from(start).ok())
+        .and_then(|offset| i64::try_from(vb.stride).ok()?.checked_mul(first)?.checked_add(offset))
+        .and_then(|start| usize::try_from(start).ok()?.checked_add(vb.base))
         .ok_or_else(|| GpuError::Unsupported("a draw from a base vertex or instance".to_owned()))
 }
 
@@ -196,6 +220,7 @@ fn shifted_offset(vb: &VertexBuffer, offsets: DrawOffsets) -> Result<usize, GpuE
 struct Geometry {
     vertex_buffers: Vec<VertexBuffer>,
     index_buffer: Id<dyn MTLBuffer>,
+    index_offset: usize,
     tags: GeometryTags,
 }
 
@@ -232,29 +257,78 @@ struct Bound {
     winding: Option<MTLWinding>,
 }
 
-/// A stage's argument tables, by index, with each buffer's offset. Metal's
-/// tables hold at least as many textures and samplers; an index past these
-/// is never recorded, so it's set every time.
-#[derive(Default)]
-struct StageBound {
-    buffers: [Option<(Id<dyn MTLBuffer>, usize)>; MAX_BUFFERS],
-    textures: [Option<(Id<dyn MTLTexture>, usize)>; 31],
-    samplers: [Option<(Id<dyn MTLSamplerState>, usize)>; 16],
+/// What currently occupies one entry of a stage's buffer argument table.
+enum BoundBuffer {
+    Buffer(Id<dyn MTLBuffer>, usize),
+    GlobalIndex(u32),
 }
 
-/// Records `object` at `offset` in `index` of `table`, and returns whether
-/// the table held something else there.
-fn record<O: Message>(
-    table: &mut [Option<(Retained<O>, usize)>],
+/// How a requested buffer binding compares with the slot's current binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BufferBind {
+    Same,
+    OffsetOnly,
+    Changed,
+}
+
+/// A stage's argument tables, by index. Metal's tables hold at least as many
+/// textures and samplers; an index past these is never recorded, so it's set
+/// every time.
+#[derive(Default)]
+struct StageBound {
+    buffers: [Option<BoundBuffer>; MAX_BUFFERS],
+    textures: [Option<Id<dyn MTLTexture>>; 31],
+    samplers: [Option<Id<dyn MTLSamplerState>>; 16],
+}
+
+/// Records `buffer` at `offset` in `index` of `table` and reports whether the
+/// encoder needs a full bind, an offset-only update, or nothing.
+fn record_buffer(
+    table: &mut [Option<BoundBuffer>; MAX_BUFFERS],
     index: usize,
-    object: &Retained<O>,
+    buffer: &Id<dyn MTLBuffer>,
     offset: usize,
-) -> bool {
-    let Some(entry) = table.get_mut(index) else { return true };
-    if entry.as_ref().is_some_and(|(held, at)| Retained::as_ptr(held) == Retained::as_ptr(object) && *at == offset) {
+) -> BufferBind {
+    let Some(entry) = table.get_mut(index) else {
+        return BufferBind::Changed;
+    };
+    match entry {
+        Some(BoundBuffer::Buffer(held, at)) if Retained::as_ptr(held) == Retained::as_ptr(buffer) => {
+            if *at == offset {
+                BufferBind::Same
+            } else {
+                *at = offset;
+                BufferBind::OffsetOnly
+            }
+        }
+        _ => {
+            *entry = Some(BoundBuffer::Buffer(buffer.clone(), offset));
+            BufferBind::Changed
+        }
+    }
+}
+
+/// Records `global_index` bytes in `index` of `table`, returning whether the
+/// slot held something else.
+fn record_global_index(table: &mut [Option<BoundBuffer>; MAX_BUFFERS], index: usize, global_index: u32) -> bool {
+    let Some(entry) = table.get_mut(index) else {
+        return true;
+    };
+    if matches!(entry, Some(BoundBuffer::GlobalIndex(held)) if *held == global_index) {
         return false;
     }
-    *entry = Some((object.clone(), offset));
+    *entry = Some(BoundBuffer::GlobalIndex(global_index));
+    true
+}
+
+/// Records `object` in `index` of `table`, returning whether the table held
+/// something else there.
+fn record_object<O: Message>(table: &mut [Option<Retained<O>>], index: usize, object: &Retained<O>) -> bool {
+    let Some(entry) = table.get_mut(index) else { return true };
+    if entry.as_ref().is_some_and(|held| Retained::as_ptr(held) == Retained::as_ptr(object)) {
+        return false;
+    }
+    *entry = Some(object.clone());
     true
 }
 
@@ -309,6 +383,14 @@ fn encode_uploads(command_buffer: &ProtocolObject<dyn MTLCommandBuffer>, copies:
         }
     }
     blit.endEncoding();
+}
+
+/// Whether `error` is Metal rejecting a command buffer, which it does to one
+/// committed while an iOS app is in the background.
+fn is_rejection(error: &NSError) -> bool {
+    // SAFETY: an immutable string that Metal defines.
+    let domain = unsafe { MTLCommandBufferErrorDomain };
+    error.domain().isEqualToString(domain) && usize::try_from(error.code()) == Ok(MTLCommandBufferError::NotPermitted.0)
 }
 
 /// Whether a committed command buffer has finished, which its completed
@@ -366,8 +448,8 @@ type BeforeCommit = Box<dyn Fn(&ProtocolObject<dyn MTLCommandBuffer>)>;
 /// Draws encode into a render encoder of the frame's command buffer at
 /// once. Uniform and storage buffers are in shared memory, with a window
 /// for each of the last three flushes, which writes reach at once.
-/// Other writes go into staging pages that a command buffer of their own,
-/// committed ahead of the frame's at each flush, copies in. Command
+/// Other writes go into staging pages, which the frame's command buffer
+/// copies in ahead of the next work encoded outside a pass. Command
 /// buffers keep what they use alive, so a destroyed resource goes once the
 /// command buffers that use it do. Each call that encodes commands or
 /// compiles a pipeline drains an autorelease pool of its own.
@@ -379,31 +461,34 @@ pub struct MetalGpu {
     base_vertex_instance: bool,
     buffers: SlotMap<BufferId, Buffer>,
     textures: SlotMap<TextureId, Texture>,
-    samplers: SlotMap<SamplerId, Id<dyn MTLSamplerState>>,
+    samplers: SlotMap<SamplerId, (Id<dyn MTLSamplerState>, bool)>,
     shaders: SlotMap<ShaderId, Shader>,
+    /// The functions of each key whose compile `prepare_shader` started,
+    /// until `create_shader` takes them.
+    prepared: HashMap<ShaderKey, Prepared<Result<Functions, GpuError>>>,
     layout_tags: LayoutTags,
-    depth_stencil_states: HashMap<(DepthState, StencilState, Option<TextureFormat>), Id<dyn MTLDepthStencilState>>,
+    depth_stencil_states: HashMap<(DepthState, StencilState, Option<bool>), Id<dyn MTLDepthStencilState>>,
     pipelines: SlotMap<PipelineId, Pipeline>,
     bindings: SlotMap<BindingsId, Bindings>,
     geometries: SlotMap<GeometryId, Geometry>,
     dependents: Dependents,
-    /// The copies of the writes since the last flush, which the next one
-    /// makes before its passes.
+    /// The copies of the writes that the frame's command buffer doesn't
+    /// make yet.
     uploads: Vec<Upload>,
     /// The memory that `uploads` copy from, by the number of the command
     /// buffer that copies.
     staging: StagingPages<Id<dyn MTLBuffer>>,
+    /// Shared-memory pages suballocated to small uniform and storage buffers.
+    shared_pages: Pages<Id<dyn MTLBuffer>>,
+    /// Private-memory pages suballocated to small vertex and index buffers.
+    private_pages: Pages<Id<dyn MTLBuffer>>,
     /// The windows of uniform and storage buffers across flushes.
     windows: WindowRing,
-    /// The number of flushes that committed a frame's command buffer.
-    frames: u64,
-    /// The number of the last frame's command buffer of each window's
-    /// flushes, by window.
-    window_reads: [u64; WINDOWS],
     /// The command buffer of the passes since the last flush.
     frame: Option<Id<dyn MTLCommandBuffer>>,
     pass: Option<OpenPass>,
-    /// The number of command buffers committed so far.
+    /// The number of command buffers committed so far, one for each flush
+    /// that had work.
     submitted: u64,
     /// The committed command buffers whose completed handlers may not have
     /// run, by their number, oldest first.
@@ -437,7 +522,7 @@ impl MetalGpu {
             max_texture_size: if modern { 16384 } else { 8192 },
             half_float_render_targets: true,
             clip_depth: ClipDepthRange::ZeroToOne,
-            render_target_depth: None,
+            framebuffer_origin: FramebufferOrigin::TopLeft,
             stencil_clear: StencilClearMethod::Draw,
             cpu_rasterizer: false,
             max_line_width: 1.0,
@@ -454,6 +539,7 @@ impl MetalGpu {
             textures: SlotMap::with_key(),
             samplers: SlotMap::with_key(),
             shaders: SlotMap::with_key(),
+            prepared: HashMap::default(),
             layout_tags: LayoutTags::default(),
             depth_stencil_states: HashMap::default(),
             pipelines: SlotMap::with_key(),
@@ -462,9 +548,9 @@ impl MetalGpu {
             dependents: Dependents::default(),
             uploads: Vec::new(),
             staging: StagingPages::default(),
+            shared_pages: Pages::new(SHARED_PAGE),
+            private_pages: Pages::new(PRIVATE_PAGE),
             windows: WindowRing::new(WINDOWS),
-            frames: 0,
-            window_reads: [0; WINDOWS],
             frame: None,
             pass: None,
             submitted: 0,
@@ -541,9 +627,13 @@ impl MetalGpu {
     }
 
     /// Forgets the command buffers whose completed handlers have run, records
-    /// any GPU fault they reported, and frees the staging memory they leave
-    /// that later flushes don't reuse.
+    /// any GPU fault they reported, and frees the staging and page memory they
+    /// leave that later flushes don't reuse.
     fn retire(&mut self) {
+        self.retire_with(true);
+    }
+
+    fn retire_with(&mut self, drop_idle: bool) {
         while self.in_flight.front().is_some_and(|(_, completion)| completion.is_done()) {
             if let Some((_, completion)) = self.in_flight.pop_front()
                 && let Some(error) = completion.take_error()
@@ -552,13 +642,13 @@ impl MetalGpu {
                 self.pending_error.get_or_insert(error);
             }
         }
-        self.staging.trim(self.finished(), drop);
+        let finished = self.finished();
+        self.staging.trim(finished, drop);
+        self.shared_pages.release(finished, drop_idle);
+        self.private_pages.release(finished, drop_idle);
         #[cfg(feature = "bench")]
-        {
-            let finished = self.finished();
-            if let Some(timer) = &mut self.timer {
-                timer.finished(finished);
-            }
+        if let Some(timer) = &mut self.timer {
+            timer.finished(finished);
         }
     }
 
@@ -591,7 +681,7 @@ impl MetalGpu {
     /// offset.
     fn stage(&mut self, data: &[u8]) -> Result<(Id<dyn MTLBuffer>, usize), GpuError> {
         let device = self.device.device();
-        // The next flush's copies are its first command buffer.
+        // The next flush's command buffer copies it.
         let (staging, from) =
             self.staging.take(self.submitted + 1, self.finished(), data.len() as u64, 16, |size| {
                 device
@@ -606,30 +696,39 @@ impl MetalGpu {
     /// recorded reads. Its first call in a flush waits for the flushes that
     /// read the window before, then brings the window up to date.
     fn open_window(&mut self) -> usize {
-        let serial = self.frames + 1;
+        let serial = self.submitted + 1;
         if let Some(window) = self.windows.opened(serial) {
             return window;
         }
-        self.wait_for(self.window_reads[serial as usize % WINDOWS]);
+        self.wait_for(serial.saturating_sub(WINDOWS as u64));
         let buffers = &mut self.buffers;
         self.windows.activate(serial, |id, sync| {
-            if let Some(Buffer { buffer, windows: Some(windows), .. }) = buffers.get_mut(id) {
-                sync.sync(windows, |at, bytes| copy_shared(buffer, at, bytes));
+            if let Some(Buffer { buffer, offset, windows: Some(windows), .. }) = buffers.get_mut(id) {
+                let base = *offset;
+                sync.sync(windows, |at, bytes| copy_shared(buffer, base + at, bytes));
             }
         })
     }
 
-    /// The command buffer of the passes since the last flush, which waits
-    /// for the events the textures they use wait for.
+    /// The command buffer of the work since the last flush, which waits
+    /// for the events the textures it uses wait for. Outside a pass, it
+    /// first makes the copies of the writes it doesn't make yet, so that
+    /// the work encoded next reads them.
     fn frame(&mut self) -> Result<Id<dyn MTLCommandBuffer>, GpuError> {
-        if let Some(frame) = &self.frame {
-            return Ok(frame.clone());
+        let frame = if let Some(frame) = &self.frame {
+            frame.clone()
+        } else {
+            let frame = self.command_buffer("frame")?;
+            for (event, value) in self.waits.drain(..) {
+                frame.encodeWaitForEvent_value(&event, value);
+            }
+            self.frame = Some(frame.clone());
+            frame
+        };
+        if self.pass.is_none() && !self.uploads.is_empty() {
+            encode_uploads(&frame, &self.uploads);
+            self.uploads.clear();
         }
-        let frame = self.command_buffer("frame")?;
-        for (event, value) in self.waits.drain(..) {
-            frame.encodeWaitForEvent_value(&event, value);
-        }
-        self.frame = Some(frame.clone());
         Ok(frame)
     }
 
@@ -653,6 +752,7 @@ impl MetalGpu {
         let completion = Arc::new(Completion::default());
         let handler = RcBlock::new({
             let completion = Arc::clone(&completion);
+            let loss = self.device.loss();
             move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                 let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     // SAFETY: Metal invokes the completed handler with the
@@ -660,10 +760,18 @@ impl MetalGpu {
                     let cb = unsafe { cb.as_ref() };
                     (cb.status() == MTLCommandBufferStatus::Error).then(|| {
                         autoreleasepool(|_| {
-                            cb.error().map_or_else(
+                            let error = cb.error();
+                            let message = error.as_ref().map_or_else(
                                 || "Metal command buffer failed".to_owned(),
                                 |error| error.localizedDescription().to_string(),
-                            )
+                            );
+                            // A rejected command buffer, such as one iOS rejects in
+                            // the background, did none of its uploads, which the
+                            // device's objects then lack.
+                            if error.is_some_and(|error| is_rejection(&error)) {
+                                let _ = loss.set(format!("Metal rejected a command buffer: {message}"));
+                            }
+                            message
                         })
                     })
                 }))
@@ -678,17 +786,12 @@ impl MetalGpu {
         self.in_flight.push_back((self.submitted, completion));
     }
 
-    /// Commits a command buffer of the copies of the writes made so far,
-    /// then the frame's, which signals and presents what the next flush
+    /// Commits the frame's command buffer, which makes the copies of the
+    /// writes made so far and signals and presents what the next flush
     /// does. Call it in an autorelease pool, outside a pass.
     fn commit_frame(&mut self) -> Result<(), GpuError> {
         self.retire();
-        if !self.uploads.is_empty() {
-            let uploads = self.command_buffer("uploads")?;
-            encode_uploads(&uploads, &std::mem::take(&mut self.uploads));
-            self.commit(&uploads);
-        }
-        if self.frame.is_none() && !self.has_sync() {
+        if self.frame.is_none() && self.uploads.is_empty() && !self.has_sync() {
             return Ok(());
         }
         let frame = self.frame()?;
@@ -700,8 +803,6 @@ impl MetalGpu {
             frame.presentDrawable(&drawable);
         }
         self.commit(&frame);
-        self.frames += 1;
-        self.window_reads[self.frames as usize % WINDOWS] = self.submitted;
         #[cfg(feature = "bench")]
         if let Some(timer) = &mut self.timer {
             timer.committed(self.submitted);
@@ -709,10 +810,10 @@ impl MetalGpu {
         Ok(())
     }
 
-    /// Flushes the work recorded so far with what `encode` encodes into the
-    /// frame's command buffer after it, native commands such as an
-    /// overlay's.
-    pub(crate) fn submit_native(
+    /// Encodes `encode` into the frame's command buffer after the work
+    /// recorded so far, for native commands such as an overlay's, without
+    /// committing it yet.
+    pub(crate) fn encode_native(
         &mut self,
         encode: impl FnOnce(&ProtocolObject<dyn MTLCommandBuffer>),
     ) -> Result<(), GpuError> {
@@ -721,7 +822,7 @@ impl MetalGpu {
         }
         autoreleasepool(|_| {
             encode(&*self.frame()?);
-            self.commit_frame()
+            Ok(())
         })
     }
 
@@ -749,7 +850,8 @@ impl MetalGpu {
     /// Gives `shader` its table of what its functions read, if no pipeline
     /// of them has yet, by reflecting a pipeline of one of each of its
     /// attributes in a buffer of its own, drawing into an `Rgba8Unorm`
-    /// attachment.
+    /// attachment. That pipeline is compiled only for its reflection, so
+    /// bindings made after the shader's first pipeline skip it.
     fn reflect(&mut self, shader: ShaderId) -> Result<(), GpuError> {
         let entry = self.shaders.get(shader).ok_or(GpuError::UnknownId("shader"))?;
         if entry.table.is_some() {
@@ -780,14 +882,15 @@ impl MetalGpu {
         stencil: StencilState,
         format: Option<TextureFormat>,
     ) -> Result<Id<dyn MTLDepthStencilState>, GpuError> {
-        if let Some(state) = self.depth_stencil_states.get(&(depth, stencil, format)) {
+        let stencil_key = format.map(TextureFormat::has_stencil);
+        if let Some(state) = self.depth_stencil_states.get(&(depth, stencil, stencil_key)) {
             return Ok(state.clone());
         }
         let descriptor = MTLDepthStencilDescriptor::new();
-        if let Some(format) = format {
+        if let Some(has_stencil) = stencil_key {
             descriptor.setDepthCompareFunction(map_compare_func(depth.compare));
             descriptor.setDepthWriteEnabled(depth.write);
-            if format.has_stencil() {
+            if has_stencil {
                 let face = MTLStencilDescriptor::new();
                 face.setStencilCompareFunction(map_compare_func(stencil.test.func()));
                 face.setReadMask(stencil.test.masked().unwrap_or(u32::MAX));
@@ -804,7 +907,7 @@ impl MetalGpu {
             .device()
             .newDepthStencilStateWithDescriptor(&descriptor)
             .ok_or_else(|| GpuError::Invalid("Metal made no depth-stencil state".to_owned()))?;
-        self.depth_stencil_states.insert((depth, stencil, format), state.clone());
+        self.depth_stencil_states.insert((depth, stencil, stencil_key), state.clone());
         Ok(state)
     }
 
@@ -816,7 +919,7 @@ impl MetalGpu {
             .ok_or_else(|| GpuError::Unsupported(format!("{:?} primitives", state.primitive)))?;
         let depth_stencil = self.depth_stencil_state(state.depth, state.stencil, desc.targets.depth_stencil)?;
         let device = self.device.device().clone();
-        let shader = self.shaders.get(desc.shader).ok_or(GpuError::UnknownId("shader"))?;
+        let shader = self.shaders.require_mut(desc.shader)?;
         let name = shader.program.name;
         let (vertex_descriptor, vertex_buffer_indices) =
             vertex_descriptor(shader.program, shader.active_attributes, desc.vertex_buffers.iter())?;
@@ -837,26 +940,26 @@ impl MetalGpu {
                 descriptor.setStencilAttachmentPixelFormat(pixel_format(format));
             }
         }
-        let mut reflection = None;
-        let pipeline_state = device
-            .newRenderPipelineStateWithDescriptor_options_reflection_error(
-                &descriptor,
-                MTLPipelineOption::BindingInfo,
-                Some(&mut reflection),
-            )
-            .map_err(|error| GpuError::Invalid(format!("{name}: {}", error.localizedDescription())))?;
-        let reflection =
-            reflection.ok_or_else(|| GpuError::Invalid(format!("{name}: Metal gave no pipeline reflection")))?;
-        if shader.table.is_none() {
+        let invalid = |error: Retained<NSError>| GpuError::Invalid(format!("{name}: {}", error.localizedDescription()));
+        let pipeline_state = if shader.table.is_some() {
+            device.newRenderPipelineStateWithDescriptor_error(&descriptor).map_err(invalid)?
+        } else {
+            let mut reflection = None;
+            let pipeline = device
+                .newRenderPipelineStateWithDescriptor_options_reflection_error(
+                    &descriptor,
+                    MTLPipelineOption::BindingInfo,
+                    Some(&mut reflection),
+                )
+                .map_err(invalid)?;
+            let reflection =
+                reflection.ok_or_else(|| GpuError::Invalid(format!("{name}: Metal gave no pipeline reflection")))?;
             let reflected = reflected(&reflection);
-            // Each pipeline of the tests reads as iOS 15 reads it, too.
             #[cfg(test)]
             assert_eq!(reflected_arguments(&reflection), reflected, "{name}'s MTLArguments");
-            let (bindings, reads) = shader_bindings(&reflected, shader.program, &vertex_buffer_indices)?;
-            if let Some(shader) = self.shaders.get_mut(desc.shader) {
-                shader.table = Some(ShaderTable { bindings, reads });
-            }
-        }
+            shader.table = Some(shader_bindings(&reflected, shader.program, &vertex_buffer_indices)?);
+            pipeline
+        };
 
         let CullFaceMode { enabled, side, winding } = state.cull;
         let tags = PipelineTags {
@@ -937,548 +1040,93 @@ impl MetalGpu {
     }
 }
 
-/// The vertex descriptor of `layouts` for the attributes of `program` that
-/// `active` marks by index, and the buffer index each layout's slot binds
-/// at, `None` for a slot without such attributes.
-///
-/// A shader variant that takes a property as a uniform doesn't declare its
-/// attribute, which the layouts still hold. Metal rejects a layout that no
-/// attribute reads, so such a slot gets no layout and binds no buffer.
-///
-/// The slots bind in order from the program's first vertex buffer index
-/// ([`first_vertex_buffer`]), which is past the indexes of the shader's own
-/// buffers. Which attributes a slot holds is the layouts' choice, not the
-/// tables' grouping of them.
-fn vertex_descriptor<'a>(
-    program: &Program,
-    active: u32,
-    layouts: impl ExactSizeIterator<Item = &'a VertexBufferLayout>,
-) -> Result<(Retained<MTLVertexDescriptor>, Vec<Option<usize>>), GpuError> {
-    let descriptor = MTLVertexDescriptor::vertexDescriptor();
-    let name = program.name;
-    let first = first_vertex_buffer(program);
-    let mut buffer_indices: Vec<Option<usize>> = Vec::with_capacity(layouts.len());
-    for (slot, layout) in layouts.enumerate() {
-        let mut attributes = Vec::with_capacity(layout.attributes.len());
-        for attribute in &layout.attributes {
-            let location = attribute.location as usize;
-            if program.attribute_at(location).is_none_or(|(step, _)| step != layout.step) {
-                return Err(GpuError::Invalid(format!("{name} has no {:?} attribute at {location}", layout.step)));
-            }
-            if active & (1 << location) != 0 {
-                attributes.push((attribute, location));
-            }
-        }
-        if attributes.is_empty() {
-            buffer_indices.push(None);
-            continue;
-        }
-        let buffer_index = first.map(|first| first + slot).filter(|&index| index < MAX_BUFFERS).ok_or_else(|| {
-            GpuError::Unsupported(format!("{name}: vertex buffer slot {slot} past Metal's buffer indexes"))
-        })?;
-        for (attribute, location) in attributes {
-            let format = vertex_format(attribute.format);
-            // SAFETY: the shaders' attribute indexes are below Metal's 31,
-            // and the buffer index below MAX_BUFFERS.
-            unsafe {
-                let descriptor = descriptor.attributes().objectAtIndexedSubscript(location);
-                descriptor.setFormat(format);
-                descriptor.setOffset(attribute.offset as usize);
-                descriptor.setBufferIndex(buffer_index);
-            }
-        }
-        // SAFETY: as above.
-        unsafe {
-            let descriptor = descriptor.layouts().objectAtIndexedSubscript(buffer_index);
-            descriptor.setStride(layout.stride as usize);
-            descriptor.setStepFunction(match layout.step {
-                VertexStep::Vertex => MTLVertexStepFunction::PerVertex,
-                VertexStep::Instance => MTLVertexStepFunction::PerInstance,
-            });
-            descriptor.setStepRate(1);
-        }
-        buffer_indices.push(Some(buffer_index));
-    }
-    Ok((descriptor, buffer_indices))
-}
-
-/// The layouts of the pipeline that [`MetalGpu::reflect`] reflects: each
-/// attribute of `program` in a buffer of its own. A stride is a multiple of
-/// 4 bytes, which pre-`Apple5` GPUs (`Apple1`–`Apple4`, A7–A11) require of a
-/// pipeline: they reject the 2 bytes of a `Byte2` attribute, such as the
-/// line programs' `offset_normal`.
-fn reflection_layouts(program: &Program) -> Vec<VertexBufferLayout> {
-    program
-        .locations()
-        .map(|(location, step, attribute)| VertexBufferLayout {
-            stride: attribute.format.stride().next_multiple_of(4) as u32,
-            step,
-            attributes: vec![GpuVertexAttribute { location: location as u32, format: attribute.format, offset: 0 }],
-        })
-        .collect()
-}
-
-/// The attribute indexes that `function`, a vertex function, reads, by bit.
-fn active_attributes(function: &ProtocolObject<dyn MTLFunction>) -> u32 {
-    function.vertexAttributes().map_or(0, |attributes| {
-        attributes
-            .iter()
-            .filter(|attribute| attribute.isActive())
-            .fold(0, |active, attribute| active | 1 << attribute.attributeIndex())
-    })
-}
-
-/// A resource that a pipeline's vertex or fragment function takes, as Metal
-/// reflects it.
-#[derive(Debug, PartialEq, Eq)]
-struct Reflected {
-    vertex: bool,
-    /// Whether the function reads it.
-    used: bool,
-    /// Whether it is an argument of the function, not a buffer of the vertex
-    /// descriptor that its `[[stage_in]]` reads.
-    argument: bool,
-    index: usize,
-    kind: ReflectedKind,
-    /// The size of a buffer's data, 0 for another resource.
-    buffer_size: usize,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReflectedKind {
-    Buffer,
-    Texture,
-    Sampler,
-    Other,
-}
-
-/// What the functions of the pipeline of `reflection` take. Metal reflects
-/// them as `MTLBinding`s from macOS 13 and iOS 16, and before that as the
-/// `MTLArgument`s those replace.
-///
-/// On iOS 16 (outside Xcode's Queue Debugging), `MTLBinding.isUsed` returns
-/// `false` for every binding of every pipeline while `MTLArgument.isActive`
-/// reports the actual usage. When `MTLBinding`s report nothing used, fall
-/// back to `MTLArgument`s rather than binding nothing and faulting the GPU.
-fn reflected(reflection: &MTLRenderPipelineReflection) -> Vec<Reflected> {
-    if !reflection.respondsToSelector(sel!(vertexBindings)) {
-        return reflected_arguments(reflection);
-    }
-    let mut reflected = Vec::new();
-    for (vertex, stage) in [(true, reflection.vertexBindings()), (false, reflection.fragmentBindings())] {
-        for binding in stage.to_vec() {
-            let kind = match binding.r#type() {
-                MTLBindingType::Buffer => ReflectedKind::Buffer,
-                MTLBindingType::Texture => ReflectedKind::Texture,
-                MTLBindingType::Sampler => ReflectedKind::Sampler,
-                _ => ReflectedKind::Other,
-            };
-            let buffer_size = if kind == ReflectedKind::Buffer {
-                // SAFETY: Metal reflects a buffer binding as an
-                // MTLBufferBinding, which ProtocolObject wraps alike.
-                let buffer = unsafe { &*std::ptr::from_ref(&*binding).cast::<ProtocolObject<dyn MTLBufferBinding>>() };
-                buffer.bufferDataSize()
-            } else {
-                0
-            };
-            reflected.push(Reflected {
-                vertex,
-                used: binding.isUsed(),
-                argument: binding.isArgument(),
-                index: binding.index(),
-                kind,
-                buffer_size,
-            });
-        }
-    }
-    if needs_argument_fallback(&reflected) && reflection.respondsToSelector(sel!(vertexArguments)) {
-        return reflected_arguments(reflection);
-    }
-    reflected
-}
-
-/// Whether `reflected` hits the iOS 16 `MTLBinding.isUsed` bug, which marks
-/// every binding unused.
-fn needs_argument_fallback(reflected: &[Reflected]) -> bool {
-    !reflected.is_empty() && reflected.iter().all(|binding| !binding.used)
-}
-
-/// [`reflected`] from the `MTLArgument`s of `reflection`.
-#[expect(deprecated, reason = "MTLBinding needs iOS 16 and its isUsed is broken on iOS 16")]
-fn reflected_arguments(reflection: &MTLRenderPipelineReflection) -> Vec<Reflected> {
-    use objc2_metal::MTLArgumentType;
-
-    let mut reflected = Vec::new();
-    for (vertex, stage) in [(true, reflection.vertexArguments()), (false, reflection.fragmentArguments())] {
-        for argument in stage.iter().flat_map(|arguments| arguments.to_vec()) {
-            let kind = match argument.r#type() {
-                MTLArgumentType::Buffer => ReflectedKind::Buffer,
-                MTLArgumentType::Texture => ReflectedKind::Texture,
-                MTLArgumentType::Sampler => ReflectedKind::Sampler,
-                _ => ReflectedKind::Other,
-            };
-            reflected.push(Reflected {
-                vertex,
-                used: argument.isActive(),
-                // Metal names a buffer of the vertex descriptor
-                // `vertexBuffer.N`, which no MSL identifier can be.
-                argument: !argument.name().to_string().starts_with("vertexBuffer."),
-                index: argument.index(),
-                kind,
-                buffer_size: if kind == ReflectedKind::Buffer { argument.bufferDataSize() } else { 0 },
-            });
-        }
-    }
-    reflected
-}
-
-/// What a pipeline reads by its `reflected` resources, besides its vertex
-/// buffers at `vertex_buffer_indices`: where in its argument tables, and by
-/// the shaders' ids, as the shared checks read it.
-///
-/// Fails for a vertex function that reads a buffer from the indexes the
-/// vertex buffers bind at other than through its attributes: which slot's
-/// buffer it would read depends on the layouts, and no check bounds it.
-fn shader_bindings(
-    reflected: &[Reflected],
-    program: &Program,
-    vertex_buffer_indices: &[Option<usize>],
-) -> Result<(Vec<Binding>, Vec<ShaderBinding>), GpuError> {
-    let name = program.name;
-    let first_vertex_buffer = first_vertex_buffer(program);
-    let mut bindings: Vec<Binding> = Vec::new();
-    let mut reads: Vec<ShaderBinding> = Vec::new();
-    for &Reflected { vertex, used, argument, index, kind, buffer_size } in reflected {
-        if !used {
-            continue;
-        }
-        let texture_id = || match (program.textures.get(index), TextureSlot::try_from(index as u32)) {
-            (Some(texture), Ok(slot)) if !texture.is_unused() => Ok(slot),
-            _ => Err(GpuError::Invalid(format!("{name} reads texture {index}, which it doesn't declare"))),
-        };
-        let resource = match kind {
-            // An argument of the vertex function, not its `[[stage_in]]`.
-            ReflectedKind::Buffer if vertex && argument && first_vertex_buffer.is_some_and(|first| index >= first) => {
-                return Err(GpuError::Invalid(format!(
-                    "{name} reads buffer {index}, where the vertex buffers bind, other than as attributes"
-                )));
-            }
-            ReflectedKind::Buffer if vertex && vertex_buffer_indices.contains(&Some(index)) => continue,
-            ReflectedKind::Buffer if index == GLOBAL_INDEX_ID.index() => Resource::GlobalIndex,
-            ReflectedKind::Buffer => Resource::Buffer(
-                BufferBinding::new(index)
-                    .ok_or_else(|| GpuError::Invalid(format!("{name} reads buffer {index}, which is no buffer id")))?,
-            ),
-            ReflectedKind::Texture => Resource::Texture(texture_id()?),
-            ReflectedKind::Sampler => Resource::Sampler(texture_id()?),
-            ReflectedKind::Other => continue,
-        };
-        let read = match resource {
-            Resource::GlobalIndex => None,
-            Resource::Buffer(id) => Some(ShaderBinding::Buffer { id, min_size: buffer_size as u64 }),
-            Resource::Texture(slot) | Resource::Sampler(slot) => Some(ShaderBinding::Texture { slot }),
-        };
-        if let Some(read) = read {
-            ShaderBinding::merge(&mut reads, read);
-        }
-        match bindings.iter_mut().find(|binding| binding.resource == resource && binding.index == index) {
-            Some(binding) if vertex => binding.vertex = true,
-            Some(binding) => binding.fragment = true,
-            None => bindings.push(Binding { resource, index, vertex, fragment: !vertex }),
-        }
-    }
-    Ok((bindings, reads))
-}
-
-/// A shader's vertex function, and its fragment function, if it has one.
-type Functions = (Id<dyn MTLFunction>, Option<Id<dyn MTLFunction>>);
-
-/// Compiles `source`, with `defines` as preprocessor macros and with fast
-/// math if `fast_math`, and finds its `vertex` function and its `fragment`
-/// one, if named.
-pub(crate) fn compile<'a>(
-    device: &ProtocolObject<dyn MTLDevice>,
-    name: &str,
-    source: &str,
-    vertex: &str,
-    fragment: &str,
-    defines: impl IntoIterator<Item = (&'a str, &'a str)>,
-    fast_math: bool,
-) -> Result<Functions, GpuError> {
-    let (keys, values): (Vec<_>, Vec<_>) = defines
-        .into_iter()
-        .map(|(key, value)| (NSString::from_str(key), Retained::into_super(NSString::from_str(value))))
-        .unzip();
-    let keys: Vec<&NSString> = keys.iter().map(|key| &**key).collect();
-    let defines: Retained<NSDictionary<NSString, NSObject>> = NSDictionary::from_retained_objects(&keys, &values);
-    let options = MTLCompileOptions::new();
-    // SAFETY: the dictionary maps strings to strings, as Metal expects.
-    unsafe { options.setPreprocessorMacros(Some(&defines)) };
-    // Fast math is Metal's default.
-    if !fast_math {
-        #[expect(deprecated, reason = "its replacement, mathMode, needs macOS 15 and iOS 18")]
-        options.setFastMathEnabled(false);
-    }
-    options.setLanguageVersion(MTLLanguageVersion::Version2_4);
-    // Lets the position outputs marked [[invariant]] be computed the same
-    // way in every shader.
-    options.setPreserveInvariance(true);
-
-    let library = device
-        .newLibraryWithSource_options_error(&NSString::from_str(source), Some(&options))
-        .map_err(|error| GpuError::Invalid(format!("{name}: {}", error.localizedDescription())))?;
-    let function = |function: &str| {
-        library
-            .newFunctionWithName(&NSString::from_str(function))
-            .ok_or_else(|| GpuError::Invalid(format!("{name} has no function {function}")))
-    };
-    let vertex = function(vertex)?;
-    let fragment = if fragment.is_empty() { None } else { Some(function(fragment)?) };
-    Ok((vertex, fragment))
-}
-
-/// Sets the color attachment of `descriptor` to `format`, blending with
-/// `blend` (none for [`BlendFunction::Replace`]) and writing the channels of
-/// `mask`.
-pub(crate) fn set_color_target(
-    descriptor: &MTLRenderPipelineDescriptor,
-    format: MTLPixelFormat,
-    blend: BlendFunction,
-    mask: Mask,
-) {
-    // SAFETY: index 0 is in the attachment array's bounds.
-    let color = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
-    let blending = blend != BlendFunction::Replace;
-    let (operation, src_factor, dst_factor) = if blending {
-        (blend_operation(blend.equation()), blend_factor(blend.src_factor()), blend_factor(blend.dst_factor()))
-    } else {
-        (MTLBlendOperation::Add, MTLBlendFactor::One, MTLBlendFactor::One)
-    };
-    color.setPixelFormat(format);
-    color.setBlendingEnabled(blending);
-    color.setRgbBlendOperation(operation);
-    color.setAlphaBlendOperation(operation);
-    color.setSourceRGBBlendFactor(src_factor);
-    color.setSourceAlphaBlendFactor(src_factor);
-    color.setDestinationRGBBlendFactor(dst_factor);
-    color.setDestinationAlphaBlendFactor(dst_factor);
-    let mut write_mask = MTLColorWriteMask::None;
-    for (enabled, bit) in [
-        (mask.r, MTLColorWriteMask::Red),
-        (mask.g, MTLColorWriteMask::Green),
-        (mask.b, MTLColorWriteMask::Blue),
-        (mask.a, MTLColorWriteMask::Alpha),
-    ] {
-        if enabled {
-            write_mask |= bit;
-        }
-    }
-    color.setWriteMask(write_mask);
-}
-
-fn blend_operation(equation: ColorBlendEquationType) -> MTLBlendOperation {
-    match equation {
-        ColorBlendEquationType::Add => MTLBlendOperation::Add,
-        ColorBlendEquationType::Subtract => MTLBlendOperation::Subtract,
-        ColorBlendEquationType::ReverseSubtract => MTLBlendOperation::ReverseSubtract,
-    }
-}
-
-fn blend_factor(factor: ColorBlendFactorType) -> MTLBlendFactor {
-    match factor {
-        ColorBlendFactorType::Zero => MTLBlendFactor::Zero,
-        ColorBlendFactorType::One => MTLBlendFactor::One,
-        ColorBlendFactorType::SrcColor => MTLBlendFactor::SourceColor,
-        ColorBlendFactorType::OneMinusSrcColor => MTLBlendFactor::OneMinusSourceColor,
-        ColorBlendFactorType::SrcAlpha => MTLBlendFactor::SourceAlpha,
-        ColorBlendFactorType::OneMinusSrcAlpha => MTLBlendFactor::OneMinusSourceAlpha,
-        ColorBlendFactorType::DstAlpha => MTLBlendFactor::DestinationAlpha,
-        ColorBlendFactorType::OneMinusDstAlpha => MTLBlendFactor::OneMinusDestinationAlpha,
-        ColorBlendFactorType::DstColor => MTLBlendFactor::DestinationColor,
-        ColorBlendFactorType::OneMinusDstColor => MTLBlendFactor::OneMinusDestinationColor,
-        ColorBlendFactorType::SrcAlphaSaturate => MTLBlendFactor::SourceAlphaSaturated,
-        ColorBlendFactorType::ConstantColor => MTLBlendFactor::BlendColor,
-        ColorBlendFactorType::OneMinusConstantColor => MTLBlendFactor::OneMinusBlendColor,
-        ColorBlendFactorType::ConstantAlpha => MTLBlendFactor::BlendAlpha,
-        ColorBlendFactorType::OneMinusConstantAlpha => MTLBlendFactor::OneMinusBlendAlpha,
-    }
-}
-
-pub(crate) fn map_compare_func(func: CompareFunction) -> MTLCompareFunction {
-    match func {
-        CompareFunction::Never => MTLCompareFunction::Never,
-        CompareFunction::Less => MTLCompareFunction::Less,
-        CompareFunction::Equal => MTLCompareFunction::Equal,
-        CompareFunction::LessEqual => MTLCompareFunction::LessEqual,
-        CompareFunction::Greater => MTLCompareFunction::Greater,
-        CompareFunction::NotEqual => MTLCompareFunction::NotEqual,
-        CompareFunction::GreaterEqual => MTLCompareFunction::GreaterEqual,
-        CompareFunction::Always => MTLCompareFunction::Always,
-    }
-}
-
-pub(crate) fn map_operation(op: StencilOpType) -> MTLStencilOperation {
-    match op {
-        StencilOpType::Zero => MTLStencilOperation::Zero,
-        StencilOpType::Keep => MTLStencilOperation::Keep,
-        StencilOpType::Replace => MTLStencilOperation::Replace,
-        StencilOpType::Increment => MTLStencilOperation::IncrementClamp,
-        StencilOpType::Decrement => MTLStencilOperation::DecrementClamp,
-        StencilOpType::Invert => MTLStencilOperation::Invert,
-        StencilOpType::IncrementWrap => MTLStencilOperation::IncrementWrap,
-        StencilOpType::DecrementWrap => MTLStencilOperation::DecrementWrap,
-    }
-}
-
-pub(crate) fn map_cull_mode(side: CullFaceSideType) -> MTLCullMode {
-    match side {
-        CullFaceSideType::Front => MTLCullMode::Front,
-        CullFaceSideType::Back => MTLCullMode::Back,
-        CullFaceSideType::FrontAndBack => MTLCullMode::None,
-    }
-}
-
-pub(crate) fn map_winding_mode(winding: CullFaceWindingType) -> MTLWinding {
-    match winding {
-        CullFaceWindingType::Clockwise => MTLWinding::Clockwise,
-        CullFaceWindingType::CounterClockwise => MTLWinding::CounterClockwise,
-    }
-}
-
-/// The primitive of `mode`; `None` for the fans and loops Metal lacks.
-pub(crate) fn primitive_type(mode: DrawModeType) -> Option<MTLPrimitiveType> {
-    match mode {
-        DrawModeType::Points => Some(MTLPrimitiveType::Point),
-        DrawModeType::Lines => Some(MTLPrimitiveType::Line),
-        DrawModeType::LineStrip => Some(MTLPrimitiveType::LineStrip),
-        DrawModeType::Triangles => Some(MTLPrimitiveType::Triangle),
-        DrawModeType::TriangleStrip => Some(MTLPrimitiveType::TriangleStrip),
-        DrawModeType::LineLoop | DrawModeType::TriangleFan => None,
-    }
-}
-
-pub(crate) fn vertex_format(kind: AttributeDataType) -> MTLVertexFormat {
-    use AttributeDataType as A;
-    use MTLVertexFormat as F;
-    match kind {
-        A::Byte => F::Char,
-        A::Byte2 => F::Char2,
-        A::Byte3 => F::Char3,
-        A::Byte4 => F::Char4,
-        A::UByte => F::UChar,
-        A::UByte2 => F::UChar2,
-        A::UByte3 => F::UChar3,
-        A::UByte4 => F::UChar4,
-        A::UByte4Normalized => F::UChar4Normalized,
-        A::Short => F::Short,
-        A::Short2 => F::Short2,
-        A::Short3 => F::Short3,
-        A::Short4 => F::Short4,
-        A::UShort => F::UShort,
-        A::UShort2 => F::UShort2,
-        A::UShort3 => F::UShort3,
-        A::UShort4 => F::UShort4,
-        A::Int => F::Int,
-        A::Int2 => F::Int2,
-        A::Int3 => F::Int3,
-        A::Int4 => F::Int4,
-        A::UInt => F::UInt,
-        A::UInt2 => F::UInt2,
-        A::UInt3 => F::UInt3,
-        A::UInt4 => F::UInt4,
-        A::Float => F::Float,
-        A::Float2 => F::Float2,
-        A::Float3 => F::Float3,
-        A::Float4 => F::Float4,
-    }
-}
-
-/// The format of textures of `pixel_format`, `None` for a format the
-/// interface has no name for.
-pub(crate) fn texture_format(pixel_format: MTLPixelFormat) -> Option<TextureFormat> {
-    TextureFormat::ALL.into_iter().find(|&format| self::pixel_format(format) == pixel_format)
-}
-
-/// A descriptor of a 2D texture of `size` pixels, neither of them zero. It's
-/// made with `new`: the factory methods would leave it in the caller's
-/// autorelease pool.
-pub(crate) fn texture_descriptor(format: MTLPixelFormat, size: Size) -> Retained<MTLTextureDescriptor> {
-    let descriptor = MTLTextureDescriptor::new();
-    descriptor.setPixelFormat(format);
-    // SAFETY: the size isn't zero, and a texture past the device's limits
-    // fails to be made.
-    unsafe {
-        descriptor.setWidth(size.width as usize);
-        descriptor.setHeight(size.height as usize);
-    }
-    descriptor
-}
-
-fn pixel_format(format: TextureFormat) -> MTLPixelFormat {
-    match format {
-        TextureFormat::R8Unorm => MTLPixelFormat::R8Unorm,
-        TextureFormat::A8Unorm => MTLPixelFormat::A8Unorm,
-        TextureFormat::R16Float => MTLPixelFormat::R16Float,
-        TextureFormat::R32Float => MTLPixelFormat::R32Float,
-        TextureFormat::Rgba8Unorm => MTLPixelFormat::RGBA8Unorm,
-        TextureFormat::Rgba8UnormSrgb => MTLPixelFormat::RGBA8Unorm_sRGB,
-        TextureFormat::Bgra8Unorm => MTLPixelFormat::BGRA8Unorm,
-        TextureFormat::Bgra8UnormSrgb => MTLPixelFormat::BGRA8Unorm_sRGB,
-        TextureFormat::Rgb10a2Unorm => MTLPixelFormat::RGB10A2Unorm,
-        TextureFormat::Rgba16Float => MTLPixelFormat::RGBA16Float,
-        TextureFormat::Rgba32Float => MTLPixelFormat::RGBA32Float,
-        TextureFormat::Depth32Float => MTLPixelFormat::Depth32Float,
-        // Apple GPUs have no 24-bit depth format.
-        TextureFormat::Depth24PlusStencil8 | TextureFormat::Depth32FloatStencil8 => {
-            MTLPixelFormat::Depth32Float_Stencil8
-        }
-    }
-}
-
-fn store_action(store: StoreOp) -> MTLStoreAction {
-    match store {
-        StoreOp::Store => MTLStoreAction::Store,
-        StoreOp::Discard => MTLStoreAction::DontCare,
-    }
-}
-
-fn has_stencil(format: MTLPixelFormat) -> bool {
-    matches!(
-        format,
-        MTLPixelFormat::Depth32Float_Stencil8
-            | MTLPixelFormat::Depth24Unorm_Stencil8
-            | MTLPixelFormat::Stencil8
-            | MTLPixelFormat::X32_Stencil8
-            | MTLPixelFormat::X24_Stencil8
-    )
-}
-
 impl Gpu for MetalGpu {
     fn caps(&self) -> &Caps {
         &self.caps
     }
 
     fn create_buffer(&mut self, desc: &BufferDesc<'_>) -> Result<BufferId, GpuError> {
-        let size = desc.size.max(4).next_multiple_of(4);
-        let windows = matches!(desc.usage, BufferUsage::Uniform | BufferUsage::Storage)
-            .then(|| self.windows.new_buffer(size, u64::from(BUFFER_OFFSET_ALIGNMENT)));
-        let (length, options) = match &windows {
-            Some(windows) => (windows.stride() as usize * WINDOWS, MTLResourceOptions::StorageModeShared),
-            None => (size as usize, MTLResourceOptions::StorageModePrivate),
-        };
-        let buffer = self
-            .device
-            .device()
-            .newBufferWithLength_options(length, options)
-            .ok_or_else(|| GpuError::Invalid(format!("{}: Metal made no buffer of {length} bytes", desc.label)))?;
-        buffer.setLabel(Some(&NSString::from_str(desc.label)));
-        if windows.is_some() {
+        let too_large = || GpuError::Invalid(format!("{}: buffer of {} bytes is too large", desc.label, desc.size));
+        let size = desc.size.max(4).checked_next_multiple_of(4).ok_or_else(too_large)?;
+        let max_length = self.device.device().maxBufferLength();
+        let (buffer, offset, windows, slot) = if matches!(desc.usage, BufferUsage::Uniform | BufferUsage::Storage) {
+            let stride = size.checked_next_multiple_of(u64::from(BUFFER_OFFSET_ALIGNMENT)).ok_or_else(too_large)?;
+            let length = usize::try_from(stride)
+                .ok()
+                .and_then(|stride| stride.checked_mul(WINDOWS))
+                .filter(|&length| length <= max_length)
+                .ok_or_else(too_large)?;
+            let windows = self.windows.new_buffer(size, u64::from(BUFFER_OFFSET_ALIGNMENT));
+            let (buffer, offset, slot) = if length <= SHARED_PAGE / 4 {
+                if self.shared_pages.has_retired() {
+                    self.retire_with(false);
+                }
+                let device = self.device.device();
+                let (buffer, slot) =
+                    self.shared_pages.allocate(length, BUFFER_OFFSET_ALIGNMENT as usize, |page_size| {
+                        let buffer = device
+                            .newBufferWithLength_options(page_size, MTLResourceOptions::StorageModeShared)
+                            .ok_or_else(|| {
+                                GpuError::Invalid(format!("Metal made no shared buffer page of {page_size} bytes"))
+                            })?;
+                        buffer.setLabel(Some(&NSString::from_str("shared buffer page")));
+                        Ok(buffer)
+                    })?;
+                let offset = slot.range.start;
+                (buffer, offset, Some((PageKind::Shared, slot)))
+            } else {
+                let buffer = self
+                    .device
+                    .device()
+                    .newBufferWithLength_options(length, MTLResourceOptions::StorageModeShared)
+                    .ok_or_else(|| {
+                        GpuError::Invalid(format!("{}: Metal made no buffer of {length} bytes", desc.label))
+                    })?;
+                buffer.setLabel(Some(&NSString::from_str(desc.label)));
+                (buffer, 0, None)
+            };
             // The windows start out holding their zeroed contents.
-            // SAFETY: the buffer is shared, of `length` bytes, which nothing
-            // reads yet.
-            unsafe { std::ptr::write_bytes(buffer.contents().as_ptr().cast::<u8>(), 0, length) };
-        }
-        Ok(self.buffers.insert(Buffer { buffer, usage: desc.usage, size, windows }))
+            // SAFETY: the buffer is shared and `[offset..offset + length]` is
+            // exclusively owned by this allocation (no command buffer in flight
+            // reads it).
+            unsafe { std::ptr::write_bytes(buffer.contents().as_ptr().cast::<u8>().add(offset), 0, length) };
+            (buffer, offset, Some(windows), slot)
+        } else {
+            let length = usize::try_from(size).ok().filter(|&length| length <= max_length).ok_or_else(too_large)?;
+            if length <= PRIVATE_PAGE / 4 {
+                if self.private_pages.has_retired() {
+                    self.retire_with(false);
+                }
+                // A vertex buffer may also bind as a storage buffer for pulled quads.
+                let alignment = match desc.usage {
+                    BufferUsage::Vertex => BUFFER_OFFSET_ALIGNMENT as usize,
+                    _ => 4,
+                };
+                let device = self.device.device();
+                let (buffer, slot) = self.private_pages.allocate(length, alignment, |page_size| {
+                    let buffer = device
+                        .newBufferWithLength_options(page_size, MTLResourceOptions::StorageModePrivate)
+                        .ok_or_else(|| {
+                            GpuError::Invalid(format!("Metal made no private buffer page of {page_size} bytes"))
+                        })?;
+                    buffer.setLabel(Some(&NSString::from_str("private buffer page")));
+                    Ok(buffer)
+                })?;
+                let offset = slot.range.start;
+                (buffer, offset, None, Some((PageKind::Private, slot)))
+            } else {
+                let buffer = self
+                    .device
+                    .device()
+                    .newBufferWithLength_options(length, MTLResourceOptions::StorageModePrivate)
+                    .ok_or_else(|| {
+                        GpuError::Invalid(format!("{}: Metal made no buffer of {length} bytes", desc.label))
+                    })?;
+                buffer.setLabel(Some(&NSString::from_str(desc.label)));
+                (buffer, 0, None, None)
+            }
+        };
+        Ok(self.buffers.insert(Buffer { buffer, offset, usage: desc.usage, size, windows, slot }))
     }
 
     fn write_buffer(&mut self, buffer: BufferId, offset: u64, data: &[u8]) -> Result<(), GpuError> {
@@ -1488,15 +1136,20 @@ impl Gpu for MetalGpu {
         if let Some(windows) = &entry.windows {
             if !windows.matches(offset, data) {
                 let window = self.open_window();
-                let Buffer { buffer: native, windows: Some(windows), .. } = self.buffers.require_mut(buffer)? else {
+                let Buffer { buffer: native, offset: base, windows: Some(windows), .. } =
+                    self.buffers.require_mut(buffer)?
+                else {
                     return Err(GpuError::UnknownId("buffer"));
                 };
-                self.windows.write(buffer, windows, window, offset, data, |at, bytes| copy_shared(native, at, bytes));
+                let base = *base;
+                self.windows
+                    .write(buffer, windows, window, offset, data, |at, bytes| copy_shared(native, base + at, bytes));
             }
         } else if size > 0 {
             let to = entry.buffer.clone();
+            let base = entry.offset;
             let (staging, from) = self.stage(data)?;
-            self.uploads.push(Upload::Buffer { staging, from, to, offset, size });
+            self.uploads.push(Upload::Buffer { staging, from, to, offset: base + offset, size });
         }
         Ok(())
     }
@@ -1589,7 +1242,7 @@ impl Gpu for MetalGpu {
         };
         descriptor.setMinFilter(filter);
         descriptor.setMagFilter(filter);
-        descriptor.setMipFilter(if state.mipmapped {
+        descriptor.setMipFilter(if state.uses_mipmaps() {
             MTLSamplerMipFilter::Linear
         } else {
             MTLSamplerMipFilter::NotMipmapped
@@ -1598,32 +1251,42 @@ impl Gpu for MetalGpu {
         descriptor.setTAddressMode(address_mode(state.wrap_v));
         // Metal takes 1 to 16.
         descriptor.setMaxAnisotropy(usize::from(state.anisotropy().min(16)));
+        if let Some(compare) = state.compare {
+            descriptor.setCompareFunction(map_compare_func(compare));
+        }
         let sampler = self
             .device
             .device()
             .newSamplerStateWithDescriptor(&descriptor)
             .ok_or_else(|| GpuError::Invalid("Metal made no sampler".to_owned()))?;
-        Ok(self.samplers.insert(sampler))
+        Ok(self.samplers.insert((sampler, state.compare.is_some())))
     }
 
     fn create_shader(&mut self, key: &ShaderKey) -> Result<ShaderId, GpuError> {
         let program = key.program();
-        let source =
-            program.sources.msl.ok_or_else(|| GpuError::Unsupported(format!("{} has no MSL", program.name)))?;
-        let text = compose(source, program)?;
-        let (vertex, fragment) = autoreleasepool(|_| {
-            compile(
-                self.device.device(),
-                program.name,
-                &text,
-                source.vertex_main_function,
-                source.fragment_main_function,
-                key.define_values(),
-                source.fast_math,
-            )
-        })?;
+        let prepared = self.prepared.remove(key).and_then(Prepared::take);
+        let (vertex, fragment) = match prepared {
+            Some(functions) => functions?,
+            None => compile_shader(self.device.device(), key)?,
+        };
         let active_attributes = active_attributes(&vertex);
         Ok(self.shaders.insert(Shader { program, vertex, active_attributes, fragment, table: None }))
+    }
+
+    fn prepares_shaders(&self) -> bool {
+        true
+    }
+
+    /// Compiles the MSL of `key` on the job's thread: Metal's compiler
+    /// compiles libraries of several threads at once.
+    /// A compile of `key` that was prepared before and not taken gives way
+    /// to this one: one whose job was dropped would never finish.
+    fn prepare_shader(&mut self, key: &ShaderKey) -> Option<CompileJob> {
+        let device = self.device.device().clone();
+        let job_key = key.clone();
+        let (prepared, job) = Prepared::new(move || compile_shader(&device, &job_key));
+        self.prepared.insert(key.clone(), prepared);
+        Some(job)
     }
 
     fn create_pipeline(&mut self, desc: &PipelineDesc<'_>) -> Result<PipelineId, GpuError> {
@@ -1640,7 +1303,7 @@ impl Gpu for MetalGpu {
             let buffer =
                 |id| self.buffers.get(id).map(|buffer: &Buffer| BufferInfo { usage: buffer.usage, size: buffer.size });
             let texture = |id| self.textures.get(id).map(texture_info);
-            let sampler = |id| self.samplers.contains_key(id);
+            let sampler = |id| self.samplers.get(id).map(|&(_, compare)| SamplerInfo { compare });
             let lookup = Lookup { buffer: &buffer, texture: &texture, sampler: &sampler };
             validation::check_bindings(
                 desc,
@@ -1655,19 +1318,23 @@ impl Gpu for MetalGpu {
             buffers: Vec::new(),
             textures: Vec::new(),
             samplers: Vec::new(),
-            global_index: Vec::new(),
+            global_index: None,
             tags: BindingsTags { shader: desc.shader, elements },
         };
-        for binding in &table.bindings {
-            let slot = Slot { index: binding.index, vertex: binding.vertex, fragment: binding.fragment };
-            match binding.resource {
-                Resource::GlobalIndex => bindings.global_index.push(slot),
+        for &(resource, slot) in &table.bindings {
+            match resource {
+                Resource::GlobalIndex => bindings.global_index = Some(slot),
                 Resource::Buffer(id) => {
                     let BufferRange { buffer, offset, size: _ } =
                         desc.buffer(id).ok_or_else(|| missing(format!("buffer {id}")))?;
                     let buffer = self.buffers.require(buffer)?;
                     let stride = buffer.windows.as_ref().map_or(0, BufferWindows::stride);
-                    bindings.buffers.push((slot, buffer.buffer.clone(), offset as usize, stride as usize));
+                    bindings.buffers.push((
+                        slot,
+                        buffer.buffer.clone(),
+                        buffer.offset + offset as usize,
+                        stride as usize,
+                    ));
                 }
                 Resource::Texture(id) => {
                     let (texture, _) = desc.texture(id).ok_or_else(|| missing(format!("texture {id}")))?;
@@ -1675,7 +1342,7 @@ impl Gpu for MetalGpu {
                 }
                 Resource::Sampler(id) => {
                     let (_, sampler) = desc.texture(id).ok_or_else(|| missing(format!("texture {id}")))?;
-                    let sampler = self.samplers.require(sampler)?;
+                    let (sampler, _) = self.samplers.require(sampler)?;
                     bindings.samplers.push((slot, sampler.clone()));
                 }
             }
@@ -1693,22 +1360,28 @@ impl Gpu for MetalGpu {
         };
         let layouts = desc.vertex_buffers.iter().map(|binding| binding.layout);
         let (_, indices) = vertex_descriptor(program, active_attributes, layouts.clone())?;
-        let native = |id| Ok::<_, GpuError>(self.buffers.require(id)?.buffer.clone());
         let mut vertex_buffers = Vec::with_capacity(desc.vertex_buffers.len());
         for (binding, index) in desc.vertex_buffers.iter().zip(indices) {
             if let Some(index) = index {
+                let vb = self.buffers.require(binding.slice.buffer)?;
                 vertex_buffers.push(VertexBuffer {
                     index,
-                    buffer: native(binding.slice.buffer)?,
+                    buffer: vb.buffer.clone(),
+                    base: vb.offset,
                     offset: binding.slice.offset as usize,
                     stride: binding.layout.stride as usize,
                     step: binding.layout.step,
                 });
             }
         }
-        let index_buffer = native(desc.index_buffer)?;
+        let ib = self.buffers.require(desc.index_buffer)?;
+        let (index_buffer, index_offset) = (ib.buffer.clone(), ib.offset);
         let tags = GeometryTags { layout: self.layout_tags.tag(desc.shader, layouts), ranges };
-        Ok(self.dependents.insert_geometry(&mut self.geometries, desc, Geometry { vertex_buffers, index_buffer, tags }))
+        Ok(self.dependents.insert_geometry(
+            &mut self.geometries,
+            desc,
+            Geometry { vertex_buffers, index_buffer, index_offset, tags },
+        ))
     }
 
     /// Drops this backend's reference: the command buffers that use a
@@ -1716,7 +1389,17 @@ impl Gpu for MetalGpu {
     fn destroy(&mut self, resource: ResourceId) -> Result<(), GpuError> {
         self.dependents.destroy(resource)?;
         match resource {
-            ResourceId::Buffer(id) => drop(self.buffers.remove(id)),
+            ResourceId::Buffer(id) => {
+                if let Some(removed) = self.buffers.remove(id)
+                    && let Some((kind, slot)) = removed.slot
+                {
+                    let after = self.submitted + u64::from(self.frame.is_some() || !self.uploads.is_empty());
+                    match kind {
+                        PageKind::Shared => self.shared_pages.retire(slot, after),
+                        PageKind::Private => self.private_pages.retire(slot, after),
+                    }
+                }
+            }
             ResourceId::Texture(id) => drop(self.textures.remove(id)),
             ResourceId::Sampler(id) => drop(self.samplers.remove(id)),
             ResourceId::Shader(id) => drop(self.shaders.remove(id)),
@@ -1803,59 +1486,75 @@ impl Gpu for MetalGpu {
             for (slot, buffer, offset, stride) in &bindings.buffers {
                 let offset = offset + window * stride;
                 unsafe {
-                    if slot.vertex && record(&mut bound.vertex.buffers, slot.index, buffer, offset) {
-                        encoder.setVertexBuffer_offset_atIndex(Some(buffer), offset, slot.index);
+                    if slot.vertex {
+                        match record_buffer(&mut bound.vertex.buffers, slot.index, buffer, offset) {
+                            BufferBind::Same => {}
+                            BufferBind::OffsetOnly => encoder.setVertexBufferOffset_atIndex(offset, slot.index),
+                            BufferBind::Changed => {
+                                encoder.setVertexBuffer_offset_atIndex(Some(buffer), offset, slot.index);
+                            }
+                        }
                     }
-                    if slot.fragment && record(&mut bound.fragment.buffers, slot.index, buffer, offset) {
-                        encoder.setFragmentBuffer_offset_atIndex(Some(buffer), offset, slot.index);
+                    if slot.fragment {
+                        match record_buffer(&mut bound.fragment.buffers, slot.index, buffer, offset) {
+                            BufferBind::Same => {}
+                            BufferBind::OffsetOnly => encoder.setFragmentBufferOffset_atIndex(offset, slot.index),
+                            BufferBind::Changed => {
+                                encoder.setFragmentBuffer_offset_atIndex(Some(buffer), offset, slot.index);
+                            }
+                        }
                     }
                 }
             }
             for (slot, texture) in &bindings.textures {
                 unsafe {
-                    if slot.vertex && record(&mut bound.vertex.textures, slot.index, texture, 0) {
+                    if slot.vertex && record_object(&mut bound.vertex.textures, slot.index, texture) {
                         encoder.setVertexTexture_atIndex(Some(texture), slot.index);
                     }
-                    if slot.fragment && record(&mut bound.fragment.textures, slot.index, texture, 0) {
+                    if slot.fragment && record_object(&mut bound.fragment.textures, slot.index, texture) {
                         encoder.setFragmentTexture_atIndex(Some(texture), slot.index);
                     }
                 }
             }
             for (slot, sampler) in &bindings.samplers {
                 unsafe {
-                    if slot.vertex && record(&mut bound.vertex.samplers, slot.index, sampler, 0) {
+                    if slot.vertex && record_object(&mut bound.vertex.samplers, slot.index, sampler) {
                         encoder.setVertexSamplerState_atIndex(Some(sampler), slot.index);
                     }
-                    if slot.fragment && record(&mut bound.fragment.samplers, slot.index, sampler, 0) {
+                    if slot.fragment && record_object(&mut bound.fragment.samplers, slot.index, sampler) {
                         encoder.setFragmentSamplerState_atIndex(Some(sampler), slot.index);
                     }
                 }
             }
         }
         let global_changed = open.state.set_global_index(draw.global_index);
-        if bindings_changed || global_changed {
+        if (bindings_changed || global_changed)
+            && let Some(slot) = bindings.global_index
+        {
             let bytes = NonNull::from(&draw.global_index).cast();
             let length = size_of::<u32>();
-            for slot in &bindings.global_index {
-                // SAFETY: `bytes` points at `length` bytes, which Metal
-                // copies.
-                unsafe {
-                    if slot.vertex {
-                        encoder.setVertexBytes_length_atIndex(bytes, length, slot.index);
-                        bound.vertex.buffers[slot.index] = None;
-                    }
-                    if slot.fragment {
-                        encoder.setFragmentBytes_length_atIndex(bytes, length, slot.index);
-                        bound.fragment.buffers[slot.index] = None;
-                    }
+            // SAFETY: `bytes` points at `length` bytes, which Metal
+            // copies.
+            unsafe {
+                if slot.vertex && record_global_index(&mut bound.vertex.buffers, slot.index, draw.global_index) {
+                    encoder.setVertexBytes_length_atIndex(bytes, length, slot.index);
+                }
+                if slot.fragment && record_global_index(&mut bound.fragment.buffers, slot.index, draw.global_index) {
+                    encoder.setFragmentBytes_length_atIndex(bytes, length, slot.index);
                 }
             }
         }
         if open.state.set_geometry((draw.geometry, bind_offsets)) {
             for vb in &geometry.vertex_buffers {
                 let offset = shifted_offset(vb, bind_offsets)?;
-                if record(&mut bound.vertex.buffers, vb.index, &vb.buffer, offset) {
-                    unsafe { encoder.setVertexBuffer_offset_atIndex(Some(&vb.buffer), offset, vb.index) };
+                unsafe {
+                    match record_buffer(&mut bound.vertex.buffers, vb.index, &vb.buffer, offset) {
+                        BufferBind::Same => {}
+                        BufferBind::OffsetOnly => encoder.setVertexBufferOffset_atIndex(offset, vb.index),
+                        BufferBind::Changed => {
+                            encoder.setVertexBuffer_offset_atIndex(Some(&vb.buffer), offset, vb.index);
+                        }
+                    }
                 }
             }
         }
@@ -1889,13 +1588,14 @@ impl Gpu for MetalGpu {
         // Metal draws no wide lines.
         // SAFETY: the draw's checks passed.
         unsafe {
+            let index_offset = geometry.index_offset + draw.first_index as usize * size_of::<u16>();
             if self.base_vertex_instance {
                 encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount_baseVertex_baseInstance(
                     pipeline.primitive,
                     draw.index_count as usize,
                     MTLIndexType::UInt16,
                     &geometry.index_buffer,
-                    draw.first_index as usize * size_of::<u16>(),
+                    index_offset,
                     draw.instance_count as usize,
                     draw.base_vertex as isize,
                     draw.first_instance as usize,
@@ -1906,7 +1606,7 @@ impl Gpu for MetalGpu {
                     draw.index_count as usize,
                     MTLIndexType::UInt16,
                     &geometry.index_buffer,
-                    draw.first_index as usize * size_of::<u16>(),
+                    index_offset,
                     draw.instance_count as usize,
                 );
             }
@@ -1923,14 +1623,14 @@ impl Gpu for MetalGpu {
                 f(&mut CustomLayerEncoder { command_buffer });
                 return Ok(());
             };
+            open.state.forget();
+            open.bound = Bound::default();
             f(&mut CustomLayerPass {
                 encoder: open.encoder.clone(),
                 command_buffer,
                 formats: open.formats,
                 sample_count: 1,
             });
-            open.state.forget();
-            open.bound = Bound::default();
             Ok(())
         })
     }

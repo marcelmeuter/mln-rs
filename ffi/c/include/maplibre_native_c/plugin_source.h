@@ -18,7 +18,6 @@
 #include "completion.h"  // IWYU pragma: export
 #include "delivery.h"    // IWYU pragma: export
 #include "map.h"         // IWYU pragma: export
-#include "projection.h"  // IWYU pragma: export
 #include "registry.h"    // IWYU pragma: export
 #include "style.h"       // IWYU pragma: export
 
@@ -28,21 +27,27 @@ extern "C" {
 
 // NOLINTBEGIN(modernize-use-using,modernize-use-trailing-return-type)
 
+/** A 2D point in a coordinate reference system's planar coordinates. */
+typedef struct mln_crs_point {
+  double x;
+  double y;
+} mln_crs_point;
+
+/**
+ * An axis-aligned rectangle in CRS coordinates (`min.x < max.x`,
+ * `min.y < max.y`, with `y` growing north/up).
+ */
+typedef struct mln_crs_bounds {
+  mln_crs_point min;
+  mln_crs_point max;
+} mln_crs_bounds;
+
 /** What kind of tiles a plugin source supplies. */
 typedef enum mln_plugin_source_kind : uint32_t {
   MLN_PLUGIN_SOURCE_KIND_GEOMETRY = 1,
   MLN_PLUGIN_SOURCE_KIND_RASTER = 2,
   MLN_PLUGIN_SOURCE_KIND_RASTER_DEM = 3,
 } mln_plugin_source_kind;
-
-/**
- * Whether a plugin source counts tile rows from the north (XYZ) or the south
- * (TMS).
- */
-typedef enum mln_plugin_tile_scheme : uint32_t {
-  MLN_PLUGIN_TILE_SCHEME_XYZ = 0,
-  MLN_PLUGIN_TILE_SCHEME_TMS = 1,
-} mln_plugin_tile_scheme;
 
 /** How urgently the map needs a tile. */
 typedef enum mln_plugin_tile_necessity : uint32_t {
@@ -114,6 +119,12 @@ typedef struct mln_plugin_geometry_source_options {
     MLN_BINDING("mask=fields;bit=MLN_PLUGIN_GEOMETRY_SOURCE_OPTION_WRAP");
 } mln_plugin_geometry_source_options;
 
+/** How a raster DEM tile encodes elevation in its colors. */
+typedef enum mln_style_raster_dem_encoding : uint32_t {
+  MLN_STYLE_RASTER_DEM_ENCODING_MAPBOX = 0,
+  MLN_STYLE_RASTER_DEM_ENCODING_TERRARIUM = 1,
+} mln_style_raster_dem_encoding;
+
 /** The fields that mln_plugin_raster_dem_source_options sets. */
 typedef enum MLN_BINDING(
   "kind=bitmask"
@@ -145,6 +156,14 @@ typedef union mln_plugin_source_kind_options {
   mln_plugin_raster_dem_source_options raster_dem
     MLN_BINDING("variant=MLN_PLUGIN_SOURCE_KIND_RASTER_DEM");
 } mln_plugin_source_kind_options;
+
+/**
+ * Whether a tileset counts tile rows from the north (XYZ) or the south (TMS).
+ */
+typedef enum mln_style_tile_scheme : uint32_t {
+  MLN_STYLE_TILE_SCHEME_XYZ = 0,
+  MLN_STYLE_TILE_SCHEME_TMS = 1,
+} mln_style_tile_scheme;
 
 /** The fields that mln_plugin_source_type_options sets. */
 typedef enum MLN_BINDING(
@@ -194,8 +213,8 @@ typedef struct mln_plugin_source_type_options {
    */
   uint32_t tile_size
     MLN_BINDING("mask=fields;bit=MLN_PLUGIN_SOURCE_TYPE_OPTION_TILE_SIZE");
-  /** Default tile row scheme (default MLN_PLUGIN_TILE_SCHEME_XYZ). */
-  mln_plugin_tile_scheme scheme
+  /** Default tile row scheme (default MLN_STYLE_TILE_SCHEME_XYZ). */
+  mln_style_tile_scheme scheme
     MLN_BINDING("mask=fields;bit=MLN_PLUGIN_SOURCE_TYPE_OPTION_SCHEME");
   /** Default geographic bounds covering this source's tiles. */
   mln_lat_lng_bounds bounds
@@ -244,8 +263,8 @@ typedef struct mln_plugin_tile_cancel_info {
  * Asks a plugin source to load a tile.
  *
  * Answer `request` now or later from any thread with
- * mln_tile_request_deliver(). Releasing `request` without an answer fails the
- * tile load.
+ * mln_tile_request_deliver(). Disposing of `request` without an answer fails
+ * the tile load.
  *
  * Lifetimes:
  * `info` and the views it holds stay valid until the callback returns. The
@@ -304,7 +323,7 @@ typedef struct mln_plugin_source_handler {
  * and the library never calls `handler->release_user_data`. Otherwise the
  * library calls `release_user_data` once after the builder (if unbuilt) or
  * every registry, runtime, source, and pending request using this source type
- * has been released.
+ * has been released or disposed of.
  */
 MLN_API mln_status mln_registry_builder_register_source_type(
   mln_registry_builder builder, const mln_plugin_source_type_options* options,
@@ -394,53 +413,48 @@ MLN_API mln_status mln_tile_request_deliver(
   mln_diagnostic* out_diagnostic
 ) MLN_NOEXCEPT;
 
-/**
- * Releases a tile request without answering it, failing the tile load.
- */
-MLN_API void mln_tile_request_release(mln_tile_request request) MLN_NOEXCEPT;
+/** The kind of an mln_source_tile_selection. */
+typedef enum mln_source_tile_selection_kind : uint32_t {
+  /** Every live and cached tile of the source. */
+  MLN_SOURCE_TILE_SELECTION_KIND_ALL = 1,
+  /** One tile, in the source's configured `scheme`. */
+  MLN_SOURCE_TILE_SELECTION_KIND_TILE = 2,
+  /** The tiles that intersect a rectangle of coordinates. */
+  MLN_SOURCE_TILE_SELECTION_KIND_REGION = 3,
+} mln_source_tile_selection_kind;
+
+/** The tile or region of each kind of tile selection that names one. */
+typedef union mln_source_tile_selection_data {
+  mln_canonical_tile_id tile
+    MLN_BINDING("variant=MLN_SOURCE_TILE_SELECTION_KIND_TILE");
+  mln_lat_lng_bounds region
+    MLN_BINDING("variant=MLN_SOURCE_TILE_SELECTION_KIND_REGION");
+} mln_source_tile_selection_data;
+
+/** The tiles of a plugin source, for mln_map_invalidate_source_tiles(). */
+typedef struct mln_source_tile_selection {
+  uint32_t size;
+  mln_source_tile_selection_kind kind MLN_BINDING("required=true");
+  mln_source_tile_selection_data data
+    MLN_BINDING("tag=kind;empty_variant=MLN_SOURCE_TILE_SELECTION_KIND_ALL");
+} mln_source_tile_selection;
 
 /**
- * Makes a plugin source ask for a tile again when the map needs it.
+ * Makes a plugin source load tiles anew.
  *
- * `tile_id` uses the source's configured `scheme`.
+ * MLN_SOURCE_TILE_SELECTION_KIND_ALL clears every live and cached tile of the
+ * source, so they load anew. A tile or region makes the source ask again for
+ * the tiles it selects that the map still needs.
  *
  * Completes with:
  * - MLN_STATUS_NOT_FOUND when the style has no source named `source_id`.
- * - MLN_STATUS_INVALID_ARGUMENT when `tile_id` is out of range or the source
- *   named `source_id` is not a plugin source.
+ * - MLN_STATUS_INVALID_ARGUMENT when the tile is out of range, the region is
+ *   invalid, or the source named `source_id` is not a plugin source.
  */
 MLN_BINDING("execution=command")
-MLN_API mln_status mln_map_invalidate_source_tile(
-  mln_map map, mln_buffer_view source_id, mln_canonical_tile_id tile_id,
-  const mln_completion* completion, mln_diagnostic* out_diagnostic
-) MLN_NOEXCEPT;
-
-/**
- * Makes a plugin source ask again for the tiles intersecting `bounds` that the
- * map still needs.
- *
- * Completes with:
- * - MLN_STATUS_NOT_FOUND when the style has no source named `source_id`.
- * - MLN_STATUS_INVALID_ARGUMENT when `bounds` is invalid or the source named
- *   `source_id` is not a plugin source.
- */
-MLN_BINDING("execution=command")
-MLN_API mln_status mln_map_invalidate_source_region(
-  mln_map map, mln_buffer_view source_id, mln_lat_lng_bounds bounds,
-  const mln_completion* completion, mln_diagnostic* out_diagnostic
-) MLN_NOEXCEPT;
-
-/**
- * Clears all live and cached tiles of a plugin source so they load anew.
- *
- * Completes with:
- * - MLN_STATUS_NOT_FOUND when the style has no source named `source_id`.
- * - MLN_STATUS_INVALID_ARGUMENT when the source named `source_id` is not a
- *   plugin source.
- */
-MLN_BINDING("execution=command")
-MLN_API mln_status mln_map_clear_source_tiles(
-  mln_map map, mln_buffer_view source_id, const mln_completion* completion,
+MLN_API mln_status mln_map_invalidate_source_tiles(
+  mln_map map, mln_buffer_view source_id,
+  const mln_source_tile_selection* tiles, const mln_completion* completion,
   mln_diagnostic* out_diagnostic
 ) MLN_NOEXCEPT;
 

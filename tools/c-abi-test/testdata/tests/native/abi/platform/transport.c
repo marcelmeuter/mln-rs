@@ -115,8 +115,9 @@ static void a_missing_or_invalid_style_file_fails_the_load(void) {
     char url[4096];
     file_url(paths[index], url, sizeof(url));
     mln_test_completion load = mln_test_completion_default(0);
-    MLN_TEST_OK(mln_map_set_style_url(
-      map, mln_buffer_view_from_cstr(url), &load.descriptor, NULL
+    MLN_TEST_OK(mln_map_set_style(
+      map, MLN_TEST_JSON_URL(mln_buffer_view_from_cstr(url)), &load.descriptor,
+      NULL
     ));
     TEST_ASSERT_EQUAL_INT_MESSAGE(
       MLN_STATUS_NATIVE_ERROR, mln_test_completion_finish(&load), url
@@ -129,7 +130,7 @@ static void a_missing_or_invalid_style_file_fails_the_load(void) {
 }
 
 static mln_map create_static_map(mln_runtime runtime) {
-  mln_map_options options = mln_test_map_options();
+  mln_map_create_options options = mln_test_map_options();
   options.initial_extent =
     (mln_logical_extent){.width = 64, .height = 64, .scale_factor = 1.0};
   options.map_mode = MLN_MAP_MODE_STATIC;
@@ -359,7 +360,7 @@ static void a_request_in_flight_does_not_hold_its_map_open(void) {
   mln_runtime runtime = mln_test_create_runtime();
   // The case waits for the map's release itself, so it creates it untracked.
   mln_map map = MLN_HANDLE_NULL;
-  const mln_map_options map_options = mln_test_map_options();
+  const mln_map_create_options map_options = mln_test_map_options();
   MLN_TEST_OK(mln_test_map_create_status(runtime, &map_options, &map));
   MLN_TEST_OK(mln_test_map_set_style_url(map, url));
   TEST_ASSERT_TRUE(

@@ -1,4 +1,6 @@
-# Custom planar CRS projection plugins written solely on `mln_plugin`.
+# Custom planar CRS projection plugins written solely on `mln_plugin`. Their
+# render tests (render-tests/) run through tools/render-test's runner
+# (tests/render_tests.rs).
 [package]
 name = "mln-rs-projections"
 version.workspace = true
@@ -21,6 +23,7 @@ mln_plugin.workspace = true
 approx.workspace = true
 mln_engine.workspace = true
 mln_style.workspace = true
+render_test.workspace = true
 
 [lints]
 workspace = true

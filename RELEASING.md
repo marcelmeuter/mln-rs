@@ -6,14 +6,13 @@ version:
 - **mln-rs**, the package in the repository root. It re-exports the core
   libraries under their crate names: `mln_rs::mln_engine`, `mln_rs::mln_style`,
   `mln_rs::mln_builtins`, and so on. Users depend on this one.
-- **`mln-rs-<name>`**, one package per library under `crates/` and `ffi/` (for
+- **`mln-rs-<name>`**, one package per published library under `crates/` (for
   example `mln-rs-engine` for `mln_engine`, `mln-rs-style` for `mln_style`).
   Their library names are unchanged, so the code still says `mln_engine::`. Most
   exist for mln-rs only.
 
 The `publish = false` packages (the desktop app, the browser build in
-examples/web and ffi/web-shaper, the C API in ffi/c and ffi/plugin-c, and the
-test tools) are not released.
+examples/web, all crates under `ffi/`, and the test/dev tools) are not released.
 
 ## Releasing a version
 
@@ -36,10 +35,10 @@ they all take the largest bump. The pull request lists the packages whose API
 broke.
 
 cargo-semver-checks builds the libraries for Linux, so it doesn't see what only
-other targets build: all of mln-rs-mtl (Apple platforms), mln-rs-runtime's `web`
-module (the browser), and any item behind a `cfg` for another platform. It
-doesn't catch every break either. For a break it misses, set the version by hand
-(below).
+other targets build: all of mln-rs-mtl (Apple platforms), mln-rs-d3d12
+(Windows), mln-rs-engine's `web` module (the browser), and any item behind a
+`cfg` for another platform. It doesn't catch every break either. For a break it
+misses, set the version by hand (below).
 
 To release, merge the pull request. The release workflow then publishes the
 packages, tags the commit `v<version>` and creates a GitHub release with the
@@ -135,8 +134,9 @@ A new library under `crates/` needs:
   (`mln-rs-<name>`), `[lib] name` and the dependencies (as
   `<crate>.workspace = true`). Its tests: a `[[test]]` per integration test, and
   their extra dependencies in `[dev-dependencies]`, in-repo ones by path without
-  a version (`mln_style = { package = "mln-rs-style", path = "../mln_style" }`):
-  Cargo drops those from the published package, so they may form cycles;
+  a version
+  (`mln_style = { package = "mln-rs-style", path = "../../core/style" }`): Cargo
+  drops those from the published package, so they may form cycles;
 - a `README.md`, its page on crates.io: copy one from another library, keep the
   warning that it is an internal crate (with its `mln_rs::<name>` path) and say
   what it holds. Cargo packages it without a `readme` key;

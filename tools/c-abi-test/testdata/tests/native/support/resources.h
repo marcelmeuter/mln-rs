@@ -21,15 +21,15 @@ extern "C" {
 mln_status mln_test_set_resource_provider(
   mln_runtime runtime, const mln_resource_provider* provider
 );
-mln_status mln_test_clear_resource_provider(mln_runtime runtime);
 mln_status mln_test_set_resource_transform(
   mln_runtime runtime, const mln_resource_transform* transform
 );
-mln_status mln_test_clear_resource_transform(mln_runtime runtime);
-mln_status mln_test_set_http_header_transform(
-  mln_runtime runtime, const mln_http_header_transform* transform
+
+// Answers a resource transform request with `url` in place of its own, and no
+// headers.
+mln_status mln_test_transform_request_rewrite(
+  mln_resource_transform_request request, const char* url
 );
-mln_status mln_test_clear_http_header_transform(mln_runtime runtime);
 
 // A runtime whose ambient cache keeps what maps load. A browser runtime without
 // a cache file starts with no ambient cache, so this one gives it a budget.
@@ -65,7 +65,6 @@ typedef struct mln_test_provided_resource {
 typedef struct mln_test_provider_request {
   atomic_bool recorded;
   char requested_url[256];
-  char resolved_url[256];
   uint32_t kind;
   uint32_t usage;
   uint32_t fields;

@@ -1,0 +1,196 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "description": "On Ordnance Survey's National Grid, EPSG:27700, which the runner registers, each corner is rounded 8 m of the projection's own meters along its edges, as on the Mercator map.",
+      "width": 256,
+      "height": 256
+    }
+  },
+  "center": [
+    -1.5,
+    52.0
+  ],
+  "zoom": 12.55,
+  "sources": {
+    "shapes": {
+      "type": "geojson",
+      "data": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {},
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -1.500876443,
+                    52.000089932
+                  ],
+                  [
+                    -1.500146074,
+                    52.000089932
+                  ],
+                  [
+                    -1.500146074,
+                    52.000539592
+                  ],
+                  [
+                    -1.500876443,
+                    52.000539592
+                  ],
+                  [
+                    -1.500876443,
+                    52.000089932
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {},
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -1.499853926,
+                    52.000089932
+                  ],
+                  [
+                    -1.499123557,
+                    52.000089932
+                  ],
+                  [
+                    -1.499123557,
+                    52.000314762
+                  ],
+                  [
+                    -1.499488742,
+                    52.000314762
+                  ],
+                  [
+                    -1.499488742,
+                    52.000539592
+                  ],
+                  [
+                    -1.499853926,
+                    52.000539592
+                  ],
+                  [
+                    -1.499853926,
+                    52.000089932
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {},
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -1.500876443,
+                    51.999460408
+                  ],
+                  [
+                    -1.500146074,
+                    51.999460408
+                  ],
+                  [
+                    -1.500511258,
+                    51.999910068
+                  ],
+                  [
+                    -1.500876443,
+                    51.999460408
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {},
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -1.499853926,
+                    51.999460408
+                  ],
+                  [
+                    -1.499123557,
+                    51.999460408
+                  ],
+                  [
+                    -1.499123557,
+                    51.999910068
+                  ],
+                  [
+                    -1.499853926,
+                    51.999910068
+                  ],
+                  [
+                    -1.499853926,
+                    51.999460408
+                  ]
+                ],
+                [
+                  [
+                    -1.499634815,
+                    51.999595306
+                  ],
+                  [
+                    -1.499634815,
+                    51.99977517
+                  ],
+                  [
+                    -1.499342668,
+                    51.99977517
+                  ],
+                  [
+                    -1.499342668,
+                    51.999595306
+                  ],
+                  [
+                    -1.499634815,
+                    51.999595306
+                  ]
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "white"
+      }
+    },
+    {
+      "id": "fill",
+      "type": "fill",
+      "source": "shapes",
+      "paint": {
+        "fill-color": "#3060c0",
+        "fill-rounded-corner-distance": 8
+      }
+    }
+  ],
+  "projection": {
+    "type": "EPSG:27700"
+  }
+}

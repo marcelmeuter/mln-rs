@@ -21,9 +21,7 @@ use crate::convert::{
 use crate::layer::context::{AbiEvaluatedLayer, AbiView};
 use crate::transport::HostClient;
 
-// ---------------------------------------------------------------------------
 // HitCx
-// ---------------------------------------------------------------------------
 
 pub(crate) struct AbiHitCx {
     host: HostClient,
@@ -259,9 +257,7 @@ impl HitCxBackend for AbiHitCx {
     }
 }
 
-// ---------------------------------------------------------------------------
 // FrameQueryCx
-// ---------------------------------------------------------------------------
 
 pub(crate) struct AbiFrameQueryCxRead {
     host: HostClient,

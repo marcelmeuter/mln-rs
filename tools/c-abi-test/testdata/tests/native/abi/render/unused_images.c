@@ -64,8 +64,8 @@ static void reduce_memory_use(
 ) {
   MLN_TEST_RENDER_AWAIT(
     MLN_STATUS_OK, fixture,
-    mln_render_session_reduce_memory_use(
-      fixture->session, &completion.descriptor, NULL
+    mln_map_reduce_memory_use(
+      fixture->map, &completion.descriptor, NULL
     )
   );
   MLN_TEST_OK(mln_test_render_still_image(fixture, map));
@@ -73,7 +73,7 @@ static void reduce_memory_use(
 
 static void only_images_set_with_keep_unused_survive_when_unused(void) {
   mln_runtime runtime = mln_test_create_runtime();
-  mln_map_options options = mln_test_map_options();
+  mln_map_create_options options = mln_test_map_options();
   options.initial_extent.width = 64;
   options.initial_extent.height = 64;
   options.map_mode = MLN_MAP_MODE_STATIC;

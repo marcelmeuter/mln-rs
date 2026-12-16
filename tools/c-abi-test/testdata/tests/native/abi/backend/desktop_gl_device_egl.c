@@ -65,14 +65,14 @@ static mln_test_render_fixture attach_offscreen_session(
   };
   descriptor.data.offscreen.logical_size =
     (mln_logical_size){.width = extent, .height = extent};
-  mln_render_session_attach_options options = {
-    .size = sizeof(mln_render_session_attach_options)
+  mln_render_attach_options options = {
+    .size = sizeof(mln_render_attach_options)
   };
   options.driver = fixture.driver;
+  fixture.map = map;
   mln_test_completion attach = mln_test_completion_default(0);
-  MLN_TEST_OK(mln_map_attach(
-    map, &descriptor, device, &options, &fixture.session, &attach.descriptor,
-    MLN_TEST_DIAGNOSTIC
+  MLN_TEST_OK(mln_map_attach_target(
+    map, &descriptor, device, &options, &attach.descriptor, MLN_TEST_DIAGNOSTIC
   ));
   MLN_TEST_OK(mln_test_render_fixture_finish_operation(&fixture, &attach));
   mln_test_completion_destroy(&attach);
@@ -80,13 +80,7 @@ static mln_test_render_fixture attach_offscreen_session(
 }
 
 static void detach_offscreen_session(mln_test_render_fixture* fixture) {
-  mln_test_completion detach = mln_test_completion_default(0);
-  MLN_TEST_OK(mln_render_session_detach(
-    fixture->session, &detach.descriptor, MLN_TEST_DIAGNOSTIC
-  ));
-  MLN_TEST_OK(mln_test_render_fixture_finish_operation(fixture, &detach));
-  mln_test_completion_destroy(&detach);
-  MLN_TEST_OK(mln_test_render_session_release(fixture->session));
+  MLN_TEST_OK(mln_test_map_detach_target(fixture->map));
   *fixture = (mln_test_render_fixture){0};
 }
 
@@ -104,7 +98,7 @@ static void renders_a_still_image(bool single_context) {
   static const uint8_t background[4] = {0xff, 0xff, 0xff, 0xff};
   mln_gpu_device device = create_desktop_gl_device(single_context);
   mln_runtime runtime = mln_test_create_runtime();
-  mln_map_options map_options = mln_test_map_options();
+  mln_map_create_options map_options = mln_test_map_options();
   map_options.initial_extent = (mln_logical_extent){
     .width = extent, .height = extent, .scale_factor = 1.0
   };
@@ -122,7 +116,7 @@ static void renders_a_still_image(bool single_context) {
   expect_pixel(pixels, 0, 0, background);
 
   detach_offscreen_session(&fixture);
-  mln_gpu_device_release(device);
+  mln_handle_dispose(device, NULL);
   mln_test_destroy_map(map);
   mln_test_destroy_runtime(runtime);
 }

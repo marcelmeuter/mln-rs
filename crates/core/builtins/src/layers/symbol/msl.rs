@@ -436,7 +436,7 @@ FragmentStage vertex vertexMain(thread const VertexStage vertx [[stage_in]], uin
                                          row, ROW_HALOWIDTH, drawable.halo_width_t);
     const float halo_blur = paint_float(FEATURE_ROWS_ARG, drawable.is_text_prop ? props.text_halo_blur : props.icon_halo_blur,
                                         row, ROW_HALOBLUR, drawable.halo_blur_t);
-    const float EDGE_GAMMA = 0.105 / DEVICE_PIXEL_RATIO;
+    const float EDGE_GAMMA = 0.105 / paintParams.pixel_ratio;
     const bool is_halo = drawable.draws_halo && instance_id == 0;
     const float haloBlurGamma = is_halo ? halo_blur * 1.19 / SDF_PX : 0.0;
     const float gamma_scaled = (haloBlurGamma + EDGE_GAMMA) / (fontScale * drawable.gamma_scale) * position.w;
@@ -490,7 +490,8 @@ half4 fragment fragmentMain(FragmentStage in [[stage_in]] MLN_FRAGMENT_BINDINGS)
     // A halo's inner edge sits a gamma outside the fill's.
     const float fillInnerEdge = (256.0 - 64.0) / 256.0;
     const float innerEdge = in.is_halo ? fillInnerEdge + gammaScaled : fillInnerEdge;
-    const float dist = texture.sample(texture_sampler, atlas_pos(in.tex_origin, in.tex)).a;
+    const float4 texel = texture.sample(texture_sampler, atlas_pos(in.tex_origin, in.tex));
+    const float dist = drawable.is_text_prop ? texel.r : texel.a;
 
     float alpha = smoothstep(innerEdge - gammaScaled, innerEdge + gammaScaled, dist);
     if (in.is_halo) {
@@ -715,7 +716,7 @@ FragmentStage vertex vertexMain(thread const VertexStage vertx [[stage_in]], uin
                                          row, ROW_HALOWIDTH, drawable.halo_width_t);
     const float halo_blur = paint_float(FEATURE_ROWS_ARG, drawable.is_text_prop ? props.text_halo_blur : props.icon_halo_blur,
                                         row, ROW_HALOBLUR, drawable.halo_blur_t);
-    const float EDGE_GAMMA = 0.105 / DEVICE_PIXEL_RATIO;
+    const float EDGE_GAMMA = 0.105 / paintParams.pixel_ratio;
     const bool is_halo = drawable.draws_halo && instance_id == 0;
     const float haloBlurGamma = is_halo ? halo_blur * 1.19 / SDF_PX : 0.0;
     const float gamma_scaled = (haloBlurGamma + EDGE_GAMMA) / (fontScale * drawable.gamma_scale) * position.w;
@@ -776,7 +777,7 @@ half4 fragment fragmentMain(FragmentStage in [[stage_in]] MLN_FRAGMENT_BINDINGS)
     // A halo's inner edge sits a gamma outside the fill's.
     const float fillInnerEdge = (256.0 - 64.0) / 256.0;
     const float innerEdge = in.is_halo ? fillInnerEdge + gammaScaled : fillInnerEdge;
-    const float dist = texture.sample(texture_sampler, pos).a;
+    const float dist = texture.sample(texture_sampler, pos).r;
 
     float alpha = smoothstep(innerEdge - gammaScaled, innerEdge + gammaScaled, dist);
     if (in.is_halo) {

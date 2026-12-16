@@ -222,15 +222,17 @@ static probed_result run_probed(mln_map map, map_command command) {
 static mln_status set_background_style(
   mln_map map, const mln_completion* completion
 ) {
-  return mln_map_set_style_json(
-    map, mln_test_background_style_json, completion, NULL
+  return mln_map_set_style(
+    map, MLN_TEST_JSON_TEXT(mln_test_background_style_json), completion, NULL
   );
 }
 
 static mln_status set_malformed_style(
   mln_map map, const mln_completion* completion
 ) {
-  return mln_map_set_style_json(map, MLN_BUFFER_LITERAL("{"), completion, NULL);
+  return mln_map_set_style(
+    map, MLN_TEST_JSON_TEXT(MLN_BUFFER_LITERAL("{")), completion, NULL
+  );
 }
 
 static mln_status jump_to_zoom_three(
@@ -305,7 +307,7 @@ static void assert_command_events_precede_completion(bool callbacks) {
   // No callback runs once the clear completes, so the reads below are stable.
   if (callbacks) {
     MLN_TEST_AWAIT_OK(
-      mln_runtime_clear_event_handler(runtime, &completion.descriptor, NULL)
+      mln_runtime_set_event_handler(runtime, NULL, &completion.descriptor, NULL)
     );
   }
   assert_recorder_complete();
@@ -387,10 +389,10 @@ static void state_events_follow_a_snapshot_that_includes_them(void) {
   mln_test_configure_events(runtime, (mln_wake){.callback = drain_on_wake});
   recorder_reset(runtime, true);
   // The extent the render fixture attaches with, so the first frame renders.
-  mln_map_options options = mln_test_map_options();
+  mln_map_create_options options = mln_test_map_options();
   options.initial_extent.width = 64;
   options.initial_extent.height = 64;
-  options.fields |= MLN_MAP_OPTION_EVENT_MASK;
+  options.fields |= MLN_MAP_CREATE_OPTION_EVENT_MASK;
   options.event_mask = MLN_RUNTIME_EVENT_FLAG_MAP_CAMERA_DID_CHANGE |
                        MLN_RUNTIME_EVENT_FLAG_MAP_LOADING_FINISHED |
                        MLN_RUNTIME_EVENT_FLAG_MAP_IDLE;
@@ -399,8 +401,9 @@ static void state_events_follow_a_snapshot_that_includes_them(void) {
   mln_test_render_fixture fixture = {0};
   TEST_ASSERT_TRUE(mln_test_render_fixture_create_offscreen(map, &fixture));
 
-  MLN_TEST_AWAIT_OK(mln_map_set_style_json(
-    map, mln_test_background_style_json, &completion.descriptor, NULL
+  MLN_TEST_AWAIT_OK(mln_map_set_style(
+    map, MLN_TEST_JSON_TEXT(mln_test_background_style_json),
+    &completion.descriptor, NULL
   ));
   TEST_ASSERT_TRUE(mln_test_style_render_until(
     &fixture, idle_recorded, NULL, "the map never went idle"

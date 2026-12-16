@@ -24,27 +24,29 @@ use std::rc::Rc;
 
 use mln_gfx::Size;
 use mln_gfx::depth_mode::DepthMode;
-use mln_gfx::gpu::Gpu;
+use mln_gfx::gpu::{CompileJob, DepthState, Gpu, StencilState, TargetFormats};
 use mln_gfx::shaders::bindings::{BufferBinding, PAINT_PARAMS_ID, PROJECTION_ID, PerBlock};
 use mln_gfx::shaders::block::{Block, DrawBlocks, UniformBlock};
 use mln_gfx::shaders::layer_ubo::{GlobalPaintParamsUBO, ProjectionUBO};
 use mln_gfx::shaders::program::{BufferKind, Program, Projection};
 use mln_gfx::stencil_mode::StencilMode;
-use mln_gfx::types::DepthMaskType;
+use mln_gfx::types::{CompareFunction, DepthMaskType};
+use mln_style::collections::VecSet;
 use mln_style::error::Error;
 use mln_style::time::Instant;
 
-use crate::camera::{FrameProjection, View};
+use crate::camera::{FrameTransform, View};
 use crate::draw::after_gpu::AfterGpu;
 use crate::draw::context::Context;
 use crate::draw::identity::SimpleIdentity;
-use crate::draw::objects::{DrawAt, DrawBuffers, Mesh};
+use crate::draw::objects::{DrawAt, DrawBuffers, DrawObjects, Mesh, PipelinePass};
 use crate::draw::target::Target;
 use crate::placement::TestedShape;
-use crate::render::layer_composite::Composite;
+use crate::render::layer_composite::{Composite, LayerComposite};
 use crate::render::light::EvaluatedLight;
-use crate::render::paint_parameters::{Composited, PaintParameters, StencilClear, TransformParameters};
+use crate::render::paint_parameters::{Composited, PaintParameters, TransformParameters};
 use crate::render::pass::{Pass, Passes};
+use crate::render::shadow::FrameShadow;
 use crate::render::terrain::FrameGround;
 use crate::tile::{OverscaledTileID, UnwrappedTileID};
 
@@ -54,7 +56,7 @@ pub(crate) enum DrawsInto {
     /// The map.
     Map,
     /// A drape of a terrain tile, whose shading the terrain's surface adds
-    /// where `lit` ([`SurfaceLight`](crate::render::terrain::SurfaceLight)).
+    /// where `lit` ([`SurfaceShading`](crate::render::terrain::SurfaceShading)).
     Drape { lit: bool },
 }
 
@@ -81,6 +83,10 @@ pub struct LayerFrame<'a> {
     /// The ground that the layers that stand on terrain stand on, where the
     /// frame has terrain and such layers.
     pub ground: Option<Rc<FrameGround>>,
+    /// The frame's directional shadow map and fitted light frustum, where
+    /// shadows are active (`light.shadow-intensity > 0`, at least one layer
+    /// casts shadows, and not in tile or drape mode).
+    pub shadow: Option<Rc<FrameShadow>>,
     /// The frame's time, from the host's clock; `None` in still modes, which
     /// have no clock and show transitions and animations as ended.
     pub time_point: Option<Instant>,
@@ -155,6 +161,24 @@ impl LayerFrame<'_> {
     }
 }
 
+/// One of the depth steps a 2D layer owns; a lower one draws beneath a higher
+/// one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SubLayer {
+    L0,
+    L1,
+    L2,
+}
+
+impl SubLayer {
+    /// The number of depth steps a 2D layer owns.
+    pub(crate) const COUNT: u32 = Self::L2 as u32 + 1;
+
+    pub(crate) const fn step(self) -> u32 {
+        self as u32
+    }
+}
+
 /// How a draw tests and writes depth.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Depth {
@@ -162,7 +186,7 @@ pub enum Depth {
     Off,
     /// It tests the depth of a sub-layer of the layer's depth, and writes it
     /// as `mask` says.
-    Layer { sub_layer: u8, mask: DepthMaskType },
+    Layer { sub_layer: SubLayer, mask: DepthMaskType },
     /// It tests the depth range of 3D geometry, which the 3D draws of all
     /// layers share, and writes it as `mask` says.
     Volume { mask: DepthMaskType },
@@ -195,7 +219,7 @@ impl Draw {
     pub const DEFAULT: Draw = Draw {
         order: 0,
         opaque: false,
-        depth: Depth::Layer { sub_layer: 0, mask: DepthMaskType::ReadOnly },
+        depth: Depth::Layer { sub_layer: SubLayer::L0, mask: DepthMaskType::ReadOnly },
         clip: false,
     };
 
@@ -211,12 +235,27 @@ impl Default for Draw {
     }
 }
 
-/// Parameters for writing a 2D read-only layer's depth into clip-space Z
+/// Parameters for patching 2D layer draws' clip-space Z
 /// (`ProjectionUBO::depth_offset`) during [`Group::upload`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClipLayerDepth {
     pub(crate) depth_range_size: f32,
     pub(crate) current_layer: u32,
+}
+
+/// How [`Group::upload`] patched a draw's `ProjectionUBO::depth_offset` for
+/// non-globe 2D layer depth.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ClipDepthPatch {
+    /// `depth_offset` is untouched; the draw uses a per-layer viewport depth range.
+    #[default]
+    None,
+    /// `depth_offset > 0.0` carries the sublayer depth in clip-space Z with a
+    /// fixed `(0.0, 1.0)` viewport depth range.
+    FixedViewport,
+    /// `depth_offset < 0.0` flattens clip-space Z to 0 while keeping the
+    /// per-layer viewport depth range `(d, d)`.
+    FlatZero,
 }
 
 /// One of a group's draws as the engine draws it. Its uniform values are
@@ -230,9 +269,8 @@ struct GroupDraw {
     passes: Passes,
     depth: Depth,
     clip: bool,
-    /// Whether this draw's `ProjectionUBO::depth_offset` carries its clip-space
-    /// 2D layer depth, allowing a fixed `(0.0, 1.0)` viewport depth range.
-    clip_layer_depth: bool,
+    /// How `ProjectionUBO::depth_offset` was patched by [`Group::upload`].
+    clip_depth_patch: ClipDepthPatch,
 }
 
 /// Where a program's blocks of each draw are in the bytes a draw was pushed
@@ -490,6 +528,13 @@ pub struct Group {
     /// The per-draw projections in drawing order, written to `PROJECTION_ID`
     /// during [`upload`](Self::upload) once the pass's layer depth is known.
     projections: Vec<ProjectionUBO>,
+    /// Whether `projections` changed since the last [`upload`](Self::upload).
+    projections_dirty: bool,
+    /// The `clip_depth` that `PROJECTION_ID` was last uploaded with.
+    uploaded_clip_depth: Option<ClipLayerDepth>,
+    /// Whether `draws` changed since the last [`upload`](Self::upload) and
+    /// needs its meshes uploaded.
+    meshes_dirty: bool,
     /// How the draws composite onto the frame in the translucent pass, as one
     /// surface, after they draw into a texture of their own; `None` where
     /// they draw straight onto the frame.
@@ -497,6 +542,10 @@ pub struct Group {
     /// The tiles whose masks the stencil buffer holds when the draws draw:
     /// none where no draw clips.
     stencil_tiles: Vec<UnwrappedTileID>,
+    /// Where `stencil_tiles` are more than the stencil has values, the runs
+    /// of draws whose tiles the stencil masks at once, in the draws' order;
+    /// empty otherwise.
+    stencil_runs: Vec<StencilRun>,
     /// The draws pushed for the next frame, by the index they were pushed
     /// at, until [`finish`](Self::finish) makes them the frame's.
     pending: Vec<Option<GroupDraw>>,
@@ -513,8 +562,12 @@ impl Default for Group {
             draws: Vec::new(),
             buffers: DrawBuffers::default(),
             projections: Vec::new(),
+            projections_dirty: false,
+            uploaded_clip_depth: None,
+            meshes_dirty: false,
             composite: None,
             stencil_tiles: Vec::new(),
+            stencil_runs: Vec::new(),
             pending: Vec::new(),
             order: Vec::new(),
             pushes: Pushes::default(),
@@ -586,7 +639,7 @@ impl Group {
             passes: draw.passes(),
             depth: draw.depth,
             clip: draw.clip,
-            clip_layer_depth: false,
+            clip_depth_patch: ClipDepthPatch::None,
         }));
         self
     }
@@ -680,7 +733,7 @@ impl Group {
             passes: draw.passes(),
             depth: draw.depth,
             clip: draw.clip,
-            clip_layer_depth: false,
+            clip_depth_patch: ClipDepthPatch::None,
         }));
         Ok(self)
     }
@@ -704,6 +757,9 @@ impl Group {
         self.composite = None;
         self.draws.clear();
         self.projections.clear();
+        self.projections_dirty = false;
+        self.uploaded_clip_depth = None;
+        self.meshes_dirty = false;
         self.clear_pushed();
         self.buffers.sweep();
     }
@@ -732,13 +788,20 @@ impl Group {
         } else {
             self.pushes.write(gpu, context, &self.order, paint_params, &mut self.buffers, &mut self.projections);
         }
-        let Group { draws, pending, order, stencil_tiles, .. } = self;
+        let Group { draws, pending, order, stencil_tiles, stencil_runs, .. } = self;
         draws.clear();
         draws.extend(order.iter().filter_map(|&(_, index)| pending[index].take()));
         stencil_tiles.clear();
+        stencil_runs.clear();
         if draws.iter().any(|draw| draw.clip) {
             stencil_tiles.extend(tiles);
+            if stencil_tiles.len() > PaintParameters::MAX_STENCIL_VALUE as usize {
+                *stencil_runs = StencilRun::of(draws);
+            }
         }
+        self.projections_dirty = !self.projections.is_empty();
+        self.uploaded_clip_depth = None;
+        self.meshes_dirty = !self.draws.is_empty();
         self.buffers.sweep();
         self.clear_pushed();
     }
@@ -770,6 +833,12 @@ impl Group {
         self.composite.filter(|_| !self.draws.is_empty()).map(|composite| (self.id, composite))
     }
 
+    /// Composited groups already draw into an RGBA texture.
+    pub(crate) fn needs_frame_alpha(&self, context: &Context) -> bool {
+        self.composite.is_none()
+            && self.draws.iter().any(|draw| context.mesh(&draw.mesh).is_some_and(DrawObjects::reads_destination_alpha))
+    }
+
     /// The meshes of the draws, in drawing order.
     #[cfg(test)]
     pub(crate) fn meshes(&self) -> impl Iterator<Item = &Mesh> {
@@ -778,35 +847,150 @@ impl Group {
 
     /// Writes the per-draw projections (patching `depth_offset` for draws
     /// eligible for clip-space 2D layer depth) and uploads the meshes of the
-    /// draws, in drawing order.
+    /// draws, in drawing order. Skips work when the group's draws and
+    /// `clip_depth` haven't changed since the previous upload.
     pub(crate) fn upload(&mut self, gpu: &mut dyn Gpu, context: &mut Context, clip_depth: Option<ClipLayerDepth>) {
-        if !self.projections.is_empty() {
+        if !self.projections.is_empty() && (self.projections_dirty || self.uploaded_clip_depth != clip_depth) {
+            let mut changed = self.projections_dirty;
             for (draw, projection) in self.draws.iter_mut().zip(&mut self.projections) {
-                let use_clip = match (clip_depth, draw.depth) {
+                let (patch, target_offset) = match (clip_depth, draw.depth) {
                     (Some(depth), Depth::Layer { sub_layer, mask: DepthMaskType::ReadOnly })
                         if draw.mesh.program().clip_layer_depth =>
                     {
-                        projection.depth_offset =
-                            PaintParameters::sublayer_depth(depth.depth_range_size, depth.current_layer, sub_layer);
-                        true
+                        (
+                            ClipDepthPatch::FixedViewport,
+                            PaintParameters::sublayer_depth(depth.depth_range_size, depth.current_layer, sub_layer),
+                        )
                     }
-                    _ => false,
+                    // A 2D depth-writing layer keeps its per-layer viewport
+                    // depth range `(d, d)` so overlapping geometry within the
+                    // layer never self-z-fights from perspective `z / w`
+                    // rounding, while flattening clip Z to 0 avoids both
+                    // far-plane clipping artifacts on oversized pitched quads
+                    // and Mali Vulkan's minimum viewport depth span (~3.8e-5)
+                    // pushing `z_ndc ≈ 1` draws past the next layer's depth.
+                    (Some(_), Depth::Layer { mask: DepthMaskType::ReadWrite, .. })
+                        if draw.mesh.program().clip_layer_depth =>
+                    {
+                        (ClipDepthPatch::FlatZero, -1.0)
+                    }
+                    _ => (ClipDepthPatch::None, 0.0),
                 };
-                draw.clip_layer_depth = use_clip;
+                if patch != ClipDepthPatch::None {
+                    if projection.depth_offset != target_offset {
+                        projection.depth_offset = target_offset;
+                        changed = true;
+                    }
+                } else if draw.clip_depth_patch != ClipDepthPatch::None {
+                    projection.depth_offset = 0.0;
+                    changed = true;
+                }
+                draw.clip_depth_patch = patch;
             }
-            self.buffers.write_storage(gpu, PROJECTION_ID, bytemuck::cast_slice(&self.projections), context.device());
+            if changed {
+                self.buffers.write_storage(
+                    gpu,
+                    PROJECTION_ID,
+                    bytemuck::cast_slice(&self.projections),
+                    context.device(),
+                );
+            }
+            self.projections_dirty = false;
+            self.uploaded_clip_depth = clip_depth;
         }
+        if self.meshes_dirty {
+            for draw in &self.draws {
+                draw.mesh.upload(gpu, context);
+            }
+            self.meshes_dirty = false;
+        }
+    }
+
+    /// Starts compiling, through `gpu`, the pipelines that the group's draws
+    /// draw with in the map's passes into `targets`, as
+    /// [`render`](Self::render) decides their depth and stencil, those of
+    /// 2D draws testing depth if `layer_depth_test`: the draws take what the
+    /// compiles made ([`DrawObjects::prepare_pipeline`]). A group that
+    /// composites draws into the layer composite's texture instead, and
+    /// composites it onto the pass ([`LayerComposite::prepare_pipeline`]).
+    /// Makes the draws' shaders, and returns the formats the draws draw
+    /// into, which the masks of the tiles they clip to draw into too.
+    ///
+    /// [`LayerComposite::prepare_pipeline`]: crate::render::layer_composite::LayerComposite::prepare_pipeline
+    ///
+    /// [`DrawObjects::prepare_pipeline`]: crate::draw::objects::DrawObjects::prepare_pipeline
+    pub(crate) fn prepare_pipelines(
+        &self,
+        gpu: &mut dyn Gpu,
+        context: &mut Context,
+        layer_composite: &mut LayerComposite,
+        targets: TargetFormats,
+        layer_depth_test: bool,
+        spawn: &mut dyn FnMut(CompileJob),
+    ) -> TargetFormats {
+        if self.draws.is_empty() {
+            return targets;
+        }
+        let targets = if self.composite.is_some() && layer_composite.composites(self.id) {
+            layer_composite.prepare_pipeline(gpu, context, self.id, targets, layer_depth_test, spawn);
+            layer_composite.group_targets(self.id, targets)
+        } else {
+            targets
+        };
+        let tests = |mask| DepthState::from(&DepthMode { func: CompareFunction::LessEqual, mask, range: (0.0, 1.0) });
+        let disabled = StencilState::from(&StencilMode::disabled());
         for draw in &self.draws {
-            draw.mesh.upload(gpu, context);
+            let tile_stencil = if draw.clip && draw.tile.is_some() {
+                StencilState::from(&PaintParameters::clipping_stencil(0))
+            } else {
+                disabled
+            };
+            let (depth, stencil) = match draw.depth {
+                Depth::Layer { mask, .. } if layer_depth_test => (tests(mask), tile_stencil),
+                Depth::Off | Depth::Layer { .. } => (DepthState::from(&DepthMode::disabled()), tile_stencil),
+                Depth::Volume { mask } => {
+                    let stencil =
+                        if draw.clip { StencilState::from(&PaintParameters::volume_stencil(0)) } else { disabled };
+                    (tests(mask), stencil)
+                }
+            };
+            let Some(mut objects) = context.take_mesh(&draw.mesh) else { continue };
+            // A compile that fails here fails again in the draw, which fails
+            // the frame.
+            let pass = PipelinePass { depth, stencil, targets };
+            let _ = objects.prepare_pipeline(gpu, context, pass, draw.ranges.as_ref(), spawn);
+            context.put_mesh(&draw.mesh, objects);
         }
+        targets
+    }
+
+    /// Conservative upper bound on stencil IDs this group can consume across
+    /// the opaque and translucent passes (used to decide whether
+    /// `StencilClearMethod::NewPass` can clear stencil mid-pass).
+    pub(crate) fn stencil_budget(&self) -> usize {
+        if self.draws.is_empty() {
+            return 0;
+        }
+        if !self.stencil_runs.is_empty() {
+            return PaintParameters::MAX_STENCIL_VALUE as usize;
+        }
+        if !self.stencil_tiles.is_empty() {
+            return self.stencil_tiles.len().saturating_mul(2);
+        }
+        if self.draws.iter().any(|draw| matches!(draw.depth, Depth::Volume { .. }) && draw.clip) {
+            return 2;
+        }
+        0
     }
 
     /// Draws the draws of `parameters`' pass into the open pass of `gpu`,
     /// the context's: into the layer composite's texture in the translucent
     /// pass where they composite, and onto the frame otherwise. Where none
-    /// of the pass's draws is 3D, this first draws the masks of the tiles
-    /// that those that clip clip to; 3D draws that clip share one stencil
-    /// value of their own. Returns whether no draw failed.
+    /// of the pass's draws is 3D, this draws the masks of the tiles that
+    /// those that clip clip to: all of them first, or, for more tiles than
+    /// the stencil has values, again before the first draw of each run
+    /// ([`StencilRun`]). 3D draws that clip share one stencil value of their
+    /// own. Returns whether no draw failed.
     pub(crate) fn render(&mut self, gpu: &mut dyn Gpu, parameters: &mut PaintParameters<'_>) -> bool {
         if self.draws.is_empty() || parameters.pass_target().is_none() {
             return true;
@@ -816,12 +1000,18 @@ impl Group {
         // otherwise. Drawn in both, it would cover itself. Each pass decides
         // by the frame's pass, before a composite takes its place.
         let drawn_in = if parameters.opaque_pass_enabled_for_layer() { Pass::Opaque } else { Pass::Translucent };
-        let composited = (self.composite.is_some() && parameters.pass == Pass::Translucent)
-            .then(|| parameters.begin_composited(gpu, self.id))
+        let composited = (self.composite.is_some() && parameters.pass_state.pass == Pass::Translucent)
+            .then(|| {
+                parameters.begin_composited(
+                    gpu,
+                    self.id,
+                    self.stencil_budget() >= PaintParameters::MAX_STENCIL_VALUE as usize,
+                )
+            })
             .flatten();
         let drawing = composited.as_ref().is_none_or(Composited::draws);
         let draws = if drawing { &self.draws[..] } else { &[] };
-        let pass = parameters.pass;
+        let pass = parameters.pass_state.pass;
         let in_pass =
             |draw: &&GroupDraw| draw.passes.contains(pass) && (pass == drawn_in || draw.passes != Passes::ALL);
         let (volume, volume_clips) =
@@ -829,14 +1019,26 @@ impl Group {
                 Depth::Volume { .. } => (true, clips || draw.clip),
                 _ => (volume, clips),
             });
+        let in_runs = !volume && !self.stencil_runs.is_empty();
         let mut volume_stencil = None;
         if volume {
             volume_stencil = volume_clips.then(|| parameters.stencil_mode_for_3d(gpu));
-        } else if drawing && !self.stencil_tiles.is_empty() {
+        } else if drawing && !self.stencil_tiles.is_empty() && !in_runs {
             parameters.render_tile_clipping_masks(gpu, &self.stencil_tiles);
         }
+        let mut masked_run = None;
         let mut drawn = true;
         for (index, draw) in draws.iter().enumerate().filter(|(_, draw)| in_pass(draw)) {
+            if in_runs && draw.clip && draw.tile.is_some() {
+                let run = self.stencil_runs.partition_point(|run| run.first_draw <= index).checked_sub(1);
+                if let Some(at) = run
+                    && masked_run != run
+                    && let Some(run) = self.stencil_runs.get(at)
+                {
+                    parameters.render_tile_clipping_mask_run(gpu, &self.stencil_tiles, &run.tiles);
+                    masked_run = Some(at);
+                }
+            }
             let tile_stencil = || match draw.tile.filter(|_| draw.clip) {
                 Some(tile) => parameters.stencil_mode_for_clipping(&tile.to_unwrapped()),
                 None => StencilMode::disabled(),
@@ -844,7 +1046,7 @@ impl Group {
             let (depth, stencil) = match draw.depth {
                 Depth::Off => (DepthMode::disabled(), tile_stencil()),
                 Depth::Layer { sub_layer, mask } => {
-                    let depth = if draw.clip_layer_depth {
+                    let depth = if draw.clip_depth_patch == ClipDepthPatch::FixedViewport {
                         parameters.depth_mode_for_clip_sublayer(mask)
                     } else {
                         parameters.depth_mode_for_sublayer(sub_layer, mask)
@@ -868,6 +1070,42 @@ impl Group {
             parameters.end_composited(gpu, composited);
         }
         drawn
+    }
+}
+
+/// Draws of a group that clips to more tiles than the stencil has values,
+/// which the stencil masks at once: those from `first_draw` to the next
+/// run's first draw, which clip to at most
+/// [`MAX_STENCIL_VALUE`](PaintParameters::MAX_STENCIL_VALUE) tiles.
+#[derive(Debug, PartialEq, Eq)]
+struct StencilRun {
+    first_draw: usize,
+    tiles: VecSet<UnwrappedTileID>,
+}
+
+impl StencilRun {
+    /// The fewest runs that `draws` split into in their order: each run
+    /// takes draws until the next would add a tile past the stencil's
+    /// values.
+    fn of(draws: &[GroupDraw]) -> Vec<StencilRun> {
+        let tiles = draws.iter().map(|draw| draw.tile.filter(|_| draw.clip).map(OverscaledTileID::to_unwrapped));
+        Self::of_tiles(tiles)
+    }
+
+    /// [`of`](Self::of) the draws that clip to `tiles`, by draw, `None` for
+    /// a draw that doesn't clip to a tile.
+    fn of_tiles(tiles: impl IntoIterator<Item = Option<UnwrappedTileID>>) -> Vec<StencilRun> {
+        let mut runs = Vec::new();
+        let mut run = StencilRun { first_draw: 0, tiles: VecSet::new() };
+        for (index, tile) in tiles.into_iter().enumerate() {
+            let Some(tile) = tile else { continue };
+            if run.tiles.len() == PaintParameters::MAX_STENCIL_VALUE as usize && !run.tiles.contains(&tile) {
+                runs.push(std::mem::replace(&mut run, StencilRun { first_draw: index, tiles: VecSet::new() }));
+            }
+            run.tiles.insert(tile);
+        }
+        runs.push(run);
+        runs
     }
 }
 
@@ -895,7 +1133,7 @@ pub struct Lent<'a> {
     /// The frame.
     pub frame: &'a LayerFrame<'a>,
     /// Where the frame draws the map, and the depth it writes there.
-    pub projection: &'a FrameProjection,
+    pub transform: &'a FrameTransform,
     /// The depth that the frame's 2D layers write at the layer's place in
     /// the layers' order, in a pass; `None` before the passes.
     pub layer_depth: Option<f64>,
@@ -914,6 +1152,10 @@ pub struct Lent<'a> {
 #[derive(Default)]
 pub struct Draws {
     main: Group,
+    /// Draws cast into the frame's depth-only shadow map before the main pass.
+    /// Boxed lazily because most layers and all terrain drapes never cast
+    /// shadows, keeping `Draws` compact in per-drape layer arrays.
+    shadow: Option<Box<Group>>,
     /// The groups of the draws into the layer's targets, each with its
     /// target: the frame's, in the order the layer first pushed into them,
     /// then those of the last frame that the frame hasn't drawn into yet,
@@ -934,6 +1176,13 @@ impl Draws {
     /// and depth.
     pub fn main(&mut self) -> &mut Group {
         &mut self.main
+    }
+
+    /// The group of the frame's shadow-caster draws into the shared depth-only
+    /// shadow map, rendered before the main pass with full `[0, 1]` depth range.
+    /// Shadow draws must not clip or composite.
+    pub fn shadow(&mut self) -> &mut Group {
+        self.shadow.get_or_insert_with(Box::default)
     }
 
     /// The group of the frame's draws into `target`, a target of the
@@ -973,6 +1222,24 @@ impl Draws {
         self.lends[at as usize]
     }
 
+    /// Whether a frame has started these draws.
+    #[must_use]
+    pub(crate) fn is_started(&self) -> bool {
+        self.started
+    }
+
+    /// Whether the draws include any offscreen targets of the layer's own.
+    #[must_use]
+    pub(crate) fn has_targets(&self) -> bool {
+        self.frame_targets > 0
+    }
+
+    /// Whether the draws lend backend commands at any point in the frame.
+    #[must_use]
+    pub(crate) fn lends_any(&self) -> bool {
+        self.lends[0] || self.lends[1]
+    }
+
     /// Starts the draws of a frame the layer has something to draw in: none
     /// yet, and the main group from now on takes its place.
     pub(crate) fn begin(&mut self) {
@@ -985,6 +1252,7 @@ impl Draws {
     pub(crate) fn clear(&mut self) {
         self.reset();
         self.targets.clear();
+        self.shadow = None;
     }
 
     /// Drops the frame's draws and lends.
@@ -995,6 +1263,9 @@ impl Draws {
         self.frame_targets = 0;
         self.lends = [false; 2];
         self.main.clear();
+        if let Some(shadow) = &mut self.shadow {
+            shadow.clear();
+        }
     }
 
     /// See [`Group::finish`], for every group: the draws into the frame's
@@ -1009,6 +1280,13 @@ impl Draws {
         tiles: impl IntoIterator<Item = UnwrappedTileID>,
     ) {
         self.finish_targets(gpu, context, paint_params);
+        if let Some(shadow) = &mut self.shadow {
+            debug_assert!(shadow.composite.is_none(), "shadow draws cannot composite");
+            shadow.finish(gpu, context, paint_params, []);
+            if !shadow.draws() {
+                self.shadow = None;
+            }
+        }
         self.main.finish(gpu, context, paint_params, tiles);
     }
 
@@ -1036,14 +1314,37 @@ impl Draws {
         }
     }
 
+    /// Visits the layer's shadow-caster group if it has shadow draws.
+    pub(crate) fn visit_shadow_group<'a>(&'a self, visit: &mut dyn FnMut(&'a Group)) {
+        if self.started
+            && let Some(shadow) = &self.shadow
+            && shadow.draws()
+        {
+            visit(shadow);
+        }
+    }
+
     /// Uploads the meshes of the groups' draws: those into the frame's
-    /// targets, then the main group's.
+    /// targets, the shadow-caster group, then the main group's.
     pub(crate) fn upload(&mut self, gpu: &mut dyn Gpu, context: &mut Context, clip_depth: Option<ClipLayerDepth>) {
         if self.started {
             for (_, group) in &mut self.targets[..self.frame_targets] {
                 group.upload(gpu, context, None);
             }
+            if let Some(shadow) = &mut self.shadow {
+                shadow.upload(gpu, context, None);
+            }
             self.main.upload(gpu, context, clip_depth);
+        }
+    }
+
+    /// Draws the layer's shadow-caster draws into the open shadow pass.
+    pub(crate) fn render_shadows(&mut self, gpu: &mut dyn Gpu, parameters: &mut PaintParameters<'_>) {
+        if self.started
+            && let Some(shadow) = &mut self.shadow
+            && shadow.draws()
+        {
+            shadow.render(gpu, parameters);
         }
     }
 
@@ -1134,29 +1435,20 @@ impl SingleDraw {
 }
 
 /// What a frame's groups, or a drape's, need of the passes: their number,
-/// which sets the passes' depth range; the masks of the tiles they clip to
-/// and of the tiles that clear the stencil buffer; and the groups drawn as
-/// a whole, each into the layer composite's texture and then onto the
-/// frame.
+/// which sets the passes' depth range; the masks of the tiles they clip to;
+/// and the groups drawn as a whole, each into the layer composite's texture
+/// and then onto the frame.
 #[derive(Default)]
 pub(crate) struct DrawGroups {
     pub(crate) count: usize,
     pub(crate) clip_tiles: Vec<UnwrappedTileID>,
-    /// The tiles whose masks clear the stencil buffer, also in
-    /// `clip_tiles` ([`PaintParameters::stencil_clear_tiles`]).
-    pub(crate) stencil_clear: StencilClear,
     pub(crate) composited: Vec<(SimpleIdentity, Composite)>,
 }
 
 impl DrawGroups {
-    /// The groups that `visit_groups` visits, in drawing order, of passes
-    /// whose stencil the tiles that `stencil_clear_tiles` gives for the
-    /// tiles they clip to clear ([`PaintParameters::stencil_clear_tiles`]).
-    /// Groups of one source clip to the same tiles, which are added once.
-    pub(crate) fn of<'a>(
-        visit_groups: impl FnOnce(&mut dyn FnMut(&'a Group)),
-        stencil_clear_tiles: impl FnOnce(&[UnwrappedTileID]) -> StencilClear,
-    ) -> DrawGroups {
+    /// The groups that `visit_groups` visits, in drawing order. Groups of
+    /// one source clip to the same tiles, which are added once.
+    pub(crate) fn of<'a>(visit_groups: impl FnOnce(&mut dyn FnMut(&'a Group))) -> DrawGroups {
         let mut groups = DrawGroups::default();
         let mut last: Option<&[UnwrappedTileID]> = None;
         visit_groups(&mut |group| {
@@ -1169,20 +1461,11 @@ impl DrawGroups {
             }
             groups.composited.extend(group.composited());
         });
-        groups.stencil_clear = stencil_clear_tiles(&groups.clip_tiles);
-        groups.clip_tiles.extend_from_slice(&groups.stencil_clear);
         if !groups.clip_tiles.is_sorted() {
             groups.clip_tiles.sort_unstable();
         }
         groups.clip_tiles.dedup();
         groups
-    }
-
-    /// The depth range of the passes' 3D draws, from 0, below the depths of
-    /// the groups' 2D draws.
-    #[must_use]
-    pub(crate) fn depth_range_size(&self) -> f32 {
-        depth_range_size(self.count)
     }
 }
 
@@ -1210,8 +1493,10 @@ impl DrawOrder {
     /// Moves `parameters` to the depth of the group after the one it is at.
     pub(crate) fn step(self, parameters: &mut PaintParameters<'_>) {
         match self {
-            DrawOrder::BottomUp => parameters.current_layer = parameters.current_layer.saturating_sub(1),
-            DrawOrder::TopDown => parameters.current_layer += 1,
+            DrawOrder::BottomUp => {
+                parameters.pass_state.current_layer = parameters.pass_state.current_layer.saturating_sub(1);
+            }
+            DrawOrder::TopDown => parameters.pass_state.current_layer += 1,
         }
     }
 }
@@ -1245,6 +1530,7 @@ mod tests {
         instance_attributes: &[],
         textures: &[],
         properties: &[],
+        defines: &[],
         sources: Sources::NONE,
     };
 
@@ -1341,11 +1627,12 @@ mod tests {
         instance_attributes: &[],
         textures: &[],
         properties: &[],
+        defines: &[],
         sources: Sources::NONE,
     };
 
     #[test]
-    fn clip_layer_depth_patches_only_eligible_readonly_draws() {
+    fn clip_layer_depth_patches_eligible_2d_draws() {
         with_context(|gpu, context| {
             let opt_in = test_mesh(context, &TEST_CLIP_DEPTH_PROGRAM);
             let opt_out = test_mesh(context, &TEST_RAW_PROGRAM);
@@ -1354,27 +1641,32 @@ mod tests {
             let depth = ClipLayerDepth { depth_range_size: 0.9, current_layer: 4 };
 
             let mut group = Group::default();
-            // 0: ReadOnly on opt-in program -> uses clip-space layer depth.
+            // 0: ReadOnly on opt-in program -> clip-space layer depth with fixed [0, 1] viewport.
             group.push_at(
                 &opt_in,
                 tile,
                 &proj,
-                Draw { order: 0, depth: Depth::Layer { sub_layer: 2, mask: DepthMaskType::ReadOnly }, ..Draw::DEFAULT },
+                Draw {
+                    order: 0,
+                    depth: Depth::Layer { sub_layer: SubLayer::L2, mask: DepthMaskType::ReadOnly },
+                    ..Draw::DEFAULT
+                },
                 (),
             );
-            // 1: ReadWrite on opt-in program -> keeps viewport depth range (avoids self-z-fighting).
+            // 1: ReadWrite on opt-in program -> keeps viewport depth range (avoids self-z-fighting)
+            //    with negative depth_offset sentinel to flatten clip Z to 0.
             group.push_at(
                 &opt_in,
                 tile,
                 &proj,
                 Draw {
                     order: 1,
-                    depth: Depth::Layer { sub_layer: 1, mask: DepthMaskType::ReadWrite },
+                    depth: Depth::Layer { sub_layer: SubLayer::L1, mask: DepthMaskType::ReadWrite },
                     ..Draw::DEFAULT
                 },
                 (),
             );
-            // 2: ReadOnly on non-opt-in program -> keeps viewport depth range.
+            // 2: ReadOnly on non-opt-in program -> untouched.
             let per_draw = vec![0u8; size_of::<LayerCompositeUBO>()];
             group
                 .push_at_raw(
@@ -1383,7 +1675,7 @@ mod tests {
                     &proj,
                     Draw {
                         order: 2,
-                        depth: Depth::Layer { sub_layer: 0, mask: DepthMaskType::ReadOnly },
+                        depth: Depth::Layer { sub_layer: SubLayer::L0, mask: DepthMaskType::ReadOnly },
                         ..Draw::DEFAULT
                     },
                     &[&per_draw],
@@ -1394,26 +1686,124 @@ mod tests {
             group.finish(gpu, context, None, []);
             group.upload(gpu, context, Some(depth));
 
-            let expected_z = PaintParameters::sublayer_depth(depth.depth_range_size, depth.current_layer, 2);
-            assert!(group.draws[0].clip_layer_depth);
+            let expected_z = PaintParameters::sublayer_depth(depth.depth_range_size, depth.current_layer, SubLayer::L2);
+            assert_eq!(group.draws[0].clip_depth_patch, ClipDepthPatch::FixedViewport);
             assert_eq!(group.projections[0].depth_offset, expected_z);
-            assert!(!group.draws[1].clip_layer_depth);
-            assert_eq!(group.projections[1].depth_offset, 0.0);
-            assert!(!group.draws[2].clip_layer_depth);
+            assert_eq!(group.draws[1].clip_depth_patch, ClipDepthPatch::FlatZero);
+            assert_eq!(group.projections[1].depth_offset, -1.0);
+            assert_eq!(group.draws[2].clip_depth_patch, ClipDepthPatch::None);
             assert_eq!(group.projections[2].depth_offset, 0.0);
 
-            // Without ClipLayerDepth (e.g. globe, horizon, terrain), all draws fall back.
+            // Retained group without a new finish(): changing clip_depth
+            // re-patches depth_offset and resets both ReadOnly and ReadWrite to 0 when disabled.
+            let depth2 = ClipLayerDepth { depth_range_size: 0.9, current_layer: 7 };
+            group.upload(gpu, context, Some(depth2));
+            let expected_z2 =
+                PaintParameters::sublayer_depth(depth2.depth_range_size, depth2.current_layer, SubLayer::L2);
+            assert_eq!(group.draws[0].clip_depth_patch, ClipDepthPatch::FixedViewport);
+            assert_eq!(group.projections[0].depth_offset, expected_z2);
+            assert_eq!(group.draws[1].clip_depth_patch, ClipDepthPatch::FlatZero);
+            assert_eq!(group.projections[1].depth_offset, -1.0);
+
+            group.upload(gpu, context, None);
+            assert_eq!(group.draws[0].clip_depth_patch, ClipDepthPatch::None);
+            assert_eq!(group.projections[0].depth_offset, 0.0);
+            assert_eq!(group.draws[1].clip_depth_patch, ClipDepthPatch::None);
+            assert_eq!(group.projections[1].depth_offset, 0.0);
+
+            // Without ClipLayerDepth (e.g. globe, horizon, terrain), caller-supplied
+            // depth_offset (such as a globe layer offset) stays untouched.
+            let globe_proj = ProjectionUBO { depth_offset: 0.25, ..ProjectionUBO::default() };
             group.push_at(
                 &opt_in,
                 tile,
-                &proj,
-                Draw { order: 0, depth: Depth::Layer { sub_layer: 0, mask: DepthMaskType::ReadOnly }, ..Draw::DEFAULT },
+                &globe_proj,
+                Draw {
+                    order: 0,
+                    depth: Depth::Layer { sub_layer: SubLayer::L0, mask: DepthMaskType::ReadOnly },
+                    ..Draw::DEFAULT
+                },
                 (),
             );
             group.finish(gpu, context, None, []);
             group.upload(gpu, context, None);
-            assert!(!group.draws[0].clip_layer_depth);
-            assert_eq!(group.projections[0].depth_offset, 0.0);
+            assert_eq!(group.draws[0].clip_depth_patch, ClipDepthPatch::None);
+            assert_eq!(group.projections[0].depth_offset, 0.25);
         });
+    }
+
+    #[test]
+    fn sub_layers_of_a_layer_stay_below_the_next_layers() {
+        let range = 0.5;
+        for layer in 0..4 {
+            let depths = [SubLayer::L0, SubLayer::L1, SubLayer::L2]
+                .map(|sub_layer| PaintParameters::sublayer_depth(range, layer, sub_layer));
+            let next = PaintParameters::sublayer_depth(range, layer + 1, SubLayer::L0);
+            assert!(depths[0] < depths[1] && depths[1] < depths[2] && depths[2] < next, "layer {layer}: {depths:?}");
+        }
+    }
+
+    #[test]
+    fn horizon_depth_layout_keeps_sublayer_intervals_disjoint() {
+        use crate::render::paint_parameters::LayerDepthLayout;
+
+        for groups in [1usize, 8, 60, 300] {
+            let layout = LayerDepthLayout::for_groups(groups, true);
+            assert!(layout.range_size >= 0.74 && layout.range_size < 1.0, "groups={groups}: {layout:?}");
+            assert!(layout.span > 0.0 && layout.span < layout.step, "groups={groups}: {layout:?}");
+
+            // Topmost 2D sub-layer interval stays strictly behind 3D volumes `[0, range_size]`.
+            let top_hi = layout.sublayer_depth(0, SubLayer::L0);
+            assert!(top_hi - layout.span > layout.range_size, "groups={groups}");
+
+            // Every consecutive sub-layer interval `[d - span, d]` is strictly disjoint.
+            let mut prev_hi = layout.range_size;
+            for layer in 0..groups as u32 {
+                for sub_layer in [SubLayer::L0, SubLayer::L1, SubLayer::L2] {
+                    let hi = layout.sublayer_depth(layer, sub_layer);
+                    let lo = hi - layout.span;
+                    assert!(
+                        prev_hi < lo && lo < hi && hi < 1.0,
+                        "groups={groups} layer={layer}: {prev_hi}..{lo}..{hi}"
+                    );
+                    prev_hi = hi;
+                }
+            }
+
+            // Sky sits behind the bottommost map layer and clamps cleanly at 1.0.
+            let sky_hi = layout.sublayer_depth(groups as u32 + 1, SubLayer::L0);
+            assert!(sky_hi - layout.span > prev_hi, "groups={groups}");
+            assert!((sky_hi - 1.0).abs() <= 1e-6, "groups={groups} sky_hi={sky_hi}");
+        }
+    }
+
+    /// The first draw and the number of tiles of each run of draws that
+    /// clip, one after another, to the tiles at `xs` on zoom 9's first row.
+    fn runs_of_tiles(xs: impl IntoIterator<Item = i64>) -> Vec<(usize, usize)> {
+        let tiles = xs.into_iter().map(|x| Some(UnwrappedTileID::new(9, x, 0)));
+        StencilRun::of_tiles(tiles).iter().map(|run| (run.first_draw, run.tiles.len())).collect()
+    }
+
+    #[test]
+    fn stencil_runs_split_only_where_a_tile_would_pass_the_stencils_values() {
+        assert_eq!(runs_of_tiles(0..255), [(0, 255)]);
+        assert_eq!(runs_of_tiles(0..362), [(0, 255), (255, 107)]);
+    }
+
+    #[test]
+    fn stencil_runs_keep_a_draw_in_the_run_that_masks_its_tile() {
+        // Fills of 300 tiles and then their outlines: three runs, where
+        // masks of 255 tiles at a time in the tiles' order would take four.
+        assert_eq!(runs_of_tiles((0..300).chain(0..300)), [(0, 255), (255, 255), (510, 90)]);
+        // Draws that alternate between tiles far apart in the tiles' order.
+        assert_eq!(runs_of_tiles((0..200).flat_map(|x| [x, x + 200])), [(0, 255), (255, 145)]);
+    }
+
+    #[test]
+    fn stencil_runs_skip_draws_that_dont_clip() {
+        let tiles = (0..300).map(|x| (x % 2 == 0).then_some(UnwrappedTileID::new(9, x, 0)));
+        let runs = StencilRun::of_tiles(tiles);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].tiles.len(), 150);
     }
 }

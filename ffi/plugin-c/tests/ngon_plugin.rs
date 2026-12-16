@@ -3,16 +3,14 @@
 //! directly (`tile_worker_codec = 0`) and across the tile-worker wire codec
 //! (`tile_worker_codec = 2`).
 
-mod common;
-
 use std::path::Path;
 
-use common::RegistryBuilder;
 use mln_ngon::NgonPlugin;
 
+use crate::common::RegistryBuilder;
+
 fn run_ngon_render_suite(tile_worker_codec: usize) {
-    let mut builder = RegistryBuilder::new().expect("registry builder");
-    builder.register_builtins().expect("register builtins");
+    let mut builder = RegistryBuilder::with_builtins().expect("registry builder");
     builder.register_layer(NgonPlugin::new()).expect("register ngon plugin");
     let registry = builder.build().expect("build registry");
     let extracted = maplibre_native_c::extract_registry(registry.raw()).expect("resolve registry handle");

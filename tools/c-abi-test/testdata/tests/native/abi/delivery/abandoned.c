@@ -4,24 +4,6 @@
 #include "support/resources.h"
 #include "support/test_support.h"
 
-// Set on the thread that runs a case, which is the only one that releases.
-static MLN_TEST_THREAD_LOCAL bool on_case_thread;
-static atomic_int off_thread_reports;
-
-static void record_abandoned(void* user_data) {
-  if (!on_case_thread) {
-    atomic_fetch_add(&off_thread_reports, 1);
-    return;
-  }
-  mln_test_record_call('a', user_data, MLN_STATUS_OK, 0);
-}
-
-static void start_case(void) {
-  mln_test_calls_reset();
-  atomic_store(&off_thread_reports, 0);
-  on_case_thread = true;
-}
-
 static void record_transform(
   void* user_data, mln_resource_kind kind, mln_buffer_view url,
   mln_resource_transform_request request
@@ -85,16 +67,19 @@ static void dispatch_until_released(mln_delivery_queue queue, void* user_data) {
 }
 
 static void release_reports_each_abandoned_user_data_once(void) {
-  start_case();
-  static char live, retired, queued_release, delivered, pending, unreleased;
+  mln_test_calls_reset();
+  atomic_int live = 0, retired = 0, queued_release = 0;
+  atomic_int delivered = 0, pending = 0, unreleased = 0;
   mln_test_delivery_queue queue;
-  mln_test_delivery_queue_create_abandoning(&queue, record_abandoned);
+  mln_test_delivery_queue_create_abandoning(
+    &queue, mln_test_delivery_count_abandoned
+  );
   mln_runtime runtime = mln_test_create_runtime();
   mln_map map = mln_test_create_map(runtime);
 
   const mln_resource_transform first = queued_transform(queue.handle, &retired);
   MLN_TEST_OK(mln_test_set_resource_transform(runtime, &first));
-  MLN_TEST_OK(mln_test_clear_resource_transform(runtime));
+  MLN_TEST_OK(mln_test_set_resource_transform(runtime, NULL));
   dispatch_until_released(queue.handle, &retired);
 
   // The queue is empty, so the request's push wakes it.
@@ -113,11 +98,11 @@ static void release_reports_each_abandoned_user_data_once(void) {
   const mln_resource_transform second =
     queued_transform(queue.handle, &queued_release);
   MLN_TEST_OK(mln_test_set_resource_transform(runtime, &second));
-  MLN_TEST_OK(mln_test_clear_resource_transform(runtime));
+  MLN_TEST_OK(mln_test_set_resource_transform(runtime, NULL));
 
   const mln_completion completion =
     mln_test_queue_completion(queue.handle, &delivered);
-  MLN_TEST_OK(mln_map_cancel_camera_transitions(map, &completion, NULL));
+  MLN_TEST_OK(mln_map_cancel_camera_transitions(map, NULL, &completion, NULL));
   MLN_TEST_OK(mln_test_map_fence(map));
 
   const mln_runtime_event_handler handler = {
@@ -141,25 +126,30 @@ static void release_reports_each_abandoned_user_data_once(void) {
 
   const size_t before = mln_test_calls.count;
   mln_test_delivery_queue_release(&queue);
-  TEST_ASSERT_EQUAL_size_t(before + 4, mln_test_calls.count);
-  TEST_ASSERT_EQUAL_size_t(1, mln_test_count_calls('a', &live));
-  TEST_ASSERT_EQUAL_size_t(1, mln_test_count_calls('a', &queued_release));
-  TEST_ASSERT_EQUAL_size_t(1, mln_test_count_calls('a', &delivered));
-  TEST_ASSERT_EQUAL_size_t(1, mln_test_count_calls('a', &pending));
-
+  const int while_parked = atomic_load(&pending);
   mln_test_gate_release(&gate);
+  TEST_ASSERT_EQUAL_INT(0, while_parked);
   MLN_TEST_OK(mln_test_map_fence(parking));
-  MLN_TEST_OK(mln_test_clear_resource_provider(runtime));
-  MLN_TEST_OK(mln_runtime_clear_event_handler(runtime, NULL, NULL));
+  MLN_TEST_OK(mln_test_set_resource_provider(runtime, NULL));
+  MLN_TEST_OK(mln_runtime_set_event_handler(runtime, NULL, NULL, NULL));
   mln_test_destroy_map(parking);
   mln_test_destroy_map(map);
   mln_test_destroy_runtime(runtime);
 
-  TEST_ASSERT_EQUAL_size_t(before + 4, mln_test_calls.count);
-  TEST_ASSERT_EQUAL_size_t(0, mln_test_count_calls('a', &retired));
+  TEST_ASSERT_TRUE(mln_test_wait_for_count(&live, 1));
+  TEST_ASSERT_TRUE(mln_test_wait_for_count(&pending, 1));
+  TEST_ASSERT_EQUAL_INT(1, atomic_load(&live));
+  TEST_ASSERT_EQUAL_INT(1, atomic_load(&queued_release));
+  TEST_ASSERT_EQUAL_INT(1, atomic_load(&delivered));
+  TEST_ASSERT_EQUAL_INT(1, atomic_load(&pending));
+  TEST_ASSERT_EQUAL_INT(0, atomic_load(&retired));
+  TEST_ASSERT_EQUAL_INT(0, atomic_load(&unreleased));
+  TEST_ASSERT_EQUAL_size_t(before, mln_test_calls.count);
   TEST_ASSERT_EQUAL_size_t(1, mln_test_count_calls('r', &retired));
-  TEST_ASSERT_EQUAL_size_t(0, mln_test_count_calls('a', &unreleased));
-  TEST_ASSERT_EQUAL_INT(0, atomic_load(&off_thread_reports));
+}
+
+static void record_abandoned(void* user_data) {
+  mln_test_record_call('a', user_data, MLN_STATUS_OK, 0);
 }
 
 typedef struct releasing_call {
@@ -171,11 +161,11 @@ static void release_the_queue(
 ) {
   mln_test_record_completion(user_data, result);
   releasing_call* call = user_data;
-  mln_delivery_queue_release(call->queue);
+  mln_handle_dispose(call->queue, NULL);
 }
 
 static void a_release_inside_dispatch_reports_the_calls_after_it(void) {
-  start_case();
+  mln_test_calls_reset();
   static releasing_call first;
   static char second;
   mln_test_delivery_queue queue;
@@ -197,8 +187,8 @@ static void a_release_inside_dispatch_reports_the_calls_after_it(void) {
     .release_user_data = mln_test_record_release,
     .queue = queue.handle,
   };
-  MLN_TEST_OK(mln_map_cancel_camera_transitions(map, &releasing, NULL));
-  MLN_TEST_OK(mln_map_cancel_camera_transitions(map, &later, NULL));
+  MLN_TEST_OK(mln_map_cancel_camera_transitions(map, NULL, &releasing, NULL));
+  MLN_TEST_OK(mln_map_cancel_camera_transitions(map, NULL, &later, NULL));
   MLN_TEST_OK(mln_test_map_fence(map));
 
   MLN_TEST_OK(mln_delivery_queue_dispatch(queue.handle, NULL));
@@ -208,7 +198,6 @@ static void a_release_inside_dispatch_reports_the_calls_after_it(void) {
   TEST_ASSERT_EQUAL_size_t(1, mln_test_count_calls('a', &second));
   TEST_ASSERT_EQUAL_size_t(1, mln_test_count_calls('r', &first));
   TEST_ASSERT_EQUAL_size_t(0, mln_test_count_calls('a', &first));
-  TEST_ASSERT_EQUAL_INT(0, atomic_load(&off_thread_reports));
 
   mln_test_destroy_map(map);
   mln_test_destroy_runtime(runtime);

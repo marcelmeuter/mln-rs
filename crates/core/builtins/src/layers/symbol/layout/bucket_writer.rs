@@ -4,7 +4,7 @@ use glam::Vec2;
 use mln_engine::draw::rows::{FeatureRowVertex, pad_rows};
 use mln_engine::layer::binders::{InterleavedVertexBuffer, PaintBinders as _};
 use mln_engine::text::atlas::ImagePositions;
-use mln_engine::text::tagged_string::SectionOptions;
+use mln_engine::text::tagged_string::Section;
 use mln_style::collections::VecMap;
 use mln_style::crs::WorldMapping;
 use mln_style::expression::Value;
@@ -15,21 +15,22 @@ use mln_style::tile_id::CanonicalTileID;
 
 use super::SymbolLayout;
 use crate::layers::segments::Indexed;
+use crate::layers::symbol::alignment::Alignment;
 use crate::layers::symbol::anchor::Anchor;
 use crate::layers::symbol::bucket::{
-    Buffer, PaintProperties, PlacedSymbol, QuadCorner, SymbolBucket, SymbolBucketState, SymbolBucketStyle,
-    SymbolLayoutFlags, SymbolSizeBinder, max_height_offset,
+    Buffer, PaintProperties, PlacedSymbol, QuadCorner, SymbolBucket, SymbolBucketStyle, SymbolLayoutFlags,
+    SymbolSizeBinder, max_height_offset,
 };
 use crate::layers::symbol::feature::{SymbolFeature, VerticalText};
 use crate::layers::symbol::instance::{Justification, LaidOutSymbol, SymbolInstance, WritingMode};
 use crate::layers::symbol::pool::PoolRange;
 use crate::layers::symbol::quads::SymbolQuad;
 
-fn section_options_to_value(options: &SectionOptions) -> Value {
+fn section_options_to_value(section: &Section) -> Value {
     let mut result = mln_style::expression::value::ObjectType::new();
     // TODO: Data driven properties that can be overridden on per section
     // basis. TextOpacity TextHaloColor TextHaloWidth TextHaloBlur
-    if let Some(text_color) = options.text_color {
+    if let Some(text_color) = section.options().and_then(|options| options.text_color) {
         result.insert(K_FORMATTED_SECTION_TEXT_COLOR.to_owned(), Value::Color(text_color));
     }
     Value::Object(result)
@@ -58,7 +59,9 @@ fn tile_distances(line: &[GeometryCoordinate], anchor: &Anchor) -> Vec<f32> {
 
 /// Adds laid-out symbols' quads to a bucket's buffers, as runs.
 struct BucketWriter<'a> {
-    state: &'a mut SymbolBucketState,
+    text: &'a mut Buffer,
+    icon: &'a mut Buffer,
+    sdf_icon: &'a mut Buffer,
     paint_properties: &'a mut VecMap<String, PaintProperties>,
     text_size: &'a SymbolSizeBinder,
     icon_size: &'a SymbolSizeBinder,
@@ -141,7 +144,9 @@ impl BucketWriter<'_> {
         let LaidOutSymbol { mut symbol, quads, text_offset, icon_offset, feature: feature_index } = laid_out;
         let (anchor, height_offset) = (symbol.anchor, symbol.height_offset);
         let BucketWriter {
-            state,
+            icon: icons,
+            sdf_icon,
+            text: buffer,
             paint_properties,
             text_size,
             icon_size,
@@ -174,8 +179,8 @@ impl BucketWriter<'_> {
         // Icons go first, so that a text's runs follow its icon's.
         if let Some(icon) = &mut symbol.icon {
             let size = icon_size.vertex_size_data(feature, canonical);
-            let buffer = if icon.sdf { &mut state.sdf_icon } else { &mut state.icon };
-            let map_aligned = icon.rotate_with_map;
+            let buffer = if icon.sdf { &mut **sdf_icon } else { &mut **icons };
+            let map_aligned = icon.rotation == Alignment::Map;
             let mut add = |run_quads: &[SymbolQuad], writing_modes| {
                 let line = PoolRange::extend(&mut buffer.pools.lines, quads.line.iter().copied());
                 let info = run(size, icon_offset, writing_modes, line, PoolRange::default(), map_aligned);
@@ -187,16 +192,16 @@ impl BucketWriter<'_> {
             if icon_rows.used {
                 let row = icon_rows.of(feature_index, 1, |_, rows| {
                     for binders in paint_properties.values_mut() {
-                        binders.icon_binders.populate(
+                        binders.icon_binders.populate(&mln_engine::layer::binders::PopulateContext {
                             feature,
-                            rows,
-                            symbol.data_feature_index,
-                            &ImagePositions::default(),
-                            None,
+                            length: rows,
+                            index: symbol.data_feature_index,
+                            pattern_positions: &ImagePositions::default(),
+                            pattern_dependencies: None,
                             canonical,
                             world,
-                            &Value::Null,
-                        );
+                            formatted_section: &Value::Null,
+                        });
                     }
                 });
                 let length = buffer.attribute_data.len();
@@ -208,7 +213,6 @@ impl BucketWriter<'_> {
             && let Some(formatted_text) = &feature.formatted_text
         {
             let size = text_size.vertex_size_data(feature, canonical);
-            let buffer = &mut state.text;
             // The text's runs share its line and the distances along it.
             let distances = tile_distances(&quads.line, &anchor);
             let tile_distances = PoolRange::extend(&mut buffer.pools.tile_distances, distances);
@@ -241,16 +245,16 @@ impl BucketWriter<'_> {
                         section_options_to_value,
                     );
                     for binders in paint_properties.values_mut() {
-                        binders.text_binders.populate(
+                        binders.text_binders.populate(&mln_engine::layer::binders::PopulateContext {
                             feature,
-                            rows,
-                            feature.index,
-                            &ImagePositions::default(),
-                            None,
+                            length: rows,
+                            index: feature.index,
+                            pattern_positions: &ImagePositions::default(),
+                            pattern_dependencies: None,
                             canonical,
                             world,
-                            &section,
-                        );
+                            formatted_section: &section,
+                        });
                     }
                 })
             });
@@ -318,7 +322,6 @@ fn add_run(buffer: &mut Buffer, run: &RunInfo, quads: &[SymbolQuad]) -> u32 {
         start_index: start_index.unwrap_or(0),
         angle: run.angle,
         height_offset: run.height_offset,
-        hidden: false,
     });
     (buffer.placed_symbols.len() - 1) as u32
 }
@@ -341,10 +344,6 @@ fn add_quad(buffer: &mut Buffer, run: &RunInfo, quad: &SymbolQuad) -> usize {
         .attribute_data
         .get_mut()
         .extend(corners.map(|corner| SymbolBucket::layout_vertex(anchor, quad, corner, run.size, run.height_offset)));
-    // Placement writes these before the quad draws; until then they agree
-    // in count with the layout vertices.
-    buffer.dynamic_attribute_data.extend([SymbolBucket::dynamic_layout_attributes(anchor, 0.0, 0.0); 4]);
-    buffer.opacity_attribute_data.extend([SymbolBucket::opacity_attributes(true, 1.0); 4]);
     // The icons that turn with the map and the rest draw the same vertices
     // with triangles of their own. A segment ends where the other's quads
     // come between, so that drawing the segments of both in the order of
@@ -381,16 +380,19 @@ impl SymbolLayout {
         };
         let pools = std::mem::take(&mut self.symbol_instance_pools);
         let mut bucket = SymbolBucket::new(style, flags, Vec::new(), pools, std::mem::take(&mut self.sort_key_ranges));
-        let mut state = std::mem::take(&mut bucket.state);
-        let mut paint_properties = std::mem::take(&mut bucket.paint_properties);
-        let icon_rows = Rows::new(paint_properties.values_mut().map(|p| &mut p.icon_binders.interleaved_vertex_buffer));
-        let text_rows = Rows::new(paint_properties.values_mut().map(|p| &mut p.text_binders.interleaved_vertex_buffer));
+        let section_overrides = bucket.has_format_section_overrides();
+        let icon_rows =
+            Rows::new(bucket.paint_properties.values_mut().map(|p| &mut p.icon_binders.interleaved_vertex_buffer));
+        let text_rows =
+            Rows::new(bucket.paint_properties.values_mut().map(|p| &mut p.text_binders.interleaved_vertex_buffer));
         let mut writer = BucketWriter {
-            state: &mut state,
-            paint_properties: &mut paint_properties,
+            text: &mut bucket.text,
+            icon: &mut bucket.icon,
+            sdf_icon: &mut bucket.sdf_icon,
+            paint_properties: &mut bucket.paint_properties,
             text_size: &bucket.text_size_binder,
             icon_size: &bucket.icon_size_binder,
-            section_overrides: bucket.has_format_section_overrides(),
+            section_overrides,
             allow_vertical_placement: self.allow_vertical_placement,
             canonical,
             world,
@@ -405,10 +407,8 @@ impl SymbolLayout {
             })
             .collect();
         bucket.max_height_offset = max_height_offset(&symbols);
-        state.symbol_instances = symbols;
-        state.just_reloaded = !first_load;
-        bucket.state = state;
-        bucket.paint_properties = paint_properties;
+        bucket.symbol_instances = symbols;
+        bucket.just_reloaded = crate::layers::symbol::bucket::JustReloaded::new(!first_load);
         bucket
     }
 }
@@ -423,14 +423,10 @@ mod tests {
     #[test]
     fn tile_distances_measure_along_the_line_from_the_anchor() {
         let line = |ys: &[i16]| ys.iter().map(|&y| Point::new(1, y)).collect::<Vec<_>>();
-        for (line, anchor, expected) in [
-            (line(&[1]), Anchor::new(1.0, 1.0, 0.0, Some(0)), vec![0.0]),
-            (line(&[1, 2, 3, 4]), Anchor::new(1.0, 3.0, 0.0, Some(2)), vec![2.0, 1.0, 0.0, 1.0]),
-            (line(&[]), Anchor::new(1.0, 1.0, 0.0, None), vec![]),
-            // An anchor off the line's segments measures nothing.
-            (line(&[1, 2]), Anchor::new(1.0, 1.0, 0.0, Some(5)), vec![0.0, 0.0]),
-        ] {
-            assert_eq!(tile_distances(&line, &anchor), expected, "{anchor:?}");
-        }
+        assert_eq!(tile_distances(&line(&[1]), &Anchor::new(1.0, 1.0, 0.0, Some(0))), [0.0]);
+        assert_eq!(tile_distances(&line(&[1, 2, 3, 4]), &Anchor::new(1.0, 3.0, 0.0, Some(2))), [2.0, 1.0, 0.0, 1.0]);
+        assert_eq!(tile_distances(&line(&[]), &Anchor::new(1.0, 1.0, 0.0, None)), Vec::<f32>::new());
+        // An anchor off the line's segments measures nothing.
+        assert_eq!(tile_distances(&line(&[1, 2]), &Anchor::new(1.0, 1.0, 0.0, Some(5))), [0.0, 0.0]);
     }
 }

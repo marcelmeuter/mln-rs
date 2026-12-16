@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use mln_style::error::Error;
 use mln_style::hash::{HashMap, HashSet};
-use mln_style::layer::SourceKind;
 use mln_style::sort;
+use mln_style::tile_id::CanonicalTileID;
 use mln_style::tileset::RasterEncoding;
 
 use crate::Registry;
@@ -31,21 +31,27 @@ use crate::placement::{BucketKey, LaidBuckets};
 use crate::render::events::RendererEvent;
 use crate::render::orchestrator::drop_on_workers;
 use crate::render::tile::RenderTile;
-use crate::source::Cover;
 use crate::source::erased::ErasedOrigin;
 use crate::source::source_state::SourceFeatureState;
+use crate::source::{Cover, TileKind};
 use crate::storage::FileSource;
 use crate::text::glyph_store::GlyphStore;
-use crate::tile::OverscaledTileID;
+use crate::tile::cut::{Ancestor, Cut, CutData};
+use crate::tile::{DataTileID, TileData};
 use crate::tile_store::contents::{Answer, Contents, TileAtlases};
 use crate::tile_store::inbox::{Inbox, InboxSender, TileEvent, Waker};
 use crate::tile_store::layer_resources::{LayerResourceStore, LoadCx};
 use crate::tile_store::loading::Load;
-use crate::tile_store::pipeline::{Pipeline, Resume, Waiting};
+use crate::tile_store::pipeline::{LayoutWork, LoadedGeometry, Pipeline, ResolvedAuxTile, Resume, Waiting};
 use crate::tile_store::source_tiles::{Slot, SourceTiles};
 use crate::tile_store::tile::{Tile, TileLoadOrder, TileOperation};
-use crate::worker::job::{JobId, SourceKey, TileKey};
+use crate::worker::job::{DataKey, JobId, SourceKey, SourceStyle, TileKey};
 use crate::worker::tile_workers::{Jobs, TileWorkers};
+
+enum AuxResolution {
+    Pending,
+    Ready(Vec<ResolvedAuxTile>),
+}
 
 #[derive(Debug)]
 pub(crate) enum StoreEvent {
@@ -53,12 +59,12 @@ pub(crate) enum StoreEvent {
     Changed,
     Error {
         source: String,
-        tile: OverscaledTileID,
+        tile: DataTileID,
         error: Error,
     },
     Action {
         op: TileOperation,
-        tile: OverscaledTileID,
+        tile: DataTileID,
         source: String,
     },
 }
@@ -88,11 +94,11 @@ impl StoreContext {
         self.events.push(StoreEvent::Changed);
     }
 
-    pub(crate) fn error(&mut self, source: &str, tile: OverscaledTileID, error: Error) {
+    pub(crate) fn error(&mut self, source: &str, tile: DataTileID, error: Error) {
         self.events.push(StoreEvent::Error { source: source.to_owned(), tile, error });
     }
 
-    pub(crate) fn action(&mut self, source: &str, tile: OverscaledTileID, op: TileOperation) {
+    pub(crate) fn action(&mut self, source: &str, tile: DataTileID, op: TileOperation) {
         self.events.push(StoreEvent::Action { op, tile, source: source.to_owned() });
     }
 
@@ -106,11 +112,7 @@ impl StoreContext {
     }
 
     /// The resources of `refs`, files of `layer_type`, at the same indexes.
-    pub(crate) fn hold_resources(
-        &mut self,
-        layer_type: &'static DynamicLayerType,
-        refs: &[DrawResourceRef],
-    ) -> HeldResources {
+    pub(crate) fn hold_resources(&mut self, layer_type: &DynamicLayerType, refs: &[DrawResourceRef]) -> HeldResources {
         let cx = LoadCx { file_source: self.file_source.as_ref(), inbox: &self.inbox };
         let held = self.layer_resources.hold(layer_type, refs, &cx);
         self.collect_resource_events();
@@ -151,7 +153,7 @@ impl StoreContext {
     /// The resume of `waiting`'s job, once the stores have all it needs or
     /// know them missing: packed into the atlas.
     pub(crate) fn resolve(&mut self, waiting: &mut Waiting) -> Option<Resume> {
-        let Waiting { lane, needs, wait, images: seen } = waiting;
+        let Waiting { needs, wait, images: seen } = waiting;
         let revisions = (self.glyphs.revision(), self.images.revision(), self.layer_resources.revision());
         if wait.revisions == Some(revisions) {
             return None;
@@ -171,12 +173,7 @@ impl StoreContext {
 
         let glyph_page = self.atlas.pack_glyphs(&glyphs.glyphs);
         let image_page = self.atlas.pack_images(&images.icons, &images.patterns);
-        let missing_images = needs
-            .images
-            .keys()
-            .filter(|id| !images.icons.contains_key(*id) && !images.patterns.contains_key(*id))
-            .cloned()
-            .collect();
+        let missing_images = image_page.missing(&needs.images);
         let atlases = TileAtlases {
             glyphs: glyph_page.lease,
             images: image_page.lease,
@@ -197,7 +194,7 @@ impl StoreContext {
             failed_layer_resources: layer_resources.failed,
             held_layer_resources: std::mem::take(&mut wait.layer_resources.held),
         };
-        Some(Resume { lane: Some(*lane), known: std::mem::take(needs), answer, images: Arc::clone(seen) })
+        Some(Resume { known: std::mem::take(needs), answer, images: Arc::clone(seen) })
     }
 }
 
@@ -206,7 +203,7 @@ pub(crate) struct SourceInfo {
     pub(crate) key: SourceKey,
     pub(crate) id: String,
     /// The kind of data the origin delivers.
-    pub(crate) kind: SourceKind,
+    pub(crate) kind: TileKind,
     /// Where the tiles get their data; `None` only while one of its hooks
     /// has it.
     pub(crate) origin: Option<Box<dyn ErasedOrigin>>,
@@ -258,7 +255,7 @@ impl SourceInfo {
 
     /// A new tile `id`, which its origin has yet to start; `None` while the
     /// source has nothing to make tiles from.
-    pub(crate) fn new_tile(&mut self, id: OverscaledTileID, params: LayoutParams) -> Option<Tile> {
+    pub(crate) fn new_tile(&mut self, id: DataTileID, params: LayoutParams) -> Option<Tile> {
         self.cover?;
         let generation = self.next();
         Some(Tile::new(id, Load::new(), Pipeline::new(self.kind, self.dem_encoding, generation, params)))
@@ -269,19 +266,14 @@ impl SourceInfo {
     }
 }
 
-/// The source of `key` and the id of its tile `is` holds for: `key`'s, or
-/// one that moved to another wrap since.
+/// The source of `key` if its tile `key.id` satisfies `is`.
 fn find(
     sources: &mut HashMap<SourceKey, SourceTiles>,
     key: TileKey,
     is: impl Fn(&Tile) -> bool,
-) -> Option<(&mut SourceTiles, OverscaledTileID)> {
+) -> Option<&mut SourceTiles> {
     let source = sources.get_mut(&key.source)?;
-    if source.tile(&key.id).is_some_and(&is) {
-        return Some((source, key.id));
-    }
-    let id = source.slots().find(|slot| is(&slot.tile))?.tile.id;
-    Some((source, id))
+    source.tile(&key.id).is_some_and(is).then_some(source)
 }
 
 pub(crate) struct TileStore {
@@ -302,6 +294,7 @@ impl TileStore {
         workers: Box<dyn TileWorkers>,
         glyphs: GlyphStore,
         images: ImageStore,
+        max_texture_size: u32,
         registry: Arc<Registry>,
         pool: TaskGroup,
         wake: Waker,
@@ -312,7 +305,7 @@ impl TileStore {
             jobs: Jobs::new(workers, inbox.sender()),
             glyphs,
             images,
-            atlas: DynamicTextureAtlas::new(),
+            atlas: DynamicTextureAtlas::new(max_texture_size),
             layer_resources: LayerResourceStore::default(),
             registry,
             pool,
@@ -337,16 +330,26 @@ impl TileStore {
 
     /// The resources of `refs`, files held by a layer of `layer_type`, at the
     /// same indexes.
-    pub(crate) fn hold_resources(
-        &mut self,
-        layer_type: &'static DynamicLayerType,
-        refs: &[DrawResourceRef],
-    ) -> HeldResources {
+    pub(crate) fn hold_resources(&mut self, layer_type: &DynamicLayerType, refs: &[DrawResourceRef]) -> HeldResources {
         self.ctx.hold_resources(layer_type, refs)
     }
 
     pub(crate) fn atlas(&mut self) -> &mut DynamicTextureAtlas {
         &mut self.ctx.atlas
+    }
+
+    pub(crate) fn atlas_ref(&self) -> &DynamicTextureAtlas {
+        &self.ctx.atlas
+    }
+
+    pub(crate) fn source_map(&self) -> &HashMap<SourceKey, SourceTiles> {
+        &self.sources
+    }
+
+    pub(crate) fn split_for_update(
+        &mut self,
+    ) -> (&HashMap<SourceKey, SourceTiles>, &ImageStore, &mut DynamicTextureAtlas) {
+        (&self.sources, &self.ctx.images, &mut self.ctx.atlas)
     }
 
     #[cfg(test)]
@@ -365,14 +368,22 @@ impl TileStore {
         for source in self.sources.values_mut() {
             source.update_each(
                 &mut self.ctx,
-                |slot| slot.tile.pipeline.lane().is_some(),
+                |slot| slot.tile.pipeline.in_flight().is_some(),
                 |tile| {
-                    if let Some(lane) = tile.tile().pipeline.lane() {
+                    if let Some(lane) = tile.tile().pipeline.in_flight().map(|job| job.lane) {
                         tile.lane_lost(lane);
                     }
                 },
             );
         }
+    }
+
+    /// Drops the current tile workers without scheduling replacement work, for
+    /// browser teardown paths where the renderer itself may be forgotten (such
+    /// as an abandoned target that keeps its GPU objects).
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn release_workers(&mut self) {
+        self.ctx.jobs.set_workers(Box::new(crate::worker::tile_workers::InlineWorkers), &self.ctx.inbox);
     }
 
     /// Adds a source after the others in the style's order, whose tiles get
@@ -421,7 +432,15 @@ impl TileStore {
             return;
         };
         for render_tile in render_tiles {
-            tiles.upload_at(render_tile.overscaled_tile_id(), render_tile.slot(), &self.ctx.atlas, context);
+            tiles.upload_at(&render_tile.data_id(), render_tile.slot(), &self.ctx.atlas, context);
+        }
+    }
+
+    /// Shifts the world-copy wraps of every source's rendered entries and
+    /// occluders when the camera's longitude wraps across the antimeridian.
+    pub(crate) fn shift_rendered_wraps(&mut self, wrap_delta: i16) {
+        for source in self.sources.values_mut() {
+            source.shift_rendered_wraps(wrap_delta);
         }
     }
 
@@ -446,6 +465,7 @@ impl TileStore {
         self.ctx.layer_resources.sweep();
         self.glyphs_recovered();
         self.layer_resources_recovered();
+        self.reconcile_aux_dependents();
     }
 
     /// Lays out again the tiles that lacked glyphs of a range that has
@@ -480,8 +500,8 @@ impl TileStore {
     fn take(&mut self, event: TileEvent) {
         match event {
             TileEvent::Load { tile, load, reply } => {
-                if let Some((source, tile)) = find(&mut self.sources, tile, |tile| tile.load.awaits(load)) {
-                    source.update(&tile, &mut self.ctx, |tile| tile.receive(reply));
+                if let Some(source) = find(&mut self.sources, tile, |tile| tile.load.awaits(load)) {
+                    source.update(&tile.id, &mut self.ctx, |tile| tile.receive(reply));
                 }
             }
             TileEvent::Reply { lane, id, body, times } => {
@@ -493,8 +513,14 @@ impl TileStore {
                     JobId::Tile { tile, .. } => {
                         let running = |tile: &Tile| tile.pipeline.in_flight().is_some_and(|job| job.id == id);
                         match find(&mut self.sources, tile, running) {
-                            Some((source, tile)) => {
-                                source.update(&tile, &mut self.ctx, |tile| tile.apply_reply(lane, id, body));
+                            Some(source) => {
+                                let in_cover = source.is_in_cover(&tile.id);
+                                source.update(&tile.id, &mut self.ctx, |tile| {
+                                    tile.apply_reply(lane, id, body);
+                                    if in_cover && !tile.tile().pipeline.is_active() {
+                                        tile.refresh_if_stale();
+                                    }
+                                });
                             }
                             None => drop_on_workers(&self.ctx.pool, body),
                         }
@@ -515,7 +541,7 @@ impl TileStore {
                 self.ctx.jobs.lost(lane);
                 self.ctx.layer_resources.lane_lost(lane);
                 for source in self.sources.values_mut() {
-                    let holds = |slot: &Slot| slot.tile.pipeline.lane() == Some(lane);
+                    let holds = |slot: &Slot| slot.tile.pipeline.in_flight().is_some_and(|job| job.lane == lane);
                     source.update_each(&mut self.ctx, holds, |tile| tile.lane_lost(lane));
                 }
             }
@@ -542,12 +568,126 @@ impl TileStore {
         }
     }
 
+    /// Resolves external auxiliary tile inputs for a target tile at `canonical`.
+    fn resolve_aux_tiles(&self, style: &SourceStyle, canonical: CanonicalTileID) -> AuxResolution {
+        let external_aux = &style.transforms.external_aux;
+        if external_aux.is_empty() {
+            return AuxResolution::Ready(Vec::new());
+        }
+        let mut resolved = Vec::with_capacity(external_aux.len());
+        for &aux_key in external_aux {
+            let Some(aux_source) = self.sources.get(&aux_key) else {
+                resolved.push(ResolvedAuxTile { source: aux_key, data: None, known_empty: true });
+                continue;
+            };
+            let Some(cover) = aux_source.info.cover else {
+                resolved.push(ResolvedAuxTile { source: aux_key, data: None, known_empty: true });
+                continue;
+            };
+            if canonical.z < cover.zoom_range.min {
+                resolved.push(ResolvedAuxTile { source: aux_key, data: None, known_empty: true });
+                continue;
+            }
+            let aux_z = canonical.z.min(cover.zoom_range.max);
+            let aux_canonical = if aux_z == canonical.z { canonical } else { canonical.scaled_to(aux_z) };
+            if !aux_source.contains_in_bounds(&aux_canonical) {
+                resolved.push(ResolvedAuxTile { source: aux_key, data: None, known_empty: true });
+                continue;
+            }
+            let aux_id = DataTileID::new(aux_canonical.z, aux_canonical);
+            let Some(aux_tile) = aux_source.tile(&aux_id) else {
+                return AuxResolution::Pending;
+            };
+            if !aux_tile.is_settled() {
+                return AuxResolution::Pending;
+            }
+            let loaded = aux_tile.pipeline.layout().and_then(|layout| layout.data.as_ref());
+            match loaded {
+                Some(loaded) => {
+                    let known_empty = loaded.data.is_known_empty();
+                    let data = if canonical.z > aux_canonical.z && !known_empty {
+                        if let Some(cut) = Cut::of(&canonical, aux_canonical.z) {
+                            let cut_data = CutData::new(Arc::new(Ancestor::new(loaded.data.clone())), cut);
+                            LoadedGeometry {
+                                key: DataKey { source: aux_key, tile: canonical, load: loaded.key.load },
+                                data: TileData::Cut(Arc::new(cut_data)),
+                            }
+                        } else {
+                            loaded.clone()
+                        }
+                    } else {
+                        loaded.clone()
+                    };
+                    resolved.push(ResolvedAuxTile { source: aux_key, data: Some(data), known_empty });
+                }
+                None => {
+                    resolved.push(ResolvedAuxTile { source: aux_key, data: None, known_empty: true });
+                }
+            }
+        }
+        AuxResolution::Ready(resolved)
+    }
+
+    /// Re-lays out cover tiles whose external auxiliary tile data has changed
+    /// since their last layout attempt.
+    fn reconcile_aux_dependents(&mut self) {
+        let mut to_relayout: Vec<(SourceKey, DataTileID)> = Vec::new();
+        for &target_key in &self.order {
+            let Some(source) = self.sources.get(&target_key) else {
+                continue;
+            };
+            if !source.source_style_ref().is_some_and(|style| style.transforms.has_external_aux()) {
+                continue;
+            }
+            for tile in source.cover() {
+                let Some(layout) = tile.pipeline.layout() else { continue };
+                if layout.data.is_none() || matches!(layout.work, LayoutWork::Queued) {
+                    continue;
+                }
+                let Some(style) = layout.style.as_ref() else { continue };
+                if !style.transforms.has_external_aux() {
+                    continue;
+                }
+                let AuxResolution::Ready(current) = self.resolve_aux_tiles(style, tile.id.canonical) else {
+                    continue;
+                };
+                let changed = if layout.last_aux.len() == current.len() {
+                    layout.last_aux.iter().zip(&current).any(|(old, new)| {
+                        let new_key = new.data.as_ref().map(|loaded| loaded.key);
+                        if old.source != new.source {
+                            return true;
+                        }
+                        if old.data_key == new_key {
+                            return false;
+                        }
+                        !(old.known_empty && new.known_empty && !style.transforms.runs_on_empty_aux(new.source))
+                    })
+                } else {
+                    true
+                };
+                if changed {
+                    to_relayout.push((target_key, tile.id));
+                }
+            }
+        }
+        for (source_key, id) in to_relayout {
+            if let Some(source) = self.sources.get_mut(&source_key) {
+                #[expect(
+                    clippy::redundant_closure_for_method_calls,
+                    reason = "TileMut::relayout does not satisfy the higher-ranked FnOnce bound directly"
+                )]
+                source.update(&id, &mut self.ctx, |tile| tile.relayout());
+            }
+        }
+    }
+
     /// Moves the tiles' work on, the view's first. Returns whether a tile of
     /// a synchronous source laid out.
     pub(crate) fn drive(&mut self) -> bool {
+        self.reconcile_aux_dependents();
         let StoreContext { layer_resources, jobs, inbox, .. } = &mut self.ctx;
         layer_resources.drive(jobs, inbox);
-        let mut tiles: Vec<(TileLoadOrder, usize, OverscaledTileID)> = Vec::new();
+        let mut tiles: Vec<(TileLoadOrder, usize, DataTileID)> = Vec::new();
         for (index, key) in self.order.iter().enumerate() {
             if let Some(source) = self.sources.get(key) {
                 tiles.extend(
@@ -561,12 +701,29 @@ impl TileStore {
         sort::sort_by_key(&mut tiles, |(order, index, _)| (*order, *index));
         let mut laid_out = false;
         for (_, index, id) in tiles {
-            let Some(source) = self.sources.get_mut(&self.order[index]) else {
+            let source_key = self.order[index];
+            let style = self
+                .sources
+                .get(&source_key)
+                .and_then(|source| source.tile(&id))
+                .and_then(|tile| tile.pipeline.layout())
+                .and_then(|layout| layout.style.as_ref())
+                .filter(|style| style.transforms.has_external_aux())
+                .cloned();
+            let aux_tiles = if let Some(style) = style {
+                match self.resolve_aux_tiles(&style, id.canonical) {
+                    AuxResolution::Pending => continue,
+                    AuxResolution::Ready(aux) => aux,
+                }
+            } else {
+                Vec::new()
+            };
+            let Some(source) = self.sources.get_mut(&source_key) else {
                 continue;
             };
             laid_out |= source
                 .update(&id, &mut self.ctx, |tile| {
-                    tile.drive();
+                    tile.drive_with_aux(&aux_tiles);
                     tile.installed
                 })
                 .unwrap_or(false);
@@ -687,10 +844,5 @@ impl LaidBuckets for TileStore {
     fn bucket(&self, key: &BucketKey) -> Option<&dyn ErasedBucket> {
         let contents = self.sources.get(&key.source)?.contents_at(&key.tile, key.slot)?.geometry()?;
         contents.result.layer_render_data.bucket(key.bucket)
-    }
-
-    fn bucket_mut(&mut self, key: &BucketKey) -> Option<&mut dyn ErasedBucket> {
-        let contents = self.sources.get_mut(&key.source)?.contents_at_mut(&key.tile, key.slot)?.geometry_mut()?;
-        contents.result.layer_render_data.bucket_mut(key.bucket)
     }
 }

@@ -20,12 +20,12 @@ extern "C" {
 #endif
 
 typedef struct mln_test_render_fixture {
-  mln_render_session session;
+  mln_map map;
   void* backend_state;
   uint32_t driver;
-  // Whether the session was attaching when its attach returned.
+  // Whether the target was attaching when its attach returned.
   bool observed_attaching;
-  // Whether a caller-driven session's driver work wake ran before the
+  // Whether a caller-driven target's driver work wake ran before the
   // fixture first serviced it.
   bool observed_driver_ready;
   // Counted by the fixture's frame and driver-work wakes, which also pulse.
@@ -74,14 +74,14 @@ void mln_test_render_fixture_destroy(mln_test_render_fixture* fixture);
 // releases the backend state, and detaches and destroys the session if it is
 // still live.
 mln_status mln_test_render_fixture_start_attach(
-  mln_map map, const mln_render_session_attach_options* options,
+  mln_map map, const mln_render_attach_options* options,
   const mln_completion* completion, mln_test_render_fixture* fixture
 );
 
-// mln_test_render_fixture_start_attach() for a 64x64 offscreen session, which
+// mln_test_render_fixture_start_attach() for a 64x64 offscreen target, which
 // a core worker drives.
 mln_status mln_test_render_fixture_start_offscreen_attach(
-  mln_map map, const mln_render_session_attach_options* options,
+  mln_map map, const mln_render_attach_options* options,
   const mln_completion* completion, mln_test_render_fixture* fixture
 );
 
@@ -126,30 +126,28 @@ mln_status mln_test_render_fixture_finish_operation(
     mln_test_completion_destroy(&completion);                                \
   } while (false)
 
-// The extent of `size` at the scale factor that `session` renders at now, for
+// The extent of `size` at the scale factor that `map` renders at now, for
 // a resize that keeps it.
-mln_logical_extent mln_test_session_extent(
-  mln_render_session session, mln_logical_size size
+mln_logical_extent mln_test_render_extent(mln_map map, mln_logical_size size);
+
+// Returns the status of the error that made `map`'s attached target fail,
+// MLN_STATUS_OK while it hasn't failed, and copies the error's message into
+// `message`, which holds `capacity` bytes, when that is nonzero.
+mln_status mln_test_render_failure(
+  mln_map map, char* message, size_t capacity
 );
 
-// Returns the status of the error that made `session` fail, MLN_STATUS_OK
-// while it hasn't failed, and copies the error's message into `message`, which
-// holds `capacity` bytes, when that is nonzero.
-mln_status mln_test_render_session_failure(
-  mln_render_session session, char* message, size_t capacity
-);
-
-// Waits for `completion`, the disposal's of the fixture's session, servicing
-// the session meanwhile when it uses the caller-driver, and returns its
+// Waits for `completion`, the teardown's of the fixture's map or target,
+// servicing the map meanwhile when it uses the caller-driver, and returns its
 // status, or MLN_TEST_RENDER_TIMED_OUT when it never arrives.
 mln_status mln_test_render_fixture_finish_disposal(
   const mln_test_render_fixture* fixture, mln_test_completion* completion
 );
 
-// Releases `session` and waits until it retires, servicing it meanwhile when
-// it uses the caller-driver. Returns the completion's status, or the status
-// that rejected the release.
-mln_status mln_test_render_session_release(mln_render_session session);
+// Detaches `map`'s attached target and waits until it finishes, servicing it
+// meanwhile when it uses the caller-driver. Returns the completion's status,
+// or the status that rejected the detach.
+mln_status mln_test_map_detach_target(mln_map map);
 
 // Releases the graphics device this thread cached. Every thread must call this
 // before its entry function returns. A no-op where the backend caches nothing

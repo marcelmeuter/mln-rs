@@ -17,6 +17,7 @@
     "gradient": {
       "type": "raster",
       "tiles": ["local://tiles/gradient-{z}-{x}-{y}.png"],
+      "maxzoom": 0,
       "tileSize": 256
     }
   },

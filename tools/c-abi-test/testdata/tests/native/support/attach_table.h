@@ -28,12 +28,10 @@
 // One call's arguments around any backend's descriptor.
 typedef struct mln_test_target_call {
   mln_map map;
-  mln_render_session session;
   mln_gpu_device device;
-  mln_render_session_attach_options options;
+  mln_render_attach_options options;
   bool null_descriptor;
   bool null_options;
-  bool null_session;
   bool null_completion;
   union {
     mln_render_target target;
@@ -42,59 +40,49 @@ typedef struct mln_test_target_call {
   // call whose array still points at the original's storage, so an edit that
   // changes an entry first points the array here, at the copy's own.
   union {
-    mln_metal_borrowed_texture metal[MLN_TEST_RING_TEXTURES];
+    void* metal[MLN_TEST_RING_TEXTURES];
     mln_vulkan_borrowed_texture vulkan[MLN_TEST_RING_TEXTURES];
-    mln_open_gl_borrowed_texture opengl[MLN_TEST_RING_TEXTURES];
-    mln_web_gl_borrowed_texture webgl[MLN_TEST_RING_TEXTURES];
-    mln_web_gpu_borrowed_texture webgpu[MLN_TEST_RING_TEXTURES];
+    uint32_t opengl[MLN_TEST_RING_TEXTURES];
+    mln_web_object webgl[MLN_TEST_RING_TEXTURES];
   } textures;
 } mln_test_target_call;
 
-// A call's defaults: `map`, a zeroed out session, the default options with
-// `driver`, and the descriptor the caller fills in afterwards.
+// A call's defaults: `map`, the default options with `driver`, and the
+// descriptor the caller fills in afterwards.
 static inline mln_test_target_call mln_test_target_call_default(
   mln_map map, uint32_t driver
 ) {
   mln_test_target_call call = {.map = map};
-  call.options = (mln_render_session_attach_options){
-    .size = sizeof(mln_render_session_attach_options)
+  call.options = (mln_render_attach_options){
+    .size = sizeof(mln_render_attach_options)
   };
   call.options.driver = driver;
   return call;
 }
 
-// Submits `call`'s target through mln_map_attach(), on its device, and checks
-// that a rejection left the output session as it was.
+// Submits `call`'s target through mln_map_attach_target(), on its device.
 static inline mln_status mln_test_submit_target_attach(
   void* context, const void* raw, mln_diagnostic* diagnostic
 ) {
   (void)context;
   const mln_test_target_call* call = raw;
-  mln_render_session session = call->session;
   const mln_completion completion = mln_test_discard_completion();
-  const mln_status status = mln_map_attach(
+  return mln_map_attach_target(
     call->map, call->null_descriptor ? NULL : &call->descriptor.target,
     call->device, call->null_options ? NULL : &call->options,
-    call->null_session ? NULL : &session,
     call->null_completion ? NULL : &completion, diagnostic
   );
-  if (status != MLN_STATUS_OK) {
-    TEST_ASSERT_EQUAL_UINT64_MESSAGE(
-      call->session, session, "a rejected attach wrote its session"
-    );
-  }
-  return status;
 }
 
-// Submits `call`'s target through mln_render_session_set_target().
+// Submits `call`'s target through mln_map_set_target().
 static inline mln_status mln_test_submit_target_set_target(
   void* context, const void* raw, mln_diagnostic* diagnostic
 ) {
   (void)context;
   const mln_test_target_call* call = raw;
   const mln_completion completion = mln_test_discard_completion();
-  return mln_render_session_set_target(
-    call->session, call->null_descriptor ? NULL : &call->descriptor.target,
+  return mln_map_set_target(
+    call->map, call->null_descriptor ? NULL : &call->descriptor.target,
     call->null_completion ? NULL : &completion, diagnostic
   );
 }
@@ -113,13 +101,7 @@ static inline void mln_test_call_with_zero_driver(void* call) {
 }
 static inline void mln_test_call_with_undersized_options(void* call) {
   ((mln_test_target_call*)call)->options.size =
-    sizeof(mln_render_session_attach_options) - 1;
-}
-static inline void mln_test_call_without_session(void* call) {
-  ((mln_test_target_call*)call)->null_session = true;
-}
-static inline void mln_test_call_with_occupied_session(void* call) {
-  ((mln_test_target_call*)call)->session = 1;
+    sizeof(mln_render_attach_options) - 1;
 }
 static inline void mln_test_call_without_completion(void* call) {
   ((mln_test_target_call*)call)->null_completion = true;
@@ -140,10 +122,6 @@ static inline void mln_test_run_attach_table(
      NULL},
     {"undersized options", mln_test_call_with_undersized_options,
      MLN_STATUS_INVALID_ARGUMENT, NULL},
-    {"null session output", mln_test_call_without_session,
-     MLN_STATUS_INVALID_ARGUMENT, NULL},
-    {"occupied session output", mln_test_call_with_occupied_session,
-     MLN_STATUS_INVALID_ARGUMENT, NULL},
     {"null completion", mln_test_call_without_completion,
      MLN_STATUS_INVALID_ARGUMENT, NULL},
   };
@@ -156,20 +134,17 @@ static inline void mln_test_run_attach_table(
   );
 }
 
-// A handle that names a session the call attaches to `map` and then disposes.
-// A backend's set_target reports it as MLN_STATUS_INVALID_STATE.
-static inline mln_render_session mln_test_create_disposed_session(mln_map map) {
-  mln_test_render_fixture fixture = {0};
-  TEST_ASSERT_TRUE(mln_test_render_fixture_create_offscreen(map, &fixture));
-  const mln_render_session session = fixture.session;
-  MLN_TEST_OK(mln_test_render_session_release(session));
-  mln_test_render_fixture_destroy(&fixture);
-  return session;
+// A handle that names a map the call creates and then releases.
+// mln_map_set_target() reports it as MLN_STATUS_INVALID_STATE.
+static inline mln_map mln_test_create_disposed_map(mln_runtime runtime) {
+  mln_map disposed = mln_test_create_map(runtime);
+  mln_test_destroy_map(disposed);
+  return disposed;
 }
 
 // Runs the row every set_target checks itself, then the backend's `rows`, then
 // the defaults in `call` unchanged. The defaults name a session from
-// mln_test_create_disposed_session() and a well-formed replacement. Every
+// mln_test_create_disposed_map() and a well-formed replacement. Every
 // build checks a replacement before the session and the completion, so each
 // row gets its edit's status whatever the session's state, and the defaults
 // reach the disposed session. A row that depends on the session's state names
@@ -257,7 +232,7 @@ static inline mln_logical_size mln_test_target_size(void) {
 // A map for the attach tables, at a scale factor of 2, so that a logical width
 // of UINT32_MAX overflows once scaled.
 static inline mln_map mln_test_create_target_map(mln_runtime runtime) {
-  mln_map_options options = mln_test_map_options();
+  mln_map_create_options options = mln_test_map_options();
   options.initial_extent.width = 64;
   options.initial_extent.height = 64;
   options.initial_extent.scale_factor = 2.0;

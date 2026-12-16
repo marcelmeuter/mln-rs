@@ -28,6 +28,7 @@ use mln_style::types::{AlignmentType, CirclePitchScaleType, TranslateAnchorType}
 
 use crate::camera::{TileCoordinate, TileProjector, VerticalPerspectiveProjection, View};
 use crate::geo::ScreenCoordinate;
+use crate::layer::feature_transform::TransformedFeatures;
 use crate::layer::render_layer::RenderLayer;
 use crate::placement::Overlap;
 use crate::query::RenderedQueryOptions;
@@ -36,7 +37,7 @@ use crate::tile::feature::{Feature, feature_id_to_string};
 use crate::tile::{OverscaledTileID, TileData, TileLayers, UnwrappedTileID};
 
 /// The render layers a query looks at, by id.
-pub(crate) type QueryLayers<'a> = HashMap<String, &'a dyn RenderLayer>;
+pub(crate) type QueryLayers<'a> = HashMap<&'a str, &'a dyn RenderLayer>;
 
 /// What a query reads of a tile's features: those of its layers that its
 /// filter accepts, with their state.
@@ -118,21 +119,18 @@ impl QueryRegion<'_> {
         translate: [f32; 2],
         anchor: TranslateAnchorType,
     ) -> GeometryCoordinates {
-        let height = f64::from(self.view.size().height);
         let plane: GeometryCoordinates = self
             .screen
             .iter()
             .filter_map(|p| {
-                let up = ScreenCoordinate::new(p.x, height - p.y);
                 let world = if self.view.is_globe() {
                     // On the globe, the line of sight meets the sphere at a
                     // location, whose place in Web Mercator's square the
                     // tiles are in.
-                    let location =
-                        self.view.screen_coordinate_to_lat_lng_at(&up, elevation, WrapMode::Unwrapped).ok()?;
-                    TileCoordinate::from_lat_lng(0.0, &location).p
+                    let location = self.view.screen_coordinate_to_lat_lng_at(p, elevation, WrapMode::Unwrapped).ok()?;
+                    self.view.world().world_from_lat_lng(&location)
                 } else {
-                    let world = self.view.screen_coordinate_to_world_at(&up, elevation);
+                    let world = self.view.screen_coordinate_to_world_at(p, elevation);
                     if !world.x.is_finite() || !world.y.is_finite() {
                         return None;
                     }
@@ -141,7 +139,7 @@ impl QueryRegion<'_> {
                 Some(TileCoordinate::to_geometry_coordinate(self.projector.tile_id(), &world))
             })
             .collect();
-        let bearing = self.view.angle() as f32;
+        let bearing = -self.view.bearing_rad() as f32;
         translate_query_geometry(&plane, translate, anchor, bearing, self.pixels_to_tile_units).unwrap_or(plane)
     }
 
@@ -218,14 +216,7 @@ pub(crate) fn query_screen_geometry<'a>(
     over_terrain: bool,
 ) -> Cow<'a, [ScreenCoordinate]> {
     const STEPS: i32 = 32;
-    let height = f64::from(view.size().height);
-    let on_planet = |p: &ScreenCoordinate| {
-        VerticalPerspectiveProjection::screen_coordinate_hits_globe(
-            view,
-            &ScreenCoordinate::new(p.x, height - p.y),
-            0.0,
-        )
-    };
+    let on_planet = |p: &ScreenCoordinate| VerticalPerspectiveProjection::screen_coordinate_hits_globe(view, p, 0.0);
     let past_limb = || view.is_globe() && !geometry.iter().all(on_planet);
     if geometry.len() < 2 || !(over_terrain || past_limb()) {
         return Cow::Borrowed(geometry);
@@ -372,6 +363,9 @@ pub(crate) struct FeatureIndexBuilder {
     origins: Vec<Origin>,
     sort_index: u32,
     bucket_layer_ids: HashMap<String, Vec<String>>,
+    /// Sparse feature-transform edits per bucket leader ID, for buckets whose
+    /// features were modified during layout.
+    transformed_layers: HashMap<String, Arc<TransformedFeatures>>,
     tile_data: Option<TileData>,
 }
 
@@ -385,6 +379,7 @@ impl FeatureIndexBuilder {
             origins: Vec::new(),
             sort_index: 0,
             bucket_layer_ids: HashMap::default(),
+            transformed_layers: HashMap::default(),
             tile_data,
         }
     }
@@ -393,6 +388,13 @@ impl FeatureIndexBuilder {
     /// which a query of the bucket's features looks at.
     pub(crate) fn set_bucket_layer_ids(&mut self, bucket_leader_id: &str, layer_ids: &[String]) {
         self.bucket_layer_ids.insert(bucket_leader_id.to_owned(), layer_ids.to_vec());
+    }
+
+    /// Records sparse feature-transform edits for the bucket whose leader is
+    /// `bucket_leader_id`, so queries hit-test and return transformed geometry
+    /// (and suppress `whole_polygons()` consistently across tile seams).
+    pub(crate) fn set_transformed_layer(&mut self, bucket_leader_id: &str, edits: Arc<TransformedFeatures>) {
+        self.transformed_layers.insert(bucket_leader_id.to_owned(), edits);
     }
 
     /// The index of the origin of features of `source_layer_name` in the
@@ -448,10 +450,12 @@ impl FeatureIndexBuilder {
     pub(crate) fn finish(self) -> FeatureIndex {
         FeatureIndex {
             tree: OnceLock::new(),
+            multipart: OnceLock::new(),
             entries: self.entries,
             boxes: self.boxes,
             origins: self.origins,
             bucket_layer_ids: self.bucket_layer_ids,
+            transformed_layers: self.transformed_layers,
             tile_data: self.tile_data,
         }
     }
@@ -476,11 +480,15 @@ pub struct FeatureIndex {
     /// Indexes `boxes`, once a query has built it; `None` when there are
     /// none.
     tree: OnceLock<Option<RTree<i32>>>,
+    /// Decoded geometry of large multipart features picked by point
+    /// queries, by sort index. All the rings of one insertion share it.
+    multipart: OnceLock<HashMap<u32, OnceLock<GeometryCollection>>>,
     /// The rings' entries and boxes, in insertion order.
     entries: Vec<Entry>,
     boxes: Vec<Bounds>,
     origins: Vec<Origin>,
     bucket_layer_ids: HashMap<String, Vec<String>>,
+    transformed_layers: HashMap<String, Arc<TransformedFeatures>>,
     tile_data: Option<TileData>,
 }
 
@@ -517,7 +525,24 @@ impl FeatureIndex {
 
     /// Sets the tile data the index's features are in.
     pub(crate) fn set_data(&mut self, tile_data: Option<TileData>) {
+        self.multipart.take();
         self.tile_data = tile_data;
+    }
+
+    // Large multipart features can recur at almost every pointer position.
+    // Area queries may visit a whole tile, so don't retain what they decode.
+    fn multipart_for_query(&self, screen: &[ScreenCoordinate]) -> Option<&HashMap<u32, OnceLock<GeometryCollection>>> {
+        const MIN_RINGS: usize = 16;
+        if screen.len() != 1 || !matches!(self.tile_data, Some(TileData::Mvt(_) | TileData::Mlt(_))) {
+            return None;
+        }
+        Some(self.multipart.get_or_init(|| {
+            self.entries
+                .chunk_by(|a, b| a.sort_index == b.sort_index)
+                .filter(|rings| rings.len() >= MIN_RINGS)
+                .map(|rings| (rings[0].sort_index, OnceLock::new()))
+                .collect()
+        }))
     }
 
     /// Adds the features of `selection` that `region` touches to `result`,
@@ -570,10 +595,12 @@ impl FeatureIndex {
         features.sort_unstable_by_key(|feature| Reverse(feature.sort_index));
         features.dedup_by_key(|feature| feature.sort_index);
         let tile_layers = TileLayers::new(tile_data);
+        let multipart = self.multipart_for_query(region.screen);
         for feature in features {
             let origin = &self.origins[feature.origin as usize];
             let entry = (feature.index as usize, &*origin.source_layer_name, &*origin.bucket_leader_id);
-            self.add_feature(result, &tile_layers, entry, selection, Some(region))?;
+            let cached = multipart.and_then(|geometries| geometries.get(&feature.sort_index));
+            self.add_feature(result, &tile_layers, entry, selection, Some(region), cached)?;
         }
         Ok(())
     }
@@ -616,7 +643,7 @@ impl FeatureIndex {
 
         for feature in sorted_features {
             let entry = (feature.index, &*feature.source_layer_name, &*feature.bucket_leader_id);
-            self.add_feature(&mut result, &tile_layers, entry, selection, None)?;
+            self.add_feature(&mut result, &tile_layers, entry, selection, None, None)?;
         }
         Ok(result)
     }
@@ -633,6 +660,7 @@ impl FeatureIndex {
         (index, source_layer_name, bucket_leader_id): (usize, &str, &str),
         selection: &FeatureSelection<'_>,
         region: Option<&QueryRegion<'_>>,
+        cached: Option<&OnceLock<GeometryCollection>>,
     ) -> Result<(), Error> {
         let FeatureSelection { layers, options, global_state, tile_id, feature_state, world } = *selection;
         // Every leader the index holds has its bucket's layers.
@@ -644,15 +672,34 @@ impl FeatureIndex {
         // The source layer, the feature and its state are the same for every
         // layer of the bucket: they are read once, where one of its layers
         // is queried.
-        if !layer_ids.iter().any(|layer_id| layers.contains_key(layer_id)) {
+        if !layer_ids.iter().any(|layer_id| layers.contains_key(layer_id.as_str())) {
             return Ok(());
         }
         let Some(source_layer) = tile_layers.layer(source_layer_name)? else {
             debug_assert!(false, "source layer {source_layer_name} missing");
             return Ok(());
         };
+        let source_layer = match self.transformed_layers.get(bucket_leader_id) {
+            Some(edits) => source_layer.with_edits(Arc::clone(edits)),
+            None => source_layer,
+        };
+        if source_layer.is_dropped(index) {
+            return Ok(());
+        }
         let feature = source_layer.feature(index)?;
-        let geometry = feature.geometry()?;
+        let geometry = match cached {
+            // Transformed geometry is already stored in the layer's edits.
+            Some(cell) if !source_layer.is_feature_edited(index) => {
+                let geometry = if let Some(geometry) = cell.get() {
+                    geometry
+                } else {
+                    let geometry = feature.geometry()?.into_owned();
+                    cell.get_or_init(|| geometry)
+                };
+                Cow::Borrowed(geometry)
+            }
+            _ => feature.geometry()?,
+        };
         let source_layer_id = source_layer.name().to_owned();
         let mut state = FeatureState::default();
         if let Some(source_feature_state) = feature_state
@@ -662,7 +709,7 @@ impl FeatureIndex {
         }
 
         for layer_id in layer_ids {
-            let Some(render_layer) = layers.get(layer_id) else {
+            let Some(render_layer) = layers.get(layer_id.as_str()) else {
                 continue;
             };
 
@@ -735,7 +782,7 @@ pub fn translate_query_geometry(
     Some(
         query_geometry
             .iter()
-            .map(|p| GeometryCoordinate::new(p.x.wrapping_sub(translate_vec.x), p.y.wrapping_sub(translate_vec.y)))
+            .map(|p| GeometryCoordinate::new(p.x.saturating_sub(translate_vec.x), p.y.saturating_sub(translate_vec.y)))
             .collect(),
     )
 }
@@ -763,6 +810,13 @@ impl mln_wire::Wire for FeatureIndex {
         self.bucket_layer_ids().write(w);
         self.entries.write(w);
         self.boxes.write(w);
+        let transformed: VecMap<String, &TransformedFeatures> =
+            self.transformed_layers.iter().map(|(k, v)| (k.clone(), v.as_ref())).collect();
+        transformed.len().write(w);
+        for (leader, edits) in transformed {
+            leader.write(w);
+            edits.write(w);
+        }
     }
 
     fn read(r: &mut mln_wire::Reader<'_>) -> Option<Self> {
@@ -770,6 +824,13 @@ impl mln_wire::Wire for FeatureIndex {
         let bucket_layer_ids = VecMap::<String, Vec<String>>::read(r)?;
         let entries = Vec::<Entry>::read(r)?;
         let boxes = Vec::<Bounds>::read(r)?;
+        let transformed_len = r.length()?;
+        let mut transformed_layers = HashMap::default();
+        for _ in 0..transformed_len {
+            let leader = String::read(r)?;
+            let edits = TransformedFeatures::read(r)?;
+            transformed_layers.insert(leader, Arc::new(edits));
+        }
         if entries.len() != boxes.len() {
             return r.fail("feature index entries and boxes differ in number");
         }
@@ -780,7 +841,16 @@ impl mln_wire::Wire for FeatureIndex {
         if origins.iter().any(|origin| !bucket_layer_ids.contains_key(&origin.bucket_leader_id)) {
             return r.fail("feature index bucket leader unknown");
         }
-        Some(FeatureIndex { tree: OnceLock::new(), entries, boxes, origins, bucket_layer_ids, tile_data: None })
+        Some(FeatureIndex {
+            tree: OnceLock::new(),
+            multipart: OnceLock::new(),
+            entries,
+            boxes,
+            origins,
+            bucket_layer_ids,
+            transformed_layers,
+            tile_data: None,
+        })
     }
 }
 
@@ -788,6 +858,12 @@ impl mln_wire::Wire for FeatureIndex {
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn translating_a_query_does_not_flip_it_across_the_tile() {
+        let query = vec![Point::new(i16::MIN, i16::MAX)];
+        assert_eq!(translate_query_geometry(&query, [1.0, -1.0], TranslateAnchorType::Map, 0.0, 8.0), Some(query));
+    }
 
     #[test]
     fn a_translated_layer_queries_the_geometry_moved_against_its_translation() {
@@ -827,6 +903,25 @@ mod tests {
         assert_eq!(index.leaders(), ["a", "a"]);
         assert_eq!(index.entries.iter().map(|entry| entry.index).collect::<Vec<_>>(), [0, 3]);
         assert_eq!(index.boxes, [[10, 10, 20, 30], [10, 10, 20, 30]]);
+    }
+
+    #[test]
+    fn only_point_picks_retain_large_multipart_geometry_until_tile_data_changes() {
+        let tile = || TileData::Mvt(crate::tile::MvtTile::new(Arc::default()));
+        let ring = vec![Point::new(10, 10), Point::new(20, 30)];
+        let mut builder = FeatureIndexBuilder::new(Some(tile()));
+        builder.insert(&GeometryCollection::from(vec![ring.clone(); 15]), 0, "layer", "a");
+        let large = GeometryCollection::from(vec![ring; 16]);
+        builder.insert(&large, 1, "layer", "a");
+        let mut index = builder.finish();
+        let point = [ScreenCoordinate::new(1.0, 2.0)];
+        assert!(index.multipart_for_query(&[point[0], point[0]]).is_none());
+        let cache = index.multipart_for_query(&point).unwrap();
+        assert!(!cache.contains_key(&0));
+        cache[&1].set(large.clone()).unwrap();
+        assert_eq!(index.multipart_for_query(&point).unwrap()[&1].get(), Some(&large));
+        index.set_data(Some(tile()));
+        assert!(index.multipart_for_query(&point).unwrap()[&1].get().is_none());
     }
 
     #[test]

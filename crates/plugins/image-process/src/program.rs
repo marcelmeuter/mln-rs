@@ -5,7 +5,7 @@ use core::mem::offset_of;
 use bytemuck::{Pod, Zeroable};
 use mln_plugin::{
     AttributeDesc, AttributeFormat, BlockDesc, BlockMember, BlockMemberType, BufferDesc, BufferKind, Host, Program,
-    ProgramDesc, ProjectionMode, Result, ShaderStages, TextureDesc, TextureRead, Variants,
+    ProgramDesc, ProjectionUniforms, Result, ShaderStages, TextureDesc, TextureRead, Variants,
 };
 
 use crate::{glsl, msl, wgsl};
@@ -101,7 +101,7 @@ pub(crate) fn create_program(host: &Host<'_>) -> Result<Program> {
         name: "ImageProcessShader",
         buffers: &buffers,
         paint_params: None,
-        projection: ProjectionMode::None,
+        projection: ProjectionUniforms::None,
         attributes: &attributes,
         instance_attributes: &[],
         textures: &textures,

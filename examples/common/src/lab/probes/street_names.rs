@@ -163,7 +163,7 @@ impl StreetNamesProbe {
         .to_string()
     }
 
-    fn update_styles(&self, cx: &ProbeCx<'_>) {
+    fn update_styles(&self, cx: &mut ProbeCx<'_>) {
         cx.set_layer_property(HIGHLIGHT_LAYER, "line-color", &self.line_color_expr().to_string());
         cx.set_layer_property(HIGHLIGHT_LAYER, "line-width", &self.line_width_expr().to_string());
         cx.set_layer_property(LABEL_LAYER, "text-field", &self.label_expr().to_string());

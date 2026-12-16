@@ -65,12 +65,12 @@ use crate::draw::context::Context;
 use crate::draw::draws::{DrawGroups, DrawOrder, Draws};
 use crate::draw::resources::{GpuTexture, attachment_bytes};
 use crate::draw::store::Texture;
-use crate::image::image_store::ImageStore;
 use crate::layer::layer_drawing::ChangedBuckets;
 use crate::layer::layer_type::ErasedEvaluatedLayer;
-use crate::layer::render_layer::{DrapeTile, FrameSourceTiles, RenderLayer};
+use crate::layer::render_layer::{DrapeTile, FrameSourceTiles, FrameStores, RenderLayer};
 use crate::render::clip_masks::ClipMasks;
-use crate::render::layer_composite::LayerComposite;
+use crate::render::events::Repaint;
+use crate::render::layer_composite::{FrameCopyFormats, LayerComposite};
 use crate::render::orchestrator::step_opaque_cutoff;
 use crate::render::paint_parameters::{OpenPass, PaintParameters, TransformParameters};
 use crate::render::pass::{Pass, Passes};
@@ -100,18 +100,6 @@ const MAX_DRAPES_PER_FRAME: usize = 2;
 /// terrain is actively panning or zooming.
 const MAX_POOLED_TEXTURES: usize = 6;
 
-/// Follow-up repaint requested by deferred drapes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum DrapeRepaint {
-    #[default]
-    None,
-    /// Staggered drapes are queued behind the per-frame budget and should
-    /// continue draining on the very next frame.
-    Immediate,
-    /// Zoom-deferred drapes are waiting for zoom to settle before refining.
-    At(Instant),
-}
-
 #[derive(Clone, Copy, PartialEq)]
 struct CameraStamp {
     zoom: f64,
@@ -125,7 +113,7 @@ impl CameraStamp {
         let center = view.center(mln_style::geo::WrapMode::Unwrapped);
         CameraStamp {
             zoom: view.zoom(),
-            angle: view.angle(),
+            angle: -view.bearing_rad(),
             pitch: view.pitch(),
             center: [center.latitude(), center.longitude()],
         }
@@ -306,7 +294,7 @@ struct DrapeKey {
     /// than shaded colors).
     lit: bool,
     /// Whether any layer in this stack had an active paint transition or
-    /// continuous/scheduled repaint when keyed.
+    /// continuous/scheduled repaint during evaluation or draw preparation.
     has_transition: bool,
 }
 
@@ -381,7 +369,12 @@ impl DrapeKey {
 
     /// Whether a bucket in `changed` is among the key's.
     fn holds(&self, changed: &ChangedBuckets) -> bool {
-        self.tiles.iter().any(|tile| tile.bucket.is_some_and(|bucket| changed.contains(bucket)))
+        self.tiles.iter().any(|tile| {
+            tile.bucket.is_some_and(|bucket| {
+                changed.contains_for(bucket, tile.tile.wrap)
+                    || (tile.source_wrap != tile.tile.wrap && changed.contains_for(bucket, tile.source_wrap))
+            })
+        })
     }
 }
 
@@ -497,7 +490,7 @@ pub(crate) struct Drapes {
     zoom_changing: bool,
     last_zoom_moved_at: Option<Instant>,
     /// Follow-up repaint needed for any deferred drapes from the last frame.
-    repaint: DrapeRepaint,
+    repaint: Repaint,
 }
 
 impl Drapes {
@@ -613,7 +606,7 @@ impl Drapes {
     }
 
     /// Follow-up repaint needed for any deferred drapes from the last frame.
-    pub(crate) fn repaint(&self) -> DrapeRepaint {
+    pub(crate) fn repaint(&self) -> Repaint {
         self.repaint
     }
 
@@ -636,7 +629,7 @@ impl Drapes {
         let base = layer.base();
         let by_bearing = !lit && base.evaluation.drapes_by_bearing;
         let by_zoom = !lit && base.evaluation.drapes_by_zoom;
-        let transitioning = layer.has_transition() || layer.needs_repaint() || layer.repaint_at().is_some();
+        let transitioning = layer.has_transition() || layer.repaint() != Repaint::Idle;
         let crossfading = layer.has_crossfade();
         let found = source.zip(layer.found());
         for drape in &mut self.drapes {
@@ -651,7 +644,7 @@ impl Drapes {
                 key.tiles.extend(source.stamps(found.clone(), drape.tile.to_unwrapped(), self.globe));
             }
             if by_bearing {
-                key.bearing = Some(drape.transform.view.angle());
+                key.bearing = Some(-drape.transform.view.bearing_rad());
             }
             key.lit = lit;
             key.has_transition |= transitioning;
@@ -685,7 +678,7 @@ impl Drapes {
         time_point: Option<Instant>,
         allow_defer: bool,
     ) {
-        let camera = CameraStamp::of(parameters.view);
+        let camera = CameraStamp::of(parameters.view());
         let zoom = camera.zoom;
         let zoom_moved = self.last_camera.is_some_and(|prev| prev.zoom != zoom);
         let camera_moved = self.last_camera.is_some_and(|prev| prev != camera);
@@ -711,7 +704,7 @@ impl Drapes {
             && (parameters.camera_moving
                 || self.camera_changing
                 || self.zoom_changing
-                || self.repaint != DrapeRepaint::None);
+                || self.repaint != Repaint::Idle);
         self.was_camera_moving = parameters.camera_moving;
         self.zoom_changing = (zoom_moved && !motion_ended) || within_settle;
         self.camera_changing = camera_moved;
@@ -720,12 +713,12 @@ impl Drapes {
         if camera_moved {
             self.pool_deadline = time_point.map(|now| now + ZOOM_SETTLE_DELAY);
         }
-        self.repaint = DrapeRepaint::None;
+        self.repaint = Repaint::Idle;
 
         // Rank tiles nearest-to-view-center in normalized world coordinates so
         // the per-frame budget favors nearer tiles even on mixed-LOD or wrapped
         // covers, while leaving `self.drapes` in `cover.tiles` order.
-        let center = parameters.view.center_world();
+        let center = parameters.view().center_world();
         let center = (center.x, center.y);
         let globe = self.globe;
         let mut order: SmallVec<[usize; 16]> = (0..self.drapes.len()).collect();
@@ -746,11 +739,10 @@ impl Drapes {
         let mut live_lit: SmallVec<[usize; 16]> = smallvec::smallvec![0; n];
         for &tile_idx in &order {
             let Drape { tile, transform, stacks, .. } = &mut self.drapes[tile_idx];
-            let paint = stacks.iter().any(|drape| drape.by_zoom).then(|| {
-                let (clip_masks, composite) = (&mut ClipMasks::default(), &mut LayerComposite::default());
-                let drape = parameters.drape(transform, clip_masks, composite, Size::new(0, 0), tile.to_unwrapped());
-                drape.global_paint_params()
-            });
+            let paint = stacks
+                .iter()
+                .any(|drape| drape.by_zoom)
+                .then(|| parameters.drape_paint_params(transform, Size::new(0, 0)));
             let mut tile_held_plain = 0;
             let mut tile_held_lit = 0;
             let mut tile_live_plain = 0;
@@ -912,14 +904,14 @@ impl Drapes {
             }
         }
         self.repaint = if any_budget_deferred {
-            DrapeRepaint::Immediate
+            Repaint::Now
         } else if any_zoom_deferred {
             match time_point {
-                Some(now) => DrapeRepaint::At(self.last_zoom_moved_at.unwrap_or(now) + ZOOM_SETTLE_DELAY),
-                None => DrapeRepaint::Immediate,
+                Some(now) => Repaint::At(self.last_zoom_moved_at.unwrap_or(now) + ZOOM_SETTLE_DELAY),
+                None => Repaint::Now,
             }
         } else {
-            DrapeRepaint::None
+            Repaint::Idle
         };
     }
 
@@ -930,7 +922,7 @@ impl Drapes {
     /// layers update in drawing order.
     #[expect(
         clippy::too_many_arguments,
-        reason = "drape layer update needs stack, gpu, parameters, layer, source, lit, and images"
+        reason = "drape layer update needs stack, gpu, parameters, layer, source, lit, and stores"
     )]
     pub(crate) fn update_layer(
         &mut self,
@@ -940,13 +932,11 @@ impl Drapes {
         layer: &mut dyn RenderLayer,
         source: Option<FrameSourceTiles<'_>>,
         lit: bool,
-        images: &ImageStore,
+        stores: FrameStores<'_>,
     ) {
         let (globe, tiles) = (self.globe, &self.tiles);
         let style = Arc::clone(&layer.base().style);
-        // The draws' updates don't read what the layers composite with, which
-        // the upload makes.
-        let layer_composite = &mut LayerComposite::default();
+        let was_idle = layer.repaint() == Repaint::Idle;
         for Drape { tile, transform, clip_masks, stacks, .. } in &mut self.drapes {
             let Some(StackDrape { size, layers, previous, .. }) = stacks.get_mut(stack).filter(|drape| drape.updated)
             else {
@@ -959,12 +949,35 @@ impl Drapes {
                 Some(index) => previous.swap_remove(index),
                 None => DrapeLayer { style: Arc::clone(&style), draws: Draws::default() },
             };
-            let (unwrapped, size) = (tile.to_unwrapped(), Size::new(*size, *size));
-            let mut parameters = parameters.drape(transform, clip_masks, layer_composite, size, unwrapped);
-            parameters.drape_lit = lit;
-            let drape = DrapeTile { tile: *tile, globe, tiles };
-            layer.update_drape_draws(gpu, &mut parameters, source, drape, &mut kept.draws, images);
+            let size = Size::new(*size, *size);
+            let mut parameters = parameters.drape(transform, clip_masks, None, size, lit);
+            let drape = DrapeTile { tile: *tile, globe, tiles, stores };
+            layer.update_drape_draws(gpu, &mut parameters, source, drape, &mut kept.draws);
             layers.push(kept);
+        }
+        if was_idle && layer.repaint() != Repaint::Idle {
+            self.mark_repainting(stack);
+        }
+    }
+
+    /// A layer can first request a repaint in prepare, after this frame's
+    /// stand-ins were chosen. Keep those textures for this frame, but prevent
+    /// them from standing in for the layer's next evaluation.
+    fn mark_repainting(&mut self, stack: usize) {
+        for drape in &mut self.drapes {
+            let Some(slot) = drape.stacks.get_mut(stack) else {
+                continue;
+            };
+            if slot.updated {
+                slot.key.has_transition = true;
+            } else if let Some(drawn) = &mut slot.drawn {
+                drawn.has_transition = true;
+            }
+        }
+        for ancestor in &mut self.retired {
+            if let Some(Some(slot)) = ancestor.stacks.get_mut(stack) {
+                slot.drawn.has_transition = true;
+            }
         }
     }
 
@@ -1004,7 +1017,7 @@ impl Drapes {
             self.pool_deadline = self.last_time_point.map(|now| now + ZOOM_SETTLE_DELAY);
         }
         let active_motion =
-            self.was_camera_moving || self.camera_changing || self.zoom_changing || self.repaint != DrapeRepaint::None;
+            self.was_camera_moving || self.camera_changing || self.zoom_changing || self.repaint != Repaint::Idle;
         if !active_motion {
             self.pool.clear();
             self.pool_deadline = None;
@@ -1047,10 +1060,10 @@ impl Drapes {
             if now >= deadline {
                 self.pool.clear();
                 self.pool_deadline = None;
-            } else if self.repaint == DrapeRepaint::None {
-                self.repaint = DrapeRepaint::At(deadline);
+            } else if self.repaint == Repaint::Idle {
+                self.repaint = Repaint::At(deadline);
             }
-        } else if self.repaint == DrapeRepaint::None {
+        } else if self.repaint == Repaint::Idle {
             self.pool.clear();
             self.pool_deadline = None;
         }
@@ -1168,11 +1181,8 @@ impl Drapes {
     /// their keys don't tell, such as the style's images, or the frame that
     /// drew them failed.
     pub(crate) fn redraw(&mut self) {
-        self.repaint = if self.pool.is_empty() {
-            DrapeRepaint::None
-        } else {
-            self.pool_deadline.map_or(DrapeRepaint::None, DrapeRepaint::At)
-        };
+        self.repaint =
+            if self.pool.is_empty() { Repaint::Idle } else { self.pool_deadline.map_or(Repaint::Idle, Repaint::At) };
         self.last_zoom_moved_at = None;
         self.retired.clear();
         for drape in self.drapes.iter_mut().flat_map(|drape| &mut drape.stacks) {
@@ -1257,23 +1267,17 @@ impl Drapes {
                 Err(error) => parameters.context.fail(format!("Making the drapes' depth and stencil failed: {error}")),
             }
         }
-        for Drape { tile, transform, size, clip_masks, stacks, .. } in &mut self.drapes {
+        for Drape { transform, clip_masks, stacks, .. } in &mut self.drapes {
             if !stacks.iter().any(|drape| drape.updated) {
                 continue;
             }
-            let composite = &mut LayerComposite::default();
-            let size = Size::new(*size, *size);
-            let parameters = parameters.drape(transform, clip_masks, composite, size, tile.to_unwrapped());
             for drape in stacks.iter_mut().filter(|drape| drape.updated) {
                 let layers = &drape.layers;
-                drape.groups = DrawGroups::of(
-                    |visit| {
-                        for layer in layers {
-                            layer.draws.visit_groups(visit);
-                        }
-                    },
-                    |tiles| parameters.stencil_clear_tiles(tiles),
-                );
+                drape.groups = DrawGroups::of(|visit| {
+                    for layer in layers {
+                        layer.draws.visit_groups(visit);
+                    }
+                });
                 let context = &mut *parameters.context;
                 for layer in &mut drape.layers {
                     layer.draws.upload(gpu, context, None);
@@ -1286,8 +1290,7 @@ impl Drapes {
                 .collect();
             clip_tiles.sort_unstable();
             clip_tiles.dedup();
-            let transform = parameters.transform_params;
-            parameters.clip_masks.update(gpu, parameters.context, false, &clip_tiles, |tile| {
+            clip_masks.update(gpu, parameters.context, false, &clip_tiles, |tile| {
                 (transform.projection_data_for_tile(tile, false)).ubo()
             });
         }
@@ -1296,7 +1299,8 @@ impl Drapes {
                 self.drapes.iter().flat_map(|drape| &drape.stacks).filter(|drape| redraws_at(drape, targets.side));
             let composited: Vec<_> = redrawn.flat_map(|drape| drape.groups.composited.iter().copied()).collect();
             let size = Size::new(targets.side, targets.side);
-            targets.layer_composite.update(gpu, parameters.context, size, Some(COLOR), &composited);
+            let formats = FrameCopyFormats { color: COLOR, depth_stencil: None };
+            targets.layer_composite.update(gpu, parameters.context, size, Some(formats), false, &composited);
         }
     }
 
@@ -1309,7 +1313,7 @@ impl Drapes {
     /// that fails to draw fails the frame, and draws again in the next.
     pub(crate) fn render(&mut self, gpu: &mut dyn Gpu, parameters: &mut PaintParameters<'_>) {
         let formats = TargetFormats { color: Some(COLOR), depth_stencil: Some(DEPTH_STENCIL) };
-        for Drape { tile, transform, clip_masks, stacks, .. } in &mut self.drapes {
+        for Drape { transform, clip_masks, stacks, .. } in &mut self.drapes {
             for drape in stacks.iter_mut().filter(|drape| drape.updated) {
                 let StackDrape { texture: Some((texture, side)), layers, groups, drawn, key, .. } = drape else {
                     continue;
@@ -1346,45 +1350,52 @@ impl Drapes {
                 };
                 // The layers above the lowest group that draws without depth
                 // draw after the opaque pass, in their order.
+                let mut state = crate::render::paint_parameters::PassState::new(
+                    Pass::Opaque,
+                    crate::render::paint_parameters::LayerDepthLayout::for_groups(groups.count, false),
+                    mln_gfx::gpu::Scissor::whole(size),
+                );
+                let new_pass_clears =
+                    parameters.context.caps().stencil_clear == mln_gfx::gpu::StencilClearMethod::NewPass;
                 let mut opaque_pass_cutoff = None;
+                let mut stencil_budget = 0;
                 for layer in layers.iter() {
                     layer.draws.visit_groups(&mut |group| {
                         step_opaque_cutoff(&mut opaque_pass_cutoff, group.bypasses_depth());
+                        state.account_group(group, Some(layer_composite), &mut stencil_budget, new_pass_clears);
                     });
                 }
-                let unwrapped = tile.to_unwrapped();
-                let mut drape_parameters = parameters.drape(transform, clip_masks, layer_composite, size, unwrapped);
-                drape_parameters.stencil_clear.clone_from(&groups.stencil_clear);
-                drape_parameters.opaque_pass_cutoff = opaque_pass_cutoff.unwrap_or(0);
-                let drawn_pass = drape_parameters.begin_pass(gpu, pass).and_then(|()| {
-                    drape_parameters.depth_range_size = groups.depth_range_size();
-                    drape_parameters.pass = Pass::Opaque;
-                    drape_parameters.current_layer = 0;
-                    for layer in layers.iter_mut().rev() {
-                        layer.draws.render(gpu, &mut drape_parameters, DrawOrder::TopDown, None);
-                    }
-                    drape_parameters.pass = Pass::Translucent;
-                    drape_parameters.current_layer = (groups.count as u32).wrapping_sub(1);
-                    for layer in layers.iter_mut() {
-                        layer.draws.render(gpu, &mut drape_parameters, DrawOrder::BottomUp, None);
-                    }
-                    // A drape whose frame doesn't reach it failed, as one
-                    // whose pass did.
-                    let presented = match frame_texture {
-                        Some(_) => {
-                            let present = OpenPass {
-                                label: "drape",
-                                color: Some(ColorAttachment { texture: color, load: clear }),
-                                depth_stencil: None,
-                                size,
-                                targets: TargetFormats { color: Some(COLOR), depth_stencil: None },
-                            };
-                            drape_parameters.present_frame(gpu, present)
+                state.opaque_pass_cutoff = opaque_pass_cutoff.unwrap_or(0);
+                let mut drape_parameters = parameters.drape(transform, clip_masks, Some(layer_composite), size, false);
+                let drawn_pass = drape_parameters
+                    .with_pass(gpu, pass, state, |gpu, drape_parameters| {
+                        drape_parameters.pass_state.pass = Pass::Opaque;
+                        drape_parameters.pass_state.current_layer = 0;
+                        for layer in layers.iter_mut().rev() {
+                            layer.draws.render(gpu, drape_parameters, DrawOrder::TopDown, None);
                         }
-                        None => Ok(()),
-                    };
-                    drape_parameters.end_pass(gpu).and(presented)
-                });
+                        drape_parameters.pass_state.pass = Pass::Translucent;
+                        drape_parameters.pass_state.current_layer = (groups.count as u32).wrapping_sub(1);
+                        for layer in layers.iter_mut() {
+                            layer.draws.render(gpu, drape_parameters, DrawOrder::BottomUp, None);
+                        }
+                        // A drape whose frame doesn't reach it failed, as one
+                        // whose pass did.
+                        match frame_texture {
+                            Some(_) => {
+                                let present = OpenPass {
+                                    label: "drape",
+                                    color: Some(ColorAttachment { texture: color, load: clear }),
+                                    depth_stencil: None,
+                                    size,
+                                    targets: TargetFormats { color: Some(COLOR), depth_stencil: None },
+                                };
+                                drape_parameters.present_frame(gpu, present)
+                            }
+                            None => Ok(()),
+                        }
+                    })
+                    .and_then(|presented| presented);
                 match drawn_pass.and_then(|()| parameters.context.generate_mipmaps(gpu, texture)) {
                     Ok(()) => {
                         *drawn = Some(std::mem::take(key));
@@ -1430,6 +1441,7 @@ fn drape_texture(context: &mut Context, side: u32) -> Texture {
             wrap_v: TextureWrapType::Clamp,
             max_anisotropy: MAX_ANISOTROPY,
             mipmapped: true,
+            compare: None,
         });
     })
 }
@@ -1438,18 +1450,17 @@ fn drape_texture(context: &mut Context, side: u32) -> Texture {
 mod tests {
     use mln_style::geo::LatLng;
     use mln_style::tile_id::CanonicalTileID;
-    use mln_style::types::ProjectionDefinition;
 
     use super::*;
     use crate::camera::transform::Transform;
-    use crate::camera::{CameraOptions, ConstrainMode};
+    use crate::camera::{CameraOptions, ConstrainMode, ViewProjection};
     use crate::render::terrain::{ElevationRanges, TerrainTile};
 
     /// A view of the globe at `zoom` over 512 by 512 pixels.
     fn globe(center: LatLng, zoom: f64) -> View {
         let mut transform = Transform::new(ConstrainMode::HeightOnly);
         transform.resize(mln_style::size::Size::new(512, 512)).unwrap();
-        transform.set_projection(ProjectionDefinition::from_name("vertical-perspective").into());
+        transform.set_projection(ViewProjection::vertical_perspective());
         transform.jump_to(&CameraOptions { center: Some(center), zoom: Some(zoom), ..Default::default() });
         assert!(transform.view().is_globe());
         transform.view().clone()
@@ -1470,6 +1481,7 @@ mod tests {
             dem_tiles: Vec::new(),
             ranges: ElevationRanges::default(),
             world: mln_style::crs::WorldMapping::default(),
+            full_globe: view.projection_transition() >= 1.0,
         };
         let mut drapes = Drapes::default();
         drapes.begin(&view, &cover, 1, (u64::MAX, 4096));
@@ -1587,8 +1599,7 @@ mod tests {
 
         struct ScheduledStyle;
         impl StyleLayerType for ScheduledStyle {
-            const INFO: LayerTypeInfo =
-                LayerTypeInfo { name: "test.drape-scheduled", source: SourceKind::None, from_json: false };
+            const INFO: LayerTypeInfo = LayerTypeInfo::borrowed("test.drape-scheduled", SourceKind::None, false);
             type LayoutProperties = NoProperties;
             type PaintProperties = NoProperties;
             type Extra = Arc<AtomicBool>;
@@ -1605,9 +1616,12 @@ mod tests {
             }
 
             fn evaluate(&mut self, cx: EvaluateCx<'_, Self>) -> Evaluation {
-                let repaint_at =
-                    self.0.load(Ordering::Relaxed).then(|| cx.time_point().unwrap() + Duration::from_millis(50));
-                Evaluation { repaint_at, ..Evaluation::TRANSLUCENT }
+                let repaint = if self.0.load(Ordering::Relaxed) {
+                    Repaint::At(cx.time_point().unwrap() + Duration::from_millis(50))
+                } else {
+                    Repaint::Idle
+                };
+                Evaluation { repaint, ..Evaluation::TRANSLUCENT }
             }
 
             fn prepare(&mut self, _cx: &mut PrepareCx<'_, '_, Self>, _tiles: &[FrameTile<'_, Self>], _out: &mut Draws) {
@@ -1617,7 +1631,7 @@ mod tests {
         let mut builder = RegistryBuilder::new();
         builder.add_layer_type::<ScheduledLayer>().unwrap();
         let registry = builder.build();
-        let layer_type = registry.layer_type(ScheduledStyle::INFO.name).unwrap();
+        let layer_type = registry.layer_type(mln_style::layer::layer_type_name::<ScheduledStyle>()).unwrap();
 
         let scheduled = Arc::new(AtomicBool::new(true));
         let mut style = LayerStyle::<ScheduledStyle>::new("scheduled".to_owned(), String::new());
@@ -1636,6 +1650,7 @@ mod tests {
                 dem_tiles: Vec::new(),
                 ranges: ElevationRanges::default(),
                 world: mln_style::crs::WorldMapping::default(),
+                full_globe: view.projection_transition() >= 1.0,
             };
             let mut drapes = Drapes::default();
             drapes.begin(&view, &cover, 1, (u64::MAX, 4096));

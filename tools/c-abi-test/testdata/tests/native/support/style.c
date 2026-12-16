@@ -34,7 +34,7 @@ static const char unterminated_message[] =
   "native lent text without a NUL after its bytes";
 
 typedef struct frame_wait {
-  mln_render_session session;
+  mln_map map;
   uint64_t token;
   bool found;
   uint32_t disposition;
@@ -44,8 +44,7 @@ static bool frame_arrived(void* context) {
   frame_wait* wait = context;
   mln_render_frame_batch batch = MLN_HANDLE_NULL;
   if (
-    mln_test_drain_frame_results(wait->session, &batch, NULL) !=
-      MLN_STATUS_OK ||
+    mln_test_drain_frame_results(wait->map, &batch, NULL) != MLN_STATUS_OK ||
     batch == MLN_HANDLE_NULL
   ) {
     return wait->found;
@@ -60,22 +59,22 @@ static bool frame_arrived(void* context) {
       wait->disposition = result->disposition;
     }
   }
-  mln_render_frame_batch_release(batch);
+  mln_handle_dispose(batch, NULL);
   return wait->found;
 }
 
 uint32_t mln_test_style_render_frame(const mln_test_render_fixture* fixture) {
   static atomic_uint_fast64_t next_token = 1;
   frame_wait wait = {
-    .session = fixture->session,
+    .map = fixture->map,
     .token = atomic_fetch_add(&next_token, 1),
   };
   mln_frame_demand demand = {.size = sizeof(mln_frame_demand)};
   demand.flags = MLN_FRAME_DEMAND_FORCE;
   demand.token = wait.token;
-  MLN_TEST_OK(mln_render_session_demand_frame(
-    fixture->session, &demand, MLN_TEST_DIAGNOSTIC
-  ));
+  MLN_TEST_OK(
+    mln_map_demand_frame(fixture->map, &demand, MLN_TEST_DIAGNOSTIC)
+  );
   MLN_TEST_OK_MESSAGE(
     mln_test_render_step_until(
       fixture, frame_arrived, &wait, mln_test_deadline_default(),
@@ -234,8 +233,8 @@ mln_test_feature_list mln_test_style_query_rendered_with(
 ) {
   mln_completion completion;
   feature_probe* probe = new_feature_probe(copy_rendered_features, &completion);
-  const mln_status status = mln_render_session_query_rendered_features(
-    fixture->session, geometry, options, &completion, MLN_TEST_DIAGNOSTIC
+  const mln_status status = mln_map_query_rendered_features(
+    fixture->map, geometry, options, &completion, MLN_TEST_DIAGNOSTIC
   );
   if (status != MLN_STATUS_OK) {
     free(probe);
@@ -267,9 +266,9 @@ mln_test_feature_list mln_test_style_query_source_with(
 ) {
   mln_completion completion;
   feature_probe* probe = new_feature_probe(copy_source_features, &completion);
-  const mln_status status = mln_render_session_query_source_features(
-    fixture->session, mln_buffer_view_from_cstr(source_id), options,
-    &completion, MLN_TEST_DIAGNOSTIC
+  const mln_status status = mln_map_query_source_features(
+    fixture->map, mln_buffer_view_from_cstr(source_id), options, &completion,
+    MLN_TEST_DIAGNOSTIC
   );
   if (status != MLN_STATUS_OK) {
     free(probe);
@@ -441,4 +440,21 @@ mln_status mln_test_style_finish_text(
     *out_found = found;
   }
   return status;
+}
+
+bool mln_test_style_read_source(
+  mln_map map, const char* id, char* out, size_t capacity
+) {
+  mln_test_completion completion = mln_test_completion_buffer_view();
+  MLN_TEST_OK(mln_map_get_style_source_json(
+    map, mln_buffer_view_from_cstr(id), &completion.descriptor, NULL
+  ));
+  bool found = false;
+  MLN_TEST_OK(mln_test_style_finish_text(&completion, out, capacity, &found));
+  return found;
+}
+
+bool mln_test_style_source_exists(mln_map map, const char* id) {
+  char json[4096];
+  return mln_test_style_read_source(map, id, json, sizeof(json));
 }

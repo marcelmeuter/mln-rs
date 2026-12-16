@@ -34,7 +34,11 @@ export async function writeTest(out, name, style, { width, height, base64 }) {
  */
 export async function renderNative({ out, runner, assets, codec, icd }) {
   const manifest = path.join(out, "manifest.json");
-  await writeFile(manifest, JSON.stringify({ suites: ["."], assets }));
+  // The page drew the expected images, at the map's own level of detail.
+  await writeFile(
+    manifest,
+    JSON.stringify({ suites: ["."], assets, level_of_detail: "map" }),
+  );
   const args = ["--manifest", manifest, "--output", path.join(out, "results")];
   if (codec) args.push(`--tile-worker-codec=${codec}`);
   const native = spawnSync(runner, args, {

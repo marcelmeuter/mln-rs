@@ -1,0 +1,42 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 128,
+      "height": 128,
+      "description": "Particles in a rotated, pitched EPSG:4326 view at 60N size their vertical lattice from height_meters_per_world_unit rather than the bearing-dependent ground scale."
+    }
+  },
+  "projection": {
+    "type": "EPSG:4326"
+  },
+  "center": [0, 60],
+  "zoom": 10,
+  "pitch": 55,
+  "bearing": 45,
+  "sources": {},
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "#111827"
+      }
+    },
+    {
+      "id": "rain",
+      "type": "org.maplibre.particle-overlay",
+      "paint": {
+        "particle-density": 14,
+        "particle-color": "rgba(180, 215, 255, 0.85)",
+        "particle-size": 3,
+        "particle-blur": 0.25,
+        "particle-direction": 20,
+        "particle-elevation": -78,
+        "particle-speed": 320,
+        "particle-stretch": 0.06,
+        "particle-time": 2.0
+      }
+    }
+  ]
+}

@@ -3,9 +3,8 @@
 //
 // - host.rs: the window and its event loop on the main thread, which only
 //   turns window events into messages for the render thread.
-// - view.rs: the render thread, which drives the map through its runtime
-//   (mln_runtime) and the render session that presents it to the window
-//   (backend.rs), applies the messages and draws.
+// - view.rs: the render thread, which owns the map (mln_engine) and presents
+//   it to the window (backend.rs), applies the messages and draws.
 // - ui.rs: the controls, which view.rs lays out and an overlay of the window's
 //   backend paints over the map (overlay.rs, metal_overlay.rs,
 //   vulkan_overlay.rs, d3d12_overlay.rs, gl_overlay.rs).
@@ -39,7 +38,6 @@ mod metal_layer;
 mod metal_overlay;
 mod network;
 mod overlay;
-mod pacing;
 mod settings;
 mod ui;
 mod view;

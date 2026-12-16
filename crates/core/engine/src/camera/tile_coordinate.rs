@@ -1,10 +1,8 @@
 use mln_style::constants;
+use mln_style::crs::WorldMapping;
 use mln_style::geo::LatLng;
 use mln_style::geometry::Point;
 
-use crate::camera::view::View;
-use crate::geo::ScreenCoordinate;
-use crate::geo::projection::Projection;
 use crate::tile::UnwrappedTileID;
 
 pub(crate) type TileCoordinatePoint = Point<f64>;
@@ -19,19 +17,10 @@ pub struct TileCoordinate {
 
 impl TileCoordinate {
     #[must_use]
-    pub fn from_lat_lng(zoom: f64, lat_lng: &LatLng) -> TileCoordinate {
+    pub fn from_lat_lng(zoom: f64, lat_lng: &LatLng, world: &WorldMapping) -> TileCoordinate {
         let scale = 2.0f64.powf(zoom);
-        let p = Projection::project(lat_lng, scale);
-        TileCoordinate { p: Point::new(p.x / constants::TILE_SIZE, p.y / constants::TILE_SIZE), z: zoom }
-    }
-
-    #[must_use]
-    pub(crate) fn from_screen_coordinate(
-        view: &View,
-        zoom: u8,
-        screen_coordinate: &ScreenCoordinate,
-    ) -> TileCoordinate {
-        view.screen_coordinate_to_tile_coordinate(screen_coordinate, zoom)
+        let p = world.world_from_lat_lng(lat_lng);
+        TileCoordinate { p: Point::new(p.x * scale, p.y * scale), z: zoom }
     }
 
     #[must_use]

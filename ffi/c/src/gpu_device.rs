@@ -1,32 +1,33 @@
 //! `gpu_device.h`: the GPU devices that render sessions render on.
 
 use core::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
 
-use ::mln_runtime::{Adapter, BackendType, Device, DeviceOptions, GlApi, SurfaceType, SyncKind, SyncKinds};
+use ::mln_runtime::{
+    Adapter, BackendType, Device, DeviceOptions, GlApi, PowerPreference, SurfaceType, SyncKind, SyncKinds,
+};
 use mln_style::error::ErrorKind;
 
 use crate::abi::{self, Fields};
 use crate::buffer;
-use crate::callback::UserData;
+use crate::callback::{Ownership, UserData};
 use crate::error::Error;
 use crate::generated::abi::KNOWN_GPU_DEVICE_OPTION_FIELDS;
 use crate::generated::types;
 use crate::generated::types::{
     MLN_GPU_DEVICE_KIND_D3D12, MLN_GPU_DEVICE_KIND_EGL, MLN_GPU_DEVICE_KIND_METAL, MLN_GPU_DEVICE_KIND_VULKAN,
-    MLN_GPU_DEVICE_KIND_WEB_GL, MLN_GPU_DEVICE_KIND_WEB_GPU, MLN_GPU_DEVICE_KIND_WGL,
-    MLN_GPU_DEVICE_OPTION_ADAPTER_INDEX, MLN_GPU_DEVICE_OPTION_ADAPTER_LUID, MLN_GPU_DEVICE_OPTION_ADAPTER_UUID,
-    MLN_GPU_DEVICE_OPTION_BACKEND, MLN_GPU_DEVICE_OPTION_OPEN_GL_CLIENT_API,
-    MLN_GPU_DEVICE_OPTION_OPEN_GL_SINGLE_CONTEXT, MLN_OPEN_GL_CLIENT_API_GL, MLN_OPEN_GL_CLIENT_API_GLES,
+    MLN_GPU_DEVICE_KIND_WEB_GL, MLN_GPU_DEVICE_KIND_WGL, MLN_GPU_DEVICE_OPTION_ADAPTER_INDEX,
+    MLN_GPU_DEVICE_OPTION_ADAPTER_LUID, MLN_GPU_DEVICE_OPTION_ADAPTER_UUID, MLN_GPU_DEVICE_OPTION_BACKEND,
+    MLN_GPU_DEVICE_OPTION_OPEN_GL_CLIENT_API, MLN_GPU_DEVICE_OPTION_OPEN_GL_SINGLE_CONTEXT,
+    MLN_GPU_DEVICE_OPTION_POWER_PREFERENCE, MLN_GPU_POWER_PREFERENCE_HIGH_PERFORMANCE,
+    MLN_GPU_POWER_PREFERENCE_LOW_POWER, MLN_OPEN_GL_CLIENT_API_GL, MLN_OPEN_GL_CLIENT_API_GLES,
     MLN_RENDER_BACKEND_OPEN_GL, MLN_RENDER_BACKEND_VULKAN, MLN_RENDER_BACKEND_WEB_GPU,
     MLN_RENDER_TARGET_KIND_FLAG_METAL_LAYER, MLN_RENDER_TARGET_KIND_FLAG_OFFSCREEN,
     MLN_RENDER_TARGET_KIND_FLAG_WAYLAND_SURFACE, MLN_RENDER_TARGET_KIND_FLAG_WIN32_WINDOW,
     MLN_RENDER_TARGET_KIND_FLAG_XLIB_WINDOW, mln_d3d12_device_descriptor, mln_diagnostic, mln_egl_context_descriptor,
-    mln_gpu_device, mln_gpu_device_capabilities, mln_gpu_device_d3d12_context_result, mln_gpu_device_descriptor,
-    mln_gpu_device_options, mln_gpu_device_vulkan_context_result, mln_gpu_sync_kind_flags, mln_metal_device_descriptor,
-    mln_queue_lock, mln_render_backend, mln_render_backend_flags, mln_render_target_kind_flags, mln_status,
-    mln_user_data_release, mln_vulkan_device_descriptor, mln_web_gl_context_descriptor, mln_web_gpu_context_descriptor,
-    mln_wgl_context_descriptor,
+    mln_gpu_device, mln_gpu_device_capabilities, mln_gpu_device_descriptor, mln_gpu_device_native_context,
+    mln_gpu_device_options, mln_gpu_sync_kind_flags, mln_metal_device_descriptor, mln_queue_lock, mln_render_backend,
+    mln_render_backend_flags, mln_render_target_kind_flags, mln_status, mln_user_data_release,
+    mln_vulkan_device_descriptor, mln_web_gl_context_descriptor, mln_wgl_context_descriptor,
 };
 use crate::handles::{self, HandleKind, HandleTable};
 
@@ -57,6 +58,7 @@ pub(crate) const BACKENDS: &[(BackendType, mln_render_backend, mln_render_backen
 /// target kind flag.
 pub(crate) const SURFACE_KINDS: &[(SurfaceType, mln_render_target_kind_flags)] = &[
     (SurfaceType::MetalLayer, MLN_RENDER_TARGET_KIND_FLAG_METAL_LAYER),
+    (SurfaceType::D3d12Composition, types::MLN_RENDER_TARGET_KIND_FLAG_D3D12_COMPOSITION),
     (SurfaceType::Win32, MLN_RENDER_TARGET_KIND_FLAG_WIN32_WINDOW),
     (SurfaceType::Xlib, MLN_RENDER_TARGET_KIND_FLAG_XLIB_WINDOW),
     (SurfaceType::Wayland, MLN_RENDER_TARGET_KIND_FLAG_WAYLAND_SURFACE),
@@ -64,7 +66,7 @@ pub(crate) const SURFACE_KINDS: &[(SurfaceType, mln_render_target_kind_flags)] =
     (SurfaceType::OhosNdk, types::MLN_RENDER_TARGET_KIND_FLAG_OHOS_WINDOW),
 ];
 
-/// `mln_supported_render_backend_mask()`'s value.
+/// `mln_library_capabilities.render_backends`.
 pub(crate) fn supported_backend_mask() -> mln_render_backend_flags {
     BACKENDS.iter().fold(0, |mask, (_, _, flag)| mask | flag)
 }
@@ -94,7 +96,7 @@ pub(crate) struct HostQueueLock {
     unlock: unsafe extern "C" fn(*mut c_void),
     user_data: UserData,
     release: mln_user_data_release,
-    accepted: AtomicBool,
+    ownership: Ownership,
 }
 
 impl HostQueueLock {
@@ -107,7 +109,7 @@ impl HostQueueLock {
                 unlock: unlock_fn,
                 user_data: UserData::new(lock.user_data),
                 release: lock.release_user_data,
-                accepted: AtomicBool::new(false),
+                ownership: Ownership::default(),
             })),
             (None, None) if lock.release_user_data.is_some() => {
                 Err(Error::invalid_argument("a disabled queue lock must not retain user data"))
@@ -119,7 +121,7 @@ impl HostQueueLock {
 
     /// Takes the user data: dropping the lock from here on releases it.
     pub(crate) fn accept(&self) {
-        self.accepted.store(true, Ordering::Release);
+        self.ownership.accept();
     }
 }
 
@@ -155,7 +157,7 @@ impl std::fmt::Debug for HostQueueLock {
 
 impl Drop for HostQueueLock {
     fn drop(&mut self) {
-        if *self.accepted.get_mut()
+        if self.ownership.is_owned()
             && let Some(release) = self.release
             && !crate::process_exit::exiting()
         {
@@ -232,13 +234,19 @@ unsafe fn request(options: *const mln_gpu_device_options) -> Result<Request, Err
         }
     };
     let single_context = fields.get(MLN_GPU_DEVICE_OPTION_OPEN_GL_SINGLE_CONTEXT, options.open_gl_single_context);
+    let power_preference = match fields.get(MLN_GPU_DEVICE_OPTION_POWER_PREFERENCE, options.power_preference) {
+        None => PowerPreference::Default,
+        Some(MLN_GPU_POWER_PREFERENCE_LOW_POWER) => PowerPreference::LowPower,
+        Some(MLN_GPU_POWER_PREFERENCE_HIGH_PERFORMANCE) => PowerPreference::HighPerformance,
+        Some(_) => return Err(Error::invalid_argument("mln_gpu_device_options.power_preference is invalid")),
+    };
     Ok(Request {
         backend,
         options: DeviceOptions {
             adapter: adapters.pop(),
             gl_api,
             gl_single_context: single_context.unwrap_or(false),
-            ..DeviceOptions::default()
+            power_preference,
         },
         client_api,
         single_context,
@@ -402,8 +410,7 @@ fn capabilities(device: &Device) -> mln_gpu_device_capabilities {
     }
     #[cfg(backend_d3d12)]
     if let Device::D3d12(_) = device {
-        target_kinds |= types::MLN_RENDER_TARGET_KIND_FLAG_D3D12_BORROWED_TEXTURES
-            | types::MLN_RENDER_TARGET_KIND_FLAG_D3D12_COMPOSITION;
+        target_kinds |= types::MLN_RENDER_TARGET_KIND_FLAG_D3D12_BORROWED_TEXTURES;
         let plan = mln_d3d12::BorrowedTextures::sync_kinds();
         sync = plan.producer.union(plan.consumer);
     }
@@ -487,29 +494,10 @@ pub(crate) unsafe extern "C" fn mln_gpu_device_wrap(
                 MLN_GPU_DEVICE_KIND_WGL => wrap_wgl(descriptor.data.wgl, out_device),
                 MLN_GPU_DEVICE_KIND_EGL => wrap_egl(descriptor.data.egl, out_device),
                 MLN_GPU_DEVICE_KIND_WEB_GL => wrap_web_gl(descriptor.data.web_gl, out_device),
-                MLN_GPU_DEVICE_KIND_WEB_GPU => wrap_web_gpu(descriptor.data.web_gpu, out_device),
                 _ => Err(Error::invalid_argument("mln_gpu_device_descriptor.kind is invalid")),
             }
         }
     })
-}
-
-/// Wraps a WebGPU device: this library's WebGPU is wgpu's, which can't wrap a
-/// `GPUDevice` yet (maplibre/mln-rs#263).
-///
-/// # Safety
-///
-/// `out_device` is null or valid for the header's use of it.
-unsafe fn wrap_web_gpu(context: mln_web_gpu_context_descriptor, out_device: *mut mln_gpu_device) -> Result<(), Error> {
-    if context.device == 0 {
-        return Err(Error::invalid_argument("mln_web_gpu_context_descriptor.device must not be 0"));
-    }
-    // SAFETY: the caller's contract.
-    unsafe { handles::out_handle(out_device, "out_device") }?;
-    Err(Error::new(
-        ErrorKind::Unsupported,
-        "this library's WebGPU can't wrap a GPUDevice yet (https://github.com/maplibre/mln-rs/issues/263)",
-    ))
 }
 
 /// Wraps a host Vulkan device and graphics queue.
@@ -550,6 +538,8 @@ unsafe fn wrap_vulkan(descriptor: mln_vulkan_device_descriptor, out_device: *mut
         };
         let lock = lock.map(std::sync::Arc::new);
         let queue_lock = lock.clone().map(|lock| -> std::sync::Arc<dyn mln_vulkan::QueueLock> { lock });
+        // SAFETY: the caller's contract.
+        let enabled_features = unsafe { vulkan_features(descriptor.enabled_features) }?;
         let host = mln_vulkan::HostDevice {
             get_instance_proc_addr,
             get_device_proc_addr,
@@ -560,6 +550,7 @@ unsafe fn wrap_vulkan(descriptor: mln_vulkan_device_descriptor, out_device: *mut
             queue: vk::Queue::from_raw(context.graphics_queue as u64),
             queue_lock,
             enabled_extensions,
+            enabled_features,
         };
         // SAFETY: the host's live objects, which outlive the device and its
         // sessions (the header's contract).
@@ -573,7 +564,7 @@ unsafe fn wrap_vulkan(descriptor: mln_vulkan_device_descriptor, out_device: *mut
     }
     #[cfg(not(backend_vulkan))]
     {
-        let _ = (lock, out_device, enabled_extensions);
+        let _ = (lock, out_device, enabled_extensions, descriptor.enabled_features);
         Err(Error::new(ErrorKind::Unsupported, "this build draws with no Vulkan"))
     }
 }
@@ -607,6 +598,56 @@ unsafe fn vulkan_extensions(
                 .map_err(|_| Error::invalid_argument(format!("{name} must not hold a NUL character")))
         })
         .collect()
+}
+
+/// The device features that a host reports: those of `features`, a
+/// `VkPhysicalDeviceFeatures2` chain, or none when it's null.
+///
+/// # Safety
+///
+/// `features` is null or points to a readable `VkPhysicalDeviceFeatures2`,
+/// whose `pNext` chain ends, and whose structures are each readable as the
+/// type that their `sType` names.
+#[cfg(backend_vulkan)]
+unsafe fn vulkan_features(features: *const c_void) -> Result<mln_vulkan::EnabledFeatures, Error> {
+    use mln_vulkan::ash::vk;
+    let mut enabled = mln_vulkan::EnabledFeatures::default();
+    if features.is_null() {
+        return Ok(enabled);
+    }
+    let head = features.cast::<vk::PhysicalDeviceFeatures2<'_>>();
+    // SAFETY: the caller's contract: every structure begins with its
+    // `sType`.
+    if unsafe { (*head.cast::<vk::BaseInStructure<'_>>()).s_type } != vk::StructureType::PHYSICAL_DEVICE_FEATURES_2 {
+        return Err(Error::invalid_argument(
+            "mln_vulkan_device_descriptor.enabled_features must be a VkPhysicalDeviceFeatures2",
+        ));
+    }
+    // SAFETY: as above, a `VkPhysicalDeviceFeatures2`.
+    enabled.features = unsafe { (*head).features };
+    // SAFETY: as above.
+    let mut next = unsafe { (*head).p_next }.cast_const().cast::<vk::BaseInStructure<'_>>();
+    while !next.is_null() {
+        // SAFETY: as above, each structure of the chain is readable as the
+        // type its `sType` names.
+        let timeline = unsafe {
+            match (*next).s_type {
+                vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES => {
+                    Some((*next.cast::<vk::PhysicalDeviceVulkan12Features<'_>>()).timeline_semaphore)
+                }
+                vk::StructureType::PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES => {
+                    Some((*next.cast::<vk::PhysicalDeviceTimelineSemaphoreFeatures<'_>>()).timeline_semaphore)
+                }
+                _ => None,
+            }
+        };
+        if timeline == Some(vk::TRUE) {
+            enabled.timeline_semaphore = true;
+        }
+        // SAFETY: as above.
+        next = unsafe { (*next).p_next };
+    }
+    Ok(enabled)
 }
 
 /// Wraps a host Metal device and optional command queue.
@@ -768,86 +809,70 @@ unsafe fn wrap_web_gl(web_gl: mln_web_gl_context_descriptor, out_device: *mut ml
     }
 }
 
-/// `mln_gpu_device_get_vulkan_context()`.
+/// `mln_gpu_device_get_native_context()`.
 ///
 /// # Safety
 ///
 /// Each pointer is null or valid for the header's use of it.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_gpu_device_get_vulkan_context(
+pub(crate) unsafe extern "C" fn mln_gpu_device_get_native_context(
     device: mln_gpu_device,
-    out_result: *mut mln_gpu_device_vulkan_context_result,
+    out_context: *mut mln_gpu_device_native_context,
     out_diagnostic: *mut mln_diagnostic,
 ) -> mln_status {
-    export!(out_diagnostic, non_null(out_result), {
-        let device = DEVICES.get(device)?;
-        match &*device {
-            #[cfg(backend_vulkan)]
-            Device::Vulkan(vulkan) => {
-                use mln_vulkan::ash::vk::Handle as _;
-                let raw = vulkan.raw();
-                let result = mln_gpu_device_vulkan_context_result {
-                    size: size_of::<mln_gpu_device_vulkan_context_result>() as u32,
-                    context: types::mln_vulkan_context_descriptor {
-                        instance: raw.instance.as_raw() as *mut c_void,
-                        physical_device: raw.physical_device.as_raw() as *mut c_void,
-                        device: raw.device.as_raw() as *mut c_void,
-                        graphics_queue: raw.queue.as_raw() as *mut c_void,
-                        graphics_queue_family_index: raw.queue_family_index,
-                        get_instance_proc_addr: raw.get_instance_proc_addr as *mut c_void,
-                        get_device_proc_addr: raw.get_device_proc_addr as *mut c_void,
-                    },
-                };
-                // SAFETY: the caller's contract.
-                unsafe { abi::write_sized(out_result, &result) }
-            }
-            _ => Err(Error::new(ErrorKind::Unsupported, "the device doesn't render with Vulkan")),
-        }
+    export!(out_diagnostic, non_null(out_context), {
+        // SAFETY: the caller's contract.
+        unsafe { abi::check_out_size(out_context) }?;
+        let (kind, data) = native_context(&*DEVICES.get(device)?)?;
+        let context =
+            mln_gpu_device_native_context { size: size_of::<mln_gpu_device_native_context>() as u32, kind, data };
+        // SAFETY: the caller's contract.
+        unsafe { abi::write_sized(out_context, &context) }
     })
 }
 
-/// `mln_gpu_device_get_d3d12_context()`.
+/// The kind and native objects of `device`, a Vulkan or D3D12 device's.
 ///
-/// # Safety
-///
-/// Each pointer is null or valid for the header's use of it.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_gpu_device_get_d3d12_context(
-    device: mln_gpu_device,
-    out_result: *mut mln_gpu_device_d3d12_context_result,
-    out_diagnostic: *mut mln_diagnostic,
-) -> mln_status {
-    export!(out_diagnostic, non_null(out_result), {
-        let device = DEVICES.get(device)?;
-        match &*device {
-            #[cfg(backend_d3d12)]
-            Device::D3d12(d3d12) => {
-                use mln_d3d12::windows::core::Interface as _;
-                let result = mln_gpu_device_d3d12_context_result {
-                    size: size_of::<mln_gpu_device_d3d12_context_result>() as u32,
-                    device: d3d12.device().as_raw(),
-                    command_queue: d3d12.queue().as_raw(),
-                };
-                // SAFETY: the caller's contract.
-                unsafe { abi::write_sized(out_result, &result) }
-            }
-            _ => Err(Error::new(ErrorKind::Unsupported, "the device doesn't render with D3D12")),
+/// Each variant starts from zeros, so that no stale bytes past it reach the
+/// caller.
+fn native_context(
+    device: &Device,
+) -> Result<(types::mln_gpu_device_kind, types::mln_gpu_device_native_context_data), Error> {
+    match device {
+        #[cfg(backend_vulkan)]
+        Device::Vulkan(vulkan) => {
+            use mln_vulkan::ash::vk::Handle as _;
+            let raw = vulkan.raw();
+            // SAFETY: zeros are a valid value of each variant.
+            let mut data: types::mln_gpu_device_native_context_data = unsafe { core::mem::zeroed() };
+            data.vulkan = types::mln_vulkan_context_descriptor {
+                instance: raw.instance.as_raw() as *mut c_void,
+                physical_device: raw.physical_device.as_raw() as *mut c_void,
+                device: raw.device.as_raw() as *mut c_void,
+                graphics_queue: raw.queue.as_raw() as *mut c_void,
+                graphics_queue_family_index: raw.queue_family_index,
+                get_instance_proc_addr: raw.get_instance_proc_addr as *mut c_void,
+                get_device_proc_addr: raw.get_device_proc_addr as *mut c_void,
+            };
+            Ok((MLN_GPU_DEVICE_KIND_VULKAN, data))
         }
-    })
-}
-
-/// `mln_gpu_device_release()`. Sessions on the device hold it until they
-/// end.
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn mln_gpu_device_release(device: mln_gpu_device) {
-    if device != handles::NULL {
-        crate::export::catch_and_log(|| drop(release(device)));
+        #[cfg(backend_d3d12)]
+        Device::D3d12(d3d12) => {
+            use mln_d3d12::windows::core::Interface as _;
+            // SAFETY: zeros are a valid value of each variant.
+            let mut data: types::mln_gpu_device_native_context_data = unsafe { core::mem::zeroed() };
+            data.d3d12 =
+                mln_d3d12_device_descriptor { device: d3d12.device().as_raw(), command_queue: d3d12.queue().as_raw() };
+            Ok((MLN_GPU_DEVICE_KIND_D3D12, data))
+        }
+        _ => Err(Error::new(ErrorKind::Unsupported, "the device renders with neither Vulkan nor D3D12")),
     }
 }
 
-/// Releases `device`, as `mln_gpu_device_release()` does.
-pub(crate) fn release(device: mln_gpu_device) -> Result<(), Error> {
-    DEVICES.remove(device).map(drop)
+/// Disposes of `device`, as `mln_handle_dispose()` does. Sessions on the
+/// device hold it until they end.
+pub(crate) fn dispose(device: mln_gpu_device) -> Result<(), Error> {
+    DEVICES.retire(device).map(drop)
 }
 
 #[cfg(test)]
@@ -893,6 +918,7 @@ mod tests {
         assert_eq!(invalid(twice), MLN_STATUS_INVALID_ARGUMENT);
         assert_eq!(invalid(options(MLN_GPU_DEVICE_OPTION_BACKEND)), MLN_STATUS_INVALID_ARGUMENT);
         assert_eq!(invalid(options(MLN_GPU_DEVICE_OPTION_OPEN_GL_CLIENT_API)), MLN_STATUS_INVALID_ARGUMENT);
+        assert_eq!(invalid(options(MLN_GPU_DEVICE_OPTION_POWER_PREFERENCE)), MLN_STATUS_INVALID_ARGUMENT);
         assert_eq!(invalid(options(1 << 31)), MLN_STATUS_INVALID_ARGUMENT);
     }
 
@@ -919,6 +945,18 @@ mod tests {
         assert_eq!(request.options.gl_api, GlApi::Gl);
         assert!(request.options.gl_single_context);
         assert_eq!(checked(&options(0)).unwrap().options, DeviceOptions::default());
+    }
+
+    #[test]
+    fn a_power_preference_reaches_the_device_options() {
+        let preference = |value| {
+            let mut options = options(MLN_GPU_DEVICE_OPTION_POWER_PREFERENCE);
+            options.power_preference = value;
+            checked(&options).unwrap().options.power_preference
+        };
+        assert_eq!(preference(MLN_GPU_POWER_PREFERENCE_LOW_POWER), PowerPreference::LowPower);
+        assert_eq!(preference(MLN_GPU_POWER_PREFERENCE_HIGH_PERFORMANCE), PowerPreference::HighPerformance);
+        assert_eq!(checked(&options(0)).unwrap().options.power_preference, PowerPreference::Default);
     }
 
     #[test]
@@ -951,9 +989,9 @@ mod tests {
                 "undersized",
                 mln_gpu_device_descriptor {
                     size: (size_of::<mln_gpu_device_descriptor>() - 1) as u32,
-                    kind: MLN_GPU_DEVICE_KIND_WEB_GPU,
+                    kind: MLN_GPU_DEVICE_KIND_WEB_GL,
                     data: types::mln_gpu_device_descriptor_data {
-                        web_gpu: mln_web_gpu_context_descriptor { device: 1 },
+                        web_gl: mln_web_gl_context_descriptor { context: 1 },
                     },
                 },
                 MLN_STATUS_INVALID_ARGUMENT,
@@ -976,19 +1014,78 @@ mod tests {
             ("wgl null handles", descriptor(MLN_GPU_DEVICE_KIND_WGL, zero), MLN_STATUS_INVALID_ARGUMENT),
             ("egl null handles", descriptor(MLN_GPU_DEVICE_KIND_EGL, zero), MLN_STATUS_INVALID_ARGUMENT),
             ("web_gl zero handle", descriptor(MLN_GPU_DEVICE_KIND_WEB_GL, zero), MLN_STATUS_INVALID_ARGUMENT),
-            ("web_gpu zero handle", descriptor(MLN_GPU_DEVICE_KIND_WEB_GPU, zero), MLN_STATUS_INVALID_ARGUMENT),
-            (
-                "web_gpu unsupported",
-                descriptor(
-                    MLN_GPU_DEVICE_KIND_WEB_GPU,
-                    types::mln_gpu_device_descriptor_data { web_gpu: mln_web_gpu_context_descriptor { device: 1 } },
-                ),
-                MLN_STATUS_UNSUPPORTED,
-            ),
         ];
         assert_eq!(wrap(core::ptr::null()), MLN_STATUS_INVALID_ARGUMENT);
         for (name, desc, expected) in cases {
             assert_eq!(wrap(core::ptr::from_ref(desc)), *expected, "{name}");
         }
+    }
+
+    #[cfg(backend_vulkan)]
+    #[test]
+    fn a_vulkan_hosts_features_come_from_its_features2_chain() {
+        use mln_vulkan::ash::vk;
+        let read = |features: *const c_void| {
+            // SAFETY: null or a live chain of the test's.
+            unsafe { vulkan_features(features) }
+        };
+        let none = read(core::ptr::null()).unwrap();
+        assert_eq!(none.features.sampler_anisotropy, vk::FALSE);
+        assert!(!none.timeline_semaphore);
+
+        let mut skipped = vk::PhysicalDeviceVulkan11Features::default().multiview(true);
+        let mut timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
+        let features = vk::PhysicalDeviceFeatures2::default()
+            .features(vk::PhysicalDeviceFeatures::default().sampler_anisotropy(true))
+            .push_next(&mut timeline)
+            .push_next(&mut skipped);
+        let enabled = read(core::ptr::from_ref(&features).cast()).unwrap();
+        assert_eq!(enabled.features.sampler_anisotropy, vk::TRUE);
+        assert_eq!(enabled.features.wide_lines, vk::FALSE);
+        assert!(enabled.timeline_semaphore);
+
+        let mut vulkan_12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+        let features = vk::PhysicalDeviceFeatures2::default().push_next(&mut vulkan_12);
+        assert!(read(core::ptr::from_ref(&features).cast()).unwrap().timeline_semaphore);
+
+        let features = vk::PhysicalDeviceFeatures2::default();
+        assert!(!read(core::ptr::from_ref(&features).cast()).unwrap().timeline_semaphore);
+    }
+
+    #[cfg(backend_vulkan)]
+    #[test]
+    fn wrap_rejects_vulkan_features_that_arent_a_features2() {
+        use mln_vulkan::ash::vk;
+        let fake = core::ptr::without_provenance_mut::<c_void>(1);
+        let vulkan_12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+        // SAFETY: zeros are a valid `mln_gpu_device_descriptor_data`.
+        let mut data: types::mln_gpu_device_descriptor_data = unsafe { core::mem::zeroed() };
+        data.vulkan = mln_vulkan_device_descriptor {
+            context: types::mln_vulkan_context_descriptor {
+                instance: fake,
+                physical_device: fake,
+                device: fake,
+                graphics_queue: fake,
+                graphics_queue_family_index: 0,
+                get_instance_proc_addr: core::ptr::null_mut(),
+                get_device_proc_addr: core::ptr::null_mut(),
+            },
+            // SAFETY: zeros are a valid `mln_queue_lock`, which holds none.
+            queue_lock: unsafe { core::mem::zeroed() },
+            enabled_extensions: core::ptr::null(),
+            enabled_extension_count: 0,
+            enabled_features: core::ptr::from_ref(&vulkan_12).cast(),
+        };
+        let descriptor = mln_gpu_device_descriptor {
+            size: size_of::<mln_gpu_device_descriptor>() as u32,
+            kind: MLN_GPU_DEVICE_KIND_VULKAN,
+            data,
+        };
+        let mut out = handles::NULL;
+        // SAFETY: a local descriptor, which fails before it reads the fake
+        // handles, and a valid output handle.
+        let status = unsafe { mln_gpu_device_wrap(&raw const descriptor, &raw mut out, core::ptr::null_mut()) };
+        assert_eq!(status, MLN_STATUS_INVALID_ARGUMENT);
+        assert_eq!(out, handles::NULL);
     }
 }

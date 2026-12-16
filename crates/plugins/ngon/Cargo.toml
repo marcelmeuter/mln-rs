@@ -12,6 +12,7 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 include.workspace = true
+publish = false
 
 [lib]
 name = "mln_ngon"

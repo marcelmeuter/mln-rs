@@ -83,17 +83,20 @@ static mln_status start_attach(
   mln_map map, mln_gpu_device device, const mln_render_target* target,
   mln_test_completion* completion, mln_test_render_fixture* fixture
 ) {
-  mln_render_session_attach_options options = {
-    .size = sizeof(mln_render_session_attach_options),
+  mln_render_attach_options options = {
+    .size = sizeof(mln_render_attach_options),
     .driver = MLN_RENDER_DRIVER_CORE_WORKER,
   };
   options.frame_wake = mln_test_pulse_wake();
+  fixture->map = map;
   fixture->driver = MLN_RENDER_DRIVER_CORE_WORKER;
-  const mln_status status = mln_map_attach(
-    map, target, device, &options, &fixture->session, &completion->descriptor,
-    MLN_TEST_DIAGNOSTIC
+  const mln_status status = mln_map_attach_target(
+    map, target, device, &options, &completion->descriptor, MLN_TEST_DIAGNOSTIC
   );
-  if (status != MLN_STATUS_OK) mln_test_completion_reject(completion);
+  if (status != MLN_STATUS_OK) {
+    fixture->map = MLN_HANDLE_NULL;
+    mln_test_completion_reject(completion);
+  }
   return status;
 }
 
@@ -107,7 +110,7 @@ static void expect_attach_status(
     expected, start_attach(map, device, target, &completion, &fixture)
   );
   mln_test_completion_destroy(&completion);
-  TEST_ASSERT_EQUAL_UINT64(MLN_HANDLE_NULL, fixture.session);
+  TEST_ASSERT_EQUAL_UINT64(MLN_HANDLE_NULL, fixture.map);
 }
 
 // Unity aborts at every assertion after a failed one, back into the case's
@@ -120,10 +123,10 @@ static void destroy_map_and_runtime(mln_map map, mln_runtime runtime) {
 }
 
 static void release_session(mln_test_render_fixture* fixture) {
-  if (fixture->session != MLN_HANDLE_NULL) {
-    (void)mln_test_render_session_release(fixture->session);
+  if (fixture->map != MLN_HANDLE_NULL) {
+    (void)mln_test_map_detach_target(fixture->map);
   }
-  fixture->session = MLN_HANDLE_NULL;
+  fixture->map = MLN_HANDLE_NULL;
 }
 
 // A host that imports every kind gets the one that its device prefers.
@@ -144,18 +147,18 @@ static void a_ring_takes_the_first_kind_that_its_device_exports(void) {
         mln_test_render_fixture_finish_operation(&fixture, &completion)
       );
       mln_test_completion_destroy(&completion);
-      mln_render_session_capabilities capabilities = {
-        .size = sizeof(mln_render_session_capabilities)
+      mln_render_capabilities capabilities = {
+        .size = sizeof(mln_render_capabilities)
       };
-      MLN_TEST_OK(mln_render_session_get_capabilities(
-        fixture.session, &capabilities, MLN_TEST_DIAGNOSTIC
+      MLN_TEST_OK(mln_map_get_render_capabilities(
+        fixture.map, &capabilities, MLN_TEST_DIAGNOSTIC
       ));
       TEST_ASSERT_EQUAL_UINT32(
         preferred_kind(exported), capabilities.export_kind
       );
       TEST_ASSERT_EQUAL_UINT32(buffer_count, capabilities.texture_ring_depth);
       TEST_ASSERT_EQUAL_HEX32(
-        MLN_RENDER_SESSION_CAPABILITY_FRAME_ACQUISITION, capabilities.flags
+        MLN_RENDER_CAPABILITY_FRAME_ACQUISITION, capabilities.flags
       );
 
       // The host chooses among fewer kinds: each one that the device exports
@@ -174,8 +177,8 @@ static void a_ring_takes_the_first_kind_that_its_device_exports(void) {
             mln_test_render_fixture_finish_operation(&fixture, &completion)
           );
           mln_test_completion_destroy(&completion);
-          MLN_TEST_OK(mln_render_session_get_capabilities(
-            fixture.session, &capabilities, MLN_TEST_DIAGNOSTIC
+          MLN_TEST_OK(mln_map_get_render_capabilities(
+            fixture.map, &capabilities, MLN_TEST_DIAGNOSTIC
           ));
           TEST_ASSERT_EQUAL_UINT32(
             preferred_kind(kinds), capabilities.export_kind
@@ -186,7 +189,7 @@ static void a_ring_takes_the_first_kind_that_its_device_exports(void) {
     }
   }
   release_session(&fixture);
-  mln_gpu_device_release(device);
+  mln_handle_dispose(device, NULL);
   destroy_map_and_runtime(map, runtime);
 }
 
@@ -202,7 +205,7 @@ static void a_ring_with_no_kind_that_its_device_exports_is_unsupported(void) {
     const mln_render_target target = ring_target(others);
     expect_attach_status(MLN_STATUS_UNSUPPORTED, map, device, &target);
   }
-  mln_gpu_device_release(device);
+  mln_handle_dispose(device, NULL);
   destroy_map_and_runtime(map, runtime);
 }
 
@@ -268,8 +271,8 @@ static void an_exported_ring_releases_and_takes_its_images_again(void) {
 
       MLN_TEST_RENDER_AWAIT(
         MLN_STATUS_OK, &fixture,
-        mln_render_session_release_target(
-          fixture.session, &completion.descriptor, MLN_TEST_DIAGNOSTIC
+        mln_map_release_target(
+          fixture.map, &completion.descriptor, MLN_TEST_DIAGNOSTIC
         )
       );
 
@@ -278,8 +281,8 @@ static void an_exported_ring_releases_and_takes_its_images_again(void) {
       completion = mln_test_completion_default(0);
       MLN_TEST_STATUS(
         MLN_STATUS_INVALID_ARGUMENT,
-        mln_render_session_set_target(
-          fixture.session, &deeper, &completion.descriptor, MLN_TEST_DIAGNOSTIC
+        mln_map_set_target(
+          fixture.map, &deeper, &completion.descriptor, MLN_TEST_DIAGNOSTIC
         )
       );
       mln_test_completion_reject(&completion);
@@ -287,14 +290,14 @@ static void an_exported_ring_releases_and_takes_its_images_again(void) {
 
       MLN_TEST_RENDER_AWAIT(
         MLN_STATUS_OK, &fixture,
-        mln_render_session_set_target(
-          fixture.session, &target, &completion.descriptor, MLN_TEST_DIAGNOSTIC
+        mln_map_set_target(
+          fixture.map, &target, &completion.descriptor, MLN_TEST_DIAGNOSTIC
         )
       );
     }
   }
   release_session(&fixture);
-  mln_gpu_device_release(device);
+  mln_handle_dispose(device, NULL);
   destroy_map_and_runtime(map, runtime);
 }
 

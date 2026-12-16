@@ -7,15 +7,15 @@ use mln_engine::shaders::programs::CLIPPING_MASK;
 use mln_gfx::color_mode::ColorMode;
 use mln_gfx::gfx_types::{AttributeDataType, DrawModeType};
 use mln_gfx::gpu::{
-    BindGroupEntry, BindingsDesc, BindingsId, BufferDesc, BufferId, BufferUsage, ColorAttachment, DepthState,
-    DepthStencilAttachment, Draw, DynamicState, GeometryDesc, GeometryId, Gpu, GpuError, LoadOp, PassDesc,
-    PipelineDesc, PipelineId, ResourceId, Scissor, ShaderId, ShaderKey, StencilClearMethod, StencilState, StoreOp,
-    TargetFormats, TextureDesc, TextureFormat, TextureId, TextureRegion, TextureUsage, VertexAttribute,
-    VertexBufferLayout, VertexStep, read_texels,
+    BindGroupEntry, BindingsDesc, BindingsId, BufferDesc, BufferId, BufferUsage, ClipDepthRange, ColorAttachment,
+    DepthState, DepthStencilAttachment, Draw, DynamicState, FramebufferOrigin, GeometryDesc, GeometryId, Gpu, GpuError,
+    LoadOp, PassDesc, PipelineDesc, PipelineId, ResourceId, Scissor, ShaderId, ShaderKey, StencilClearMethod,
+    StencilState, StoreOp, TargetFormats, TextureDesc, TextureFormat, TextureId, TextureRegion, TextureUsage,
+    VertexAttribute, VertexBufferLayout, VertexStep, read_texels,
 };
 use mln_gfx::shaders::bindings::{PAINT_PARAMS_ID, PROJECTION_ID};
 use mln_gfx::shaders::layer_ubo::{GlobalPaintParamsUBO, ProjectionUBO};
-use mln_gfx::shaders::program::Program;
+use mln_gfx::shaders::program::{Program, PropertySet};
 use mln_gfx::stencil_mode::{StencilMode, Test};
 use mln_gfx::texture2d::SamplerState;
 use mln_gfx::types::{CompareFunction, StencilOpType, TextureFilterType};
@@ -24,7 +24,7 @@ use mln_gfx::{Rgba, Size};
 use super::{
     EXTENT, SIZE, buffer, draw, dynamic, fixed, location, position_layout, quad, tile_matrix, vertex_buffer, whole,
 };
-use crate::conformance::programs::VERTEX_TEXEL;
+use crate::conformance::programs::{DEPTH_COMPARE, VERTEX_TEXEL};
 use crate::layers::background::programs::BACKGROUND;
 use crate::layers::background::ubo::{BackgroundDrawableUnionUBO, BackgroundPropsUBO};
 use crate::layers::fill::programs::{FILL, ROUNDED_CORNERS_DEFINE};
@@ -67,7 +67,7 @@ fn solid(gpu: &mut impl Gpu, format: TextureFormat, color: [f32; 4]) -> Result<S
 fn solid_at(gpu: &mut impl Gpu, format: TextureFormat, color: [f32; 4], matrix: [f32; 16]) -> Result<Solid, GpuError> {
     let target = target(gpu, format)?;
     let (quad, indices) = quad(gpu)?;
-    let shader = gpu.create_shader(&ShaderKey::new(&BACKGROUND, []))?;
+    let shader = gpu.create_shader(&ShaderKey::new(&BACKGROUND))?;
     let projection = [ProjectionUBO { matrix, ..ProjectionUBO::default() }];
     let drawable = [<BackgroundDrawableUnionUBO as bytemuck::Zeroable>::zeroed()];
     let props = BackgroundPropsUBO { color, opacity: 1.0, ..BackgroundPropsUBO::default() };
@@ -229,7 +229,7 @@ pub fn invalid_calls(gpu: &mut impl Gpu) -> Result<(), GpuError> {
         TargetFormats { depth_stencil: Some(TextureFormat::Depth24PlusStencil8), ..RGBA8 },
     ))?;
     assert!(invalid(&with_draw(gpu, frame.draw(depth_pipeline))), "a pipeline for a depth attachment");
-    let mask = gpu.create_shader(&ShaderKey::new(&CLIPPING_MASK, []))?;
+    let mask = gpu.create_shader(&ShaderKey::new(&CLIPPING_MASK))?;
     let mask_layouts = [position_layout(&CLIPPING_MASK)];
     let mask_geometry = gpu.create_geometry(&GeometryDesc {
         shader: mask,
@@ -397,6 +397,29 @@ pub fn transparent_replace(gpu: &mut impl Gpu) -> Result<(), GpuError> {
     Ok(())
 }
 
+/// Checks that [`BlendFunction::Max`](mln_gfx::color_mode::BlendFunction)
+/// keeps, in each channel, the greater of what two draws drew and of the
+/// opaque black they drew over. Returns the error of a call that should
+/// succeed.
+///
+/// # Panics
+///
+/// Where a check doesn't hold.
+pub fn max_blend(gpu: &mut impl Gpu) -> Result<(), GpuError> {
+    let first = solid(gpu, TextureFormat::Rgba8Unorm, [0.2, 0.8, 0.0, 0.4])?;
+    let second = solid(gpu, TextureFormat::Rgba8Unorm, [0.6, 0.4, 0.0, 0.2])?;
+    let mut draws = Vec::new();
+    for frame in [&first, &second] {
+        let mut desc = background(frame.shader, RGBA8);
+        desc.state = fixed(ColorMode::max(), StencilState::from(&StencilMode::disabled()));
+        draws.push(frame.draw(gpu.create_pipeline(&desc)?));
+    }
+    first.frame(gpu, &draws)?;
+    let pixels = read(gpu, first.target)?;
+    assert_eq!(texel(&pixels, SIZE.width / 2, SIZE.height / 2), [153, 204, 0, 255], "the greatest of each channel");
+    Ok(())
+}
+
 /// Checks that a backend draws a triangle strip, a triangle fan and a line
 /// loop as they are, or fails to make the pipeline with
 /// [`GpuError::Unsupported`]: the fan covers the target, as the strip
@@ -496,6 +519,124 @@ pub fn depth_only(gpu: &mut impl Gpu) -> Result<(), GpuError> {
         assert_eq!(texel(&pixels, SIZE.width / 2, y), red, "the other half keeps the cleared depth");
         assert_eq!(texel(&pixels, SIZE.width - 1, y), red);
     }
+    Ok(())
+}
+
+/// Checks rendering into a sampled `Depth16Unorm` texture in a depth-only pass
+/// and sampling it with a hardware comparison sampler (`TextureRead::DepthCompare`)
+/// respecting [`Caps::framebuffer_origin`].
+///
+/// # Panics
+///
+/// Where a check doesn't hold.
+pub fn depth_compare(gpu: &mut impl Gpu) -> Result<(), GpuError> {
+    let caps = *gpu.caps();
+    let depth = gpu.create_texture(&TextureDesc {
+        label: "shadow depth",
+        size: SIZE,
+        format: TextureFormat::Depth16Unorm,
+        usage: TextureUsage { sampled: true, render_target: true, copy_src: false },
+        mipmapped: false,
+    })?;
+    // Top-left quadrant in NDC: x in [-1, 0], y in [0, 1], at depth 0.25.
+    let clip_z = match caps.clip_depth {
+        ClipDepthRange::ZeroToOne => 0.25,
+        ClipDepthRange::NegativeOneToOne => -0.5,
+    };
+    let s = 1.0 / EXTENT;
+    #[rustfmt::skip]
+    let top_left_matrix = [
+        s, 0.0, 0.0, 0.0,
+        0.0, -s, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        -1.0, 1.0, clip_z, 1.0,
+    ];
+    let caster = solid_at(gpu, TextureFormat::Rgba8Unorm, [0.0; 4], top_left_matrix)?;
+    let mut depth_desc =
+        background(caster.shader, TargetFormats { color: None, depth_stencil: Some(TextureFormat::Depth16Unorm) });
+    depth_desc.state.color_mask = ColorMode::disabled().mask;
+    depth_desc.state.depth = DepthState { compare: CompareFunction::LessEqual, write: true };
+    let depth_pipeline = gpu.create_pipeline(&depth_desc)?;
+
+    gpu.begin_pass(&PassDesc {
+        label: "shadow depth pass",
+        color: None,
+        depth_stencil: Some(DepthStencilAttachment::cleared(depth, StoreOp::Store)),
+    })?;
+    gpu.draw(&caster.draw(depth_pipeline))?;
+    gpu.end_pass()?;
+
+    let shader = gpu.create_shader(&ShaderKey::new(&DEPTH_COMPARE))?;
+    let sampler = gpu.create_sampler(SamplerState {
+        filter: TextureFilterType::Linear,
+        compare: Some(CompareFunction::LessEqual),
+        ..SamplerState::default()
+    })?;
+    let plain_sampler = gpu.create_sampler(SamplerState::default())?;
+    let slot = const { DEPTH_COMPARE.texture_slot("shadow") };
+    assert!(
+        invalid(&gpu.create_bindings(&BindingsDesc {
+            label: "wrong sampler",
+            shader,
+            entries: &[BindGroupEntry::Texture { slot, texture: depth, sampler: plain_sampler }],
+        })),
+        "a depth-compare slot rejects a non-comparison sampler"
+    );
+    let bindings = gpu.create_bindings(&BindingsDesc {
+        label: "shadow bindings",
+        shader,
+        entries: &[BindGroupEntry::Texture { slot, texture: depth, sampler }],
+    })?;
+
+    let v_of = |y: f32| match caps.framebuffer_origin {
+        FramebufferOrigin::TopLeft => 0.5 - 0.5 * y,
+        FramebufferOrigin::BottomLeft => 0.5 + 0.5 * y,
+    };
+    let vertices: [[f32; 4]; 4] = [
+        [-1.0, -1.0, 0.0, v_of(-1.0)],
+        [1.0, -1.0, 1.0, v_of(-1.0)],
+        [1.0, 1.0, 1.0, v_of(1.0)],
+        [-1.0, 1.0, 0.0, v_of(1.0)],
+    ];
+    let vbuf = buffer(gpu, BufferUsage::Vertex, bytemuck::cast_slice(&vertices))?;
+    let ibuf = buffer(gpu, BufferUsage::Index, bytemuck::cast_slice(&[0u16, 1, 2, 0, 2, 3]))?;
+    let layout = VertexBufferLayout {
+        stride: size_of::<[f32; 4]>() as u32,
+        step: VertexStep::Vertex,
+        attributes: vec![VertexAttribute {
+            location: location(&DEPTH_COMPARE, "pos_uv"),
+            format: AttributeDataType::Float4,
+            offset: 0,
+        }],
+    };
+    let geometry = gpu.create_geometry(&GeometryDesc {
+        shader,
+        vertex_buffers: &[vertex_buffer(&layout, vbuf, 0)],
+        index_buffer: ibuf,
+    })?;
+    let pipeline = gpu.create_pipeline(&PipelineDesc {
+        shader,
+        vertex_buffers: &[layout],
+        state: fixed(ColorMode::unblended(), StencilState::from(&StencilMode::disabled())),
+        targets: RGBA8,
+    })?;
+    let out = target(gpu, TextureFormat::Rgba8Unorm)?;
+    gpu.begin_pass(&PassDesc {
+        label: "shadow sample",
+        color: Some(ColorAttachment { texture: out, load: LoadOp::Clear(BLACK) }),
+        depth_stencil: None,
+    })?;
+    gpu.draw(&draw(pipeline, bindings, geometry, 6))?;
+    gpu.end_pass()?;
+
+    let pixels = read(gpu, out)?;
+    let (black, white) = ([0, 0, 0, 255], [255, 255, 255, 255]);
+    let (q1x, q3x) = (SIZE.width / 4, SIZE.width * 3 / 4);
+    let (q1y, q3y) = (SIZE.height / 4, SIZE.height * 3 / 4);
+    assert_eq!(texel(&pixels, q1x, q1y), black, "top-left quadrant is shadowed (0.5 > 0.25)");
+    assert_eq!(texel(&pixels, q3x, q1y), white, "top-right quadrant is lit (0.5 <= 1.0)");
+    assert_eq!(texel(&pixels, q1x, q3y), white, "bottom-left quadrant is lit (0.5 <= 1.0)");
+    assert_eq!(texel(&pixels, q3x, q3y), white, "bottom-right quadrant is lit (0.5 <= 1.0)");
     Ok(())
 }
 
@@ -636,7 +777,7 @@ pub fn drawn_vertex_texels(gpu: &mut impl Gpu) -> Result<(), GpuError> {
 /// has the color of its texel.
 fn vertex_texels(gpu: &mut impl Gpu, texture: TextureId) -> Result<Vec<u8>, GpuError> {
     let target = target(gpu, TextureFormat::Rgba8Unorm)?;
-    let shader = gpu.create_shader(&ShaderKey::new(&VERTEX_TEXEL, []))?;
+    let shader = gpu.create_shader(&ShaderKey::new(&VERTEX_TEXEL))?;
     let sampler = gpu.create_sampler(SamplerState::default())?;
     // GL's shaders declare the projection block, which must be bound though
     // this shader doesn't read it.
@@ -870,7 +1011,7 @@ fn raster_draw(
     state: SamplerState,
     before_vertices: &mut dyn FnMut(),
 ) -> Result<Draw, GpuError> {
-    let shader = gpu.create_shader(&ShaderKey::new(&RASTER, []))?;
+    let shader = gpu.create_shader(&ShaderKey::new(&RASTER))?;
     let sampler = gpu.create_sampler(state)?;
     let projection = [ProjectionUBO { matrix: tile_matrix(1.0), ..ProjectionUBO::default() }];
     let drawable = [RasterDrawableUBO {
@@ -946,7 +1087,7 @@ fn raster_draw(
 /// Where a check doesn't hold.
 pub fn vertex_layouts(gpu: &mut impl Gpu) -> Result<(), GpuError> {
     let frame = solid(gpu, TextureFormat::Rgba8Unorm, [0.0, 0.0, 0.0, 0.0])?;
-    let shader = gpu.create_shader(&ShaderKey::new(&FILL, [ROUNDED_CORNERS_DEFINE.to_owned()]))?;
+    let shader = gpu.create_shader(&ShaderKey::new(&FILL).with_define(FILL.define(ROUNDED_CORNERS_DEFINE)))?;
     let projection = [ProjectionUBO { matrix: tile_matrix(1.0), ..ProjectionUBO::default() }];
     // One element of the buffer of the layer's draws, as large as any of
     // its programs' blocks.
@@ -1041,16 +1182,13 @@ fn wall_frame(
     more: &[BindGroupEntry],
 ) -> Result<(Solid, ShaderId, BindingsId), GpuError> {
     let frame = solid(gpu, TextureFormat::Rgba8Unorm, [0.0, 0.0, 0.0, 0.0])?;
-    let shader = gpu.create_shader(&ShaderKey::new(
-        program,
-        ["HAS_UNIFORM_u_color", "HAS_UNIFORM_u_base", "HAS_UNIFORM_u_height", "HAS_UNIFORM_u_opacity"]
-            .map(String::from),
-    ))?;
+    let uniforms = PropertySet::of(program, |property| ["color", "base", "height", "opacity"].contains(&property.name));
+    let shader = gpu.create_shader(&ShaderKey::new(program).with_uniforms(uniforms))?;
     // At clip depth 0.5.
     let s = 2.0 / EXTENT;
     let matrix = [s, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, -1.0, -1.0, 0.5, 1.0];
     let projection = [ProjectionUBO { matrix, ..ProjectionUBO::default() }];
-    let drawable = [FillExtrusionDrawableUBO { matrix, ..FillExtrusionDrawableUBO::default() }];
+    let drawable = [FillExtrusionDrawableUBO::default()];
     let tile_props = [FillExtrusionTilePropsUBO::default()];
     let props = FillExtrusionPropsUBO {
         color: [1.0, 0.0, 0.0, 1.0],
@@ -1311,6 +1449,27 @@ pub fn readbacks(gpu: &mut impl Gpu) -> Result<(), GpuError> {
     assert_eq!(take(gpu, before)?, [row.clone(), row].concat(), "the writes before the readback, in order");
     assert_eq!(read_texels(gpu, written, part)?, [3; 4 * 2 * 2], "the write after it");
 
+    // A write between passes reaches the work after it, over what the
+    // writes before the first pass wrote: of a texture's texels, then of
+    // the vertices of a quad, which the second write narrows to the left
+    // half.
+    gpu.write_texture(written, TextureRegion::whole(size), &[4; 4 * 4 * 2])?;
+    frame.frame(gpu, &[])?;
+    gpu.write_texture(written, part, &[5; 4 * 2 * 2])?;
+    let row = [[4; 4], [5; 4], [5; 4], [4; 4]].concat();
+    let texels = read_texels(gpu, written, TextureRegion::whole(size))?;
+    assert_eq!(texels, [row.clone(), row].concat(), "a write between passes, over one before them");
+    let e = EXTENT as i16;
+    let quad: [[i16; 2]; 4] = [[0, 0], [e, 0], [0, e], [e, e]];
+    gpu.write_buffer(frame.quad, 0, bytemuck::cast_slice(&quad))?;
+    frame.frame(gpu, &[])?;
+    let left: [[i16; 2]; 4] = [[0, 0], [e / 2, 0], [0, e], [e / 2, e]];
+    gpu.write_buffer(frame.quad, 0, bytemuck::cast_slice(&left))?;
+    frame.frame(gpu, &[frame.draw(frame.pipeline)])?;
+    let pixels = read(gpu, frame.target)?;
+    assert_eq!(texel(&pixels, 0, 0), red, "a vertex write between passes");
+    assert_eq!(texel(&pixels, SIZE.width - 1, 0), black, "a vertex write between passes, over one before them");
+
     let dropped = gpu.read_texture(written, part)?;
     gpu.destroy(ResourceId::Readback(dropped))?;
     assert!(matches!(gpu.take_readback(dropped, true), Err(GpuError::UnknownId("readback"))));
@@ -1375,7 +1534,7 @@ pub fn resources_in_use<G: Gpu>(gpu: &mut G) -> Result<(), GpuError> {
     let projection = bytemuck::cast_slice(&projection);
     let projection_buffer = buffer(gpu, BufferUsage::Storage, projection)?;
     let (vertices, indices) = quad(gpu)?;
-    let shader = gpu.create_shader(&ShaderKey::new(&HEATMAP_TEXTURE, []))?;
+    let shader = gpu.create_shader(&ShaderKey::new(&HEATMAP_TEXTURE))?;
     let layouts = [position_layout(&HEATMAP_TEXTURE)];
     let pipeline = gpu.create_pipeline(&PipelineDesc {
         shader,
@@ -1531,7 +1690,7 @@ pub fn host_writes<G: Gpu + ?Sized>(
 ) -> Result<mln_gfx::gpu::ReadbackId, GpuError> {
     let target = target(gpu, TextureFormat::Rgba8Unorm)?;
     let (quad, indices) = quad(gpu)?;
-    let shader = gpu.create_shader(&ShaderKey::new(&BACKGROUND, []))?;
+    let shader = gpu.create_shader(&ShaderKey::new(&BACKGROUND))?;
     let drawable = [<BackgroundDrawableUnionUBO as bytemuck::Zeroable>::zeroed()];
     let drawable = bytemuck::cast_slice(&drawable);
     let drawable_buffer = buffer(gpu, BufferUsage::Storage, drawable)?;
@@ -1652,7 +1811,7 @@ pub fn memory_growth(gpu: &mut impl Gpu, mut arm: impl FnMut(usize)) -> Result<m
     let raster = raster_draw(gpu, texture, SamplerState::default(), &mut || arm(0))?;
 
     let (quad, indices) = quad(gpu)?;
-    let shader = gpu.create_shader(&ShaderKey::new(&BACKGROUND, []))?;
+    let shader = gpu.create_shader(&ShaderKey::new(&BACKGROUND))?;
     let props = BackgroundPropsUBO { color: GROWTH_COLOR, opacity: 1.0, ..BackgroundPropsUBO::default() };
     let props = bytemuck::bytes_of(&props);
     let props_buffer = buffer(gpu, BufferUsage::Uniform, props)?;

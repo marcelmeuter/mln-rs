@@ -28,8 +28,10 @@ mod tessellator;
 use std::cmp::Ordering;
 
 use mln_engine::RegistryBuilder;
-use mln_engine::draw::{Depth, Draw};
+use mln_engine::draw::{Depth, Draw, SubLayer};
 use mln_engine::tile::UnwrappedTileID;
+use mln_gfx::gpu::Caps;
+use mln_gfx::projection_variant::ProjectionVariant;
 use mln_gfx::{ColorMode, DepthMaskType};
 use mln_style::bitmap::PremultipliedImage;
 use mln_style::expression::functions::RegisterError;
@@ -110,8 +112,15 @@ fn opaque_2d(opaque: bool, order: i64) -> (ColorMode, Draw) {
     } else {
         (ColorMode::alpha_blended(), DepthMaskType::ReadOnly)
     };
-    let draw = Draw { order, opaque, depth: Depth::Layer { sub_layer: 0, mask }, ..Draw::DEFAULT };
+    let draw = Draw { order, opaque, depth: Depth::Layer { sub_layer: SubLayer::L0, mask }, ..Draw::DEFAULT };
     (color_mode, draw)
+}
+
+/// Whether flat draws in `projection` on a device of `caps` clip their
+/// tiles in their fragment shader (`TILE_CLIP`) by default, rather than to
+/// the tiles' stencil masks.
+pub(crate) fn shader_tile_clip(caps: &Caps, projection: ProjectionVariant) -> bool {
+    caps.shader_tile_clip && !projection.is_globe()
 }
 
 /// Whether `tiles` are pairwise disjoint in tile space (no duplicates and no
@@ -156,19 +165,15 @@ mod tests {
 
     #[test]
     fn tiles_are_disjoint_handles_uniform_mixed_wrap_and_overlap_cases() {
-        let cases: &[(&str, &[UnwrappedTileID], bool)] = &[
-            ("empty", &[], true),
-            ("single", &[tile(0, 14, 10, 20)], true),
-            ("same-zoom distinct", &[tile(0, 14, 10, 20), tile(0, 14, 11, 20), tile(0, 14, 10, 21)], true),
-            ("duplicate", &[tile(0, 14, 10, 20), tile(0, 14, 10, 20)], false),
-            ("same canonical different wrap", &[tile(0, 0, 0, 0), tile(1, 0, 0, 0)], true),
-            ("mixed-zoom disjoint (LOD)", &[tile(0, 13, 5, 10), tile(0, 14, 12, 20), tile(0, 14, 13, 20)], true),
-            ("parent and child overlap", &[tile(0, 13, 5, 10), tile(0, 14, 10, 20)], false),
-            ("grandparent and grandchild overlap", &[tile(0, 12, 2, 5), tile(0, 14, 11, 23)], false),
-            ("ancestor in different wrap does not overlap", &[tile(0, 13, 5, 10), tile(1, 14, 10, 20)], true),
-        ];
-        for &(name, tiles, expected) in cases {
-            assert_eq!(tiles_are_disjoint(tiles.iter().copied()), expected, "{name}");
-        }
+        assert!(tiles_are_disjoint([]));
+        assert!(tiles_are_disjoint([tile(0, 14, 10, 20)]));
+        assert!(tiles_are_disjoint([tile(0, 14, 10, 20), tile(0, 14, 11, 20), tile(0, 14, 10, 21)]));
+        assert!(!tiles_are_disjoint([tile(0, 14, 10, 20), tile(0, 14, 10, 20)]));
+        assert!(tiles_are_disjoint([tile(0, 0, 0, 0), tile(1, 0, 0, 0)]));
+        assert!(tiles_are_disjoint([tile(0, 13, 5, 10), tile(0, 14, 12, 20), tile(0, 14, 13, 20)]));
+        // A tile overlaps its descendants, but not those in another world copy.
+        assert!(!tiles_are_disjoint([tile(0, 13, 5, 10), tile(0, 14, 10, 20)]));
+        assert!(!tiles_are_disjoint([tile(0, 12, 2, 5), tile(0, 14, 11, 23)]));
+        assert!(tiles_are_disjoint([tile(0, 13, 5, 10), tile(1, 14, 10, 20)]));
     }
 }

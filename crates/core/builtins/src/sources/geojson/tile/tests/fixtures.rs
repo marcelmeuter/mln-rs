@@ -7,6 +7,7 @@ use std::f64::consts::PI;
 use approx::{assert_abs_diff_eq, assert_ulps_eq};
 use geo_types::{Coord, Geometry, LineString, Polygon};
 use mln_style::feature::{Feature, Identifier, PropertyMap, Value};
+use rstest::rstest;
 use serde_json::Value as Json;
 
 use super::mercator::project_features;
@@ -89,32 +90,30 @@ fn parse_tile(tile: &Json) -> Vec<(PropertyMap, Identifier)> {
 
 /// Each expected tiles fixture's tiles, keyed `z{z}-{x}-{y}`, are the ones
 /// of its GeoJSON, with or without line metrics.
-#[test]
-fn tiles_have_the_features_of_the_expected_tiles() {
-    for (input, expected, line_metrics) in [
-        ("us-states.json", "us-states-tiles.json", false),
-        ("dateline.json", "dateline-tiles.json", false),
-        ("dateline.json", "dateline-metrics-tiles.json", true),
-        ("feature.json", "feature-tiles.json", false),
-        ("collection.json", "collection-tiles.json", false),
-        ("single-geom.json", "single-geom-tiles.json", false),
-    ] {
-        let options = Options {
-            tile: TileOptions { line_metrics, ..TileOptions::default() },
-            max_zoom: 14,
-            ..Options::default()
+#[rstest]
+#[case::us_states("us-states.json", "us-states-tiles.json", false)]
+#[case::dateline("dateline.json", "dateline-tiles.json", false)]
+#[case::dateline_with_line_metrics("dateline.json", "dateline-metrics-tiles.json", true)]
+#[case::feature("feature.json", "feature-tiles.json", false)]
+#[case::collection("collection.json", "collection-tiles.json", false)]
+#[case::single_geometry("single-geom.json", "single-geom-tiles.json", false)]
+fn tiles_have_the_features_of_the_expected_tiles(
+    #[case] input: &str,
+    #[case] expected: &str,
+    #[case] line_metrics: bool,
+) {
+    let options =
+        Options { tile: TileOptions { line_metrics, ..TileOptions::default() }, max_zoom: 14, ..Options::default() };
+    let index = TileIndex::new(&read(input), options);
+    let tiles: Json = serde_json::from_str(&load_file(expected)).unwrap();
+    for (key, tile) in tiles.as_object().unwrap() {
+        let [z, x, y] =
+            key.trim_start_matches('z').split('-').map(|n| n.parse::<u32>().unwrap()).collect::<Vec<_>>()[..]
+        else {
+            panic!("{key}")
         };
-        let index = TileIndex::new(&read(input), options);
-        let tiles: Json = serde_json::from_str(&load_file(expected)).unwrap();
-        for (key, tile) in tiles.as_object().unwrap() {
-            let [z, x, y] =
-                key.trim_start_matches('z').split('-').map(|n| n.parse::<u32>().unwrap()).collect::<Vec<_>>()[..]
-            else {
-                panic!("{key}")
-            };
-            let actual = index.tile(z as u8, x, y).unwrap();
-            assert_features_eq(&parse_tile(tile), &summary(&actual));
-        }
+        let actual = index.tile(z as u8, x, y).unwrap();
+        assert_features_eq(&parse_tile(tile), &summary(&actual));
     }
 }
 
@@ -180,9 +179,10 @@ fn tiles_cut_on_several_threads_at_once_are_the_tiles_cut_on_one() {
 #[test]
 fn a_triangle_across_the_antimeridian_reaches_each_tile_of_zoom_1() {
     let index = TileIndex::new(&read("dateline-triangle.json"), Options::default());
-    for (x, y) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
-        assert_eq!(index.tile(1, x, y).unwrap().len(), 1, "1/{x}/{y}");
-    }
+    assert_eq!(index.tile(1, 0, 0).unwrap().len(), 1);
+    assert_eq!(index.tile(1, 0, 1).unwrap().len(), 1);
+    assert_eq!(index.tile(1, 1, 0).unwrap().len(), 1);
+    assert_eq!(index.tile(1, 1, 1).unwrap().len(), 1);
 }
 
 #[test]

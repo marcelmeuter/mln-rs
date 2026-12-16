@@ -21,7 +21,7 @@ mod tile_store_test;
 pub(crate) mod types;
 
 // The tests' backend, which draws nothing.
-pub(crate) mod fake_gpu;
+pub(crate) use crate::draw::fake_gpu;
 
 /// The registrations that the tests' maps, renderers and styles use: the
 /// specification's expression functions, the tests' layer types and source
@@ -127,6 +127,7 @@ pub(crate) fn waking_store(
         workers,
         glyphs,
         crate::image::image_store::ImageStore::default(),
+        8192,
         registry(),
         pool.clone(),
         wake,
@@ -168,27 +169,31 @@ pub(crate) fn update(store: &mut crate::tile_store::store::TileStore) -> bool {
 
 /// An origin whose tiles load nothing themselves: the test gives
 /// them their data, at once or as a reply to a load it began, which
-/// delivers the item it holds. Its tiles cover 512-pixel tiles of every
+/// delivers the payload it holds. Its tiles cover 512-pixel tiles of every
 /// zoom.
-pub(crate) struct Given<K>(std::marker::PhantomData<fn() -> K>);
+pub(crate) struct Given(mln_style::layer::SourceKind);
 
-impl<K: crate::source::TileKind> crate::source::DataOrigin for Given<K>
-where
-    K::Item: Send,
-{
-    type Data = K;
+impl crate::source::TileOrigin for Given {
     type Tile = ();
-    type Reply = Option<K::Item>;
+    type Reply = Option<crate::source::TilePayload>;
+
+    fn kind(&self) -> crate::source::TileKind {
+        crate::source::TileKind::from_source_kind(self.0).expect("Given uses a tile source kind")
+    }
 
     fn update(&mut self, _: &mut crate::source::OriginUpdate<'_, Self>) -> Option<crate::source::Cover> {
-        Some(given_cover(<K as crate::source::kind::Deliver>::KIND))
+        Some(given_cover(self.0))
     }
 
-    fn start(&mut self, _: &mut crate::source::LoadContext<'_, '_, Self>, _: Option<crate::source::WorldCopy<'_, ()>>) {
-    }
+    fn start(&mut self, _: &mut crate::source::LoadContext<'_, '_, Self::Reply>) {}
 
-    fn receive(&mut self, (): &mut (), item: Option<K::Item>, cx: &mut crate::source::LoadContext<'_, '_, Self>) {
-        cx.deliver(item);
+    fn receive(
+        &mut self,
+        (): &mut (),
+        payload: Option<crate::source::TilePayload>,
+        cx: &mut crate::source::LoadContext<'_, '_, Self::Reply>,
+    ) {
+        cx.deliver(payload);
     }
 }
 
@@ -210,19 +215,18 @@ fn given_cover(kind: mln_style::layer::SourceKind) -> crate::source::Cover {
 /// A [`Given`] origin of tiles of `kind`.
 pub(crate) fn given(kind: mln_style::layer::SourceKind) -> Box<dyn crate::source::erased::ErasedOrigin> {
     use mln_style::layer::SourceKind;
-    match kind {
-        SourceKind::Geometry | SourceKind::None | SourceKind::Any => {
-            Box::new(Given::<crate::source::GeometryTiles>(std::marker::PhantomData))
-        }
-        SourceKind::Raster => Box::new(Given::<crate::source::RasterTiles>(std::marker::PhantomData)),
-        SourceKind::RasterDem => Box::new(Given::<crate::source::DemTiles>(std::marker::PhantomData)),
-    }
+    let kind = match kind {
+        SourceKind::Geometry | SourceKind::None | SourceKind::Any => SourceKind::Geometry,
+        SourceKind::Raster => SourceKind::Raster,
+        SourceKind::RasterDem => SourceKind::RasterDem,
+    };
+    Box::new(Given(kind))
 }
 
 /// The origin that the tests' type of `source` supplies.
 pub(crate) fn origin_of(source: &mln_style::Source) -> Box<dyn crate::source::erased::ErasedOrigin> {
     let registry = registry();
-    let source_type = registry.source_type(source.info().name).expect("a source type of the tests");
+    let source_type = registry.source_type(source.info().name()).expect("a source type of the tests");
     match source_type.supply(source) {
         crate::source::Supplied::Tiles(origin) => origin,
         crate::source::Supplied::Image(_) => panic!("a source with tiles"),
@@ -233,7 +237,7 @@ pub(crate) fn origin_of(source: &mln_style::Source) -> Box<dyn crate::source::er
 /// image.
 pub(crate) fn image_of(source: &mln_style::Source) -> crate::source::ImageOf {
     let registry = registry();
-    let source_type = registry.source_type(source.info().name).expect("a source type of the tests");
+    let source_type = registry.source_type(source.info().name()).expect("a source type of the tests");
     match source_type.supply(source) {
         crate::source::Supplied::Image(image_of) => image_of,
         crate::source::Supplied::Tiles(_) => panic!("an image source"),
@@ -267,7 +271,7 @@ pub(crate) fn map_settings(
 pub(crate) struct OneTile {
     pub(crate) store: crate::tile_store::store::TileStore,
     pub(crate) key: crate::worker::job::SourceKey,
-    pub(crate) id: crate::tile::OverscaledTileID,
+    pub(crate) id: crate::tile::DataTileID,
     mode: crate::map::MapMode,
 }
 
@@ -276,7 +280,7 @@ impl OneTile {
     pub(crate) fn new(
         mut store: crate::tile_store::store::TileStore,
         kind: mln_style::layer::SourceKind,
-        id: crate::tile::OverscaledTileID,
+        id: crate::tile::DataTileID,
         mode: crate::map::MapMode,
     ) -> Self {
         let key = store.add_source("s".to_owned(), given(kind));
@@ -304,7 +308,7 @@ impl OneTile {
         mut store: crate::tile_store::store::TileStore,
         source: &mln_style::Source,
         file_source: Option<std::sync::Arc<dyn crate::storage::FileSource>>,
-        ids: &[crate::tile::OverscaledTileID],
+        ids: &[crate::tile::DataTileID],
         mode: crate::map::MapMode,
     ) -> Self {
         let key = store.add_source("source".to_owned(), origin_of(source));
@@ -314,7 +318,7 @@ impl OneTile {
         let cover = tiles_of_source.update_origin(source, ctx, &map_settings(mode, file_source), false);
         assert!(cover.is_some(), "the source has tiles");
         for id in ids {
-            tiles_of_source.add_tile(*id, params, false, ctx).expect("a tile");
+            tiles_of_source.add_tile(*id, params, ctx).expect("a tile");
         }
         tiles
     }
@@ -322,14 +326,14 @@ impl OneTile {
     /// Sets how much tile `id` is needed.
     pub(crate) fn set_necessity(
         &mut self,
-        id: &crate::tile::OverscaledTileID,
+        id: &crate::tile::DataTileID,
         necessity: crate::tile_store::tile::TileNecessity,
     ) {
         self.with_at(id, |tile| tile.set_necessity(necessity));
     }
 
     /// Adds another tile, `id`, to the source, which loads nothing itself.
-    pub(crate) fn add(&mut self, id: crate::tile::OverscaledTileID) {
+    pub(crate) fn add(&mut self, id: crate::tile::DataTileID) {
         let params = self.params();
         let (source, _) = self.store.source_mut(self.key).expect("the source");
         let mut tile = source.info.new_tile(id, params).expect("a tile");
@@ -351,7 +355,7 @@ impl OneTile {
         self.tile().pipeline.layout().expect("a geometry tile")
     }
 
-    pub(crate) fn tile_at(&self, id: &crate::tile::OverscaledTileID) -> &crate::tile_store::tile::Tile {
+    pub(crate) fn tile_at(&self, id: &crate::tile::DataTileID) -> &crate::tile_store::tile::Tile {
         self.store.source(self.key).and_then(|source| source.tile(id)).expect("the tile")
     }
 
@@ -364,7 +368,7 @@ impl OneTile {
     /// Changes tile `id` through `f`.
     pub(crate) fn with_at<R>(
         &mut self,
-        id: &crate::tile::OverscaledTileID,
+        id: &crate::tile::DataTileID,
         f: impl FnOnce(&mut crate::tile_store::tile_mut::TileMut<'_>) -> R,
     ) -> R {
         let (source, ctx) = self.store.source_mut(self.key).expect("the source");
@@ -378,17 +382,17 @@ impl OneTile {
 
     /// Gives a geometry tile `data`, as a load of its own.
     pub(crate) fn set_data(&mut self, data: Option<crate::tile::TileData>) {
-        self.with(|tile| tile.take_data(data, false));
+        self.with(|tile| tile.take_data(data));
     }
 
     /// Gives raster tile `id` the image `data`, as a load of its own.
-    pub(crate) fn set_image(&mut self, id: &crate::tile::OverscaledTileID, data: Option<crate::storage::Data>) {
-        self.with_at(id, |tile| tile.take_image(data, false));
+    pub(crate) fn set_image(&mut self, id: &crate::tile::DataTileID, data: Option<crate::storage::Data>) {
+        self.with_at(id, |tile| tile.take_image(data));
     }
 
     /// Gives tile `id` no data, as a load that finds the tileset has no
     /// tile there.
-    pub(crate) fn set_missing(&mut self, id: &crate::tile::OverscaledTileID) {
+    pub(crate) fn set_missing(&mut self, id: &crate::tile::DataTileID) {
         self.with_at(id, |tile| {
             tile.take_missing();
         });
@@ -429,7 +433,7 @@ impl OneTile {
 
     /// Updates the store until the tiles `ids` are all complete, updating at
     /// least once.
-    pub(crate) fn settle(&mut self, ids: &[crate::tile::OverscaledTileID]) {
+    pub(crate) fn settle(&mut self, ids: &[crate::tile::DataTileID]) {
         loop {
             self.update();
             if ids.iter().all(|id| self.tile_at(id).is_complete()) {
@@ -451,7 +455,7 @@ impl OneTile {
     }
 
     /// Lets go of tile `id`.
-    pub(crate) fn drop_tile_at(&mut self, id: &crate::tile::OverscaledTileID) {
+    pub(crate) fn drop_tile_at(&mut self, id: &crate::tile::DataTileID) {
         let (source, ctx) = self.store.source_mut(self.key).expect("the source");
         source.release(id, ctx);
     }
@@ -465,9 +469,10 @@ pub(crate) fn style(
     std::sync::Arc::new(crate::worker::job::SourceStyle {
         version: 0,
         layers: layers.to_vec(),
+        transforms: std::sync::Arc::default(),
         global_state: None,
         font_faces: None,
-        glyph_pbfs: true,
+        glyph_url: "glyphs/{fontstack}/{range}.pbf".to_owned(),
         world: mln_style::crs::WorldMapping::default(),
         layer_groups: std::sync::OnceLock::new(),
     })
@@ -494,7 +499,7 @@ pub(crate) fn render_layer(
     style: &std::sync::Arc<dyn mln_style::layer::ErasedLayerStyle>,
 ) -> Box<dyn crate::layer::render_layer::RenderLayer> {
     let registry = registry();
-    let layer_type = registry.layer_type(style.info().name).expect("a layer type of the registry");
+    let layer_type = registry.layer_type(style.type_name()).expect("a layer type of the registry");
     layer_type.create_render_layer(style).expect("a layer of its type")
 }
 
@@ -502,7 +507,7 @@ pub(crate) fn render_layer(
 pub(crate) fn create_render_source(
     source: &mln_style::Source,
     store: &mut crate::tile_store::store::TileStore,
-) -> Box<dyn crate::source::render_source::RenderSource> {
+) -> crate::source::render_source::RenderSource {
     crate::source::render_source::create(&registry(), source, store).expect("a source type of the tests")
 }
 
@@ -510,7 +515,8 @@ pub(crate) fn create_render_source(
 /// as the tileset or the GeoJSON a style lists, as the map's loader gives it
 /// on a Mercator map.
 pub(crate) fn ready(source: mln_style::Source) -> mln_style::Source {
-    let source_type = registry().source_type(source.info().name).expect("a source type of the tests");
+    let registry = registry();
+    let source_type = registry.source_type(source.info().name()).expect("a source type of the tests");
     match source_type.plan_load(&source) {
         crate::source::Load::Ready(description) => source.with_description(Some(description)),
         crate::source::Load::Describe => {
@@ -533,7 +539,7 @@ pub(crate) fn ready(source: mln_style::Source) -> mln_style::Source {
 pub(crate) fn with_context(f: impl FnOnce(&mut dyn mln_gfx::gpu::Gpu, &mut crate::draw::context::Context)) {
     use mln_gfx::gpu::Gpu as _;
     let mut gpu = fake_gpu::FakeGpu::default();
-    let mut context = crate::draw::context::Context::new(*gpu.caps(), 1.0);
+    let mut context = crate::draw::context::Context::new(*gpu.caps());
     f(&mut gpu, &mut context);
     context.tear_down(&mut gpu);
     assert_eq!(0, gpu.live(), "the context's teardown left resources live");

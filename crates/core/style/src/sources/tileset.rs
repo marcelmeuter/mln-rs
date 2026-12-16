@@ -11,8 +11,8 @@ use crate::conversion::tileset::{convert_tileset, optional_member};
 use crate::conversion::{Convertible, Error};
 use crate::expression::Functions;
 use crate::layer::SourceKind;
-use crate::source::{Source, SourceData, SourceTypeInfo, StyleSourceType};
-use crate::tileset::{PartialTileset, Tileset};
+use crate::source::{JsonObject, Source, SourceData, SourceTypeInfo, StyleSourceType};
+use crate::tileset::{PartialTileset, RasterEncoding, Scheme, Tileset, VectorEncoding};
 
 /// Which of the tileset source types a [`TilesetSourceType`] is.
 pub trait TilesetKind: Send + Sync + 'static {
@@ -24,16 +24,15 @@ pub struct RasterKind;
 pub struct RasterDemKind;
 
 impl TilesetKind for VectorKind {
-    const INFO: SourceTypeInfo = SourceTypeInfo { name: "vector", layer_kind: SourceKind::Geometry, from_json: true };
+    const INFO: SourceTypeInfo = SourceTypeInfo::borrowed("vector", SourceKind::Geometry, true);
 }
 
 impl TilesetKind for RasterKind {
-    const INFO: SourceTypeInfo = SourceTypeInfo { name: "raster", layer_kind: SourceKind::Raster, from_json: true };
+    const INFO: SourceTypeInfo = SourceTypeInfo::borrowed("raster", SourceKind::Raster, true);
 }
 
 impl TilesetKind for RasterDemKind {
-    const INFO: SourceTypeInfo =
-        SourceTypeInfo { name: "raster-dem", layer_kind: SourceKind::RasterDem, from_json: true };
+    const INFO: SourceTypeInfo = SourceTypeInfo::borrowed("raster-dem", SourceKind::RasterDem, true);
 }
 
 /// A source type whose tiles a tileset lists.
@@ -137,7 +136,8 @@ fn convert_options(value: &Convertible<'_>, tiles: SourceKind) -> Result<Tileset
         return Err("source must have a url or tiles".to_owned());
     }
     let tile_size = optional_member(value, "tileSize", |size| {
-        size.to_number().filter(|size| (0.0..=f32::from(u16::MAX)).contains(size)).map(|size| size as u16)
+        let minimum = if tiles == SourceKind::Geometry { 0.0 } else { 1.0 };
+        size.to_number().filter(|size| (minimum..=f32::from(u16::MAX)).contains(size)).map(|size| size as u16)
     })?;
     // A vector source's tiles are always the default size.
     let tile_size = if tiles == SourceKind::Geometry {
@@ -166,6 +166,81 @@ impl<K: TilesetKind> StyleSourceType for TilesetSourceType<K> {
             }
         }
     }
+
+    fn serialize(options: &TilesetSourceOptions, out: &mut JsonObject) {
+        let mut put = |name: &str, value: serde_json::Value| {
+            out.insert(name.to_owned(), value);
+        };
+        let tileset = &options.tileset;
+        if let Some(url) = &options.url {
+            put("url", url.as_str().into());
+        }
+        if let Some(tiles) = &tileset.tiles {
+            put("tiles", tiles.as_slice().into());
+        }
+        if let Some(zoom) = tileset.min_zoom {
+            put("minzoom", zoom.into());
+        }
+        if let Some(zoom) = tileset.max_zoom {
+            put("maxzoom", zoom.into());
+        }
+        if let Some(attribution) = &tileset.attribution {
+            put("attribution", attribution.as_str().into());
+        }
+        if let Some(scheme) = tileset.scheme {
+            put(
+                "scheme",
+                match scheme {
+                    Scheme::Xyz => "xyz",
+                    Scheme::Tms => "tms",
+                }
+                .into(),
+            );
+        }
+        if let Some(bounds) = tileset.bounds {
+            let (southwest, northeast) = (bounds.southwest(), bounds.northeast());
+            let edges = [southwest.longitude(), southwest.latitude(), northeast.longitude(), northeast.latitude()];
+            put("bounds", edges.as_slice().into());
+        }
+        if let Some(sparse) = tileset.sparse {
+            put("sparse", sparse.into());
+        }
+        match tileset.vector_encoding {
+            Some(VectorEncoding::Mapbox) => put("encoding", "mvt".into()),
+            Some(VectorEncoding::Mlt) => put("encoding", "mlt".into()),
+            None => {}
+        }
+        match tileset.raster_encoding {
+            Some(RasterEncoding::Mapbox) => put("encoding", "mapbox".into()),
+            Some(RasterEncoding::Terrarium) => put("encoding", "terrarium".into()),
+            Some(RasterEncoding::Custom { red_factor, green_factor, blue_factor, base_shift }) => {
+                put("encoding", "custom".into());
+                put("redFactor", shortest(red_factor));
+                put("greenFactor", shortest(green_factor));
+                put("blueFactor", shortest(blue_factor));
+                put("baseShift", shortest(base_shift));
+            }
+            None => {}
+        }
+        // A vector source's tiles are always the default size.
+        if K::INFO.layer_kind != SourceKind::Geometry {
+            put("tileSize", options.tile_size.into());
+        }
+        match options.promote_id.as_deref() {
+            Some(PromoteId::Property(property)) => put("promoteId", property.as_str().into()),
+            Some(PromoteId::ByLayer(properties)) => put(
+                "promoteId",
+                properties.iter().map(|(layer, property)| (layer.as_str(), property.as_str())).collect(),
+            ),
+            None => {}
+        }
+    }
+}
+
+/// `value` as the shortest decimal that reads back as it, rather than as
+/// the `f64` that holds it exactly.
+fn shortest(value: f32) -> serde_json::Value {
+    value.to_string().parse::<f64>().map_or(serde_json::Value::Null, serde_json::Value::from)
 }
 
 fn tileset_source<K: TilesetKind>(id: &str, url: Option<String>, tileset: PartialTileset, tile_size: u16) -> Source {

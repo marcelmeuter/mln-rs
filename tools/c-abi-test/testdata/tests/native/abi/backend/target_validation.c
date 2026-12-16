@@ -1,5 +1,5 @@
-// Render target descriptors: what mln_map_attach() and
-// mln_render_session_set_target() reject before they reach a device. Every
+// Render target descriptors: what mln_map_attach_target() and
+// mln_map_set_target() reject before they reach a device. Every
 // build validates each kind's descriptor before it reports that it can't
 // render to the kind, so these tables run on every preset.
 
@@ -292,11 +292,10 @@ static void attach_rejects_malformed_targets(void) {
 static void set_target_rejects_malformed_targets(void) {
   mln_runtime runtime = mln_test_create_runtime();
   mln_map map = mln_test_create_target_map(runtime);
-  const mln_render_session disposed = mln_test_create_disposed_session(map);
+  const mln_map disposed = mln_test_create_disposed_map(runtime);
   for (size_t index = 0; index < kind_count; index += 1) {
     mln_test_target_call call =
-      mln_test_target_call_default(map, MLN_RENDER_DRIVER_CORE_WORKER);
-    call.session = disposed;
+      mln_test_target_call_default(disposed, MLN_RENDER_DRIVER_CORE_WORKER);
     call.descriptor.target = describe(every_kind[index].kind);
     if (index == 0) {
       static const mln_test_validation_case null_target = {
@@ -361,7 +360,7 @@ static void attach_refuses_the_kinds_that_the_device_lacks(void) {
       &refused, 1, &call, sizeof(call), mln_test_submit_target_attach, NULL
     );
   }
-  mln_gpu_device_release(device);
+  mln_handle_dispose(device, NULL);
   mln_test_destroy_map(map);
   mln_test_destroy_runtime(runtime);
 }

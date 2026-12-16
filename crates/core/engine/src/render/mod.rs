@@ -5,7 +5,7 @@
 pub(crate) mod clip_masks;
 pub(crate) mod events;
 pub(crate) mod frame;
-pub(crate) mod frame_projection;
+pub(crate) mod frame_transform;
 pub(crate) mod globe;
 pub(crate) mod layer_composite;
 pub(crate) mod light;
@@ -13,6 +13,8 @@ pub(crate) mod orchestrator;
 pub(crate) mod paint_parameters;
 pub(crate) mod pass;
 pub(crate) mod renderer;
+pub(crate) mod shader_compiles;
+pub(crate) mod shadow;
 pub(crate) mod shared_targets;
 pub(crate) mod sky;
 pub(crate) mod sky_pass;

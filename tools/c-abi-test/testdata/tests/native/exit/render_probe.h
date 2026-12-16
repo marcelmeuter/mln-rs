@@ -14,13 +14,12 @@
 #include "mln_test_graphics.h"
 #include "probe.h"
 
-// Starts attaching a session on `map` that renders into `texture`, which the
+// Starts attaching a target on `map` that renders into `texture`, which the
 // graphics context created, with the driver that options->driver names.
 typedef mln_status (*probe_attach_fn)(
   mln_map map, const mln_test_graphics_context* context,
   const mln_test_graphics_texture_info* texture,
-  const mln_render_session_attach_options* options,
-  mln_render_session* out_session, const mln_completion* completion
+  const mln_render_attach_options* options, const mln_completion* completion
 );
 
 enum { probe_texture_size = 256 };
@@ -99,10 +98,10 @@ static inline mln_wake probe_signal_wake(probe_signal* signal) {
   };
 }
 
-// One render session, the receivers of its wakes, and for a caller-driven
-// session the host graphics thread that drives it.
+// One rendering map, the receivers of its wakes, and for a caller-driven
+// target the host graphics thread that drives it.
 typedef struct probe_session {
-  mln_render_session session;
+  mln_map map;
   mln_test_graphics* graphics;
   uint32_t graphics_backend;
   probe_signal frames;
@@ -116,10 +115,10 @@ typedef struct probe_session {
 #endif
 } probe_session;
 
-static inline void probe_demand_frame(mln_render_session session) {
+static inline void probe_demand_frame(mln_map map) {
   probe_require(
-    mln_render_session_demand_frame(
-      session,
+    mln_map_demand_frame(
+      map,
       &(mln_frame_demand){
         .size = sizeof(mln_frame_demand), .flags = MLN_FRAME_DEMAND_FORCE
       },
@@ -129,11 +128,11 @@ static inline void probe_demand_frame(mln_render_session session) {
   );
 }
 
-static inline bool probe_drain_rendered(mln_render_session session) {
+static inline bool probe_drain_rendered(mln_map map) {
   mln_render_frame_batch batch = MLN_HANDLE_NULL;
   mln_render_frame_batch_view view = {.size = sizeof(view)};
   const mln_status status =
-    mln_render_session_drain_frame_results(session, &batch, &view, NULL);
+    mln_map_drain_frame_results(map, &batch, &view, NULL);
   probe_require(status, "draining frame results");
   if (batch == MLN_HANDLE_NULL) return false;
   bool rendered = false;
@@ -143,11 +142,11 @@ static inline bool probe_drain_rendered(mln_render_session session) {
                                        (index * view.result_size));
     rendered = rendered || result->disposition == MLN_RENDER_RESULT_RENDERED;
   }
-  mln_render_frame_batch_release(batch);
+  mln_handle_dispose(batch, NULL);
   return rendered;
 }
 
-// The host graphics thread of a caller-driven session: it services driver
+// The host graphics thread of a caller-driven target: it services driver
 // work on each wake until it is told to stop.
 #ifdef _WIN32
 static DWORD WINAPI probe_drive(void* user_data) {
@@ -171,8 +170,7 @@ static inline void* probe_drive(void* user_data) {
     if (probe->stopping) break;
 
     probe_require(
-      mln_render_session_service_driver_work(probe->session, NULL),
-      "servicing driver work"
+      mln_map_service_driver_work(probe->map, NULL), "servicing driver work"
     );
   }
   return 0;
@@ -239,8 +237,8 @@ static inline void probe_attach_rendering(
   }
   probe_signal_init(&probe->frames);
   probe_signal_init(&probe->driver_work);
-  mln_render_session_attach_options options = {
-    .size = sizeof(mln_render_session_attach_options)
+  mln_render_attach_options options = {
+    .size = sizeof(mln_render_attach_options)
   };
   options.driver = driver;
   options.frame_wake = probe_signal_wake(&probe->frames);
@@ -250,38 +248,36 @@ static inline void probe_attach_rendering(
 
   probe_latch latch;
   const mln_completion completion = probe_latch_completion(&latch);
-  probe->session = MLN_HANDLE_NULL;
+  probe->map = map;
   probe_require(
-    attach(
-      map, &context, &texture_info, &options, &probe->session, &completion
-    ),
-    "attaching the render session"
+    attach(map, &context, &texture_info, &options, &completion),
+    "attaching the render target"
   );
   if (driver == MLN_RENDER_DRIVER_CALLER_GRAPHICS_THREAD) {
     probe_start_driving(probe);
   }
-  probe_require(probe_latch_wait(&latch), "attaching the render session");
+  probe_require(probe_latch_wait(&latch), "attaching the render target");
 
   // A frame can come before the style loads, so ask until one renders it.
   uint64_t seen = 0;
   do {
-    probe_demand_frame(probe->session);
+    probe_demand_frame(probe->map);
     seen = probe_signal_wait(&probe->frames, seen);
-  } while (!probe_drain_rendered(probe->session));
+  } while (!probe_drain_rendered(probe->map));
 }
 
-static inline void probe_abandon(mln_render_session session) {
+static inline void probe_abandon(mln_map map) {
   mln_render_abandon_result result = {.size = sizeof(result)};
   probe_require(
-    mln_render_session_abandon(session, &result, NULL), "abandoning a session"
+    mln_map_abandon_target(map, false, &result, NULL), "abandoning a target"
   );
 }
 
-// Renders on two maps of one runtime, one session on a core worker and one on
+// Renders on two maps of one runtime, one target on a core worker and one on
 // a host graphics thread. With frames still queued for both, it stops the
-// graphics thread, abandons both sessions, and returns the exit status at once,
-// leaving the runtime, the maps, the session handles, the wakes, the resource
-// provider, and the log callback live.
+// graphics thread, abandons both targets, and returns the exit status at once,
+// leaving the runtime, the maps, the wakes, the resource provider, and the log
+// callback live.
 static inline int probe_exit_after_abandoning(
   uint32_t graphics_backend, probe_attach_fn attach
 ) {
@@ -298,13 +294,13 @@ static inline int probe_exit_after_abandoning(
     MLN_RENDER_DRIVER_CALLER_GRAPHICS_THREAD
   );
   for (int frame = 0; frame < 64; frame += 1) {
-    probe_demand_frame(core_worker.session);
-    probe_demand_frame(caller_driven.session);
+    probe_demand_frame(core_worker.map);
+    probe_demand_frame(caller_driven.map);
   }
   // The core worker is mid-frame here; abandon waits out its call.
-  probe_abandon(core_worker.session);
+  probe_abandon(core_worker.map);
   probe_stop_driving(&caller_driven);
-  probe_abandon(caller_driven.session);
+  probe_abandon(caller_driven.map);
   return 0;
 }
 

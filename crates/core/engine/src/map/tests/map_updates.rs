@@ -10,6 +10,7 @@ use mln_style::feature::{FeatureState, Value};
 use mln_style::size::Size;
 use mln_style::source::SourceData;
 use mln_style::sources::GeoJsonSourceType;
+use mln_style::subdivision_granularity::SubdivisionGranularitySetting;
 use parking_lot::Mutex;
 
 use crate::camera::CameraOptions;
@@ -143,30 +144,46 @@ fn feature_state_changes_publish_updates_that_carry_the_state() {
     let reader = map.update_reader();
     let before = map.update_generation();
 
-    assert!(map.set_feature_state("points", None, "1", hover(true)));
+    let sel = |source: &str, id: &str| {
+        crate::map::FeatureStateSelector::feature(source, mln_style::feature::Identifier::String(id.to_owned()))
+    };
+    let sel_empty_layer = |source: &str, id: &str| crate::map::FeatureStateSelector {
+        source_id: source.to_owned(),
+        source_layer_id: Some(String::new()),
+        feature_id: Some(mln_style::feature::Identifier::String(id.to_owned())),
+        state_key: None,
+    };
+    let sel_key = |source: &str, id: &str, key: &str| crate::map::FeatureStateSelector {
+        source_id: source.to_owned(),
+        source_layer_id: None,
+        feature_id: Some(mln_style::feature::Identifier::String(id.to_owned())),
+        state_key: Some(key.to_owned()),
+    };
+
+    assert!(map.set_feature_state(&sel("points", "1"), hover(true)).unwrap());
     assert_eq!(map.update_generation(), before + 1);
     assert_eq!(carried_hover(&reader), Some(Value::Bool(true)));
-    assert_eq!(map.feature_state("points", Some(""), "1"), hover(true));
+    assert_eq!(map.feature_state(&sel_empty_layer("points", "1")).unwrap(), hover(true));
 
     // What changes nothing publishes nothing.
-    assert!(!map.set_feature_state("points", None, "1", hover(true)));
-    assert!(!map.set_feature_state("points", None, "1", FeatureState::new()));
-    assert!(!map.remove_feature_state("points", None, Some("2"), None));
-    assert!(!map.remove_feature_state("points", None, Some("1"), Some("count")));
+    assert!(!map.set_feature_state(&sel("points", "1"), hover(true)).unwrap());
+    assert!(!map.set_feature_state(&sel("points", "1"), FeatureState::new()).unwrap());
+    assert!(!map.remove_feature_state(&sel("points", "2")).unwrap());
+    assert!(!map.remove_feature_state(&sel_key("points", "1", "count")).unwrap());
     assert!(!map.remove_source_feature_state("other"));
     assert_eq!(map.update_generation(), before + 1);
 
     // A command group holds the update, and the state with it.
     map.begin_command_group();
-    assert!(map.set_feature_state("points", None, "1", hover(false)));
+    assert!(map.set_feature_state(&sel("points", "1"), hover(false)).unwrap());
     assert_eq!(carried_hover(&reader), Some(Value::Bool(true)));
     map.end_command_group().expect("the group ends");
     assert_eq!(carried_hover(&reader), Some(Value::Bool(false)));
 
-    assert!(map.remove_feature_state("points", None, Some("1"), Some("hover")));
+    assert!(map.remove_feature_state(&sel_key("points", "1", "hover")).unwrap());
     assert!(reader.latest().expect("an update").parameters.feature_states.is_empty());
 
-    map.set_feature_state("points", None, "1", hover(true));
+    map.set_feature_state(&sel("points", "1"), hover(true)).unwrap();
     assert!(map.remove_source_feature_state("points"));
     assert_eq!(carried_hover(&reader), None);
 }
@@ -177,21 +194,25 @@ fn a_style_load_clears_the_feature_state_that_it_publishes() {
     let mut map = map(&run_loop);
     map.jump_to(&CameraOptions::default());
     let reader = map.update_reader();
-    map.set_feature_state("points", None, "1", hover(true));
-    map.set_feature_state("other", None, "1", hover(true));
+    let points_1 =
+        crate::map::FeatureStateSelector::feature("points", mln_style::feature::Identifier::String("1".into()));
+    let other_1 =
+        crate::map::FeatureStateSelector::feature("other", mln_style::feature::Identifier::String("1".into()));
+    map.set_feature_state(&points_1, hover(true)).unwrap();
+    map.set_feature_state(&other_1, hover(true)).unwrap();
 
     map.load_style_json(
         r#"{"version":8,"sources":{"points":{"type":"geojson","data":{"type":"FeatureCollection","features":[]}}},"layers":[]}"#,
     );
     map.process_events();
-    assert!(map.feature_state("points", None, "1").is_empty());
-    assert!(map.feature_state("other", None, "1").is_empty());
+    assert!(map.feature_state(&points_1).unwrap().is_empty());
+    assert!(map.feature_state(&other_1).unwrap().is_empty());
     let update = reader.latest().expect("an update");
     assert!(update.parameters.feature_states.is_empty());
     assert_eq!(1, update.parameters.style.sources().len());
 
     // State set once the style has loaded stays.
-    map.set_feature_state("points", None, "1", hover(true));
+    map.set_feature_state(&points_1, hover(true)).unwrap();
     assert_eq!(carried_hover(&reader), Some(Value::Bool(true)));
 }
 
@@ -203,15 +224,15 @@ fn a_url_style_never_publishes_its_sources_with_the_old_feature_state() {
     let run_loop = Queue::<()>::new();
     let file_source = StubFileSource::on_queue(&run_loop, ResponseType::Asynchronous);
     file_source.set_response(Kind::Style, |_| {
-        let mut response = Response::new();
         let style = r#"{"version":8,"sources":{"points":{"type":"geojson","data":{"type":"FeatureCollection","features":[]}}},"layers":[]}"#;
-        response.data = Some(Arc::new(style.as_bytes().to_vec()));
-        Some(response)
+        Some(Response::ok(Arc::new(style.as_bytes().to_vec())))
     });
     let options = MapOptions { size: Size::new(256, 256), ..Default::default() };
     let mut map = super::test_map(file_source, options);
     map.jump_to(&CameraOptions::default());
-    map.set_feature_state("points", None, "1", hover(true));
+    let points_1 =
+        crate::map::FeatureStateSelector::feature("points", mln_style::feature::Identifier::String("1".into()));
+    map.set_feature_state(&points_1, hover(true)).unwrap();
 
     // For each update that carries the style's source, whether it carried
     // any feature state.
@@ -232,6 +253,9 @@ fn a_url_style_never_publishes_its_sources_with_the_old_feature_state() {
     map.load_style_url("http://style");
     map.process_events();
     run_loop.run_once(&mut ());
+    map.renderer_events().push(RendererEvent::Invalidate);
+    map.process_events();
+    map.style_loader().wait_jobs();
     map.renderer_events().push(RendererEvent::Invalidate);
     map.process_events();
     peek.lock().take();
@@ -366,4 +390,33 @@ fn a_terrain_only_edit_publishes_a_style_with_the_terrain() {
     map.edit_style(|style| style.set_root_property_json("terrain", "null")).unwrap();
     assert_eq!(map.update_generation(), before + 3);
     assert_eq!(published_terrain(&reader), None);
+}
+
+#[test]
+fn tiles_are_subdivided_only_while_the_view_shows_the_sphere() {
+    const STEP: &str = r#"["step", ["zoom"], "vertical-perspective", 6, "mercator"]"#;
+    const BLEND: &str = r#"["interpolate", ["linear"], ["zoom"], 5, "vertical-perspective", 6, "mercator"]"#;
+    let globe = SubdivisionGranularitySetting::globe();
+    let none = SubdivisionGranularitySetting::none();
+    let cases = [
+        (r#""mercator""#, 2.0, none),
+        (r#""globe""#, 2.0, globe),
+        (r#""globe""#, 11.5, globe),
+        (r#""globe""#, 12.0, none),
+        (r#""globe""#, 16.0, none),
+        (STEP, 5.0, globe),
+        (STEP, 7.0, none),
+        (BLEND, 5.5, globe),
+        (BLEND, 6.0, none),
+    ];
+    let run_loop = Queue::<()>::new();
+    for (projection, zoom, expected) in cases {
+        let mut map = map(&run_loop);
+        map.load_style_json(&format!(
+            r#"{{"version":8,"projection":{{"type":{projection}}},"sources":{{}},"layers":[]}}"#
+        ));
+        map.jump_to(&CameraOptions { zoom: Some(zoom), ..Default::default() });
+        let update = map.update_reader().latest().expect("an update");
+        assert_eq!(update.parameters.subdivision_granularity, expected, "{projection} at zoom {zoom}");
+    }
 }

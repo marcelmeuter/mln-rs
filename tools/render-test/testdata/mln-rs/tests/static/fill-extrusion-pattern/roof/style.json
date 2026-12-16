@@ -1,0 +1,118 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 256,
+      "height": 192,
+      "description": "A pattern over roofs that aren't flat is laid on them from above, and along the walls up to where they meet the roof."
+    }
+  },
+  "sources": {
+    "geojson": {
+      "type": "geojson",
+      "data": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {
+              "shape": "gabled"
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -0.00024255,
+                    -6.288e-05
+                  ],
+                  [
+                    -4.492e-05,
+                    -6.288e-05
+                  ],
+                  [
+                    -4.492e-05,
+                    6.288e-05
+                  ],
+                  [
+                    -0.00024255,
+                    6.288e-05
+                  ],
+                  [
+                    -0.00024255,
+                    -6.288e-05
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "shape": "pyramidal"
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    4.492e-05,
+                    -8.085e-05
+                  ],
+                  [
+                    0.00020661,
+                    -8.085e-05
+                  ],
+                  [
+                    0.00020661,
+                    8.085e-05
+                  ],
+                  [
+                    4.492e-05,
+                    8.085e-05
+                  ],
+                  [
+                    4.492e-05,
+                    -8.085e-05
+                  ]
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "center": [
+    0.0,
+    5.389891743126024e-05
+  ],
+  "zoom": 18.4,
+  "pitch": 50,
+  "bearing": -20,
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "#e8e4dc"
+      }
+    },
+    {
+      "id": "extrusion",
+      "type": "fill-extrusion",
+      "source": "geojson",
+      "paint": {
+        "fill-extrusion-height": 12,
+        "fill-extrusion-pattern": "generic_icon"
+      },
+      "layout": {
+        "fill-extrusion-roof-shape": [
+          "get",
+          "shape"
+        ]
+      }
+    }
+  ],
+  "sprite": "local://sprites/emerald"
+}

@@ -24,8 +24,9 @@ static const mln_lat_lng dot = {.latitude = 10.0, .longitude = 20.0};
 
 static void prepare(mln_map map) {
   mln_test_load_style_and_wait(map, MLN_BUFFER_LITERAL(circle_style));
-  MLN_TEST_AWAIT_OK(mln_map_set_geo_json_source_synchronous_tiling(
-    map, MLN_BUFFER_LITERAL("dot"), true, &completion.descriptor, NULL
+  MLN_TEST_AWAIT_OK(mln_map_set_style_source_options(
+    map, MLN_BUFFER_LITERAL("dot"), MLN_TEST_SYNCHRONOUS_TILING(true),
+    &completion.descriptor, NULL
   ));
 }
 
@@ -36,7 +37,7 @@ static mln_render_frame_result render_frame(
   const mln_render_frame_batch batch =
     mln_test_render_wait_for_results(fixture);
   const mln_render_frame_result result = mln_test_render_batch_result(batch, 0);
-  mln_render_frame_batch_release(batch);
+  mln_handle_dispose(batch, NULL);
   TEST_ASSERT_EQUAL_UINT32(MLN_RENDER_RESULT_RENDERED, result.disposition);
   TEST_ASSERT_EQUAL_UINT32(sizeof(mln_map_view), result.view.size);
   return result;
@@ -50,11 +51,11 @@ static mln_render_frame_result render_update(
   mln_frame_demand demand = {.size = sizeof(mln_frame_demand)};
   demand.flags = MLN_FRAME_DEMAND_WAIT_FOR_UPDATE;
   demand.token = token;
-  MLN_TEST_OK(mln_render_session_demand_frame(fixture->session, &demand, NULL));
+  MLN_TEST_OK(mln_map_demand_frame(fixture->map, &demand, NULL));
   const mln_render_frame_batch batch =
     mln_test_render_wait_for_results(fixture);
   const mln_render_frame_result result = mln_test_render_batch_result(batch, 0);
-  mln_render_frame_batch_release(batch);
+  mln_handle_dispose(batch, NULL);
   TEST_ASSERT_EQUAL_UINT32(MLN_RENDER_RESULT_RENDERED, result.disposition);
   return result;
 }
@@ -62,16 +63,13 @@ static mln_render_frame_result render_update(
 static mln_screen_point pixel_for(
   mln_map map, const mln_map_view* view, mln_lat_lng coordinate
 ) {
-  mln_map_projection projection = MLN_HANDLE_NULL;
+  mln_screen_point point = {0};
   MLN_TEST_OK_MESSAGE(
-    mln_map_projection_create(map, view, &projection, MLN_TEST_DIAGNOSTIC),
+    mln_map_pixels_for_lat_lngs(
+      map, view, &coordinate, 1, &point, MLN_TEST_DIAGNOSTIC
+    ),
     mln_test_last_error()
   );
-  mln_screen_point point = {0};
-  MLN_TEST_OK(
-    mln_map_projection_pixel_for_lat_lng(projection, coordinate, &point, NULL)
-  );
-  mln_map_projection_release(projection);
   return point;
 }
 
@@ -112,50 +110,54 @@ typedef struct view_row {
   double zoom;
   double bearing;
   double pitch;
+  double center_altitude;
+  // The viewport's padding.
   mln_edge_insets padding;
+  // Whether the row sets `focus`, without which the center draws in the
+  // middle of the visible area.
+  bool focused;
+  mln_focus focus;
   uint32_t north_orientation;
-  bool axonometric;
-  double x_skew;
-  double y_skew;
-  // Bounds that let the center stay in another world copy, which the map
-  // otherwise wraps into the first.
+  bool oblique;
+  mln_screen_point height_offset;
+  // Bounds that reach the other world copy the center is in.
   bool world_copy;
 } view_row;
 
 // Raises the zoom and pitch limits past the map's defaults of 22 and 60.
 static void apply(mln_map map, const view_row* row) {
-  mln_bound_options bounds = {.size = sizeof(mln_bound_options)};
+  mln_map_options bounds = {.size = sizeof(mln_map_options)};
   bounds.fields =
-    MLN_BOUND_OPTION_MAX_ZOOM | MLN_BOUND_OPTION_MAX_PITCH |
-    (row->world_copy ? MLN_BOUND_OPTION_BOUNDS : MLN_BOUND_OPTION_UNBOUNDED);
+    MLN_MAP_OPTION_MAX_ZOOM | MLN_MAP_OPTION_MAX_PITCH |
+    MLN_MAP_OPTION_BEARING_LIMIT |
+    (row->world_copy ? MLN_MAP_OPTION_BOUNDS : MLN_MAP_OPTION_UNBOUNDED);
   bounds.max_zoom = 25.0;
-  bounds.max_pitch = 85.0;
+  bounds.max_pitch = (mln_pitch_limit){
+    .kind = MLN_PITCH_LIMIT_KIND_FIXED,
+    .data.fixed = 85.0,
+  };
+  bounds.bearing_limit = (mln_bearing_limit){
+    .kind = MLN_BEARING_LIMIT_KIND_FREE,
+  };
   bounds.bounds = (mln_lat_lng_bounds){
     .southwest = {.latitude = -80.0, .longitude = -900.0},
     .northeast = {.latitude = 80.0, .longitude = 900.0},
   };
   MLN_TEST_AWAIT_OK(
-    mln_map_set_bounds(map, &bounds, &completion.descriptor, NULL)
+    mln_map_set_options(map, &bounds, &completion.descriptor, NULL)
   );
-  mln_map_viewport_options viewport = {
-    .size = sizeof(mln_map_viewport_options)
-  };
-  viewport.fields = MLN_MAP_VIEWPORT_OPTION_NORTH_ORIENTATION;
+  mln_map_options viewport = {.size = sizeof(mln_map_options)};
+  viewport.fields = MLN_MAP_OPTION_PADDING | MLN_MAP_OPTION_NORTH_ORIENTATION |
+                    MLN_MAP_OPTION_CAMERA_PROJECTION;
+  viewport.padding = row->padding;
   viewport.north_orientation = row->north_orientation;
-  MLN_TEST_AWAIT_OK(
-    mln_map_set_viewport_options(map, &viewport, &completion.descriptor, NULL)
-  );
-  mln_projection_mode_options mode = {
-    .size = sizeof(mln_projection_mode_options)
+  viewport.camera_projection = (mln_camera_projection){
+    .kind = row->oblique ? MLN_CAMERA_PROJECTION_KIND_OBLIQUE
+                         : MLN_CAMERA_PROJECTION_KIND_PERSPECTIVE,
+    .data.oblique = {.height_offset = row->height_offset},
   };
-  mode.fields = MLN_PROJECTION_MODE_OPTION_AXONOMETRIC |
-                MLN_PROJECTION_MODE_OPTION_X_SKEW |
-                MLN_PROJECTION_MODE_OPTION_Y_SKEW;
-  mode.axonometric = row->axonometric;
-  mode.x_skew = row->x_skew;
-  mode.y_skew = row->y_skew;
   MLN_TEST_AWAIT_OK(
-    mln_map_set_projection_mode(map, &mode, &completion.descriptor, NULL)
+    mln_map_set_options(map, &viewport, &completion.descriptor, NULL)
   );
   mln_camera_update update = {
     .size = sizeof(mln_camera_update),
@@ -163,7 +165,8 @@ static void apply(mln_map map, const view_row* row) {
   };
   update.camera.fields = MLN_CAMERA_OPTION_CENTER | MLN_CAMERA_OPTION_ZOOM |
                          MLN_CAMERA_OPTION_BEARING | MLN_CAMERA_OPTION_PITCH |
-                         MLN_CAMERA_OPTION_PADDING;
+                         MLN_CAMERA_OPTION_CENTER_ALTITUDE |
+                         MLN_CAMERA_OPTION_FOCUS;
   update.camera.center = (mln_lat_lng){
     .latitude = dot.latitude + row->latitude_offset,
     .longitude = dot.longitude + row->longitude_offset,
@@ -171,7 +174,9 @@ static void apply(mln_map map, const view_row* row) {
   update.camera.zoom = row->zoom;
   update.camera.bearing = row->bearing;
   update.camera.pitch = row->pitch;
-  update.camera.padding = row->padding;
+  update.camera.center_altitude = row->center_altitude;
+  update.camera.focus =
+    row->focused ? row->focus : (mln_focus){.x = 0.5, .y = 0.5};
   MLN_TEST_AWAIT_OK(
     mln_map_update_camera(map, &update, &completion.descriptor, NULL)
   );
@@ -203,13 +208,10 @@ static void expect_matches(
   TEST_ASSERT_DOUBLE_WITHIN_MESSAGE(
     1.0, drawn.y, unwrapped_projected.y, row->label
   );
-  mln_map_projection projection = MLN_HANDLE_NULL;
-  MLN_TEST_OK(mln_map_projection_create(map, view, &projection, NULL));
   mln_lat_lng unwrapped = {0};
-  MLN_TEST_OK(mln_map_projection_lat_lng_for_pixel_unwrapped(
-    projection, drawn, &unwrapped, NULL
-  ));
-  mln_map_projection_release(projection);
+  MLN_TEST_OK(
+    mln_map_lat_lngs_for_pixels(map, view, &drawn, 1, false, &unwrapped, NULL)
+  );
   const double pixel = degrees(1.0, row->zoom);
   TEST_ASSERT_DOUBLE_WITHIN_MESSAGE(
     pixel, visible_dot.longitude, unwrapped.longitude, row->label
@@ -238,21 +240,30 @@ static const view_row rows[] = {
    .longitude_offset = 0.03,
    .zoom = 9.0,
    .padding = {.top = 20.0, .left = 12.0}},
+  {.label = "an off-center focus",
+   .latitude_offset = 0.01,
+   .longitude_offset = -0.02,
+   .zoom = 9.0,
+   .pitch = 30.0,
+   .focused = true,
+   .focus = {.x = 0.3, .y = 0.7}},
   {.label = "north to the left",
    .latitude_offset = 0.012,
    .longitude_offset = -0.01,
    .zoom = 9.0,
    .north_orientation = MLN_NORTH_ORIENTATION_LEFT},
-  // Axonometric mode ignores padding, which moves the dot only in perspective.
-  {.label = "axonometric skew",
+  // With a negative center altitude, sea level sits above it so oblique
+  // height_offset shifts the dot horizontally as well as vertically,
+  // distinguishing it from perspective while keeping it inside the clip depth.
+  {.label = "oblique camera projection",
    .latitude_offset = 0.01,
    .longitude_offset = -0.015,
    .zoom = 9.0,
    .pitch = 40.0,
+   .center_altitude = -1500.0,
    .padding = {.top = 24.0, .left = 16.0},
-   .axonometric = true,
-   .x_skew = 0.3,
-   .y_skew = 0.8},
+   .oblique = true,
+   .height_offset = {.x = -0.6, .y = -0.8}},
   {.label = "another world copy",
    .latitude_offset = -0.01,
    .longitude_offset = 360.015,
@@ -301,32 +312,32 @@ static void a_frame_view_places_coordinates_where_the_frame_drew_them(void) {
   );
 
   mln_frame_demand demand = {.size = sizeof(mln_frame_demand)};
-  MLN_TEST_OK(mln_render_session_demand_frame(fixture.session, &demand, NULL));
+  MLN_TEST_OK(mln_map_demand_frame(fixture.map, &demand, NULL));
   const mln_render_frame_batch batch =
     mln_test_render_wait_for_results(&fixture);
   const mln_render_frame_result unchanged =
     mln_test_render_batch_result(batch, 0);
-  mln_render_frame_batch_release(batch);
+  mln_handle_dispose(batch, NULL);
   TEST_ASSERT_EQUAL_UINT32(MLN_RENDER_RESULT_NO_UPDATE, unchanged.disposition);
   TEST_ASSERT_EQUAL_UINT32(0, unchanged.view.size);
 
   const mln_logical_size resized = {.width = 48, .height = 32};
   MLN_TEST_RENDER_AWAIT(
     MLN_STATUS_OK, &fixture,
-    mln_render_session_resize(
-      fixture.session, mln_test_session_extent(fixture.session, resized),
+    mln_map_resize(
+      fixture.map, mln_test_render_extent(fixture.map, resized),
       &completion.descriptor, NULL
     )
   );
-  mln_bound_options bounds = {.size = sizeof(mln_bound_options)};
-  bounds.fields = MLN_BOUND_OPTION_BOUNDS | MLN_BOUND_OPTION_MAX_ZOOM;
+  mln_map_options bounds = {.size = sizeof(mln_map_options)};
+  bounds.fields = MLN_MAP_OPTION_BOUNDS | MLN_MAP_OPTION_MAX_ZOOM;
   bounds.bounds = (mln_lat_lng_bounds){
     .southwest = {.latitude = -60.0, .longitude = -100.0},
     .northeast = {.latitude = -50.0, .longitude = -90.0},
   };
   bounds.max_zoom = 12.0;
   MLN_TEST_AWAIT_OK(
-    mln_map_set_bounds(map, &bounds, &completion.descriptor, NULL)
+    mln_map_set_options(map, &bounds, &completion.descriptor, NULL)
   );
   const mln_render_frame_result later = render_frame(&fixture, 100);
   TEST_ASSERT_EQUAL_UINT32(48, later.view.extent.width);
@@ -450,8 +461,8 @@ static void a_session_resize_reports_the_render_update_of_its_extent(void) {
 
   const mln_logical_size resized = {.width = 48, .height = 32};
   mln_test_completion resize = mln_test_completion_default(0);
-  MLN_TEST_OK(mln_render_session_resize(
-    fixture.session, mln_test_session_extent(fixture.session, resized),
+  MLN_TEST_OK(mln_map_resize(
+    fixture.map, mln_test_render_extent(fixture.map, resized),
     &resize.descriptor, NULL
   ));
   MLN_TEST_OK(mln_test_render_fixture_finish_operation(&fixture, &resize));

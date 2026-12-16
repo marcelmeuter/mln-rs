@@ -77,14 +77,6 @@ fn globeExpm1(x: f32) -> f32 {
     return exp(x) - 1.0;
 }
 
-fn globeAtan(x: f32) -> f32 {
-    let x2 = x * x;
-    if (abs(x) < 0.05) {
-        return x * (1.0 - x2 * (1.0 / 3.0 - x2 * (0.2 - x2 / 7.0)));
-    }
-    return atan(x);
-}
-
 fn globeTan(a: f32) -> f32 {
     let a2 = a * a;
     if (abs(a) < 0.1) {
@@ -93,8 +85,8 @@ fn globeTan(a: f32) -> f32 {
     return tan(a);
 }
 
-// The change in the sine and cosine of an angle whose sine and cosine are `sc` when it turns by `a`.
-fn globeTurn(sc: vec2<f32>, a: f32) -> vec2<f32> {
+// The sine and versine (1 - cosine) of `a`.
+fn globeSinVersin(a: f32) -> vec2<f32> {
     let a2 = a * a;
     var sin_a = a * (1.0 - a2 / 6.0 * (1.0 - a2 / 20.0));
     // 1 - cos(a)
@@ -104,7 +96,19 @@ fn globeTurn(sc: vec2<f32>, a: f32) -> vec2<f32> {
         sin_a = sin(a);
         versin_a = 2.0 * half_sin * half_sin;
     }
-    return vec2<f32>(sc.y * sin_a - sc.x * versin_a, -sc.x * sin_a - sc.y * versin_a);
+    return vec2<f32>(sin_a, versin_a);
+}
+
+// The sine and versine of the angle whose half has the tangent `t`, which are rational in `t`: exact to float32 at any
+// angle, where the trigonometric builtins may err by a few pixels across a magnified tile.
+fn globeHalfTangentSinVersin(t: f32) -> vec2<f32> {
+    return vec2<f32>(2.0 * t, 2.0 * t * t) / (1.0 + t * t);
+}
+
+// The change in the sine and cosine of an angle whose sine and cosine are `sc` when it turns by the angle whose sine and
+// versine are `turn`.
+fn globeTurn(sc: vec2<f32>, turn: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(sc.y * turn.x - sc.x * turn.y, -sc.x * turn.x - sc.y * turn.y);
 }
 
 // Tile position (0..EXTENT) to a point on the unit sphere, as its offset from the tile's anchor. The offset is built from
@@ -114,12 +118,12 @@ fn projectToSphere(translatedPos: vec2<f32>, rawPos: vec2<f32>, projection: Proj
     let d = translatedPos - GLOBE_ANCHOR;
     let anchor = projection.anchor_angles;
     let d_lng = d.x * projection.tile_mercator_coords.z * (2.0 * PI);
-    // The latitude is 2 atan(e^m) - pi/2 of the Mercator exponent m = pi - 2 pi y; its change from the anchor's, as one
-    // atan of e^(m - m_anchor) - 1.
+    // The latitude is 2 atan(e^m) - pi/2 of the Mercator exponent m = pi - 2 pi y; the tangent of half its change from
+    // the anchor's is rational in e^(m - m_anchor) - 1.
     let e = globeExpm1(d.y * projection.tile_mercator_coords.w * (-2.0 * PI));
-    let d_lat = 2.0 * globeAtan(anchor.w * e / (2.0 + (1.0 + anchor.z) * e));
-    let lng = globeTurn(anchor.xy, d_lng);
-    let lat = globeTurn(anchor.zw, d_lat);
+    let half_d_lat_tan = anchor.w * e / (2.0 + (1.0 + anchor.z) * e);
+    let lng = globeTurn(anchor.xy, globeSinVersin(d_lng));
+    let lat = globeTurn(anchor.zw, globeHalfTangentSinVersin(half_d_lat_tan));
     let cos_lat = anchor.w + lat.y;
     var offset = vec3<f32>(lng.x * cos_lat + anchor.x * lat.y, lat.x, lng.y * cos_lat + anchor.y * lat.y);
     if (rawPos.y < GLOBE_POLE_NORTH_Y) {
@@ -242,12 +246,16 @@ fn applyLayerDepth(position: vec4<f32>, projection: ProjectionUBO) -> vec4<f32> 
 
 // On non-globe projections, `projection.depth_offset` carries a 2D read-only
 // layer's depth in (0, 1) when the draw uses a fixed [0, 1] viewport instead
-// of a per-layer depth range, and 0.0 when the projection matrix's own Z stays.
+// of a per-layer depth range, a negative sentinel when a 2D depth-writing
+// layer flattens clip Z to 0 with a per-layer viewport range, and 0.0 when
+// the projection matrix's own Z stays.
 fn applyLayerDepth(position: vec4<f32>, projection: ProjectionUBO) -> vec4<f32> {
 #ifdef CLIP_LAYER_DEPTH
     var result = position;
     if (projection.depth_offset > 0.0) {
         result.z = projection.depth_offset * result.w;
+    } else if (projection.depth_offset < 0.0) {
+        result.z = 0.0;
     }
     return result;
 #else

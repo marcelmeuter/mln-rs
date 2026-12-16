@@ -184,9 +184,12 @@ impl<'a> ProjectionDesc<'a> {
 
 /// A custom planar coordinate reference system plugin implemented in Rust.
 ///
-/// Implementations must be thread-safe (`Send + Sync + 'static`) because
-/// coordinate conversion runs concurrently on map, render, GeoJSON, tile layout
-/// worker, and snapshot projection threads.
+/// Conversions must be orientation-preserving (right-handed with CRS `+y` up:
+/// rotated grids such as polar or south-west CRSs are supported, reflected
+/// grids are not). Implementations must be thread-safe
+/// (`Send + Sync + 'static`) because coordinate conversion runs concurrently
+/// on map, render, GeoJSON, tile layout worker, and snapshot projection
+/// threads.
 pub trait ProjectionPlugin: Send + Sync + 'static {
     /// Returns the projection's name, tile matrix set, valid bounds, latitude
     /// clipping range, units, wrapping flag, and distance metric.

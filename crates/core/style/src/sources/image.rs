@@ -8,7 +8,7 @@ use crate::conversion::{Convertible, Error};
 use crate::expression::Functions;
 use crate::geo::LatLng;
 use crate::layer::SourceKind;
-use crate::source::{Source, SourceData, SourceTypeInfo, StyleSourceType};
+use crate::source::{JsonObject, Source, SourceData, SourceTypeInfo, StyleSourceType};
 
 /// The image source type.
 pub struct ImageSourceType;
@@ -23,12 +23,20 @@ pub struct ImageSourceOptions {
 }
 
 impl StyleSourceType for ImageSourceType {
-    const INFO: SourceTypeInfo = SourceTypeInfo { name: "image", layer_kind: SourceKind::Raster, from_json: true };
+    const INFO: SourceTypeInfo = SourceTypeInfo::borrowed("image", SourceKind::Raster, true);
 
     type Options = ImageSourceOptions;
 
     fn from_json(value: &Convertible<'_>, _functions: &Arc<Functions>, error: &mut Error) -> Option<SourceData<Self>> {
         crate::conversion::source::convert_image_source(value, error)
+    }
+
+    fn serialize(options: &ImageSourceOptions, out: &mut JsonObject) {
+        if let Some(url) = &options.url {
+            out.insert("url".to_owned(), url.as_str().into());
+        }
+        let corners = options.coordinates.map(|corner| serde_json::json!([corner.longitude(), corner.latitude()]));
+        out.insert("coordinates".to_owned(), corners.as_slice().into());
     }
 }
 

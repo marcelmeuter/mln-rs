@@ -35,6 +35,8 @@ pub enum BlendFunction {
     Add(LinearBlend),
     Subtract(LinearBlend),
     ReverseSubtract(LinearBlend),
+    /// The greater of the source and the destination, in each channel.
+    Max,
 }
 
 impl BlendFunction {
@@ -45,6 +47,7 @@ impl BlendFunction {
             BlendFunction::Add(_) => 1,
             BlendFunction::Subtract(_) => 2,
             BlendFunction::ReverseSubtract(_) => 3,
+            BlendFunction::Max => 4,
         }
     }
 
@@ -55,23 +58,27 @@ impl BlendFunction {
             BlendFunction::Replace | BlendFunction::Add(_) => ColorBlendEquationType::Add,
             BlendFunction::Subtract(_) => ColorBlendEquationType::Subtract,
             BlendFunction::ReverseSubtract(_) => ColorBlendEquationType::ReverseSubtract,
+            BlendFunction::Max => ColorBlendEquationType::Max,
         }
     }
 
-    /// The source blend factor (`One` for `Replace`).
+    /// The source blend factor (`One` for `Replace` and for `Max`, which
+    /// reads none).
     #[must_use]
     pub fn src_factor(self) -> ColorBlendFactorType {
         match self {
-            BlendFunction::Replace => ColorBlendFactorType::One,
+            BlendFunction::Replace | BlendFunction::Max => ColorBlendFactorType::One,
             BlendFunction::Add(b) | BlendFunction::Subtract(b) | BlendFunction::ReverseSubtract(b) => b.src_factor,
         }
     }
 
-    /// The destination blend factor (`Zero` for `Replace`).
+    /// The destination blend factor (`Zero` for `Replace`; `One` for `Max`,
+    /// which reads none).
     #[must_use]
     pub fn dst_factor(self) -> ColorBlendFactorType {
         match self {
             BlendFunction::Replace => ColorBlendFactorType::Zero,
+            BlendFunction::Max => ColorBlendFactorType::One,
             BlendFunction::Add(b) | BlendFunction::Subtract(b) | BlendFunction::ReverseSubtract(b) => b.dst_factor,
         }
     }
@@ -121,6 +128,19 @@ impl ColorMode {
         }
     }
 
+    /// Premultiplied destination over source, including the alpha channel.
+    #[must_use]
+    pub fn destination_over() -> ColorMode {
+        ColorMode {
+            blend_function: BlendFunction::Add(LinearBlend {
+                src_factor: ColorBlendFactorType::OneMinusDstAlpha,
+                dst_factor: ColorBlendFactorType::One,
+            }),
+            blend_color: Rgba::default(),
+            mask: Self::ALL,
+        }
+    }
+
     #[must_use]
     pub fn additive() -> ColorMode {
         ColorMode {
@@ -131,6 +151,13 @@ impl ColorMode {
             blend_color: Rgba::default(),
             mask: Self::ALL,
         }
+    }
+
+    /// Keeps the greater of what is drawn and what was there, in each
+    /// channel.
+    #[must_use]
+    pub fn max() -> ColorMode {
+        ColorMode { blend_function: BlendFunction::Max, blend_color: Rgba::default(), mask: Self::ALL }
     }
 
     /// A hash of the mode, for a pipeline cache key.

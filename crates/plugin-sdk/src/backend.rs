@@ -17,20 +17,19 @@ use crate::layer::{
 };
 use crate::program::{Program, ProgramDesc, TextureSlot};
 use crate::source::TileResponse;
+use crate::transform::{EmptyAux, TransformAux, TransformFeatureInfo};
 use crate::types::{
-    Alignment, CollisionItem, CollisionShape, Color, DrawOptions, DrawRange, FrameInfo, GpuEnd, LatLng, LendAt,
-    LightInfo, MapMode, PlacementItemState, PointI16, ProjectedPoint, ProjectionUbo, RenderPass, RenderPasses,
-    SamplerState, ScreenPoint, SharedTargetInfo, StyleImageInfo, TextureChannelType, TextureFormat, TileChanges,
-    TileId, TileTransform, Vec2, ViewInfo,
+    Alignment, CollisionItem, CollisionShape, Color, DrawOptions, DrawRange, FeatureType, FrameInfo, GpuEnd,
+    GroundFrame, IndexStreamId, LatLng, LendAt, LightInfo, MapMode, PlacementItemState, PointI16, ProjectedPoint,
+    ProjectionUbo, RenderPass, RenderPasses, SamplerState, ScreenPoint, ShadowFrameReceiver, ShadowParams,
+    ShadowTileReceiver, SharedTargetInfo, StyleImageInfo, TextureChannelType, TextureFormat, TileChanges, TileId,
+    TileTransform, Vec2, VertexStreamId, ViewInfo,
 };
 
-// ---------------------------------------------------------------------------
 // Host & owned resource handles
-// ---------------------------------------------------------------------------
 
 pub trait HostBackend {
     fn create_program(&self, desc: &ProgramDesc<'_>) -> Result<Program>;
-    fn create_ground_heights(&self) -> Result<GroundHeights>;
 }
 
 pub trait ProgramHandle: Send + Sync + Debug + Any {
@@ -114,6 +113,11 @@ pub trait StyleViewBackend {
     fn root_member_any(&self, name: &str) -> Option<&(dyn Any + Send + Sync)>;
     fn layer_count(&self) -> usize;
     fn layer_id(&self, index: usize) -> Option<&str>;
+    fn layer_type(&self, index: usize) -> Option<&str>;
+    fn layer_source(&self, index: usize) -> Option<&str>;
+    fn layer_source_layer(&self, index: usize) -> Option<&str>;
+    fn layer_visible(&self, index: usize) -> bool;
+    fn layer_zoom_range(&self, index: usize) -> Option<(f32, f32)>;
     fn layer_member_any(&self, index: usize, name: &str) -> Option<&(dyn Any + Send + Sync)>;
 }
 
@@ -128,9 +132,28 @@ pub trait RoutesBackend {
     fn route(&mut self, layer_id: &str, target_name: &str) -> Result<()>;
 }
 
-// ---------------------------------------------------------------------------
+pub trait TransformPlanBackend {
+    fn attach(&mut self, target_layer: &str, aux: TransformAux<'_>, config: &[u8], empty_aux: EmptyAux) -> Result<()>;
+}
+
+pub trait FeatureTransformCxBackend {
+    fn tile_id(&self) -> TileId;
+    fn zoom(&self) -> f64;
+    fn config(&self) -> &[u8];
+    fn feature_count(&self) -> usize;
+    fn load_feature(&mut self, index: usize) -> Result<TransformFeatureInfo>;
+    fn feature_ring(&self, ring_index: usize) -> Option<Cow<'_, [PointI16]>>;
+    fn aux_feature_count(&self) -> usize;
+    fn load_aux_feature(&mut self, index: usize) -> Result<TransformFeatureInfo>;
+    fn aux_feature_ring(&self, ring_index: usize) -> Option<Cow<'_, [PointI16]>>;
+}
+
+pub trait FeatureTransformBuilderBackend {
+    fn drop_feature(&mut self, index: usize) -> Result<()>;
+    fn replace_geometry(&mut self, index: usize, feature_type: FeatureType, rings: &[&[PointI16]]) -> Result<()>;
+}
+
 // Read-only context backends
-// ---------------------------------------------------------------------------
 
 pub trait EvaluatedLayerBackend {
     fn id(&self) -> &str;
@@ -170,6 +193,8 @@ pub trait ViewBackend {
     fn map_aligned_scale_at(&self, tile_id: TileId, x: f64, y: f64) -> f64;
     fn globe_extrude_scale(&self, tile_id: TileId) -> f32;
     fn tile_unit_translation(&self, tile_id: TileId, translate: Vec2, anchor: Alignment) -> Result<Vec2>;
+    fn tile_ground_frame(&self, tile_id: TileId, x: f64, y: f64) -> Result<Option<GroundFrame>>;
+    fn height_meters_per_world_unit(&self) -> f64;
 }
 
 pub trait FrameBackend {
@@ -180,6 +205,10 @@ pub trait FrameBackend {
     fn camera_relative_projection(&self, origin_world: [f64; 3], volume_depth: bool) -> [f32; 16];
     fn ground_height(&self, tile_id: TileId, x: f32, y: f32) -> f32;
     fn ground_depth_texture(&self) -> Option<Texture>;
+    fn shadow_frame(&self) -> Option<(ShadowParams, ShadowFrameReceiver)>;
+    fn shadow_map_texture(&self) -> Result<Texture>;
+    fn shadow_caster_projection(&self, tile_id: TileId, transform: TileTransform) -> Result<ProjectionUbo>;
+    fn shadow_tile_receiver(&self, tile_id: TileId, transform: TileTransform) -> Result<ShadowTileReceiver>;
     fn collision_shape_count(&self) -> usize;
     fn collision_shape(&self, index: usize) -> Option<CollisionShape>;
     fn ground_token(&self) -> Option<Box<dyn Any>> {
@@ -192,10 +221,10 @@ pub trait FrameBackend {
 
 pub trait TileGeometryBackend {
     fn vertex_stream_count(&self) -> usize;
-    fn vertex_count(&self, stream_index: usize) -> usize;
-    fn vertex_stride(&self, stream_index: usize) -> u32;
+    fn vertex_count(&self, stream: VertexStreamId) -> usize;
+    fn vertex_stride(&self, stream: VertexStreamId) -> u32;
     fn index_stream_count(&self) -> usize;
-    fn index_count(&self, stream_index: usize) -> usize;
+    fn index_count(&self, stream: IndexStreamId) -> usize;
     fn draw_ranges(&self) -> Cow<'_, [DrawRange]>;
     fn metadata(&self) -> &[u8];
     fn max_elevation(&self) -> f32;
@@ -209,8 +238,8 @@ pub trait TileBackend {
     fn render_passes(&self) -> RenderPasses;
     fn has_data_for_pass(&self, pass: RenderPass) -> bool;
     fn geometry(&self) -> Option<TileGeometry<'_>>;
-    fn geometry_vertices(&self, stream_index: usize) -> Option<VertexBuffer>;
-    fn geometry_indexes(&self, stream_index: usize) -> Option<IndexBuffer>;
+    fn geometry_vertices(&self, stream: VertexStreamId) -> Option<VertexBuffer>;
+    fn geometry_indexes(&self, stream: IndexStreamId) -> Option<IndexBuffer>;
     fn paint_attributes(&self, res: &mut Resources<'_>, evaluated: EvaluatedLayer<'_>) -> Option<PaintAttributes>;
     fn raster_info(&self) -> Option<RasterTileInfo<'_>>;
     /// The tile's draw resource at `index`, once it has loaded and decoded.
@@ -219,9 +248,7 @@ pub trait TileBackend {
     fn placement_states(&self) -> Cow<'_, [PlacementItemState]>;
 }
 
-// ---------------------------------------------------------------------------
 // Split read/write context backends
-// ---------------------------------------------------------------------------
 
 pub trait UpdateCxReadBackend {
     fn evaluated(&self) -> EvaluatedLayer<'_>;
@@ -232,6 +259,7 @@ pub trait UpdateCxReadBackend {
 
 pub trait UpdateCxMutBackend {
     fn pick_tiles(&mut self, tiles: &[TileId]) -> Result<()>;
+    fn set_elevation_bounds(&mut self, min_elevation: f32, max_elevation: f32) -> Result<()>;
 }
 
 /// Paint resources held by a layer for its declarative paint resource
@@ -297,14 +325,15 @@ pub trait TileBuildCxBackend {
     fn feature_count(&self) -> usize;
     fn load_feature(&mut self, selected_index: usize) -> Result<LoadedFeatureInfo>;
     fn feature_ring(&self, ring_index: usize) -> Option<Cow<'_, [PointI16]>>;
+    fn ground_frames(&self, points: &[PointI16]) -> Result<Vec<Option<GroundFrame>>>;
     fn populate_binders(&mut self, vertex_count: usize) -> Result<()>;
     fn index_current_feature(&mut self) -> Result<()>;
     fn depend_on_image(&mut self, name: &str) -> Result<()>;
 }
 
 pub trait TileGeometryBuilderBackend {
-    fn add_vertices(&mut self, bytes: &[u8], vertex_count: usize, stride: u32) -> Result<usize>;
-    fn add_indexes(&mut self, indexes: &[u16]) -> Result<usize>;
+    fn add_vertices(&mut self, bytes: &[u8], vertex_count: usize, stride: u32) -> Result<VertexStreamId>;
+    fn add_indexes(&mut self, indexes: &[u16]) -> Result<IndexStreamId>;
     fn add_draw_range(&mut self, range: DrawRange) -> Result<()>;
     fn set_metadata(&mut self, bytes: &[u8]) -> Result<()>;
     fn set_max_elevation(&mut self, max_elevation: f32) -> Result<()>;
@@ -360,6 +389,7 @@ pub trait ResourcesBackend {
 
 pub trait DrawsBackend {
     fn main(&mut self) -> DrawGroup<'_>;
+    fn shadow(&mut self) -> DrawGroup<'_>;
     fn target(&mut self, target: &Target) -> DrawGroup<'_>;
     fn lend(&mut self, at: LendAt) -> Result<()>;
 }
@@ -432,9 +462,7 @@ pub trait FrameQueryCxMutBackend {
     fn push_point_feature(&mut self, position: LatLng) -> Result<()>;
 }
 
-// ---------------------------------------------------------------------------
 // Source backend
-// ---------------------------------------------------------------------------
 
 pub trait TileRequestBackend: Send + Debug {
     fn deliver(self: Box<Self>, response: TileResponse<'_>) -> Result<()>;

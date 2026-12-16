@@ -304,6 +304,9 @@ impl FilterGroups {
         context: &EvaluationContext<'_>,
         passes: impl Fn(&dyn GeometryTileFeature) -> bool,
     ) -> Option<Selected> {
+        if layer.is_transformed() {
+            return None;
+        }
         if let Some(equality) = filter.equality() {
             // A literal that no value equals (NaN) is left to the filter.
             if !is_indexable_literal(equality.value) {
@@ -473,26 +476,8 @@ mod tests {
     use super::*;
     #[cfg(feature = "mlt")]
     use crate::tile::MltTile;
+    use crate::tile::vector_tile_test::{bytes_field, varint, varint_field};
     use crate::tile::{MvtTile, TileData};
-
-    fn varint(out: &mut Vec<u8>, mut value: u64) {
-        while value >= 0x80 {
-            out.push((value as u8) | 0x80);
-            value >>= 7;
-        }
-        out.push(value as u8);
-    }
-
-    fn varint_field(out: &mut Vec<u8>, tag: u64, value: u64) {
-        varint(out, tag << 3);
-        varint(out, value);
-    }
-
-    fn bytes_field(out: &mut Vec<u8>, tag: u64, bytes: &[u8]) {
-        varint(out, (tag << 3) | 2);
-        varint(out, bytes.len() as u64);
-        out.extend_from_slice(bytes);
-    }
 
     fn encode_value(value: &Value) -> Vec<u8> {
         let mut out = Vec::new();

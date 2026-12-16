@@ -124,8 +124,9 @@ static void style_images_copy_their_metadata_pixels_and_stretches(void) {
 
   MLN_TEST_AWAIT_COMMAND(
     MLN_STATUS_INVALID_ARGUMENT,
-    mln_map_set_style_json(
-      map, MLN_BUFFER_LITERAL("{\"version\":8"), &completion.descriptor, NULL
+    mln_map_set_style(
+      map, MLN_TEST_JSON_TEXT(MLN_BUFFER_LITERAL("{\"version\":8")),
+      &completion.descriptor, NULL
     )
   );
   probe = read_image(runtime, map, "marker");

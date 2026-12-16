@@ -2,9 +2,11 @@
 //! the web (React/Radix) and desktop (`egui`) hosts.
 
 use std::fmt::Write as _;
+use std::time::Duration;
 
 use geo_types::Geometry;
-use mln_engine::geo::ScreenCoordinate;
+use mln_engine::camera::{AnimationOptions, CameraFitOptions, CameraFitUpdate, CameraOptions, CameraUpdateMode};
+use mln_engine::geo::{EdgeInsets, ScreenCoordinate};
 use mln_engine::tile::feature::Feature;
 use mln_style::feature::{Identifier, Value};
 use mln_style::geo::LatLng;
@@ -23,9 +25,100 @@ pub struct LiveCamera {
     pub fov: f64,
 }
 
+impl LiveCamera {
+    /// Mirrors a map camera snapshot into a [`LiveCamera`] payload.
+    #[must_use]
+    pub fn from_camera(camera: &CameraOptions) -> Self {
+        let center = camera.center.unwrap_or_default();
+        Self {
+            latitude: center.latitude(),
+            longitude: center.longitude(),
+            zoom: camera.zoom.unwrap_or_default(),
+            pitch: camera.pitch.unwrap_or_default(),
+            bearing: camera.bearing.unwrap_or_default(),
+            roll: camera.roll.unwrap_or_default(),
+            fov: camera.fov.unwrap_or(36.87),
+        }
+    }
+}
+
+/// Builds a [`CameraFitUpdate`] from a [`super::LabEffect::FitBounds`] payload.
+#[must_use]
+pub fn fit_bounds_update(margin: EdgeInsets, mode: CameraUpdateMode, duration_ms: Option<u64>) -> CameraFitUpdate {
+    let animation =
+        duration_ms.map_or_else(AnimationOptions::default, |ms| AnimationOptions::new(Duration::from_millis(ms)));
+    CameraFitUpdate { mode, fit: CameraFitOptions { margin, ..CameraFitOptions::default() }, animation }
+}
+
 impl Default for LiveCamera {
     fn default() -> Self {
         Self { latitude: 0.0, longitude: 0.0, zoom: 2.0, pitch: 0.0, bearing: 0.0, roll: 0.0, fov: 36.87 }
+    }
+}
+
+/// Pitch-limit preset shown in the Camera popover.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PitchLimitPreset {
+    /// Zoom-curved ceiling (`0°` at orbital zoom rising smoothly to the demo's max pitch).
+    #[default]
+    Dynamic,
+    /// Constant ceiling up to the demo's max pitch at every zoom.
+    Fixed,
+    /// Flat top-down map (`0°` max pitch).
+    Flat,
+}
+
+impl PitchLimitPreset {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dynamic => "dynamic",
+            Self::Fixed => "fixed",
+            Self::Flat => "flat",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "dynamic" => Some(Self::Dynamic),
+            "fixed" => Some(Self::Fixed),
+            "flat" => Some(Self::Flat),
+            _ => None,
+        }
+    }
+}
+
+/// Bearing-limit preset shown in the Camera popover.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BearingLimitPreset {
+    /// North-up below zoom 5.5, free above (`BearingLimit::DEFAULT`).
+    #[default]
+    Auto,
+    /// Free rotation at every zoom (`BearingLimit::Free`).
+    Free,
+    /// Always locked north-up (`BearingLimit::Locked { bearing: 0.0 }`).
+    Locked,
+}
+
+impl BearingLimitPreset {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Free => "free",
+            Self::Locked => "locked",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(Self::Auto),
+            "free" => Some(Self::Free),
+            "locked" => Some(Self::Locked),
+            _ => None,
+        }
     }
 }
 
@@ -33,7 +126,6 @@ impl Default for LiveCamera {
 /// user gestures and host toggles.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct HostState {
-    pub free_bearing: bool,
     pub camera: LiveCamera,
 }
 
@@ -288,18 +380,21 @@ pub enum ControlValue {
     Trigger,
 }
 
-/// Developer overlay toggles in the top-right Tools popover.
+/// Developer overlay toggles in the top-right Tools and Level of detail
+/// popovers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolState {
-    /// Draws tile borders (`org.maplibre.tile-boundaries`) and a faint tile tint.
-    pub tile_grid: bool,
+    /// Draws the borders of each source's tiles (`org.maplibre.tile-boundaries`).
+    pub tile_borders: bool,
+    /// Tints the map with a color for each tile (`org.maplibre.tile-debug-color`).
+    pub tile_colors: bool,
     /// Draws symbol placement collision boxes (`org.maplibre.collision-boxes`).
     pub label_boxes: bool,
-    /// Tap anywhere on the map to inspect rendered features in an anchored popup.
+    /// Inspect rendered features at the pointer or a tap.
     pub inspect: bool,
 }
 
-/// Anchored map popup displayed for Tap Inspect or showcase feature taps.
+/// Map popup for inspection or a showcase feature tap.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MapPopup {
     pub screen_x: f64,
@@ -335,6 +430,11 @@ pub struct ActiveProbeSnapshot {
 pub struct LabSnapshot {
     pub showcases: Vec<ProbeListItem>,
     pub active: Option<ActiveProbeSnapshot>,
+    /// The Camera popover's controls, independent of the active showcase.
+    pub camera: Vec<Control>,
+    /// The Level of detail popover's controls, independent of the active
+    /// showcase.
+    pub lod: Vec<Control>,
     pub tools: ToolState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub popup: Option<MapPopup>,
@@ -404,10 +504,30 @@ fn format_value(value: &Value) -> String {
     }
 }
 
-/// Builds a structured [`MapPopup`] from generic rendered-feature query hits.
-#[must_use]
-pub fn popup_from_hits(tap: TapEvent, hits: &[QueryHit]) -> MapPopup {
-    if let Some(first) = hits.first() {
+/// The top feature and the number underneath it, independent of the pointer's
+/// position. Only the top feature's properties need formatting on hover.
+#[derive(PartialEq, Eq)]
+pub struct Inspection {
+    first: QueryHit,
+    more: usize,
+}
+
+impl Inspection {
+    #[must_use]
+    pub fn from_features(features: &[Feature]) -> Option<Self> {
+        let mut visible = features.iter().filter(|f| !super::overlays::is_tool_overlay_layer(&f.layer));
+        let first = QueryHit::from_feature(visible.next()?);
+        Some(Self { first, more: visible.count() })
+    }
+
+    #[must_use]
+    pub fn popup(&self, screen: ScreenCoordinate) -> MapPopup {
+        popup_from_hits(TapEvent { screen, lng_lat: None }, Some(&self.first), self.more)
+    }
+}
+
+pub(super) fn popup_from_hits(tap: TapEvent, first: Option<&QueryHit>, more: usize) -> MapPopup {
+    if let Some(first) = first {
         let title = first.prop("name").or_else(|| first.prop("name:en")).or_else(|| first.prop("title")).map_or_else(
             || if first.layer.is_empty() { first.geometry.to_owned() } else { first.layer.clone() },
             str::to_owned,
@@ -417,8 +537,8 @@ pub fn popup_from_hits(tap: TapEvent, hits: &[QueryHit]) -> MapPopup {
         } else {
             format!("{} in {}", first.geometry, first.layer)
         };
-        if hits.len() > 1 {
-            let _ = write!(subtitle, " (+{} more)", hits.len() - 1);
+        if more > 0 {
+            let _ = write!(subtitle, " (+{more} more)");
         }
         let mut rows: Vec<(String, String)> =
             first.properties.iter().filter(|(k, _)| k != "name").take(6).cloned().collect();

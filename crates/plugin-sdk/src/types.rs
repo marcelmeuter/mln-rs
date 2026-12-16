@@ -1,6 +1,7 @@
 //! Host-agnostic value types shared across plugin layers and sources.
 
 use core::ffi::c_void;
+use core::num::NonZeroU64;
 
 /// Straight (non-premultiplied) extended-sRGB RGBA color.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -188,6 +189,40 @@ impl TileId {
     }
 }
 
+/// A tile geometry's vertex stream: the `index`-th stream added with
+/// [`TileGeometryBuilder::add_vertices`](crate::TileGeometryBuilder::add_vertices).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VertexStreamId(u32);
+
+impl VertexStreamId {
+    #[must_use]
+    pub const fn new(index: u32) -> Self {
+        Self(index)
+    }
+
+    #[must_use]
+    pub const fn index(self) -> u32 {
+        self.0
+    }
+}
+
+/// A tile geometry's index stream: the `index`-th stream added with
+/// [`TileGeometryBuilder::add_indexes`](crate::TileGeometryBuilder::add_indexes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct IndexStreamId(u32);
+
+impl IndexStreamId {
+    #[must_use]
+    pub const fn new(index: u32) -> Self {
+        Self(index)
+    }
+
+    #[must_use]
+    pub const fn index(self) -> u32 {
+        self.0
+    }
+}
+
 /// One indexed draw call range within a mesh.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,6 +265,9 @@ pub enum LayerInput {
     ViewportTiles,
     /// Vector/GeoJSON geometry source tiles; tile workers run `build_tile_geometry`.
     GeometryTiles,
+    /// Vector/GeoJSON geometry source whose raw tile data feeds a
+    /// [`crate::FeatureTransform`]; the layer itself builds no buckets and draws nothing.
+    GeometryData,
     /// Decoded RGBA raster source tiles.
     RasterTiles,
     /// Elevation DEM source tiles.
@@ -565,6 +603,56 @@ impl Default for LightInfo {
     }
 }
 
+/// Per-frame scalar parameters for directional shadow mapping.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ShadowParams {
+    /// Effective shadow intensity in `[0, 1]`, faded near the horizon.
+    pub intensity: f32,
+    /// Ground darkening factor matching a bright horizontal roof's directional share.
+    pub ground_darkening: f32,
+    /// Receiver normal-offset bias in meters.
+    pub normal_bias_m: f32,
+    /// Constant receiver depth bias in `[0, 1]` shadow-map depth units.
+    pub depth_bias: f32,
+    /// Additional receiver depth bias scaled by `1 - N·L`.
+    pub slope_bias: f32,
+    /// Reciprocal of the shadow map resolution (`1.0 / map_size`).
+    pub texel_size: f32,
+}
+
+impl ShadowParams {
+    /// Packed `[intensity, normal_bias_m, depth_bias, slope_bias]` for shader UBOs.
+    #[must_use]
+    pub const fn packed(&self) -> [f32; 4] {
+        [self.intensity, self.normal_bias_m, self.depth_bias, self.slope_bias]
+    }
+}
+
+/// Per-frame affine shadow receiver transform shared by all tiles of a frame.
+///
+/// Paired with [`ShadowTileReceiver`]:
+/// - Flat Mercator: `u = flat.x + pos.x * flat.z + flat_z.x * elev`,
+///   `v = flat.y + pos.y * flat.w + flat_z.y * elev`,
+///   `depth = flat_z.w + flat_z.z * elev`.
+/// - Globe: `coord = globe.xyz + vec3(dot(globe_rows[0].xyz, offset), dot(globe_rows[1].xyz, offset), dot(globe_rows[2].xyz, offset))`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ShadowFrameReceiver {
+    /// `[shear_u, shear_v, z_scale, z_offset]` for flat Mercator elevation terms.
+    pub flat_z: [f32; 4],
+    /// Rows 0..2 of the globe shadow linear 3×3 transform (`w = 0`).
+    pub globe_rows: [[f32; 4]; 3],
+}
+
+/// Per-tile affine shadow receiver coordinates (`32` bytes total), paired with
+/// [`ShadowFrameReceiver`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ShadowTileReceiver {
+    /// `[u_offset, v_offset, u_scale, v_scale]` for flat Mercator tile coordinates.
+    pub flat: [f32; 4],
+    /// `[origin_u, origin_v, origin_z, 0.0]` for globe anchor-relative offsets.
+    pub globe: [f32; 4],
+}
+
 /// How a placing layer's collision shapes overlap shapes placed before them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OverlapMode {
@@ -590,8 +678,9 @@ pub struct CollisionItem {
     pub base_box_px: [f32; 4],
     /// Per-item sort key (ascending placement priority; NaN sorts last).
     pub sort_key: f32,
-    /// Optional cross-tile deduplication key (`0` = no cross-tile dedup).
-    pub cross_tile_key: u64,
+    /// Items with the same key in one layer and world copy place at most
+    /// once across tiles; `None` places the item on its own.
+    pub cross_tile_key: Option<NonZeroU64>,
     /// Index of the source tile feature this item represents (for
     /// `query_rendered_features`).
     pub feature_index: u32,
@@ -674,6 +763,23 @@ pub struct ViewInfo {
     pub fov_rad: f64,
 }
 
+/// How horizontal lengths on the ground map to a tile's units at a point of
+/// it, in the map's projection, with x right and y down: what a meter east and
+/// a meter north span there.
+///
+/// In a projection that doesn't keep shapes, east and north can differ in
+/// length and needn't be perpendicular; on Web Mercator they are both the
+/// scale at the point's latitude, pointing right and up. Orientation-preserving
+/// projections keep `east.x * north.y - east.y * north.x < 0` in y-down tile
+/// coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GroundFrame {
+    /// The tile-unit vector that a meter east spans.
+    pub east: Vec2,
+    /// The tile-unit vector that a meter north spans.
+    pub north: Vec2,
+}
+
 /// Result of projecting a tile point through the active projection.
 #[derive(Clone, Copy, Debug)]
 pub struct ProjectedPoint {
@@ -687,6 +793,8 @@ pub struct ProjectedPoint {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ColorMode {
     AlphaBlended,
+    /// Composite premultiplied source pixels behind the destination.
+    DestinationOver,
     Unblended,
     Additive,
     Disabled,
@@ -731,17 +839,26 @@ pub enum DrawMode {
     Points(f32),
 }
 
+/// One of the depth steps a 2D layer owns; a lower one draws beneath a higher
+/// one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SubLayer {
+    L0,
+    L1,
+    L2,
+}
+
 /// Depth testing mode for a draw call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DepthMode {
-    Layer { sub_layer: u8, write: bool },
+    Layer { sub_layer: SubLayer, write: bool },
     Off,
     Volume { write: bool },
 }
 
 impl Default for DepthMode {
     fn default() -> Self {
-        Self::Layer { sub_layer: 0, write: false }
+        Self::Layer { sub_layer: SubLayer::L0, write: false }
     }
 }
 
@@ -756,7 +873,7 @@ pub struct DrawOptions {
 
 impl Default for DrawOptions {
     fn default() -> Self {
-        Self { order: 0, opaque: false, depth: DepthMode::Layer { sub_layer: 0, write: false }, clip: false }
+        Self { order: 0, opaque: false, depth: DepthMode::Layer { sub_layer: SubLayer::L0, write: false }, clip: false }
     }
 }
 
@@ -765,7 +882,6 @@ impl Default for DrawOptions {
 pub enum TextureFormat {
     Rgba8Unorm,
     R8Unorm,
-    A8Unorm,
     R16Float,
     R32Float,
     Rgba16Float,
@@ -835,9 +951,7 @@ pub enum RasterEncoding {
     Terrarium,
 }
 
-// ---------------------------------------------------------------------------
 // Raw backend GPU lending types (`Draws::lend` / `LayerInstance::lend`)
-// ---------------------------------------------------------------------------
 
 /// Frame camera, projection, and attachment dimensions during a lent GPU callback.
 #[derive(Clone, Copy, Debug, PartialEq)]

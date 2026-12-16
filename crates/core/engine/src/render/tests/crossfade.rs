@@ -13,7 +13,7 @@ use super::{TestRenderer, style_of, update_parameters};
 use crate::camera::transform::Transform;
 use crate::camera::{CameraOptions, ConstrainMode};
 use crate::map::MapMode;
-use crate::render::events::RendererEvent;
+use crate::render::events::{RendererEvent, Repaint};
 use crate::render::update_parameters::UpdateParameters;
 
 const PATTERN_STYLE: &str = r#"{"version": 8, "transition": {"duration": 0}, "sources": {}, "layers": [{"id": "background", "type": "background", "paint": {"background-pattern": "dots"}}]}"#;
@@ -41,7 +41,7 @@ fn a_cross_fade_asks_for_frames_until_it_ends() {
                 .frame(&Arc::new(parameters))
                 .into_iter()
                 .find_map(|event| match event {
-                    RendererEvent::RenderFrameFinished { needs_repaint, .. } => Some(needs_repaint),
+                    RendererEvent::RenderFrameFinished { repaint, .. } => Some(repaint == Repaint::Now),
                     _ => None,
                 })
                 .expect("the frame's report")

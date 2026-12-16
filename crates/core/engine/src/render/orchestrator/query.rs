@@ -1,8 +1,8 @@
 // Rendered and source feature queries, symbol queries, and feature extensions.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use mln_style::collections::VecSet;
 use mln_style::error::Error;
 use mln_style::expression::{EvaluationContext, with_geojson_feature};
 use mln_style::feature::PropertyMap;
@@ -20,6 +20,59 @@ use crate::render::terrain::{TerrainElevation, TileGround};
 use crate::tile::feature::Feature;
 use crate::tile_store::contents::RenderedFeatureQuery;
 
+/// Distinct query pass modes for tile-backed layers.
+///
+/// Flat, draped, and standing layers resolve screen coordinates differently
+/// against terrain, and 3D volume layers query along lines of sight rather
+/// than at sea level or on the ground surface.
+#[derive(Clone, Copy)]
+enum QueryMode {
+    Flat = 0,
+    FlatVolume = 1,
+    Draped = 2,
+    DrapedVolume = 3,
+    Standing = 4,
+}
+
+impl QueryMode {
+    const ALL: [Self; 5] = [Self::Flat, Self::FlatVolume, Self::Draped, Self::DrapedVolume, Self::Standing];
+
+    fn for_layer(layer: &dyn RenderLayer, has_terrain: bool) -> Self {
+        let terrain = layer.terrain();
+        let volume = layer.volume();
+        if !has_terrain || terrain == OnTerrain::Flat {
+            if volume { Self::FlatVolume } else { Self::Flat }
+        } else if volume {
+            Self::DrapedVolume
+        } else if terrain.stands() {
+            Self::Standing
+        } else {
+            Self::Draped
+        }
+    }
+
+    fn volume(self) -> bool {
+        matches!(self, Self::FlatVolume | Self::DrapedVolume)
+    }
+
+    fn ground(self, elevation: Option<&TerrainElevation>) -> Option<QueryGround<'_>> {
+        let elevation = elevation?;
+        match self {
+            Self::Flat | Self::FlatVolume => None,
+            Self::Draped | Self::DrapedVolume => Some(QueryGround { elevation, standing: false }),
+            Self::Standing => Some(QueryGround { elevation, standing: true }),
+        }
+    }
+}
+
+#[derive(Default)]
+struct QueryGroup<'a> {
+    layers: QueryLayers<'a>,
+    /// The layers that draw each source. A source's tiles answer for these
+    /// only, whatever buckets they still hold of a layer that has left it.
+    of_source: BTreeMap<&'a str, QueryLayers<'a>>,
+}
+
 impl RenderOrchestrator {
     /// Queries the rendered features in `geometry`. `Err` if the query fails
     /// (a malformed tile).
@@ -31,38 +84,36 @@ impl RenderOrchestrator {
         // A query answers from the layouts that arrived since the update.
         self.receive_tiles();
         let render_layers: Vec<&dyn RenderLayer> = match &options.layer_ids {
-            Some(layer_ids) => layer_ids
-                .iter()
-                .filter_map(|id| self.layer_indexes.get(id))
-                .map(|&index| &*self.layers[index])
-                .collect(),
+            Some(layer_ids) => match &self.style {
+                Some(style) => layer_ids
+                    .iter()
+                    .filter_map(|id| style.layer_index(id))
+                    .filter_map(|style_index| self.render_index_of(style_index))
+                    .map(|index| &*self.layers[index])
+                    .collect(),
+                None => Vec::new(),
+            },
             None => self.layers.iter().map(AsRef::as_ref).collect(),
         };
         let mut layers = QueryLayers::default();
         for layer in render_layers {
-            layers.entry(layer.id().to_owned()).or_insert(layer);
+            layers.entry(layer.id()).or_insert(layer);
         }
 
         self.query_rendered_features_in(geometry, options, &layers)
     }
 
-    /// Adds the symbols of `layers` whose placed shapes `geometry` touches
-    /// to `results_by_layer`, but not those that the ground in front of them
-    /// hides, over `ground` where the map has terrain.
+    /// Adds the symbols of `symbol_layers` whose placed shapes `geometry`
+    /// touches to `results_by_layer`, but not those that the ground in front
+    /// of them hides, over `ground` where the map has terrain.
     fn query_rendered_symbols(
         &self,
         results_by_layer: &mut QueryResults,
         geometry: &[ScreenCoordinate],
         ground: Option<&TerrainElevation>,
-        layers: &QueryLayers<'_>,
+        symbol_layers: &QueryLayers<'_>,
         options: &RenderedQueryOptions,
     ) -> Result<(), Error> {
-        let symbol_layers: QueryLayers<'_> = layers
-            .iter()
-            .filter(|(_, layer)| layer.base().evaluated_properties.entry().places())
-            .map(|(id, layer)| (id.clone(), *layer))
-            .collect();
-
         if symbol_layers.is_empty() {
             return Ok(());
         }
@@ -93,7 +144,7 @@ impl RenderOrchestrator {
             };
             let symbol_features = rendered_symbols.remove(&query_data.bucket_instance_id).unwrap_or_default();
             let selection = FeatureSelection {
-                layers: &symbol_layers,
+                layers: symbol_layers,
                 options,
                 global_state: self.global_state.as_deref(),
                 tile_id: &query_data.tile_id,
@@ -148,7 +199,7 @@ impl RenderOrchestrator {
                 source.clone_into(&mut hit.source);
             }
             #[expect(clippy::iter_with_drain, reason = "the next layer reuses `hits`")]
-            results_by_layer.entry(id.clone()).or_default().extend(hits.drain(..).map(Found::from));
+            results_by_layer.entry((*id).to_owned()).or_default().extend(hits.drain(..).map(Found::from));
         }
     }
 
@@ -158,70 +209,59 @@ impl RenderOrchestrator {
         options: &RenderedQueryOptions,
         layers: &QueryLayers<'_>,
     ) -> Result<Vec<Feature>, Error> {
-        let mut source_ids: VecSet<String> = VecSet::new();
-        let mut filtered_layers = QueryLayers::default();
-        for (id, layer) in layers {
+        let elevation = self.terrain.ground().map(|ground| &**ground);
+        let mut groups: [QueryGroup<'_>; 5] = Default::default();
+        let mut symbol_layers = QueryLayers::default();
+        for (id, &layer) in layers {
             if !layer.needs_rendering() || !layer.supports_zoom(self.zoom_history.last_zoom) {
                 continue;
             }
-            filtered_layers.insert(id.clone(), *layer);
-            source_ids.insert(layer.base().style.base().source.clone());
+            if layer.base().evaluated_properties.entry().places() {
+                symbol_layers.insert(*id, layer);
+            }
+            let mode = QueryMode::for_layer(layer, elevation.is_some());
+            let group = &mut groups[mode as usize];
+            group.layers.insert(*id, layer);
+            let source_id = layer.base().style.base().source.as_str();
+            if !source_id.is_empty() {
+                group.of_source.entry(source_id).or_default().insert(*id, layer);
+            }
         }
 
         let proj_matrix = self.view.projection_matrix_with(self.view.near_z(), false);
-
-        // Over terrain, a layer that drapes is found on the ground the frame
-        // drew, where the query's lines of sight meet it. One whose points
-        // stand on the ground is found wherever they show, raised, as its
-        // hit test decides. The others draw flat, at sea level, and are
-        // found there. A 3D layer is found where the lines of sight meet
-        // what it draws, which stands on that ground.
-        let elevation = self.terrain.ground().map(|ground| &**ground);
-        let ground_of = |layer: &dyn RenderLayer| {
-            let terrain = layer.terrain();
-            let elevation = elevation.filter(|_| terrain != OnTerrain::Flat)?;
-            let standing = terrain.stands() && !layer.volume();
-            Some(QueryGround { elevation, standing })
-        };
         // Traced once for every source. Symbols are found where they were
         // placed, on the screen, so they take the geometry as it is.
         let traced = query_screen_geometry(&self.view, geometry, elevation.is_some());
         let mut results_by_layer = QueryResults::default();
-        // Flat, draped, then standing; the 3D layers apart, as their queries
-        // reach along the lines of sight.
-        let passes = [None, Some(false), Some(true)].into_iter().flat_map(|pass| [(pass, false), (pass, true)]);
-        for (pass, volume) in passes {
-            let layers: QueryLayers<'_> = filtered_layers
-                .iter()
-                .filter(|(_, layer)| {
-                    ground_of(**layer).map(|ground| ground.standing) == pass && layer.volume() == volume
-                })
-                .map(|(id, layer)| (id.clone(), *layer))
-                .collect();
-            if layers.is_empty() {
+        for mode in QueryMode::ALL {
+            let group = &groups[mode as usize];
+            if group.layers.is_empty() {
                 continue;
             }
-            let ground = pass.and_then(|standing| elevation.map(|elevation| QueryGround { elevation, standing }));
-            let query = RenderedFeatureQuery {
-                screen: &traced,
-                ground,
-                view: &self.view,
-                layers: &layers,
-                options,
-                global_state: self.global_state.as_deref(),
-                proj_matrix: &proj_matrix,
-            };
-            for source_id in &source_ids {
-                if let Some(source) = self.source_tiles(source_id) {
-                    for (layer_id, features) in source.query_rendered_features(&query, volume)? {
-                        results_by_layer.entry(layer_id).or_insert(features);
-                    }
-                }
+            let volume = mode.volume();
+            for (&source_id, layers) in &group.of_source {
+                let Some(source) = self.source_tiles(source_id) else {
+                    continue;
+                };
+                let query = RenderedFeatureQuery {
+                    screen: &traced,
+                    ground: mode.ground(elevation),
+                    view: &self.view,
+                    layers,
+                    options,
+                    global_state: self.global_state.as_deref(),
+                    proj_matrix: &proj_matrix,
+                };
+                results_by_layer.extend(source.query_rendered_features(&query, volume)?);
             }
         }
 
-        self.query_rendered_symbols(&mut results_by_layer, geometry, elevation, &filtered_layers, options)?;
-        self.query_frame_hits(&mut results_by_layer, geometry, elevation, &filtered_layers, options);
+        self.query_rendered_symbols(&mut results_by_layer, geometry, elevation, &symbol_layers, options)?;
+        for group in &groups {
+            if !group.layers.is_empty() {
+                self.query_frame_hits(&mut results_by_layer, geometry, elevation, &group.layers, options);
+            }
+        }
 
         let mut result = Vec::new();
         if results_by_layer.is_empty() {
@@ -233,7 +273,11 @@ impl RenderOrchestrator {
         // place go those of it and the 3D layers above it, nearest first, until
         // the nearest left is of a 3D layer below it.
         let layers = self.style.as_ref().map(|style| Arc::clone(style.layer_list())).unwrap_or_default();
-        let is_volume = |id: &str| filtered_layers.get(id).is_some_and(|layer| layer.volume());
+        let is_volume = |id: &str| {
+            groups[QueryMode::FlatVolume as usize].layers.contains_key(id)
+                || groups[QueryMode::DrapedVolume as usize].layers.contains_key(id)
+        };
+        let is_active = |id: &str| groups.iter().any(|group| group.layers.contains_key(id));
         // The 3D layers' features, by their layer's place, nearest first;
         // those as near as each other in their layers' order.
         let mut volumes: Vec<(usize, &str, Found)> = Vec::new();
@@ -254,7 +298,7 @@ impl RenderOrchestrator {
         };
         for (index, style_layer) in layers.iter().enumerate().rev() {
             let id = style_layer.id();
-            if !filtered_layers.contains_key(id) {
+            if !is_active(id) {
                 continue;
             }
             if is_volume(id) {
@@ -301,9 +345,13 @@ impl RenderOrchestrator {
         extension_field: &str,
         args: Option<&PropertyMap>,
     ) -> Result<FeatureExtensionValue, Error> {
-        match self.render_sources.get(source_id) {
-            Some(source) => source.query_feature_extensions(feature, extension, extension_field, args),
-            None => Ok(FeatureExtensionValue::default()),
-        }
+        let Some(source) = self.render_sources.get(source_id) else {
+            return Ok(FeatureExtensionValue::default());
+        };
+        let style_source = &source.base().style_source;
+        let Some(source_type) = self.registry.source_type(style_source.info().name()) else {
+            return Ok(FeatureExtensionValue::default());
+        };
+        source_type.query_feature_extension(style_source, feature, extension, extension_field, args)
     }
 }

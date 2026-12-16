@@ -10,12 +10,12 @@ use crate::text::atlas::{ImagePosition, ImagePositions, RectU16};
 use crate::text::constants::ONE_EM;
 use crate::text::font_stack::FontStack;
 use crate::text::glyph::{
-    Bounds, GlyphFont, GlyphID, GlyphMetrics, GlyphPosition, GlyphPositions, PositionedGlyph, PositionedLine, Shaping,
-    face_type,
+    Bounds, GlyphFont, GlyphID, GlyphMetrics, GlyphPosition, GlyphPositions, PositionedContent, PositionedGlyph,
+    PositionedLine, Shaping, face_type,
 };
 use crate::text::shaper::{GlyphAdjust, ShapedText};
 use crate::text::shaping::{PositionedIcon, ShapingOptions, shape_text};
-use crate::text::tagged_string::{SectionOptions, TaggedString, font_stack_hash};
+use crate::text::tagged_string::{Section, SectionOptions, TaggedString, font_stack_hash};
 
 fn u(s: &str) -> Vec<char> {
     s.chars().collect()
@@ -36,16 +36,18 @@ fn stub_glyphs(string: &TaggedString) -> GlyphPositions {
     let position = GlyphPosition { metrics, ..Default::default() };
     let mut glyph_positions = GlyphPositions::new();
     for i in 0..string.len() {
-        let section = string.section_of(i);
-        if section.image_id.is_some() {
-            continue;
-        }
-        let glyphs: Vec<GlyphID> = match &section.shaped {
-            Some(shaped) => shaped.glyphs.clone(),
-            None => std::iter::once(string.text()[i])
-                .chain(i18n::verticalize_punctuation(string.text()[i]).filter(|_| section.font == GlyphFont::FontPBF))
-                .map(|c| GlyphID::from_char(c).unwrap())
-                .collect(),
+        let (section, glyphs): (_, Vec<GlyphID>) = match string.section_of(i) {
+            Section::Image { .. } => continue,
+            Section::Shaped { options, shaped, .. } => (options, shaped.glyphs.clone()),
+            Section::Text(options) => (
+                options,
+                std::iter::once(string.text()[i])
+                    .chain(
+                        i18n::verticalize_punctuation(string.text()[i]).filter(|_| options.font == GlyphFont::FontPBF),
+                    )
+                    .map(|c| GlyphID::from_char(c).unwrap())
+                    .collect(),
+            ),
         };
         for glyph in glyphs {
             glyph_positions.entry(section.font_stack_hash).or_default().insert(glyph, Some(position));
@@ -87,11 +89,16 @@ fn orientations(shaping: &Shaping) -> String {
     shaping.lines.iter().flat_map(|line| &line.glyphs).map(|glyph| if glyph.vertical { 'U' } else { '-' }).collect()
 }
 
+/// Each glyph's character: U+FFFC OBJECT REPLACEMENT CHARACTER for an image.
 fn codes(shaping: &Shaping) -> String {
     shaping
         .lines
         .iter()
-        .flat_map(|line| line.glyphs.iter().map(|glyph| char::from_u32(glyph.glyph.code.into()).unwrap()))
+        .flat_map(|line| &line.glyphs)
+        .map(|glyph| match &glyph.content {
+            PositionedContent::Glyph(glyph) => char::from_u32(glyph.code.into()).unwrap(),
+            PositionedContent::Image(_) => '\u{FFFC}',
+        })
         .collect()
 }
 
@@ -220,7 +227,7 @@ fn sections_of_another_kind_end_an_upright_run() {
     image_positions.insert("image".into(), ImagePosition::new(RectU16 { x: 0, y: 0, w: 14, h: 26 }, &image));
     let shaping = shape(&with_image, &options(TextWritingModeType::Vertical, false, 4096.0), &image_positions);
     assert_eq!(orientations(&shaping), "UU-UU");
-    assert_eq!(shaping.lines[0].glyphs[2].image_id.as_deref(), Some("image"));
+    assert_eq!(shaping.lines[0].glyphs[2].content, PositionedContent::Image("image".into()));
     assert!(shaping.icons_in_text);
 
     // So does a section of a font face, whose glyphs turn.
@@ -230,6 +237,35 @@ fn sections_of_another_kind_end_an_upright_run() {
     with_face.add_text_section(&u("C"), SectionOptions::new(1.0, font_stack(), face, None));
     with_face.add_text_section(&u("D"), pbf_section(1.0));
     assert_eq!(orientations(&shape_vertical(&with_face)), "UU-U");
+}
+
+#[test]
+fn an_inline_image_stands_upright_where_the_layer_places_text_vertically() {
+    let mut text = TaggedString::default();
+    text.add_image_section("tall-image", VerticalAlign::Bottom);
+    let tall_image = StyleImage::new(
+        "tall-image".into(),
+        PremultipliedImage::new(Size::new(12, 24)),
+        1.0,
+        false,
+        vec![],
+        vec![],
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let mut image_positions = ImagePositions::default();
+    image_positions.insert("tall-image".into(), ImagePosition::new(RectU16 { x: 0, y: 0, w: 14, h: 26 }, &tall_image));
+
+    let allow_vertical_placement = true;
+    let shaping =
+        shape(&text, &options(TextWritingModeType::Vertical, allow_vertical_placement, 4096.0), &image_positions);
+
+    let image = &shaping.lines[0].glyphs[0];
+    assert_eq!(image.content, PositionedContent::Image("tall-image".into()));
+    assert!(image.vertical);
+    assert_eq!(image.metrics.advance, 24, "an upright image advances by its height");
 }
 
 /// A label with a section of glyphs that a font face shaped, standing in as
@@ -300,7 +336,16 @@ fn fit_to_text_divides_the_text_and_padding_by_the_icon_size() {
     let image = ImagePosition::new(RectU16 { x: 0, y: 0, w: 22, h: 22 }, &image);
     let text = Shaping {
         lines: vec![PositionedLine {
-            glyphs: vec![PositionedGlyph { glyph: GlyphID::new(32), scale: 1.0, ..Default::default() }],
+            glyphs: vec![PositionedGlyph {
+                content: PositionedContent::Glyph(GlyphID::new(32)),
+                x: 0.0,
+                y: 0.0,
+                vertical: false,
+                scale: 1.0,
+                rect: RectU16::default(),
+                metrics: GlyphMetrics::default(),
+                section_index: 0,
+            }],
             line_offset: 0.0,
         }],
         bounds: Bounds { left: -60.0, top: -10.0, right: 20.0, bottom: 30.0 },

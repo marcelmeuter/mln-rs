@@ -48,10 +48,15 @@ static float3 gltf_rotate_to_enu(float3 v, float heading_rad, float pitch_rad, f
 
 struct FragmentStage {
     float4 position [[position, invariant]];
+#if !defined(DEPTH_ONLY)
     float3 normal_esu;
     float2 uv;
     float4 color_lin;
     float3 light_dir;
+#if defined(SHADOWS)
+    float3 shadow_coord;
+#endif
+#endif
 };
 
 FragmentStage vertex vertexMain(thread const VertexStage vertx [[stage_in]] MLN_VERTEX_BINDINGS) {
@@ -83,19 +88,26 @@ FragmentStage vertex vertexMain(thread const VertexStage vertx [[stage_in]] MLN_
 #else
     const float altitude_m = unpack_mix_float(vertx.altitude, drawable.interp_b.x);
 #endif
+#if !defined(DEPTH_ONLY)
 #if defined(HAS_UNIFORM_u_color)
     const float4 tint_premul = props.color;
 #else
     const float4 tint_premul = unpack_mix_color(vertx.color, drawable.interp_b.y);
 #endif
+#endif
 
     if (scale_val <= 0.0) {
         return {
             .position = float4(0.0),
+#if !defined(DEPTH_ONLY)
             .normal_esu = float3(0.0, 0.0, 1.0),
             .uv = float2(0.0),
             .color_lin = float4(0.0),
             .light_dir = props.light_dir.xyz,
+#if defined(SHADOWS)
+            .shadow_coord = float3(0.0),
+#endif
+#endif
         };
     }
 
@@ -106,10 +118,11 @@ FragmentStage vertex vertexMain(thread const VertexStage vertx [[stage_in]] MLN_
     const float base_elev = altitude_m;
 #endif
 
-    const float mercator_y = drawable.tile_scale.x + anchor.y * drawable.tile_scale.y;
-    const float exp_y = exp(GLTF_PI * (1.0 - 2.0 * mercator_y));
-    const float cos_lat = max((2.0 * exp_y) / (exp_y * exp_y + 1.0), 1e-6);
-    const float tile_units_per_meter = drawable.tile_scale.z / cos_lat;
+    // What a meter east and a meter north span in tile units at the anchor,
+    // and what a meter of height spans in the frame's projection matrix.
+    float2 frame_east = vertx.ground_frame.xy;
+    float2 frame_north = vertx.ground_frame.zw;
+    const float ground_up = max(drawable.interp_b.w, 1e-12);
 
 #if defined(PROJECTION_GLOBE)
     const float3 anchor_offset = projectToSphere(anchor + projection.translate, anchor, projection);
@@ -120,34 +133,45 @@ FragmentStage vertex vertexMain(thread const VertexStage vertx [[stage_in]] MLN_
     const float3 south = cross(east, up);
     const float3 north = -south;
     const float4 anchor_clip = interpolateProjectionFor3D(anchor, anchor_offset, base_elev, projection);
+#if !defined(DEPTH_ONLY)
     const float3 light_globe = props.globe_light_dir.xyz;
     const float3 light_turned = float3(dot(light_globe, east), dot(light_globe, south), dot(light_globe, up));
     const float3 light_dir = normalize(mix(props.light_dir.xyz, light_turned, projection.projection_transition));
+#endif
 #else
     const float4 anchor_clip = projection.matrix * float4(anchor, base_elev, 1.0);
+#if !defined(DEPTH_ONLY)
     const float3 light_dir = props.light_dir.xyz;
 #endif
+#endif
+
+    const float h_rad = heading_deg * (GLTF_PI / 180.0);
+    const float p_rad = pitch_deg * (GLTF_PI / 180.0);
+    const float r_rad = roll_deg * (GLTF_PI / 180.0);
 
     float meters_per_unit = scale_val;
     if (props.scale_mode != 0) {
         const float persp = max(anchor_clip.w, 1e-4) / max(paintParams.camera_to_center_distance, 1e-4);
-        const float flat_m_per_px = drawable.tile_scale.w / tile_units_per_meter;
+        const float flat_m_per_px = drawable.pixels_to_tile_units / ground_up;
 #if defined(PROJECTION_GLOBE)
         const float globe_m_per_px = drawable.interp_b.z * GLTF_GLOBE_RADIUS;
         meters_per_unit = scale_val * mix(flat_m_per_px, globe_m_per_px, projection.projection_transition) * persp;
 #else
         meters_per_unit = scale_val * flat_m_per_px * persp;
 #endif
+        // Project the geographic heading through the ground frame so a rigid
+        // viewport-sized model points along the same map direction as a
+        // meter-sized one without stretching its shape.
+        const float sh = sin(h_rad);
+        const float ch = cos(h_rad);
+        const float2 fwd_dir = normalize(frame_east * sh + frame_north * ch);
+        const float2 right_dir = float2(-fwd_dir.y, fwd_dir.x);
+        frame_north = (ch * fwd_dir - sh * right_dir) * ground_up;
+        frame_east = (sh * fwd_dir + ch * right_dir) * ground_up;
     }
 
-    const float h_rad = heading_deg * (GLTF_PI / 180.0);
-    const float p_rad = pitch_deg * (GLTF_PI / 180.0);
-    const float r_rad = roll_deg * (GLTF_PI / 180.0);
-
-    const float3 enu_m = gltf_rotate_to_enu(vertx.pos, h_rad, p_rad, r_rad) * meters_per_unit;
-    const float3 normal_enu = gltf_rotate_to_enu(vertx.normal, h_rad, p_rad, r_rad);
-
-    const float2 tile_pos = anchor + float2(enu_m.x * tile_units_per_meter, -enu_m.y * tile_units_per_meter);
+    const float3 enu_m = gltf_rotate_to_enu(vertx.pos_u.xyz, h_rad, p_rad, r_rad) * meters_per_unit;
+    const float2 tile_pos = anchor + frame_east * enu_m.x + frame_north * enu_m.y;
     const float elev_m = base_elev + enu_m.z;
 
     float4 position;
@@ -164,19 +188,80 @@ FragmentStage vertex vertexMain(thread const VertexStage vertx [[stage_in]] MLN_
     position = projection.matrix * float4(tile_pos, elev_m, 1.0);
 #endif
 
+#if defined(DEPTH_ONLY)
+    return {
+        .position = position,
+    };
+#else
+    const float3 normal_enu = gltf_rotate_to_enu(vertx.normal_v.xyz, h_rad, p_rad, r_rad);
+
+    // Normals turn by the frame's inverse transpose, scaled by `ground_up` so
+    // the varying stays O(1) across zooms and projection extents.
+    const float2 e = frame_east / ground_up;
+    const float2 n = frame_north / ground_up;
+    const float frame_det = e.x * n.y - e.y * n.x;
+    const float2 normal_tile = float2(
+        n.y * normal_enu.x - e.y * normal_enu.y,
+        e.x * normal_enu.y - n.x * normal_enu.x
+    ) / frame_det;
+    const float3 flat_normal = float3(normal_tile, normal_enu.z);
+#if defined(PROJECTION_GLOBE)
+    const float3 globe_normal = float3(normal_enu.x, -normal_enu.y, normal_enu.z);
+    const float3 normal_esu = mix(normalize(flat_normal), globe_normal, projection.projection_transition);
+#else
+    const float3 normal_esu = flat_normal;
+#endif
+
+#if defined(SHADOWS)
+    const float3 bias_enu = normal_enu * props.shadow_params.y;
+    const float2 biased_tile_pos = tile_pos + frame_east * bias_enu.x + frame_north * bias_enu.y;
+    const float biased_elev_m = elev_m + bias_enu.z;
+    float3 shadow_coord;
+#if defined(PROJECTION_GLOBE)
+    const float3 biased_sphere_offset = anchor_offset
+        + (east * (enu_m.x + bias_enu.x) + north * (enu_m.y + bias_enu.y) + up * biased_elev_m) / GLTF_GLOBE_RADIUS;
+    const float3 shadow_globe = drawable.shadow_globe.xyz + float3(
+        dot(props.shadow_globe_row0.xyz, biased_sphere_offset),
+        dot(props.shadow_globe_row1.xyz, biased_sphere_offset),
+        dot(props.shadow_globe_row2.xyz, biased_sphere_offset)
+    );
+    if (projection.projection_transition > 0.999) {
+        shadow_coord = shadow_globe;
+    } else {
+        const float3 shadow_flat = float3(
+            drawable.shadow_flat.xy + biased_tile_pos * drawable.shadow_flat.zw + props.shadow_flat_z.xy * biased_elev_m,
+            props.shadow_flat_z.w + props.shadow_flat_z.z * biased_elev_m
+        );
+        shadow_coord = mix(shadow_flat, shadow_globe, projection.projection_transition);
+    }
+#else
+    shadow_coord = float3(
+        drawable.shadow_flat.xy + biased_tile_pos * drawable.shadow_flat.zw + props.shadow_flat_z.xy * biased_elev_m,
+        props.shadow_flat_z.w + props.shadow_flat_z.z * biased_elev_m
+    );
+#endif
+#endif
+
     const float3 tint_srgb = tint_premul.a > 0.0 ? clamp(tint_premul.rgb / tint_premul.a, float3(0.0), float3(1.0)) : float3(1.0);
     const float3 tint_lin = gltf_srgb_to_linear(tint_srgb);
 
     return {
         .position = position,
-        .normal_esu = float3(normal_enu.x, -normal_enu.y, normal_enu.z),
-        .uv = vertx.texcoord,
+        .normal_esu = normal_esu,
+        .uv = float2(vertx.pos_u.w, vertx.normal_v.w),
         .color_lin = float4(vertx.vertex_color.rgb * tint_lin, vertx.vertex_color.a * tint_premul.a),
         .light_dir = light_dir,
+#if defined(SHADOWS)
+        .shadow_coord = shadow_coord,
+#endif
     };
+#endif
 }
 
 half4 fragment fragmentMain(FragmentStage in [[stage_in]], bool front_facing [[front_facing]] MLN_FRAGMENT_BINDINGS) {
+#if defined(DEPTH_ONLY)
+    return half4(0.0);
+#else
     device const GltfDrawableUBO& drawable = drawableVector[uboIndex];
 
     float3 base_rgb = drawable.base_color_factor.rgb * in.color_lin.rgb;
@@ -206,11 +291,19 @@ half4 fragment fragmentMain(FragmentStage in [[stage_in]], bool front_facing [[f
         const float ndotl = max(dot(n, normalize(in.light_dir)), 0.0);
         const float hemi = mix(0.28, 0.42, clamp(n.z * 0.5 + 0.5, 0.0, 1.0));
         const float ambient = hemi * (1.0 - 0.5 * intensity);
-        const float direct = ndotl * (0.35 + 0.95 * intensity);
+        float direct = ndotl * (0.35 + 0.95 * intensity);
+#if defined(SHADOWS)
+        if (ndotl > 0.0) {
+            const float bias = props.shadow_params.z + props.shadow_params.w * (1.0 - ndotl);
+            const float occluded = shadow_occluded(in.shadow_coord, bias, shadow_map, shadow_map_sampler);
+            direct *= 1.0 - props.shadow_params.x * occluded;
+        }
+#endif
         lit_lin = base_rgb * (float3(ambient) + props.light_color.rgb * direct) + drawable.emissive_and_cutoff.xyz;
     }
 
     const float3 out_srgb = gltf_linear_to_srgb(lit_lin);
     return half4(float4(out_srgb * final_alpha, final_alpha));
+#endif
 }
 ";

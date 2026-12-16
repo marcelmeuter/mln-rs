@@ -14,7 +14,7 @@ use crate::draw::resources::Resources;
 #[test]
 fn an_image_texture_with_mips_makes_them_from_each_upload() {
     let mut gpu = FakeGpu::default();
-    let mut context = Context::new(*gpu.caps(), 1.0);
+    let mut context = Context::new(*gpu.caps());
     let image = || Rc::new(PremultipliedImage::new(Size::new(4, 2)));
     let mut res = Resources::new(&mut gpu, &mut context);
     let mipmapped = res.mipmapped_image_texture(image(), SamplerState::default());

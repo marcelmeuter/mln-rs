@@ -4,7 +4,7 @@
 use bytemuck::{Pod, Zeroable};
 use mln_plugin::{
     AttributeFormat, Color, ColorMode, CullFaceMode, DepthMode, DrawMode, DrawOptions, DrawRange, Draws, Mesh,
-    MeshDesc, Program, ProjectionVariant, Resources, Result, Vec2, VertexAttribute, VertexBinding,
+    MeshDesc, Program, ProjectionVariant, Resources, Result, SubLayer, Vec2, VertexAttribute, VertexBinding,
 };
 
 /// The most quads one mesh draws: as many as the engine's shared quad
@@ -121,7 +121,8 @@ impl QuadMeshes {
             self.drawn = Some((variant, Quads { vertices: quads.vertices.clone() }));
         }
         let mut main = draws.main();
-        let draw = DrawOptions { depth: DepthMode::Layer { sub_layer: 0, write: false }, ..DrawOptions::default() };
+        let draw =
+            DrawOptions { depth: DepthMode::Layer { sub_layer: SubLayer::L0, write: false }, ..DrawOptions::default() };
         for mesh in &self.meshes {
             main.push(mesh, draw, &[])?;
         }

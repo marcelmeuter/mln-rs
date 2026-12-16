@@ -8,13 +8,13 @@
 
 use mln_engine::map::MapMode;
 use mln_runtime::{
-    AcquiredFrame, AttachOptions, BackendType, ConsumerSync, DemandMode, Device, DmaBufFormat, ErrorKind, ExportKind,
-    ExportKinds, ExportedImage, ExportedRing, FrameDisposition, FrameTextureKind, GpuSync, LogicalExtent, Map,
-    RenderSession, RenderTarget, Runtime, SyncKind, SyncKinds,
+    AcquiredFrame, AttachOptions, BackendType, ConsumerSync, DemandMode, DemandOrigin, Device, DmaBufFormat, ErrorKind,
+    ExportKind, ExportKinds, ExportedImage, ExportedRing, FrameDemand, FrameDisposition, FrameTextureKind, GpuSync,
+    LogicalExtent, Map, RenderTarget, Reply, Runtime, SyncKind, SyncKinds,
 };
 use mln_style::size::Size;
 
-use crate::support::{Session, device_of, runtime, solid_map, wait};
+use crate::support::{Session, device_of, runtime, solid_map, start, wait};
 
 const SIZE: Size = Size { width: 64, height: 48 };
 const DEPTH: usize = 3;
@@ -42,8 +42,9 @@ fn attach(
     device: Option<Device>,
     producer_sync_kinds: SyncKinds,
 ) -> Result<Session, mln_runtime::Error> {
-    let options = AttachOptions { producer_sync_kinds, ..AttachOptions::default() };
-    let (session, attached) = Session::attach(map, RenderTarget::Exported { size: SIZE, ring, device }, options)?;
+    let options = AttachOptions::default();
+    let (session, attached) =
+        Session::attach(map, RenderTarget::Exported { size: SIZE, ring, device, producer_sync_kinds }, options)?;
     attached.wait()?;
     Ok(session)
 }
@@ -59,14 +60,17 @@ fn render_and_acquire(session: &Session, token: u64) -> AcquiredFrame {
 /// and acquires it.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn render_loaded_and_acquire(session: &Session) -> AcquiredFrame {
-    assert_eq!(FrameDisposition::Rendered, session.settle().disposition);
+    let result = session.frames_until(|result| {
+        (result.mode == mln_engine::RenderMode::Full && !result.needs_repaint).then_some(result)
+    });
+    assert_eq!(FrameDisposition::Rendered, result.disposition);
     session.acquire_frame().unwrap().expect("the rendered frame waits for the host")
 }
 
 /// Detaches `session`, so that its map takes another.
 #[expect(clippy::needless_pass_by_value, reason = "a detached session is done with")]
 fn detach(session: Session) {
-    wait(session.detach());
+    wait(|r| session.detach_target(r));
 }
 
 /// The backends, in the order that `Device::new` tries them.
@@ -98,7 +102,7 @@ fn a_ring_takes_the_first_kind_that_its_device_exports() {
             continue;
         };
         let session = attach(&map, ring(&EVERY_KIND), Some(device.clone()), SyncKinds::NONE).unwrap();
-        let capabilities = session.capabilities().unwrap();
+        let capabilities = session.render_capabilities().unwrap();
         assert_eq!(Some(best), capabilities.export_kind, "{backend:?}");
         assert_eq!(DEPTH as u32, capabilities.texture_ring_depth);
         assert!(capabilities.frame_acquisition && !capabilities.readback && !capabilities.presentation);
@@ -106,13 +110,13 @@ fn a_ring_takes_the_first_kind_that_its_device_exports() {
         // Each kind alone, and the host's order of them doesn't matter.
         for kind in exported.iter() {
             let session = attach(&map, ring(&[kind]), Some(device.clone()), SyncKinds::NONE).unwrap();
-            assert_eq!(Some(kind), session.capabilities().unwrap().export_kind, "{backend:?}");
+            assert_eq!(Some(kind), session.render_capabilities().unwrap().export_kind, "{backend:?}");
             detach(session);
         }
         let mut reversed = EVERY_KIND;
         reversed.reverse();
         let session = attach(&map, ring(&reversed), Some(device.clone()), SyncKinds::NONE).unwrap();
-        assert_eq!(Some(best), session.capabilities().unwrap().export_kind, "{backend:?}");
+        assert_eq!(Some(best), session.render_capabilities().unwrap().export_kind, "{backend:?}");
         detach(session);
         // No kind that the device exports.
         let others: Vec<ExportKind> = EVERY_KIND.into_iter().filter(|kind| !exported.contains(*kind)).collect();
@@ -131,10 +135,10 @@ fn a_ring_without_a_device_renders_on_one_that_exports_its_kind() {
         .find_map(|device| device.export_kinds().iter().next().map(|kind| (device.backend(), kind)));
     if let Some((_, kind)) = exporting {
         let session = attach(&map, ring(&[kind]), None, SyncKinds::NONE).unwrap();
-        assert_eq!(Some(kind), session.capabilities().unwrap().export_kind);
+        assert_eq!(Some(kind), session.render_capabilities().unwrap().export_kind);
         let frame = render_and_acquire(&session, 1);
         assert_eq!(SIZE, exported_image(&frame).0);
-    } else {
+    } else if crate::support::selected_backend().is_none() {
         let error = attach(&map, ring(&EVERY_KIND), None, SyncKinds::NONE).unwrap_err();
         assert_eq!(ErrorKind::Unsupported, error.kind);
     }
@@ -159,12 +163,15 @@ fn an_exported_ring_rejects_what_it_cannot_take() {
     let session = attach(&map, ring(&[kind]), Some(device), SyncKinds::NONE).unwrap();
     let mut deeper = ring(&[kind]);
     deeper.depth += 1;
-    assert_eq!(ErrorKind::InvalidArgument, session.set_exported(SIZE, &deeper).unwrap_err().kind);
+    assert_eq!(ErrorKind::InvalidArgument, session.set_exported(SIZE, &deeper, Reply::ignore()).unwrap_err().kind);
     let others: Vec<ExportKind> = EVERY_KIND.into_iter().filter(|other| *other != kind).collect();
-    assert_eq!(ErrorKind::InvalidArgument, session.set_exported(SIZE, &ring(&others)).unwrap_err().kind);
+    assert_eq!(
+        ErrorKind::InvalidArgument,
+        session.set_exported(SIZE, &ring(&others), Reply::ignore()).unwrap_err().kind
+    );
     let held = render_and_acquire(&session, 1);
-    assert_eq!(ErrorKind::InvalidState, session.release_target().unwrap_err().kind);
-    assert_eq!(ErrorKind::InvalidState, session.set_exported(SIZE, &ring(&[kind])).unwrap_err().kind);
+    assert_eq!(ErrorKind::InvalidState, session.release_target(Reply::ignore()).unwrap_err().kind);
+    assert_eq!(ErrorKind::InvalidState, session.set_exported(SIZE, &ring(&[kind]), Reply::ignore()).unwrap_err().kind);
     drop(held);
 }
 
@@ -175,15 +182,15 @@ fn a_released_exported_ring_renders_nothing_until_it_gets_images_again() {
     for kind in EVERY_KIND {
         for (backend, session) in sessions_exporting(&runtime, kind, SyncKinds::NONE) {
             drop(render_and_acquire(&session, 1));
-            assert_eq!(None, wait(session.release_target()), "{backend:?} {kind:?}");
-            assert!(!session.snapshot().unwrap().has_target, "{backend:?} {kind:?}");
+            assert_eq!(None, wait(|r| session.release_target(r)), "{backend:?} {kind:?}");
+            assert!(!session.render_snapshot().unwrap().unwrap().has_target, "{backend:?} {kind:?}");
             let result = session.frame(DemandMode::Force, 2);
             assert_eq!(FrameDisposition::TargetNotReady, result.disposition, "{backend:?} {kind:?}");
             // A resize while released sizes the map alone.
             resize(&session, larger);
-            assert!(!session.snapshot().unwrap().has_target, "{backend:?} {kind:?}");
-            wait(session.set_exported(larger, &ring(&[kind])));
-            assert!(session.snapshot().unwrap().has_target, "{backend:?} {kind:?}");
+            assert!(!session.render_snapshot().unwrap().unwrap().has_target, "{backend:?} {kind:?}");
+            wait(|r| session.set_exported(larger, &ring(&[kind]), r));
+            assert!(session.render_snapshot().unwrap().unwrap().has_target, "{backend:?} {kind:?}");
             for token in 3..3 + DEPTH as u64 {
                 let frame = render_and_acquire(&session, token);
                 assert_eq!(larger, exported_image(&frame).0, "{backend:?} {kind:?}");
@@ -210,9 +217,62 @@ fn sessions_exporting(runtime: &Runtime, kind: ExportKind, producer: SyncKinds) 
 }
 
 /// Resizes the session's ring to `size` logical pixels.
-fn resize(session: &RenderSession, size: Size) {
-    let scale_factor = session.snapshot().unwrap().extent.scale_factor;
-    wait(session.resize(LogicalExtent { size, scale_factor }));
+fn resize(map: &Map, size: Size) {
+    let scale_factor = map.render_snapshot().unwrap().unwrap().extent.scale_factor;
+    wait(|r| map.resize(LogicalExtent { size, scale_factor }, r));
+}
+
+#[test]
+fn a_new_demand_supersedes_one_waiting_for_a_free_slot() {
+    let runtime = runtime();
+    for kind in EVERY_KIND {
+        for (_, session) in sessions_exporting(&runtime, kind, SyncKinds::NONE) {
+            let _held: Vec<_> = (0..DEPTH as u64).map(|token| render_and_acquire(&session, token)).collect();
+            wait(|r| session.request_repaint(r));
+            session.demand_frame(FrameDemand::new(DemandMode::IfChanged, 10)).unwrap();
+            session.demand_frame(FrameDemand::new(DemandMode::IfChanged, 11)).unwrap();
+            wait(|r| session.render_barrier(r));
+            let results = session.take_results(2);
+            assert_eq!(
+                (DemandOrigin::Host(10), FrameDisposition::Superseded),
+                (results[0].origin, results[0].disposition)
+            );
+            assert_eq!(
+                (DemandOrigin::Host(11), FrameDisposition::NoUpdate),
+                (results[1].origin, results[1].disposition)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_frame_waiting_for_a_free_slot_draws_into_the_replacement_ring() {
+    let runtime = runtime();
+    let larger = Size::new(SIZE.width * 2, SIZE.height);
+    for kind in EVERY_KIND {
+        for (backend, session) in sessions_exporting(&runtime, kind, SyncKinds::NONE) {
+            let held: Vec<_> = (0..DEPTH as u64).map(|token| render_and_acquire(&session, token)).collect();
+            session.demand_frame(FrameDemand::new(DemandMode::Force, DEPTH as u64)).unwrap();
+
+            // Queue the replacement before the worker can reuse a returned slot.
+            let (open, gate) = std::sync::mpsc::channel::<()>();
+            session
+                .camera(Reply::callback(move |_| {
+                    let _ = gate.recv();
+                }))
+                .unwrap();
+            drop(held);
+            let replaced = start(|r| session.set_exported(larger, &ring(&[kind]), r));
+            open.send(()).unwrap();
+            replaced.wait().unwrap();
+
+            let result = session.take_one();
+            assert_eq!(FrameDisposition::Rendered, result.disposition, "{backend:?} {kind:?}");
+            assert_eq!(session.render_snapshot().unwrap().unwrap().generation, result.generation);
+            let frame = session.acquire_frame().unwrap().expect("a frame in the new ring");
+            assert_eq!(larger, exported_image(&frame).0);
+        }
+    }
 }
 
 #[test]
@@ -259,7 +319,7 @@ fn dropped_and_released_frames_free_their_slots() {
     let runtime = runtime();
     for kind in EVERY_KIND {
         for (backend, session) in sessions_exporting(&runtime, kind, SyncKinds::NONE) {
-            let capabilities = session.capabilities().unwrap();
+            let capabilities = session.render_capabilities().unwrap();
             assert_eq!(Some(SyncKind::CpuComplete), capabilities.producer_sync_kind, "{backend:?} {kind:?}");
             assert!(capabilities.consumer_sync_kinds.contains(SyncKind::CpuComplete));
             for token in 1..=3 * DEPTH as u64 {
@@ -332,13 +392,14 @@ fn a_resize_that_makes_no_images_fails_the_session() {
         if backend != BackendType::OpenGL {
             continue;
         }
-        let scale_factor = session.snapshot().unwrap().extent.scale_factor;
-        let Err(error) = session.resize(LogicalExtent { size: huge, scale_factor }).unwrap().wait() else {
+        let scale_factor = session.render_snapshot().unwrap().unwrap().extent.scale_factor;
+        let resized = start(|r| session.resize(LogicalExtent { size: huge, scale_factor }, r));
+        let Err(error) = resized.wait() else {
             eprintln!("skipped: the {backend:?} ring makes buffers of {huge:?}");
             continue;
         };
         eprintln!("the resize failed: {error}");
-        let snapshot = session.snapshot().unwrap();
+        let snapshot = session.render_snapshot().unwrap().unwrap();
         assert_eq!(mln_runtime::RenderSessionState::Failed, snapshot.state, "{backend:?}");
         assert!(snapshot.failure.is_some());
     }
@@ -351,31 +412,66 @@ fn a_resize_that_makes_no_images_fails_the_session() {
 #[test]
 fn a_wrapped_device_exports_through_the_extensions_that_the_host_lists() {
     let Some(Device::Vulkan(library)) = device_of(BackendType::Vulkan) else { return };
-    let wrap = |enabled_extensions: Vec<std::ffi::CString>| {
-        let raw = library.raw();
-        let host = mln_vulkan::HostDevice {
-            get_instance_proc_addr: Some(raw.get_instance_proc_addr),
-            get_device_proc_addr: Some(raw.get_device_proc_addr),
-            instance: raw.instance,
-            physical_device: raw.physical_device,
-            device: raw.device,
-            queue_family_index: raw.queue_family_index,
-            queue: raw.queue,
-            queue_lock: None,
-            enabled_extensions,
-        };
-        // SAFETY: the library device's live handles, which outlive the wrap.
-        unsafe { mln_vulkan::Device::from_raw(host) }.unwrap()
-    };
-    let unlisted = wrap(Vec::new());
+    let features = library.enabled_features();
+    let unlisted = wrap_library_device(&library, Vec::new(), features);
     assert_eq!(ExportKinds::NONE, unlisted.export_kinds());
     let sync = unlisted.sync_kinds();
     for kind in [SyncKind::SyncFd, SyncKind::D3d12Fence] {
         assert!(!sync.producer.contains(kind) && !sync.consumer.contains(kind), "{kind:?}");
     }
-    let listed = wrap(library.enabled_extensions().to_vec());
+    let listed = wrap_library_device(&library, library.enabled_extensions().to_vec(), features);
     assert_eq!(library.export_kinds(), listed.export_kinds());
     assert_eq!(library.sync_kinds(), listed.sync_kinds());
+}
+
+/// A wrap of the host's device uses only the features that the host reports,
+/// since Vulkan can't say which it enabled either.
+#[cfg(has_vulkan)]
+#[test]
+fn a_wrapped_device_uses_only_the_features_that_the_host_reports() {
+    let Some(Device::Vulkan(library)) = device_of(BackendType::Vulkan) else { return };
+    let extensions = library.enabled_extensions().to_vec();
+    let unreported = wrap_library_device(&library, extensions.clone(), mln_vulkan::EnabledFeatures::default());
+    let features = unreported.enabled_features();
+    assert_eq!(features.features.sampler_anisotropy, mln_vulkan::ash::vk::FALSE);
+    assert_eq!(features.features.wide_lines, mln_vulkan::ash::vk::FALSE);
+    assert!(!features.timeline_semaphore);
+    let sync = unreported.sync_kinds();
+    for kind in [SyncKind::VulkanTimelineSemaphore, SyncKind::D3d12Fence, SyncKind::MetalSharedEvent] {
+        assert!(!sync.producer.contains(kind) && !sync.consumer.contains(kind), "{kind:?}");
+    }
+    let reported = wrap_library_device(&library, extensions, library.enabled_features());
+    let features = reported.enabled_features();
+    let expected = library.enabled_features();
+    assert_eq!(features.features.sampler_anisotropy, expected.features.sampler_anisotropy);
+    assert_eq!(features.features.wide_lines, expected.features.wide_lines);
+    assert_eq!(features.timeline_semaphore, expected.timeline_semaphore);
+    assert_eq!(library.sync_kinds(), reported.sync_kinds());
+}
+
+/// The library's Vulkan device, wrapped again as a host's device with
+/// `enabled_extensions` and `enabled_features`.
+#[cfg(has_vulkan)]
+fn wrap_library_device(
+    library: &mln_vulkan::Device,
+    enabled_extensions: Vec<std::ffi::CString>,
+    enabled_features: mln_vulkan::EnabledFeatures,
+) -> mln_vulkan::Device {
+    let raw = library.raw();
+    let host = mln_vulkan::HostDevice {
+        get_instance_proc_addr: Some(raw.get_instance_proc_addr),
+        get_device_proc_addr: Some(raw.get_device_proc_addr),
+        instance: raw.instance,
+        physical_device: raw.physical_device,
+        device: raw.device,
+        queue_family_index: raw.queue_family_index,
+        queue: raw.queue,
+        queue_lock: None,
+        enabled_extensions,
+        enabled_features,
+    };
+    // SAFETY: the library device's live handles, which outlive the wrap.
+    unsafe { mln_vulkan::Device::from_raw(host) }.unwrap()
 }
 
 #[cfg(target_os = "linux")]
@@ -425,7 +521,7 @@ mod linux {
         let runtime = runtime();
         let producer = SyncKinds::of(&[SyncKind::SyncFd, SyncKind::CpuComplete]);
         for (backend, session) in sessions_exporting(&runtime, ExportKind::DmaBuf, producer) {
-            let capabilities = session.capabilities().unwrap();
+            let capabilities = session.render_capabilities().unwrap();
             assert_eq!(Some(ExportKind::DmaBuf), capabilities.export_kind);
             for token in 1..=2 * DEPTH as u64 {
                 let frame = render_and_acquire(&session, token);
@@ -494,9 +590,8 @@ mod linux {
             map: mln_engine::map::MapOptions { size: SIZE, map_mode: MapMode::Continuous, ..Default::default() },
             ..Default::default()
         };
-        let (map, created) = runtime.create_map(options).unwrap();
-        created.wait().unwrap();
-        wait(map.set_style_json(style.to_owned()));
+        let map = crate::support::map_with(runtime, options);
+        wait(|r| map.set_style_json(style.to_owned(), r));
         map
     }
 
@@ -834,7 +929,7 @@ mod win32 {
             let runtime = runtime();
             let map = red_map(&runtime);
             let session = attach(&map, ring(&[ExportKind::DxgiSharedHandle]), Some(library), SyncKinds::NONE).unwrap();
-            let capabilities = session.capabilities().unwrap();
+            let capabilities = session.render_capabilities().unwrap();
             assert_eq!(Some(ExportKind::DxgiSharedHandle), capabilities.export_kind, "{backend:?}");
             assert_eq!(Some(SyncKind::CpuComplete), capabilities.producer_sync_kind, "{backend:?}");
             for token in 1..=2 * DEPTH as u64 {
@@ -1002,7 +1097,7 @@ mod win32 {
         let map = red_map(&runtime);
         let queue_order = SyncKinds::of(&[SyncKind::QueueOrder]);
         let session = attach(&map, ring(&[ExportKind::DxgiSharedHandle]), Some(library), queue_order).unwrap();
-        let capabilities = session.capabilities().unwrap();
+        let capabilities = session.render_capabilities().unwrap();
         assert_eq!(Some(SyncKind::QueueOrder), capabilities.producer_sync_kind);
         assert!(capabilities.consumer_sync_kinds.contains(SyncKind::QueueOrder));
         for token in 1..=DEPTH as u64 + 1 {
@@ -1016,7 +1111,7 @@ mod win32 {
         // release it in queue order while the read is in flight so the retired
         // generation tears down through deferred destruction.
         let held = render_and_acquire(&session, 10);
-        wait(session.resize(LogicalExtent::new(Size::new(32, 24), 1.0)));
+        wait(|r| session.resize(LogicalExtent::new(Size::new(32, 24), 1.0), r));
         let pending_held = submit_read(&held);
         held.release(ConsumerSync::of(GpuSync::of(SyncKind::QueueOrder))).unwrap();
         let resized = render_and_acquire(&session, 11);
@@ -1049,7 +1144,7 @@ mod win32 {
         let map = red_map(&runtime);
         let fences = SyncKinds::of(&[SyncKind::D3d12Fence]);
         let session = attach(&map, ring(&[ExportKind::DxgiSharedHandle]), Some(library), fences).unwrap();
-        let capabilities = session.capabilities().unwrap();
+        let capabilities = session.render_capabilities().unwrap();
         assert_eq!(Some(SyncKind::D3d12Fence), capabilities.producer_sync_kind);
         assert!(capabilities.consumer_sync_kinds.contains(SyncKind::D3d12Fence));
         // SAFETY: D3D11 calls of the host's live device, whose fence handle
@@ -1143,7 +1238,7 @@ mod apple {
     fn an_io_surface_ring_renders_into_surfaces_that_the_host_reads() {
         let runtime = runtime();
         for (backend, session) in sessions_exporting(&runtime, ExportKind::IoSurface, SyncKinds::NONE) {
-            assert_eq!(Some(ExportKind::IoSurface), session.capabilities().unwrap().export_kind);
+            assert_eq!(Some(ExportKind::IoSurface), session.render_capabilities().unwrap().export_kind);
             for token in 1..=DEPTH as u64 + 1 {
                 let frame = render_and_acquire(&session, token);
                 let center = surface_pixel(&frame, SIZE.width as usize / 2, SIZE.height as usize / 2);
@@ -1187,6 +1282,9 @@ mod apple {
             }
         }
 
+        if !crate::support::backend_selected(BackendType::Metal) {
+            return;
+        }
         let Some(mtl_device) = MTLCreateSystemDefaultDevice() else {
             eprintln!("skipped: no Metal device");
             return;
@@ -1260,7 +1358,7 @@ mod apple {
         };
 
         let session = attach(&map, ring(&[ExportKind::IoSurface]), Some(wrapped), queue_order).unwrap();
-        let capabilities = session.capabilities().unwrap();
+        let capabilities = session.render_capabilities().unwrap();
         assert_eq!(Some(SyncKind::QueueOrder), capabilities.producer_sync_kind);
         assert!(capabilities.consumer_sync_kinds.contains(SyncKind::QueueOrder));
         for token in 1..=DEPTH as u64 + 1 {
@@ -1273,7 +1371,7 @@ mod apple {
         // Hold a frame across a resize, submit a read on the shared queue, and
         // release it in queue order while the read is still in flight.
         let held = render_and_acquire(&session, 10);
-        wait(session.resize(LogicalExtent::new(Size::new(32, 24), 1.0)));
+        wait(|r| session.resize(LogicalExtent::new(Size::new(32, 24), 1.0), r));
         let pending_held = submit_read(&held);
         held.release(ConsumerSync::of(GpuSync::of(SyncKind::QueueOrder))).unwrap();
         let resized = render_and_acquire(&session, 11);
@@ -1340,9 +1438,8 @@ mod android {
             map: mln_engine::map::MapOptions { size: SIZE, map_mode: MapMode::Continuous, ..Default::default() },
             ..Default::default()
         };
-        let (map, created) = runtime.create_map(options).unwrap();
-        created.wait().unwrap();
-        wait(map.set_style_json(style.to_owned()));
+        let map = crate::support::map_with(runtime, options);
+        wait(|r| map.set_style_json(style.to_owned(), r));
         let ring = ExportedRing {
             android_hardware_buffer_usage: USAGE_CPU_READ_OFTEN,
             ..ring(&[ExportKind::AndroidHardwareBuffer])
@@ -1409,7 +1506,7 @@ mod android {
             let Some(session) = session(&runtime, backend, &crate::support::solid_style("#ff0000"), producer) else {
                 continue;
             };
-            let capabilities = session.capabilities().unwrap();
+            let capabilities = session.render_capabilities().unwrap();
             assert_eq!(Some(ExportKind::AndroidHardwareBuffer), capabilities.export_kind, "{backend:?}");
             eprintln!(
                 "{backend:?}: producer {:?}, consumers {:?}",

@@ -23,7 +23,6 @@ use crate::layer::render_layer::Layer;
 use crate::query::feature_index::FeatureIndex;
 use crate::render::tile::{TileContent, ViewPlace};
 use crate::source::render_image_source::{ImageQuad, ImageTile};
-use crate::source::{DemTiles, RasterTiles};
 use crate::text::atlas::ImagePosition;
 use crate::tile_store::contents::GeometryContents;
 use crate::tile_store::dem::DemContents;
@@ -59,11 +58,15 @@ impl<T: StyleLayerType> TileInput<T> for NoTiles {
 
 /// The tiles of a raster source, or of an image source, which draws its one
 /// image in the tiles it covers. A tile's data is its [`RasterTile`].
+pub enum RasterTiles {}
+
 impl<T: StyleLayerType> TileInput<T> for RasterTiles {
     type Data<'a> = RasterTile<'a>;
 }
 
 /// The tiles of a raster-dem source. A tile's data is its DEM.
+pub enum DemTiles {}
+
 impl<T: StyleLayerType> TileInput<T> for DemTiles {
     type Data<'a> = &'a DemContents;
 }
@@ -108,6 +111,12 @@ impl<'a, T: StyleLayerType, B: Bucket> LayerBucket<'a, T, B> {
 }
 
 impl<'a, T: StyleLayerType, B> LayerBucket<'a, T, B> {
+    /// The bucket's identity, shared across every world copy of its tile.
+    #[must_use]
+    pub fn id(self) -> SimpleIdentity {
+        self.id
+    }
+
     /// The geometry of the layout's buckets in the context's stores, which
     /// the draws bind.
     #[must_use]
@@ -215,8 +224,6 @@ pub(crate) mod input {
     use crate::layer::layer_type::{self, ErasedEvaluatedLayer, ErasedLayout};
     use crate::layer::layout::{Layout, LayoutParameters};
     use crate::render::pass::Passes;
-    use crate::source::GeometryTiles;
-    use crate::source::kind::Deliver;
     use crate::tile_store::contents::{Contents, GeometryContents};
 
     /// The engine's side of a [`TileInput`]: the kind of source whose tiles
@@ -272,7 +279,7 @@ pub(crate) mod input {
 
         /// What a layer's value of a tile that holds `data` is made from:
         /// [`TileContent::stamp`] of where the tile holds it.
-        fn made_from(data: <Self as TileInput<T>>::Data<'_>) -> MadeFrom
+        fn made_from(data: <Self as TileInput<T>>::Data<'_>, mask: &crate::tile_store::tile_mask::TileMask) -> MadeFrom
         where
             Self: TileInput<T>;
 
@@ -296,7 +303,7 @@ pub(crate) mod input {
     }
 
     impl<T: StyleLayerType, L: Layout<T>> Find<T> for Features<L> {
-        const KIND: SourceKind = <GeometryTiles as Deliver>::KIND;
+        const KIND: SourceKind = SourceKind::Geometry;
 
         fn needs_resources(group: &[Arc<dyn ErasedEvaluatedLayer>]) -> bool {
             layer_type::needs_resources::<T, L>(group)
@@ -333,7 +340,10 @@ pub(crate) mod input {
             LayerBucket::laid(contents.geometry()?, index)
         }
 
-        fn made_from(data: <Self as TileInput<T>>::Data<'_>) -> MadeFrom {
+        fn made_from(
+            data: <Self as TileInput<T>>::Data<'_>,
+            _mask: &crate::tile_store::tile_mask::TileMask,
+        ) -> MadeFrom {
             (data.id, [0, 0])
         }
 
@@ -347,7 +357,7 @@ pub(crate) mod input {
     }
 
     impl<T: StyleLayerType> Find<T> for RasterTiles {
-        const KIND: SourceKind = <RasterTiles as Deliver>::KIND;
+        const KIND: SourceKind = SourceKind::Raster;
 
         fn find<'a>(
             content: TileContent<'a>,
@@ -365,16 +375,19 @@ pub(crate) mod input {
             }
         }
 
-        fn made_from(data: <Self as TileInput<T>>::Data<'_>) -> MadeFrom {
+        fn made_from(
+            data: <Self as TileInput<T>>::Data<'_>,
+            mask: &crate::tile_store::tile_mask::TileMask,
+        ) -> MadeFrom {
             match data {
-                RasterTile::Tile(raster) => raster.stamp(),
+                RasterTile::Tile(raster) => raster.stamp(mask),
                 RasterTile::Image(image) => image.stamp(),
             }
         }
     }
 
     impl<T: StyleLayerType> Find<T> for DemTiles {
-        const KIND: SourceKind = <DemTiles as Deliver>::KIND;
+        const KIND: SourceKind = SourceKind::RasterDem;
 
         fn find<'a>(
             content: TileContent<'a>,
@@ -391,8 +404,11 @@ pub(crate) mod input {
             }
         }
 
-        fn made_from(data: <Self as TileInput<T>>::Data<'_>) -> MadeFrom {
-            data.stamp()
+        fn made_from(
+            data: <Self as TileInput<T>>::Data<'_>,
+            mask: &crate::tile_store::tile_mask::TileMask,
+        ) -> MadeFrom {
+            data.stamp(mask)
         }
     }
 
@@ -410,7 +426,10 @@ pub(crate) mod input {
             None
         }
 
-        fn made_from(data: <Self as TileInput<T>>::Data<'_>) -> MadeFrom {
+        fn made_from(
+            data: <Self as TileInput<T>>::Data<'_>,
+            _mask: &crate::tile_store::tile_mask::TileMask,
+        ) -> MadeFrom {
             match data {}
         }
     }

@@ -1,7 +1,6 @@
 //! Compiles every built-in program's MSL with the system's
 //! Metal compiler, the way `MetalGpu` does: as `compose` writes it, MSL
-//! 2.4, fast math unless the program's MSL turns it off,
-//! the `ProgramParameters` defines, a
+//! 2.4, fast math unless the program's MSL turns it off, a
 //! `HAS_UNIFORM_u_<name>` define per property passed as a uniform, and
 //! `PROJECTION_GLOBE` for the globe variant. Also checks that the shaders'
 //! pipelines build with vertex buffers of the attributes their programs
@@ -82,14 +81,13 @@ fn uniform_properties(text: &str) -> BTreeSet<String> {
     names
 }
 
-/// ProgramParameters(1.0), the projection defines, and a uniform define per
-/// name.
+/// The projection defines, and a uniform define per name.
 fn defines<'a>(
     program: &Program,
     projection: ProjectionVariant,
     uniforms: impl IntoIterator<Item = &'a String>,
 ) -> Vec<(String, String)> {
-    let mut defines = vec![("DEVICE_PIXEL_RATIO".to_owned(), "1.0".to_owned())];
+    let mut defines = Vec::new();
     if program.clip_layer_depth {
         defines.push(("CLIP_LAYER_DEPTH".to_owned(), String::new()));
     }

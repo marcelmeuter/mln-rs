@@ -3,14 +3,9 @@ use std::str::FromStr;
 use super::{Converter, Convertible, Error, convert};
 use crate::color::Color;
 use crate::padding::Padding;
-use crate::projection::is_registered_projection_name;
 use crate::types::{
-    AlignmentType, AnchorOffsetPair, CirclePitchScaleType, ColorArray, HillshadeIlluminationAnchorType,
-    HillshadeMethodType, IconOverlapType, IconTextFitType, LayerBlendType, LightAnchorType, LineCapType, LineJoinType,
-    NumberArray, ProjectionDefinition, RasterResamplingType, ResamplingType, SymbolAnchorType, SymbolHeightAnchorType,
-    SymbolPlacementType, SymbolZOrderType, TextJustifyType, TextRotationAlignmentType, TextTransformType,
-    TextWritingModeType, TranslateAnchorType, VariableAnchorOffsetCollection, VisibilityType,
-    projection_type_from_name,
+    AnchorOffsetPair, ColorArray, NumberArray, ProjectionDefinition, SymbolAnchorType, TextWritingModeType,
+    VariableAnchorOffsetCollection, is_interpolable_projection_name, is_plain_only_projection_name,
 };
 
 impl Converter for bool {
@@ -57,7 +52,7 @@ impl Converter for String {
     }
 }
 
-fn convert_enum<T: FromStr>(value: &Convertible<'_>, error: &mut Error) -> Option<T> {
+pub(crate) fn convert_enum<T: FromStr>(value: &Convertible<'_>, error: &mut Error) -> Option<T> {
     let Some(string) = value.to_string() else {
         error.message = "value must be a string".to_owned();
         return None;
@@ -86,41 +81,6 @@ fn convert_enum_vector<T: FromStr>(value: &Convertible<'_>, error: &mut Error) -
 
     Some(result)
 }
-
-// The style's enums, which convert from their string values.
-macro_rules! enum_converters {
-    ($($t:ty),* $(,)?) => {
-        $(impl Converter for $t {
-            fn convert(value: &Convertible<'_>, error: &mut Error) -> Option<$t> {
-                convert_enum::<$t>(value, error)
-            }
-        })*
-    };
-}
-
-enum_converters!(
-    AlignmentType,
-    CirclePitchScaleType,
-    HillshadeIlluminationAnchorType,
-    HillshadeMethodType,
-    IconOverlapType,
-    IconTextFitType,
-    LayerBlendType,
-    LightAnchorType,
-    LineCapType,
-    LineJoinType,
-    RasterResamplingType,
-    ResamplingType,
-    SymbolAnchorType,
-    SymbolHeightAnchorType,
-    SymbolPlacementType,
-    SymbolZOrderType,
-    TextJustifyType,
-    TextRotationAlignmentType,
-    TextTransformType,
-    TranslateAnchorType,
-    VisibilityType,
-);
 
 impl Converter for Vec<SymbolAnchorType> {
     fn convert(value: &Convertible<'_>, error: &mut Error) -> Option<Self> {
@@ -193,8 +153,8 @@ impl Converter for NumberArray {
 impl Converter for ProjectionDefinition {
     fn convert(value: &Convertible<'_>, error: &mut Error) -> Option<ProjectionDefinition> {
         if let Some(name) = value.to_string() {
-            if let Some(kind) = projection_type_from_name(&name) {
-                return Some(ProjectionDefinition::new(kind));
+            if is_interpolable_projection_name(&name) {
+                return Some(ProjectionDefinition::new(name));
             }
             error.message = "projection type must be mercator, vertical-perspective, globe, identity or a registered \
                              name with a colon or dot"
@@ -206,12 +166,10 @@ impl Converter for ProjectionDefinition {
             let to_name = value.array_member(1).to_string();
             let transition = value.array_member(2).to_double();
             if let (Some(from_name), Some(to_name), Some(transition)) = (from_name, to_name, transition) {
-                let from = projection_type_from_name(&from_name);
-                let to = projection_type_from_name(&to_name);
-                if let (Some(from), Some(to)) = (from, to) {
-                    return Some(ProjectionDefinition::between(from, to, transition));
+                if is_interpolable_projection_name(&from_name) && is_interpolable_projection_name(&to_name) {
+                    return Some(ProjectionDefinition::between(from_name, to_name, transition));
                 }
-                let registered = [from_name, to_name].into_iter().find(|name| is_registered_projection_name(name));
+                let registered = [from_name, to_name].into_iter().find(|name| is_plain_only_projection_name(name));
                 error.message = match registered {
                     Some(name) => {
                         format!("the registered projection \"{name}\" works only as a plain name, not in a transition")

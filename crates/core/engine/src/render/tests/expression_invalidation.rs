@@ -31,7 +31,7 @@ struct ProbePaint<S: Stage = Transitionable> {
 struct ProbeStyle;
 
 impl StyleLayerType for ProbeStyle {
-    const INFO: LayerTypeInfo = LayerTypeInfo { name: "test.expr-probe", source: SourceKind::None, from_json: true };
+    const INFO: LayerTypeInfo = LayerTypeInfo::borrowed("test.expr-probe", SourceKind::None, true);
 
     type LayoutProperties = NoProperties;
     type PaintProperties = ProbePaint;
@@ -92,6 +92,7 @@ impl DynamicEvaluator for HostValueExpr {
 
 fn view_with_pitch(pitch_deg: f64) -> crate::camera::View {
     let mut transform = Transform::new(ConstrainMode::HeightOnly);
+    transform.set_limits(crate::camera::CameraLimits::fixed()).unwrap();
     transform.resize(Size::new(256, 256)).unwrap();
     transform.jump_to(&CameraOptions { zoom: Some(5.0), pitch: Some(pitch_deg), ..CameraOptions::default() });
     transform.view().clone()

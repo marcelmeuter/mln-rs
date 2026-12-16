@@ -1,0 +1,86 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 256,
+      "height": 192,
+      "description": "A query on the slope of a gabled roof, above its eaves, finds its extrusion.",
+      "queryGeometry": [
+        100,
+        60
+      ]
+    }
+  },
+  "sources": {
+    "geojson": {
+      "type": "geojson",
+      "data": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {
+              "name": "hall"
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    0.00026051,
+                    0.00030543
+                  ],
+                  [
+                    0.00045814,
+                    0.00030543
+                  ],
+                  [
+                    0.00045814,
+                    0.00041323
+                  ],
+                  [
+                    0.00026051,
+                    0.00041323
+                  ],
+                  [
+                    0.00026051,
+                    0.00030543
+                  ]
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "center": [
+    0.00035932611620840155,
+    0.0004132250336396618
+  ],
+  "zoom": 18.3,
+  "pitch": 60,
+  "bearing": -60,
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "#e8e4dc"
+      }
+    },
+    {
+      "id": "extrusion",
+      "type": "fill-extrusion",
+      "source": "geojson",
+      "paint": {
+        "fill-extrusion-height": 12,
+        "fill-extrusion-color": "#d9cfc0",
+        "fill-extrusion-roof-height": 7
+      },
+      "layout": {
+        "fill-extrusion-roof-shape": "gabled"
+      }
+    }
+  ]
+}

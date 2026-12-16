@@ -1,9 +1,10 @@
 //! The events of a runtime and its maps as the C structs that an event
 //! handler receives: a batch that owns its text and lends views of it.
 
-use ::mln_engine::map::{CameraChange, CameraChangeMode, CameraChangeSource, CameraParts, MapEvent};
+use ::mln_engine::map::{CameraChange, CameraChangeMode, CameraChangeSource, CameraMotionState, CameraParts, MapEvent};
 use ::mln_engine::{RenderMode, TileOperation};
 use ::mln_runtime::{EventSource, MapId, RuntimeEvent, RuntimeEventKind};
+use mln_engine::camera::{CameraAxis, NotchSource};
 use mln_engine::storage::offline::{OfflineRegionDownloadState, OfflineRegionStatus};
 use mln_engine::storage::response::Reason;
 use mln_engine::text::glyph::{GlyphFont, GlyphRange};
@@ -12,23 +13,26 @@ use mln_style::sprite::Sprite;
 
 use crate::buffer::LentText;
 use crate::generated::types::{
-    MLN_CAMERA_CHANGE_MODE_ANIMATED, MLN_CAMERA_CHANGE_MODE_IMMEDIATE, MLN_CAMERA_CHANGE_PART_BEARING,
-    MLN_CAMERA_CHANGE_PART_PAN, MLN_CAMERA_CHANGE_PART_PITCH, MLN_CAMERA_CHANGE_PART_ZOOM,
-    MLN_CAMERA_CHANGE_SOURCE_COMMAND, MLN_CAMERA_CHANGE_SOURCE_GESTURE, MLN_CAMERA_CHANGE_SOURCE_MOMENTUM,
-    MLN_MAP_LOAD_ERROR_STYLE_LOAD, MLN_MAP_LOAD_ERROR_STYLE_PARSE, MLN_OFFLINE_REGION_DOWNLOAD_ACTIVE,
-    MLN_OFFLINE_REGION_DOWNLOAD_INACTIVE, MLN_RENDER_MODE_FULL, MLN_RENDER_MODE_PARTIAL,
-    MLN_RESOURCE_ERROR_REASON_CONNECTION, MLN_RESOURCE_ERROR_REASON_NOT_FOUND, MLN_RESOURCE_ERROR_REASON_OTHER,
-    MLN_RESOURCE_ERROR_REASON_RATE_LIMIT, MLN_RESOURCE_ERROR_REASON_SERVER, MLN_RUNTIME_EVENT_PAYLOAD_CAMERA_CHANGE,
-    MLN_RUNTIME_EVENT_PAYLOAD_GLYPHS, MLN_RUNTIME_EVENT_PAYLOAD_LOADING_FAILED, MLN_RUNTIME_EVENT_PAYLOAD_NONE,
-    MLN_RUNTIME_EVENT_PAYLOAD_OFFLINE_REGION_RESPONSE_ERROR, MLN_RUNTIME_EVENT_PAYLOAD_OFFLINE_REGION_STATUS,
-    MLN_RUNTIME_EVENT_PAYLOAD_RENDER_FRAME, MLN_RUNTIME_EVENT_PAYLOAD_SOURCE_CHANGED, MLN_RUNTIME_EVENT_PAYLOAD_SPRITE,
-    MLN_RUNTIME_EVENT_PAYLOAD_STYLE_IMAGE, MLN_RUNTIME_EVENT_PAYLOAD_TILE_ACTION, MLN_RUNTIME_EVENT_SOURCE_MAP,
-    MLN_RUNTIME_EVENT_SOURCE_RUNTIME, MLN_TILE_OPERATION_CANCELLED, MLN_TILE_OPERATION_END_PARSE,
-    MLN_TILE_OPERATION_ERROR, MLN_TILE_OPERATION_LOAD_FROM_CACHE, MLN_TILE_OPERATION_LOAD_FROM_NETWORK,
-    MLN_TILE_OPERATION_NULL, MLN_TILE_OPERATION_REQUESTED_FROM_CACHE, MLN_TILE_OPERATION_REQUESTED_FROM_NETWORK,
-    MLN_TILE_OPERATION_START_PARSE, mln_buffer_view, mln_camera_change_mode, mln_camera_change_source,
-    mln_event_batch_view, mln_offline_region_status, mln_rendering_stats, mln_resource_error_reason, mln_runtime_event,
-    mln_runtime_event_camera_change, mln_runtime_event_glyphs, mln_runtime_event_loading_failed,
+    MLN_CAMERA_AXIS_BEARING, MLN_CAMERA_AXIS_PITCH, MLN_CAMERA_AXIS_ZOOM, MLN_CAMERA_CHANGE_MODE_ANIMATED,
+    MLN_CAMERA_CHANGE_MODE_IMMEDIATE, MLN_CAMERA_CHANGE_PART_BEARING, MLN_CAMERA_CHANGE_PART_PAN,
+    MLN_CAMERA_CHANGE_PART_PITCH, MLN_CAMERA_CHANGE_PART_ZOOM, MLN_CAMERA_CHANGE_SOURCE_COMMAND,
+    MLN_CAMERA_CHANGE_SOURCE_GESTURE, MLN_CAMERA_CHANGE_SOURCE_MOMENTUM, MLN_CAMERA_NOTCH_SOURCE_ACTIVE,
+    MLN_CAMERA_NOTCH_SOURCE_MOMENTUM, MLN_MAP_LOAD_ERROR_STYLE_LOAD, MLN_MAP_LOAD_ERROR_STYLE_PARSE,
+    MLN_OFFLINE_REGION_DOWNLOAD_ACTIVE, MLN_OFFLINE_REGION_DOWNLOAD_INACTIVE, MLN_RENDER_MODE_FULL,
+    MLN_RENDER_MODE_PARTIAL, MLN_RESOURCE_ERROR_REASON_CONNECTION, MLN_RESOURCE_ERROR_REASON_NOT_FOUND,
+    MLN_RESOURCE_ERROR_REASON_OTHER, MLN_RESOURCE_ERROR_REASON_RATE_LIMIT, MLN_RESOURCE_ERROR_REASON_SERVER,
+    MLN_RUNTIME_EVENT_PAYLOAD_CAMERA_CHANGE, MLN_RUNTIME_EVENT_PAYLOAD_CAMERA_MOTION,
+    MLN_RUNTIME_EVENT_PAYLOAD_CAMERA_NOTCH, MLN_RUNTIME_EVENT_PAYLOAD_GLYPHS, MLN_RUNTIME_EVENT_PAYLOAD_LOADING_FAILED,
+    MLN_RUNTIME_EVENT_PAYLOAD_NONE, MLN_RUNTIME_EVENT_PAYLOAD_OFFLINE_REGION_RESPONSE_ERROR,
+    MLN_RUNTIME_EVENT_PAYLOAD_OFFLINE_REGION_STATUS, MLN_RUNTIME_EVENT_PAYLOAD_RENDER_FRAME,
+    MLN_RUNTIME_EVENT_PAYLOAD_SOURCE_CHANGED, MLN_RUNTIME_EVENT_PAYLOAD_SPRITE, MLN_RUNTIME_EVENT_PAYLOAD_STYLE_IMAGE,
+    MLN_RUNTIME_EVENT_PAYLOAD_TILE_ACTION, MLN_RUNTIME_EVENT_SOURCE_MAP, MLN_RUNTIME_EVENT_SOURCE_RUNTIME,
+    MLN_TILE_OPERATION_CANCELLED, MLN_TILE_OPERATION_END_PARSE, MLN_TILE_OPERATION_ERROR,
+    MLN_TILE_OPERATION_LOAD_FROM_CACHE, MLN_TILE_OPERATION_LOAD_FROM_NETWORK, MLN_TILE_OPERATION_REQUESTED_FROM_CACHE,
+    MLN_TILE_OPERATION_REQUESTED_FROM_NETWORK, MLN_TILE_OPERATION_START_PARSE, mln_buffer_view, mln_camera_change_mode,
+    mln_camera_change_source, mln_event_batch_view, mln_offline_region_status, mln_rendering_stats,
+    mln_resource_error_reason, mln_runtime_event, mln_runtime_event_camera_change, mln_runtime_event_camera_motion,
+    mln_runtime_event_camera_notch, mln_runtime_event_glyphs, mln_runtime_event_loading_failed,
     mln_runtime_event_offline_region_response_error, mln_runtime_event_offline_region_status,
     mln_runtime_event_payload, mln_runtime_event_payload_type, mln_runtime_event_render_frame,
     mln_runtime_event_source_changed, mln_runtime_event_sprite, mln_runtime_event_style_image,
@@ -157,6 +161,23 @@ fn map_payload<'a>(
             payload.camera_change = camera_change(*change);
             (MLN_RUNTIME_EVENT_PAYLOAD_CAMERA_CHANGE, None)
         }
+        MapEvent::CameraIsChanging(motion) | MapEvent::CameraMotionChanged(motion) => {
+            payload.camera_motion = camera_motion(*motion);
+            (MLN_RUNTIME_EVENT_PAYLOAD_CAMERA_MOTION, None)
+        }
+        MapEvent::CameraNotch(n) => {
+            let axis = match n.axis {
+                CameraAxis::Zoom => MLN_CAMERA_AXIS_ZOOM,
+                CameraAxis::Bearing => MLN_CAMERA_AXIS_BEARING,
+                CameraAxis::Pitch => MLN_CAMERA_AXIS_PITCH,
+            };
+            let source = match n.source {
+                NotchSource::Active => MLN_CAMERA_NOTCH_SOURCE_ACTIVE,
+                NotchSource::Momentum => MLN_CAMERA_NOTCH_SOURCE_MOMENTUM,
+            };
+            payload.camera_notch = mln_runtime_event_camera_notch { axis, value: n.value, kind: n.kind, source };
+            (MLN_RUNTIME_EVENT_PAYLOAD_CAMERA_NOTCH, None)
+        }
         MapEvent::LoadingFailed(error) => {
             let error_kind = match error {
                 StyleLoadError::Parse(_) => MLN_MAP_LOAD_ERROR_STYLE_PARSE,
@@ -168,6 +189,7 @@ fn map_payload<'a>(
         MapEvent::RenderError(error) => (MLN_RUNTIME_EVENT_PAYLOAD_NONE, Some(error.message.as_str())),
         MapEvent::RenderFrameFinished(status) => {
             let stats = &status.rendering_stats;
+            let running = |count: u64| i64::try_from(count).unwrap_or(i64::MAX);
             payload.render_frame = mln_runtime_event_render_frame {
                 mode: render_mode(status.mode),
                 needs_repaint: status.needs_repaint,
@@ -176,9 +198,9 @@ fn map_payload<'a>(
                     // The renderer measures these in seconds.
                     encoding_time_ms: stats.encoding_time * 1000.0,
                     rendering_time_ms: stats.rendering_time * 1000.0,
-                    frame_count: i64::from(stats.num_frames),
+                    frame_count: running(stats.num_frames),
                     draw_call_count: i64::from(stats.num_draw_calls),
-                    total_draw_call_count: i64::from(stats.total_draw_calls),
+                    total_draw_call_count: running(stats.total_draw_calls),
                 },
             };
             (MLN_RUNTIME_EVENT_PAYLOAD_RENDER_FRAME, None)
@@ -193,7 +215,6 @@ fn map_payload<'a>(
                 operation: tile_operation(*op),
                 tile_id: mln_tile_id {
                     overscaled_z: u32::from(id.overscaled_z),
-                    wrap: i32::from(id.wrap),
                     canonical_z: u32::from(id.canonical.z),
                     canonical_x: id.canonical.x,
                     canonical_y: id.canonical.y,
@@ -221,8 +242,7 @@ fn map_payload<'a>(
             payload.sprite = self::sprite(sprite.as_ref(), builder);
             (MLN_RUNTIME_EVENT_PAYLOAD_SPRITE, Some(error.message.as_str()))
         }
-        MapEvent::CameraIsChanging
-        | MapEvent::StyleLoaded
+        MapEvent::StyleLoaded
         | MapEvent::LoadingStarted
         | MapEvent::LoadingFinished
         | MapEvent::Idle
@@ -253,7 +273,20 @@ fn camera_change(change: CameraChange) -> mln_runtime_event_camera_change {
     .into_iter()
     .filter(|&(moved, _)| moved)
     .fold(0, |parts, (_, part)| parts | part);
-    mln_runtime_event_camera_change { mode, source, parts }
+    mln_runtime_event_camera_change {
+        mode,
+        source,
+        parts,
+        gesture_in_progress: change.gesture_in_progress,
+        transition_in_progress: change.transition_in_progress,
+    }
+}
+
+fn camera_motion(motion: CameraMotionState) -> mln_runtime_event_camera_motion {
+    mln_runtime_event_camera_motion {
+        gesture_in_progress: motion.gesture_in_progress,
+        transition_in_progress: motion.transition_in_progress,
+    }
 }
 
 pub(crate) fn render_mode(mode: RenderMode) -> u32 {
@@ -273,7 +306,6 @@ fn tile_operation(operation: TileOperation) -> mln_tile_operation {
         TileOperation::EndParse => MLN_TILE_OPERATION_END_PARSE,
         TileOperation::Error => MLN_TILE_OPERATION_ERROR,
         TileOperation::Cancelled => MLN_TILE_OPERATION_CANCELLED,
-        TileOperation::NullOp => MLN_TILE_OPERATION_NULL,
     }
 }
 
@@ -326,7 +358,7 @@ mod tests {
 
     use ::mln_engine::RenderingStats;
     use ::mln_engine::map::RenderFrameStatus;
-    use ::mln_engine::tile::OverscaledTileID;
+    use ::mln_engine::tile::DataTileID;
     use ::mln_style::tile_id::CanonicalTileID;
     use mln_engine::storage::ResourceError;
 
@@ -356,13 +388,15 @@ mod tests {
                     mode: CameraChangeMode::Animated,
                     source: CameraChangeSource::Gesture,
                     parts: CameraParts { pan: true, bearing: true, ..CameraParts::default() },
+                    gesture_in_progress: true,
+                    transition_in_progress: true,
                 })),
             ),
             event(
                 EventSource::Map { id: MapId(3), generation: 9 },
                 RuntimeEventKind::Map(MapEvent::TileAction {
                     op: TileOperation::EndParse,
-                    id: OverscaledTileID::new(4, -1, CanonicalTileID::new(3, 1, 2)),
+                    id: DataTileID::try_new(4, CanonicalTileID::new(3, 1, 2)).unwrap(),
                     source_id: "tiles".into(),
                 }),
             ),
@@ -399,11 +433,19 @@ mod tests {
                 // SAFETY: the member that the payload type names.
                 let change = unsafe { camera.payload.camera_change };
                 assert_eq!(
-                    (change.mode, change.source, change.parts),
+                    (
+                        change.mode,
+                        change.source,
+                        change.parts,
+                        change.gesture_in_progress,
+                        change.transition_in_progress
+                    ),
                     (
                         MLN_CAMERA_CHANGE_MODE_ANIMATED,
                         MLN_CAMERA_CHANGE_SOURCE_GESTURE,
-                        MLN_CAMERA_CHANGE_PART_PAN | MLN_CAMERA_CHANGE_PART_BEARING
+                        MLN_CAMERA_CHANGE_PART_PAN | MLN_CAMERA_CHANGE_PART_BEARING,
+                        true,
+                        true
                     )
                 );
                 assert_eq!(text(camera.message), (String::new(), true));
@@ -412,7 +454,7 @@ mod tests {
                 // SAFETY: as above.
                 let action = unsafe { tile.payload.tile_action };
                 assert_eq!(text(action.source_id).0, "tiles");
-                assert_eq!((action.tile_id.overscaled_z, action.tile_id.wrap, action.tile_id.canonical_y), (4, -1, 2));
+                assert_eq!((action.tile_id.overscaled_z, action.tile_id.canonical_y), (4, 2));
 
                 assert_eq!(glyphs.type_, MLN_RUNTIME_EVENT_MAP_GLYPHS_ERROR);
                 assert_eq!(text(glyphs.message), ("no glyphs".to_owned(), true));
@@ -437,8 +479,40 @@ mod tests {
     }
 
     #[test]
+    fn a_momentum_notch_carries_the_feedback_kind_and_axis_value() {
+        let notch = mln_engine::camera::CameraNotch {
+            axis: CameraAxis::Pitch,
+            value: 30.0,
+            kind: 4,
+            source: NotchSource::Momentum,
+        };
+        let events = [event(
+            EventSource::Map { id: MapId(3), generation: 9 },
+            RuntimeEventKind::Map(MapEvent::CameraNotch(notch)),
+        )];
+        let batch = EventBatch::new(&events, 100, |id| id.0);
+        batch.lend(|view| {
+            // SAFETY: the batch lends the single event above.
+            let event = unsafe { &*view.events };
+            assert_eq!(event.payload_type, MLN_RUNTIME_EVENT_PAYLOAD_CAMERA_NOTCH);
+            // SAFETY: the tag selects the camera notch.
+            let n = unsafe { event.payload.camera_notch };
+            assert_eq!(
+                (n.axis, n.value, n.kind, n.source),
+                (MLN_CAMERA_AXIS_PITCH, 30.0, 4, MLN_CAMERA_NOTCH_SOURCE_MOMENTUM)
+            );
+        });
+    }
+
+    // The running counts arrive whole past what an `i32` holds.
+    #[test]
     fn frame_stats_arrive_in_milliseconds() {
-        let stats = RenderingStats { encoding_time: 0.5, num_frames: 3, ..RenderingStats::default() };
+        let stats = RenderingStats {
+            encoding_time: 0.5,
+            num_frames: 3_000_000_000,
+            total_draw_calls: 5_000_000_000,
+            ..RenderingStats::default()
+        };
         let status = RenderFrameStatus {
             mode: RenderMode::Full,
             needs_repaint: true,
@@ -455,7 +529,8 @@ mod tests {
             assert_eq!(event.type_, MLN_RUNTIME_EVENT_MAP_RENDER_FRAME_FINISHED);
             // SAFETY: the member that the payload type names.
             let frame = unsafe { event.payload.render_frame };
-            assert_eq!((frame.mode, frame.needs_repaint, frame.stats.frame_count), (MLN_RENDER_MODE_FULL, true, 3));
+            assert_eq!((frame.mode, frame.needs_repaint), (MLN_RENDER_MODE_FULL, true));
+            assert_eq!((frame.stats.frame_count, frame.stats.total_draw_call_count), (3_000_000_000, 5_000_000_000));
             assert_eq!(frame.stats.encoding_time_ms, 500.0);
         });
     }

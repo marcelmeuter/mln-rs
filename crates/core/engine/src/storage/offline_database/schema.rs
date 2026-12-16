@@ -12,7 +12,9 @@ use crate::storage::offline_schema::OFFLINE_DATABASE_SCHEMA;
 
 impl OfflineDatabase {
     pub(super) fn initialize(&mut self) -> DbResult<()> {
-        assert!(self.db.is_none());
+        if self.db.is_some() {
+            return Ok(());
+        }
 
         let flags = if self.read_only {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI

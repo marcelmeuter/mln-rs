@@ -32,7 +32,6 @@ use mln_gfx::types::TextureChannelDataType;
 use mln_gfx::{Rgba, Size};
 use mln_style::Style;
 use mln_style::collections::VecMap;
-use mln_style::hash::HashMap;
 
 use crate::draw::context::Context;
 use crate::draw::resources::{GpuTexture, Resources};
@@ -130,9 +129,13 @@ pub(crate) struct Routing {
 }
 
 impl Routing {
-    /// What `routers` route of `style`, whose layers are at their index in
-    /// `indexes`.
-    pub(crate) fn of(routers: &[Arc<dyn Router>], style: &Style, indexes: &HashMap<String, usize>) -> Routing {
+    /// What `routers` route of `style`, mapping each style layer index to its
+    /// render layer index through `render_index`.
+    pub(crate) fn of(
+        routers: &[Arc<dyn Router>],
+        style: &Style,
+        render_index: impl Fn(usize) -> Option<usize>,
+    ) -> Routing {
         let mut routes = Routes::default();
         for router in routers {
             router.route(style, &mut routes);
@@ -144,9 +147,10 @@ impl Routing {
         // In the style's order, which is the render layers'.
         let routes = style
             .layers()
-            .filter_map(|layer| {
+            .enumerate()
+            .filter_map(|(style_index, layer)| {
                 let to = routes.get(layer.id())?;
-                Some((*indexes.get(layer.id())?, target(to)))
+                Some((render_index(style_index)?, target(to)))
             })
             .collect();
         Routing { targets, routes }
@@ -544,7 +548,7 @@ mod tests {
     use super::*;
 
     fn context() -> Context {
-        Context::new(*crate::tests::fake_gpu::FakeGpu::default().caps(), 1.0)
+        Context::new(*crate::tests::fake_gpu::FakeGpu::default().caps())
     }
 
     /// Shared targets of `names`, as a frame begins them.
@@ -665,7 +669,7 @@ mod tests {
     #[test]
     fn mixed_scale_targets_cache_depth_stencils_per_size_and_prune_stale_sizes() {
         let mut gpu = crate::tests::fake_gpu::FakeGpu::default();
-        let mut context = Context::new(*gpu.caps(), 1.0);
+        let mut context = Context::new(*gpu.caps());
         let mut shared = SharedTargets::default();
         let routing = Routing {
             targets: vec![

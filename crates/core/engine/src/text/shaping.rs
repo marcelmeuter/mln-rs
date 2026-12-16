@@ -16,11 +16,12 @@ use crate::text::atlas::{ImagePosition, ImagePositions};
 use crate::text::bidi;
 use crate::text::constants::ONE_EM;
 use crate::text::glyph::{
-    Bounds, Glyph, GlyphFont, GlyphID, GlyphMetrics, GlyphPositions, PositionedGlyph, PositionedLine, Shaping, pbf_code,
+    Bounds, Glyph, GlyphFont, GlyphID, GlyphMetrics, GlyphPositions, PositionedContent, PositionedGlyph,
+    PositionedLine, Shaping, pbf_code,
 };
 use crate::text::line_breaks::determine_line_breaks;
-use crate::text::shaper::GlyphAdjust;
-use crate::text::tagged_string::{SectionIndex, SectionOptions, StyledText, TaggedString};
+use crate::text::shaper::{GlyphAdjust, ShapeDirection};
+use crate::text::tagged_string::{Section, SectionIndex, StyledText, TaggedString};
 
 /// How [`shape_text`] lays out a label.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -216,17 +217,17 @@ impl PositionedIcon {
 struct Line<'a> {
     text: &'a [char],
     styles: &'a [SectionIndex],
-    sections: &'a [SectionOptions],
+    sections: &'a [Section],
 }
 
 /// A character of a [`Line`].
 struct LineChar<'a> {
     c: char,
     section_index: usize,
-    section: &'a SectionOptions,
+    section: &'a Section,
     /// The glyph that draws it: its glyph PBF glyph, or its glyph of a
-    /// section that a font face shaped. `None` for a character beyond the
-    /// BMP, or past the glyphs of its shaping.
+    /// section that a font face shaped. `None` for an image, a character
+    /// beyond the BMP, or past the glyphs of its shaping.
     glyph: Option<GlyphID>,
     /// Where a font face's shaping places the glyph.
     adjust: Option<GlyphAdjust>,
@@ -238,7 +239,7 @@ fn is_trim_whitespace(c: char) -> bool {
 }
 
 impl<'a> Line<'a> {
-    fn new(text: &'a StyledText, sections: &'a [SectionOptions]) -> Self {
+    fn new(text: &'a StyledText, sections: &'a [Section]) -> Self {
         Line { text: &text.text, styles: &text.styles, sections }
     }
 
@@ -250,7 +251,7 @@ impl<'a> Line<'a> {
         self.text.is_empty()
     }
 
-    fn section(&self, index: usize) -> &'a SectionOptions {
+    fn section(&self, index: usize) -> &'a Section {
         &self.sections[usize::from(self.styles[index])]
     }
 
@@ -261,7 +262,7 @@ impl<'a> Line<'a> {
     /// The line without leading and trailing whitespace, but for that of
     /// sections drawn from font files.
     fn trimmed(self) -> Self {
-        let keep = |i: usize| !is_trim_whitespace(self.text[i]) || self.section(i).font != GlyphFont::FontPBF;
+        let keep = |i: usize| !is_trim_whitespace(self.text[i]) || self.section(i).is_font_text();
         let Some(start) = (0..self.len()).find(|&i| keep(i)) else {
             return self.slice(0..0);
         };
@@ -271,7 +272,7 @@ impl<'a> Line<'a> {
 
     /// The largest scale of a section of the line's characters.
     fn max_scale(&self) -> f32 {
-        self.styles.iter().map(|&style| self.sections[usize::from(style)].scale).fold(0.0, f32::max)
+        self.styles.iter().map(|&style| self.sections[usize::from(style)].scale()).fold(0.0, f32::max)
     }
 
     fn chars(self) -> impl Iterator<Item = LineChar<'a>> {
@@ -284,12 +285,13 @@ impl<'a> Line<'a> {
             }
             let section = &self.sections[section_index];
             let c = self.text[i];
-            let (glyph, adjust) = match &section.shaped {
-                Some(shaped) => {
+            let (glyph, adjust) = match section {
+                Section::Shaped { shaped, .. } => {
                     let offset = i - section_start;
                     (shaped.glyphs.get(offset).copied(), shaped.adjusts.get(offset).copied())
                 }
-                None => (GlyphID::from_char(c), None),
+                Section::Text(_) => (GlyphID::from_char(c), None),
+                Section::Image { .. } => (None, None),
             };
             LineChar { c, section_index, section, glyph, adjust }
         })
@@ -305,21 +307,18 @@ pub(crate) fn glyph_advances<'a>(
     images: &'a ImagePositions,
     text_size: f32,
 ) -> impl Iterator<Item = f32> + 'a {
-    Line::new(text.styled_text(), text.sections()).chars().map(move |c| {
-        let section = c.section;
-        if section.shaped.is_some() {
+    Line::new(text.styled_text(), text.sections()).chars().map(move |c| match c.section {
+        Section::Shaped { options, .. } => {
             // A glyph without an advance takes no spacing either.
             let advance = c.adjust.map_or(0.0, |adjust| adjust.advance);
-            return if advance > 0.01 { advance * section.scale + spacing } else { 0.0 };
+            if advance > 0.01 { advance * options.scale + spacing } else { 0.0 }
         }
-        match &section.image_id {
-            None => match c.glyph.and_then(|glyph| glyphs.get(&section.font_stack_hash)?.get(&glyph)) {
-                Some(Some(glyph)) => glyph.metrics.advance as f32 * section.scale + spacing,
-                _ => 0.0,
-            },
-            Some(image_id) => images
-                .get(image_id)
-                .map_or(0.0, |image| image.display_size()[0] * section.scale * ONE_EM / text_size + spacing),
+        Section::Text(options) => match c.glyph.and_then(|glyph| glyphs.get(&options.font_stack_hash)?.get(&glyph)) {
+            Some(Some(glyph)) => glyph.metrics.advance as f32 * options.scale + spacing,
+            _ => 0.0,
+        },
+        Section::Image { id, .. } => {
+            images.get(id).map_or(0.0, |image| image.display_size()[0] * ONE_EM / text_size + spacing)
         }
     })
 }
@@ -339,7 +338,9 @@ impl LineContentSize {
         let image_scale = ONE_EM / text_size;
         let (mut max_width, mut max_height) = (0.0_f32, 0.0_f32);
         for i in 0..line.len() {
-            if let Some(image) = line.section(i).image_id.as_ref().and_then(|id| images.get(id)) {
+            if let Section::Image { id, .. } = line.section(i)
+                && let Some(image) = images.get(id)
+            {
                 let [width, height] = image.display_size();
                 max_width = max_width.max(width);
                 max_height = max_height.max(height);
@@ -448,11 +449,8 @@ fn upright_runs(text: &[char], is_text: &impl Fn(usize) -> bool, fixed: impl Fn(
 /// PBFs that [`upright_characters`] picks. Images and the other sections
 /// drawn from font files delimit runs.
 fn upright_line_characters(line: Line<'_>) -> Vec<bool> {
-    let is_text = |i: usize| {
-        let section = line.section(i);
-        section.font == GlyphFont::FontPBF && section.image_id.is_none()
-    };
-    upright_runs(line.text, &is_text, |i| line.section(i).upright)
+    let is_text = |i: usize| line.section(i).is_pbf_text();
+    upright_runs(line.text, &is_text, |i| line.section(i).is_upright())
 }
 
 /// Moves a line's glyphs left by `justify` of its width.
@@ -489,7 +487,7 @@ impl LineShaper<'_> {
     fn shape_line(&self, line: Line<'_>, y: f32, max_scale: f32) -> ShapedLine {
         let options = self.options;
         let spacing = options.spacing;
-        let content = LineContentSize::new(line, self.images, options.text_size_at_bucket_zoom, max_scale);
+        let content_size = LineContentSize::new(line, self.images, options.text_size_at_bucket_zoom, max_scale);
         let vertical_text = options.writing_mode == TextWritingModeType::Vertical;
         let upright = (vertical_text && !options.allow_vertical_placement).then(|| upright_line_characters(line));
 
@@ -497,38 +495,39 @@ impl LineShaper<'_> {
         let mut x = 0.0;
         let mut image_overflow = 0.0_f32;
         for (i, c) in line.chars().enumerate() {
-            let Some(mut glyph) = c.glyph else { continue };
-            let section = c.section;
-            let vertical = match &upright {
-                Some(upright) => upright[i],
-                // Horizontal text, or vertical text where the layer allows
-                // vertical placement.
-                None => {
-                    vertical_text
-                        && (section.upright
-                            || glyph.font == GlyphFont::FontPBF
-                                && !i18n::is_whitespace(c.c)
-                                && !i18n::is_char_in_complex_shaping_script(c.c))
-                }
-            };
-            // Punctuation that stands upright among upright characters takes
-            // its vertical form.
-            if upright.is_some()
-                && vertical
-                && !i18n::has_upright_vertical_orientation(c.c)
-                && let Some(form) = i18n::verticalize_punctuation(c.c).and_then(pbf_code)
-            {
-                glyph = GlyphID::with_type(form, section.font);
-            }
+            let (content, vertical, rect, metrics, scale, baseline_offset, advance, vertical_advance, offset);
+            match c.section {
+                Section::Text(section) | Section::Shaped { options: section, .. } => {
+                    let Some(mut glyph) = c.glyph else { continue };
+                    let shaped_upright = c.section.is_upright();
+                    vertical = match &upright {
+                        Some(upright) => upright[i],
+                        // Horizontal text, or vertical text where the layer
+                        // allows vertical placement.
+                        None => {
+                            vertical_text
+                                && (shaped_upright
+                                    || glyph.font == GlyphFont::FontPBF
+                                        && !i18n::is_whitespace(c.c)
+                                        && !i18n::is_char_in_complex_shaping_script(c.c))
+                        }
+                    };
+                    // Punctuation that stands upright among upright characters
+                    // takes its vertical form.
+                    if upright.is_some()
+                        && vertical
+                        && !i18n::has_upright_vertical_orientation(c.c)
+                        && let Some(form) = i18n::verticalize_punctuation(c.c).and_then(pbf_code)
+                    {
+                        glyph = GlyphID::with_type(form, section.font);
+                    }
 
-            let (rect, metrics, scale, baseline_offset, advance, vertical_advance, offset);
-            match &section.image_id {
-                None => {
                     let Some(Some(position)) =
                         self.glyphs.get(&section.font_stack_hash).and_then(|glyphs| glyphs.get(&glyph))
                     else {
                         continue;
                     };
+                    content = PositionedContent::Glyph(glyph);
                     rect = position.rect;
                     metrics = position.metrics;
                     scale = section.scale;
@@ -546,14 +545,15 @@ impl LineShaper<'_> {
                         glyph_offset.x -= spacing;
                     }
                     offset = glyph_offset;
-                    baseline_offset = content.baseline_offset(scale * ONE_EM, vertical, section.vertical_align);
+                    baseline_offset = content_size.baseline_offset(scale * ONE_EM, vertical, section.vertical_align);
                     // A glyph shaped top to bottom advances by its shaping.
-                    vertical_advance = if section.upright { advance } else { ONE_EM };
+                    vertical_advance = if shaped_upright { advance } else { ONE_EM };
                 }
-                Some(image_id) => {
-                    let Some(image) = self.images.get(image_id) else {
+                Section::Image { id, vertical_align } => {
+                    let Some(image) = self.images.get(id) else {
                         continue;
                     };
+                    vertical = vertical_text && options.allow_vertical_placement;
                     let [width, height] = image.display_size();
                     // An image narrower than its padding has no size.
                     let (pixel_width, pixel_height) = (width as u32, height as u32);
@@ -565,9 +565,10 @@ impl LineShaper<'_> {
                         advance: if vertical { pixel_height } else { pixel_width },
                         is_double_resolution: false,
                     };
+                    content = PositionedContent::Image(id.clone());
                     rect = image.padded_rect;
-                    scale = section.scale * ONE_EM / options.text_size_at_bucket_zoom;
-                    baseline_offset = content.baseline_offset(height * scale, vertical, section.vertical_align);
+                    scale = ONE_EM / options.text_size_at_bucket_zoom;
+                    baseline_offset = content_size.baseline_offset(height * scale, vertical, *vertical_align);
                     advance = metrics.advance as f32;
                     vertical_advance = advance;
                     offset = Vec2::ZERO;
@@ -580,14 +581,13 @@ impl LineShaper<'_> {
 
             let position = if vertical { Vec2::ZERO } else { offset } + Vec2::new(x, y + baseline_offset);
             glyphs.push(PositionedGlyph {
-                glyph,
+                content,
                 x: position.x,
                 y: position.y,
                 vertical,
                 scale,
                 rect,
                 metrics,
-                image_id: section.image_id.clone(),
                 section_index: c.section_index,
             });
             if vertical {
@@ -605,7 +605,7 @@ impl LineShaper<'_> {
 /// Places the glyphs of `lines` and aligns them on the anchor.
 fn shape_lines(
     lines: &[StyledText],
-    sections: &[SectionOptions],
+    sections: &[Section],
     options: &ShapingOptions,
     glyphs: &GlyphPositions,
     images: &ImagePositions,
@@ -655,7 +655,7 @@ fn shape_lines(
         glyph.x += shift.x;
         glyph.y += shift.y;
         verticalizable |= glyph.vertical;
-        icons_in_text |= glyph.image_id.is_some();
+        icons_in_text |= matches!(glyph.content, PositionedContent::Image(_));
     }
 
     let [x, y] = options.offset;
@@ -673,21 +673,21 @@ fn shape_lines(
 /// and the ends of paragraphs, in visual order. The bidi analysis covers the
 /// whole text, and sees each shaped section as characters of the section's
 /// direction, which it moves as a block without reversing them again.
-fn reorder_shaped_lines(text: &StyledText, sections: &[SectionOptions], line_breaks: VecSet<usize>) -> Vec<StyledText> {
+fn reorder_shaped_lines(text: &StyledText, sections: &[Section], line_breaks: VecSet<usize>) -> Vec<StyledText> {
     let bidi_text: Vec<char> = text
         .text
         .iter()
         .zip(&text.styles)
         .map(|(&c, &style)| {
             let section = &sections[usize::from(style)];
-            match (section.font, section.rtl) {
-                (GlyphFont::FontPBF, _) => c,
-                (_, true) => '\u{05D0}',
-                (_, false) => 'a',
+            match section {
+                _ if !section.is_font_text() => c,
+                Section::Shaped { direction: ShapeDirection::RightToLeft, .. } => '\u{05D0}',
+                _ => 'a',
             }
         })
         .collect();
-    let block_styles: Vec<bool> = sections.iter().map(|section| section.font != GlyphFont::FontPBF).collect();
+    let block_styles: Vec<bool> = sections.iter().map(Section::is_font_text).collect();
     bidi::reorder_styled_lines_with_blocks(text, line_breaks, &bidi_text, &block_styles)
 }
 
@@ -706,7 +706,7 @@ fn break_lines(
         || determine_line_breaks(text, options.spacing, options.max_width, glyphs, images, options.text_size);
     match text.sections() {
         // Text that one font face shaped stays on one line.
-        [section] if section.font != GlyphFont::FontPBF => vec![styled.clone()],
+        [section] if section.is_font_text() => vec![styled.clone()],
         [_] => bidi::reorder_lines(&styled.text, line_breaks())
             .into_iter()
             .map(|text| StyledText { styles: vec![0; text.len()], text })
@@ -732,6 +732,7 @@ pub fn shape_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text::tagged_string::SectionOptions;
 
     fn trimmed(text: &TaggedString) -> String {
         Line::new(text.styled_text(), text.sections()).trimmed().text.iter().collect()

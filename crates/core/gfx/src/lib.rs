@@ -33,6 +33,8 @@ pub mod frame;
 pub mod gfx_types;
 pub mod gpu;
 pub mod offscreen_target;
+#[cfg(not(target_family = "wasm"))]
+pub mod prepared;
 pub mod projection_variant;
 pub mod renderer_backend;
 pub mod rendering_stats;
@@ -45,6 +47,7 @@ pub mod types;
 pub mod util_hash;
 pub mod window;
 
+pub use backend::PowerPreference;
 pub use color_mode::{ColorMode, Rgba};
 /// The `tracing` targets of this crate's events (see the crate docs).
 mod log_target {

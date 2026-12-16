@@ -17,7 +17,7 @@ use crate::storage::response::{Caching, Response};
 impl OfflineDatabase {
     /// Makes the region's copies stale, so maps revalidate them when they
     /// next use them and its next download refreshes them. See `invalidate`.
-    pub fn invalidate_region(&mut self, region_id: i64) -> DbResult<()> {
+    pub(crate) fn invalidate_region(&mut self, region_id: i64) -> DbResult<()> {
         let result = self.invalidate(
             "id IN (SELECT tile_id FROM region_tiles WHERE region_id = ?1)",
             "id IN (SELECT resource_id FROM region_resources WHERE region_id = ?1)",
@@ -72,7 +72,7 @@ impl OfflineDatabase {
     }
 
     /// Creates a region without resources.
-    pub fn create_region(
+    pub(crate) fn create_region(
         &mut self,
         definition: &OfflineRegionDefinition,
         metadata: &OfflineRegionMetadata,
@@ -150,6 +150,9 @@ impl OfflineDatabase {
                 exec(this.db()?, MERGE_SIDELOADED_DATABASE_SQL)?;
                 Ok(())
             })?;
+            // The merged regions hold whichever of their rows the ambient
+            // cache had.
+            self.current_ambient_cache_size = None;
 
             let sql = "SELECT DISTINCT r.id, r.definition, r.description FROM side.regions sr \
                        JOIN regions r ON sr.definition = r.definition AND sr.description IS r.description \
@@ -177,11 +180,16 @@ impl OfflineDatabase {
         let result = (|| -> DbResult<OfflineRegionMetadata> {
             self.check_flags()?;
 
-            self.execute(
+            let changed = self.execute(
                 "UPDATE regions SET description = ?1 \
                  WHERE id = ?2",
                 params![metadata_blob(metadata), region_id],
             )?;
+            // Another connection can delete the region after its caller
+            // looked it up.
+            if changed == 0 {
+                return Err(DatabaseError::RegionNotFound(region_id));
+            }
 
             Ok(metadata.clone())
         })();
@@ -202,7 +210,7 @@ impl OfflineDatabase {
             self.ambient_cache_size()?;
 
             let stats = DatabaseSizeChangeStats::new(self)?;
-            self.evict(0, &stats, false)?;
+            self.evict(None, &stats)?;
             if self.autopack {
                 self.vacuum()?;
             }
@@ -219,8 +227,7 @@ impl OfflineDatabase {
         self.report(result, "read region resource").ok().flatten()
     }
 
-    /// The stored size and caching rules of the copy of `resource`; `None`
-    /// without one, or for a copy without data.
+    /// The stored size and caching rules of a saved response, including one with no body.
     pub(crate) fn check_region_resource(&mut self, resource: &Resource) -> Option<(u64, Caching)> {
         let result = self.has_internal(resource);
         self.report(result, "query region resource").ok().flatten()
@@ -296,13 +303,45 @@ impl OfflineDatabase {
     ) -> DbResult<u64> {
         self.check_flags()?;
 
-        let mut size = self.put_internal(resource, response, false)?.1;
-        if response.not_modified {
+        let (inserted, mut size) = self.put_internal(resource, response, false)?;
+        if response.is_not_modified() {
             // A 304 keeps the stored data, so report the size it takes up.
             size = self.has_internal(resource)?.map_or(0, |(stored, _)| stored);
         }
+        // A row that the put added was never the ambient cache's.
+        if !inserted {
+            self.take_from_ambient_cache(resource)?;
+        }
         self.mark_used(region_id, resource)?;
         Ok(size)
+    }
+
+    /// Forgets the ambient cache's tracked size if `resource` is one of its
+    /// copies, for a region that is about to hold the copy: the next write
+    /// to the ambient cache then reads the size of what is left of it.
+    fn take_from_ambient_cache(&mut self, resource: &Resource) -> DbResult<()> {
+        if self.current_ambient_cache_size.is_none() {
+            return Ok(());
+        }
+        let ambient = match Stored::of(resource) {
+            Stored::Tile(t) => self.query_row(
+                "SELECT 1 FROM tiles \
+                 WHERE url_template = ? AND pixel_ratio = ? AND x = ? AND y = ? AND z = ? \
+                 AND NOT EXISTS (SELECT 1 FROM region_tiles WHERE tile_id = tiles.id)",
+                params![t.template, t.pixel_ratio, t.x, t.y, t.z],
+                |_| Ok(()),
+            )?,
+            Stored::Resource { url, .. } => self.query_row(
+                "SELECT 1 FROM resources \
+                 WHERE url = ? AND NOT EXISTS (SELECT 1 FROM region_resources WHERE resource_id = resources.id)",
+                params![url],
+                |_| Ok(()),
+            )?,
+        };
+        if ambient.is_some() {
+            self.current_ambient_cache_size = None;
+        }
+        Ok(())
     }
 
     /// Adds `resource`, which the database holds, to the region.
@@ -312,7 +351,7 @@ impl OfflineDatabase {
             Stored::Tile(t) => self.execute(
                 "INSERT OR IGNORE INTO region_tiles (region_id, tile_id) SELECT ?, id FROM tiles \
                  WHERE url_template = ? AND pixel_ratio = ? AND x = ? AND y = ? AND z = ?",
-                params![region_id, t.url_template, t.pixel_ratio, t.x, t.y, t.z],
+                params![region_id, t.template, t.pixel_ratio, t.x, t.y, t.z],
             )?,
             Stored::Resource { url, .. } => self.execute(
                 "INSERT OR IGNORE INTO region_resources (region_id, resource_id) SELECT ?, id FROM resources \
@@ -330,6 +369,7 @@ impl OfflineDatabase {
             }
             self.with_transaction(Begin::Deferred, |this| {
                 for resource in resources {
+                    this.take_from_ambient_cache(resource)?;
                     this.mark_used(region_id, resource)?;
                 }
                 Ok(())

@@ -21,10 +21,10 @@ path = "src/main.rs"
 bindgen = { version = "0.73.2", default-features = false, features = [
   "runtime",
 ] }
-prettyplease = "0.2.37"
-proc-macro2 = "1.0.107"
-quote = "1.0.47"
-syn = { version = "2.0.119", features = ["full"] }
+prettyplease.workspace = true
+proc-macro2.workspace = true
+quote.workspace = true
+syn.workspace = true
 
 [lints]
 workspace = true

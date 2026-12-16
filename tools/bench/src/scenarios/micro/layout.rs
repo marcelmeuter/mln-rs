@@ -34,6 +34,18 @@ pub(crate) const SCENARIOS: &[Scenario] = &[
         run: fill_dense,
     },
     Scenario {
+        name: "micro/layout/fill-rounded/sparse",
+        kind: Kind::Micro,
+        question: "What does laying out a sparse tile's buildings as fills with rounded corners cost?",
+        run: fill_rounded_sparse,
+    },
+    Scenario {
+        name: "micro/layout/fill-rounded/dense",
+        kind: Kind::Micro,
+        question: "What does laying out a dense tile's buildings as fills with rounded corners cost?",
+        run: fill_rounded_dense,
+    },
+    Scenario {
         name: "micro/layout/line/sparse",
         kind: Kind::Micro,
         question: "What does laying out a sparse tile's line layers cost?",
@@ -56,6 +68,12 @@ pub(crate) const SCENARIOS: &[Scenario] = &[
         kind: Kind::Micro,
         question: "What does laying out a dense tile's extruded buildings cost?",
         run: fill_extrusion_dense,
+    },
+    Scenario {
+        name: "micro/layout/fill-extrusion/roofs",
+        kind: Kind::Micro,
+        question: "What does laying out a dense tile's extruded buildings under roofs of every shape cost?",
+        run: fill_extrusion_roofs,
     },
     Scenario {
         name: "micro/layout/symbol/sparse",
@@ -106,6 +124,17 @@ fn fill_dense(bench: &mut Bench) {
     lay_out(bench, "fill", DENSE);
 }
 
+/// The sparse street tile laid out by a single fill layer over its buildings
+/// with rounded corners ([`rounded_buildings`]).
+fn fill_rounded_sparse(bench: &mut Bench) {
+    run_layout(bench, rounded_buildings, |_| true, SPARSE);
+}
+
+/// [`fill_rounded_sparse`] for the dense tile.
+fn fill_rounded_dense(bench: &mut Bench) {
+    run_layout(bench, rounded_buildings, |_| true, DENSE);
+}
+
 /// The sparse street tile laid out by Liberty's 67 line layers: roads by
 /// class, with casings, dashes and bridges, rails, waterways and borders.
 fn line_sparse(bench: &mut Bench) {
@@ -126,6 +155,14 @@ fn fill_extrusion_sparse(bench: &mut Bench) {
 /// [`fill_extrusion_sparse`] for the dense tile.
 fn fill_extrusion_dense(bench: &mut Bench) {
     lay_out(bench, "fill-extrusion", DENSE);
+}
+
+/// The dense street tile's buildings laid out by a fill-extrusion layer
+/// that gives each a roof ([`roofed_buildings`]): the roofs' meshes, and
+/// the walls that rise to them, where [`fill_extrusion_dense`] lays out
+/// flat ones.
+fn fill_extrusion_roofs(bench: &mut Bench) {
+    run_layout(bench, roofed_buildings, |_| true, DENSE);
 }
 
 /// The sparse street tile laid out by Liberty's 25 symbol layers: the
@@ -181,6 +218,17 @@ fn liberty_with_points(fixtures: &Fixtures) -> Style {
     with_sprite(fixtures, Style::from_json(&registry(), &style.to_string()).expect("the style parses"))
 }
 
+/// The street tiles' sources with one fill layer of buildings whose corners
+/// round 3 m.
+fn rounded_buildings(fixtures: &Fixtures) -> Style {
+    let mut style = fixtures.style_value(Tiles::Street);
+    style["layers"] = json!([{
+        "id": "buildings", "type": "fill", "source": "openmaptiles", "source-layer": "building",
+        "paint": { "fill-color": "#d6c8bc", "fill-rounded-corner-distance": 3 },
+    }]);
+    Style::from_json(&registry(), &style.to_string()).expect("the style parses")
+}
+
 /// Liberty's sources and sprite with two layers over every point of
 /// interest, labels with icons and circles, each ordering its features by
 /// a sort key of their `rank`, as a style ranks them within one layer
@@ -203,6 +251,29 @@ fn ranked_pois(fixtures: &Fixtures) -> Style {
         },
     ]);
     with_sprite(fixtures, Style::from_json(&registry(), &style.to_string()).expect("the style parses"))
+}
+
+/// Liberty's sources with one layer, its buildings extruded as Liberty
+/// extrudes them, under roofs of the ten shapes that aren't flat: each
+/// building's by its height in whole meters, which spreads the shapes over
+/// a tile's buildings, since the tiles don't say what roofs they have.
+fn roofed_buildings(fixtures: &Fixtures) -> Style {
+    let mut style = fixtures.style_value(Tiles::Street);
+    let shapes =
+        ["skillion", "gabled", "hipped", "half_hipped", "pyramidal", "mansard", "gambrel", "saltbox", "round", "dome"];
+    let mut shape = vec![json!("match"), json!(["%", ["round", ["get", "render_height"]], shapes.len()])];
+    shape.extend(shapes.iter().enumerate().skip(1).flat_map(|(i, &name)| [json!(i), json!(name)]));
+    shape.push(json!(shapes[0]));
+    style["layers"] = json!([{
+        "id": "building-3d", "type": "fill-extrusion", "source": "openmaptiles", "source-layer": "building",
+        "layout": { "fill-extrusion-roof-shape": shape },
+        "paint": {
+            "fill-extrusion-height": ["get", "render_height"],
+            "fill-extrusion-base": ["get", "render_min_height"],
+            "fill-extrusion-color": "#d6c8bc",
+        },
+    }]);
+    Style::from_json(&registry(), &style.to_string()).expect("the style parses")
 }
 
 fn lay_out(bench: &mut Bench, layer_type: &str, tile: StreetTile) {

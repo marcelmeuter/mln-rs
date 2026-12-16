@@ -286,10 +286,13 @@ jobs:
         run: |
           mise bootstrap packages apply
           # Apple's paravirtualized Metal GPU in macOS VMs corrupts buffers
-          # suballocated through MoltenVK's placement MTLHeap path. The OpenGL
-          # job also needs Vulkan headers/loader for tools/c-abi-test's CMake
-          # configure step.
+          # suballocated through MoltenVK's placement MTLHeap path, and also
+          # intermittently drops later uploads in a batch when MoltenVK binds
+          # descriptor sets via Metal argument buffers instead of discrete
+          # resource indexes. The OpenGL job also needs Vulkan headers/loader
+          # for tools/c-abi-test's CMake configure step.
           echo "MVK_CONFIG_USE_MTLHEAP=0" >> "$GITHUB_ENV"
+          echo "MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0" >> "$GITHUB_ENV"
 
       - name: Install ANGLE
         if: ${{ runner.os == 'macOS' && matrix.backend == 'gl' }}
@@ -370,9 +373,12 @@ jobs:
           save-rust-cache: ${{ github.ref == 'refs/heads/main' }}
 
       # Named so an infra retry workflow can tell a device boot failure apart
-      # from a build or test failure.
+      # from a build or test failure. A boot takes a few minutes at most, so
+      # its own timeout fails a hung boot here, where that workflow can retry
+      # it, instead of at the job's limit.
       - name: Boot ${{ matrix.device }}
         if: ${{ matrix.device_command != '' }}
+        timeout-minutes: 10
         env:
           DEVICE_COMMAND: ${{ matrix.device_command }}
         run: mise exec -- bash -euo pipefail -c "$DEVICE_COMMAND"
@@ -609,16 +615,45 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  # Publishes the browser demo that `web` built to Cloudflare Pages
-  # (https://mln-rs.pages.dev, or https://pr-<N>.mln-rs.pages.dev on pull
+  # Builds the browser demo for `web-preview` when the plan leaves out `web`,
+  # which otherwise builds it, so that every pull request gets a preview.
+  web-build:
+    name: web-build
+    needs: plan
+    if: >-
+      ${{ github.event.pull_request.state != 'closed' &&
+      !contains(fromJSON(needs.plan.outputs.jobs), 'web') &&
+      fromJSON(needs.plan.outputs.secrets) && (github.event_name ==
+      'pull_request' || github.ref == 'refs/heads/main') }}
+    runs-on: blacksmith-4vcpu-ubuntu-2604
+    timeout-minutes: 30
+    steps:
+      - uses: $/.github/actions/checkout
+
+      - uses: $/.github/actions/setup-ci-deps
+
+      - name: Build the browser demo
+        run: mise run web:build --profile release
+
+      - name: Upload the browser demo build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-dist
+          path: examples/web/dist
+          retention-days: 1
+          if-no-files-found: error
+
+  # Publishes the browser demo that `web` or `web-build` built to Cloudflare
+  # Pages (https://mln-rs.pages.dev, or https://pr-<N>.mln-rs.pages.dev on pull
   # requests). Runs in its own job without checking out PR code so the
   # Cloudflare credentials stay isolated in the `cloudflare-pages` environment.
   web-preview:
     name: web-preview
-    needs: [plan, web]
+    needs: [plan, web, web-build]
     if: >-
-      ${{ github.event.pull_request.state != 'closed' &&
-      fromJSON(needs.plan.outputs.secrets) && (github.event_name ==
+      ${{ !cancelled() && (needs.web.result == 'success' ||
+      needs.web-build.result == 'success') && github.event.pull_request.state !=
+      'closed' && fromJSON(needs.plan.outputs.secrets) && (github.event_name ==
       'pull_request' || github.ref == 'refs/heads/main') }}
     runs-on: blacksmith-2vcpu-ubuntu-2604
     timeout-minutes: 10
@@ -634,6 +669,15 @@ jobs:
         with:
           name: web-dist
           path: dist
+
+      # Vite names every file under assets/ by its content, so a browser may
+      # keep them for good. Cloudflare Pages otherwise has it revalidate each
+      # one on every load, which holds up the map's wasm and tile workers.
+      - name: Let browsers cache the hashed assets
+        run: |
+          printf '%s\n' '/assets/*' \
+            '  Cache-Control: public, max-age=31536000, immutable' \
+            > dist/_headers
 
       - name: Deploy to Cloudflare Pages
         id: deploy
@@ -829,6 +873,7 @@ jobs:
         target,
         prepare-device-tests,
         web,
+        web-build,
         web-preview,
         bench,
         commits,

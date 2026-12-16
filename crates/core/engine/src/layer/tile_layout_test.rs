@@ -9,6 +9,7 @@ use mln_style::collections::{VecMap, VecSet};
 use mln_style::crs::WorldMapping;
 use mln_style::feature::{Feature, Identifier, PropertyMap};
 use mln_style::image::StyleImage;
+use mln_style::layer::dynamic::UrlOrigin;
 use mln_style::size::Size;
 use mln_style::subdivision_granularity::SubdivisionGranularitySetting;
 use mln_style::tile_id::CanonicalTileID;
@@ -53,10 +54,15 @@ fn params() -> LayoutParams {
 static MERCATOR: std::sync::LazyLock<WorldMapping> = std::sync::LazyLock::new(WorldMapping::default);
 
 fn input<'a>(data: &'a TileData, groups: &'a [LayerGroup], available: &'a VecSet<String>) -> LayoutInput<'a> {
+    static EMPTY_TRANSFORMS: std::sync::LazyLock<crate::layer::feature_transform::SourceTransforms> =
+        std::sync::LazyLock::new(crate::layer::feature_transform::SourceTransforms::default);
     LayoutInput {
         id: OverscaledTileID::from_zxy(0, 0, 0),
+        primary_source: SourceKey(1),
         layers: Some(TileLayers::new(data)),
         groups,
+        transforms: &EMPTY_TRANSFORMS,
+        aux_tiles: &[],
         global_state: None,
         font_faces: None,
         glyph_pbfs: true,
@@ -115,12 +121,13 @@ fn build_indexes_the_layouts_that_waited_last() {
 /// The result of a job that lays tile 0/0/0 out with `layers`, `data`, the
 /// `available` images and `resolved`.
 fn run(layers: &[Arc<dyn ErasedEvaluatedLayer>], available: &[&str], resolved: Resolved) -> JobResult {
-    let tile = TileKey { source: SourceKey(1), id: OverscaledTileID::from_zxy(0, 0, 0) };
+    let tile = TileKey { source: SourceKey(1), id: crate::tile::DataTileID::from_zxy(0, 0, 0) };
     let key = DataKey { source: SourceKey(1), tile: CanonicalTileID::new(0, 0, 0), load: 1 };
     let job = LayoutJob {
         style: crate::tests::style(layers),
         available_images: Arc::new(available.iter().map(|id| (*id).to_owned()).collect()),
         data: DataInput::Full { key, data: Some(data()) },
+        aux_tiles: Vec::new(),
         params: params(),
         resolved: Arc::new(resolved),
     };
@@ -174,11 +181,22 @@ fn dependencies_are_satisfied_once_each_is_answered() {
     let stack = vec!["Test".to_owned()];
     let a = GlyphID::from(u16::from(b'a'));
     let text = vec!['a'];
-    let style_key = crate::layer::layer_resource::LayoutResourceKey::new("test:models", 0, "file:///a.bin", false);
-    // Remote URLs share one key regardless of `from_tile_data` so URL-only lookup works.
+    let style_key =
+        crate::layer::layer_resource::LayoutResourceKey::new("test:models", 0, "file:///a.bin", UrlOrigin::Style);
+    // Remote URLs share one key regardless of `UrlOrigin` so URL-only lookup works.
     assert_eq!(
-        crate::layer::layer_resource::LayoutResourceKey::new("test:models", 0, "https://example.com/a.glb", false),
-        crate::layer::layer_resource::LayoutResourceKey::new("test:models", 0, "https://example.com/a.glb", true),
+        crate::layer::layer_resource::LayoutResourceKey::new(
+            "test:models",
+            0,
+            "https://example.com/a.glb",
+            UrlOrigin::Style
+        ),
+        crate::layer::layer_resource::LayoutResourceKey::new(
+            "test:models",
+            0,
+            "https://example.com/a.glb",
+            UrlOrigin::TileData
+        ),
     );
     let dependencies = Dependencies {
         glyphs: GlyphDependencies {

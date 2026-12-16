@@ -3,7 +3,8 @@
   "metadata": {
     "test": {
       "width": 128,
-      "height": 128
+      "height": 128,
+      "description": "In the built-in identity projection, whose units count as meters on a plane, the puck stands over the red circle where the projection places its position, and its accuracy ring spans 1.5 of those meters."
     }
   },
   "center": [20, 20],
@@ -42,7 +43,7 @@
       "type": "org.maplibre.location-puck",
       "paint": {
         "puck-position": [22.5, 22.5],
-        "puck-accuracy-radius": 150000,
+        "puck-accuracy-radius": 1.5,
         "puck-accuracy-border-width": 2
       }
     }

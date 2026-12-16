@@ -1,13 +1,15 @@
 // A stub answers each request with the answer for its resource: the one
 // for every kind if it has one, else the one for the resource's kind at the
 // time it answers, so that an answer replaced while a request waits (as
-// after an error response) answers the retry.
+// after an error response) answers the retry. It records every request and
+// cancellation, and holds the requests that it doesn't answer yet for the
+// test to take, answer, or answer again.
 
 use std::sync::{Arc, Weak};
 
 use mln_style::collections::VecMap;
 use mln_style::hash::HashMap;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 use crate::exec::queue::Queue;
 use crate::storage::file_source::FileSource;
@@ -20,9 +22,11 @@ pub enum ResponseType {
     /// Requests wait for a [`poll`](StubFileSource::poll), which the waker
     /// asks for.
     Asynchronous,
-    /// Requests are answered inside `load`.
+    /// Requests are answered inside `load`, and those whose answer is
+    /// `None` are held.
     Synchronous,
-    /// Requests wait for `respond_to_all`.
+    /// Requests are held: they wait for `respond_to_all`, or for the test to
+    /// take or answer them.
     Manual,
 }
 
@@ -43,6 +47,11 @@ struct Pending {
 struct State {
     pending: VecMap<u64, Pending>,
     next_id: u64,
+    /// Every resource requested, in order.
+    requests: Vec<Resource>,
+    /// The requests that [`StubFileSource::respond_held`] answered, which
+    /// [`StubFileSource::respond_again`] may answer again.
+    answered: Vec<(Resource, Responder)>,
     responders: HashMap<Kind, Answer>,
     /// The answer for every kind; by default the per-kind ones.
     response: Option<Answer>,
@@ -56,6 +65,11 @@ struct State {
 pub struct StubFileSource {
     kind: ResponseType,
     state: Mutex<State>,
+    /// Notified when a request is held.
+    held: Condvar,
+    /// The resources of the requests that their requesters cancelled, in
+    /// order.
+    cancelled: Arc<Mutex<Vec<Resource>>>,
 }
 
 #[expect(clippy::panic, reason = "test-only stub file source fails the test on unexpected requests")]
@@ -66,7 +80,7 @@ fn unexpected(resource: &Resource) -> Option<Response> {
 impl StubFileSource {
     #[must_use]
     pub fn new(kind: ResponseType) -> Self {
-        StubFileSource { kind, state: Mutex::default() }
+        StubFileSource { kind, state: Mutex::default(), held: Condvar::new(), cancelled: Arc::default() }
     }
 
     /// A stub whose asynchronous requests wait for polls that run in the
@@ -158,7 +172,7 @@ impl StubFileSource {
             }
             if let Some(res) = self.answer(answer.as_ref(), &resource) {
                 // A request that failed is retried at the next poll.
-                if res.error.is_none() {
+                if !res.is_error() {
                     self.state.lock().pending.remove(&id);
                 }
                 responder.send(res);
@@ -182,6 +196,110 @@ impl StubFileSource {
         }
     }
 
+    /// Every resource requested so far, in order.
+    pub fn requests(&self) -> Vec<Resource> {
+        self.state.lock().requests.clone()
+    }
+
+    /// The resources of the requests that their requesters cancelled so far,
+    /// in order.
+    pub fn cancelled(&self) -> Vec<Resource> {
+        self.cancelled.lock().clone()
+    }
+
+    /// The resources of the held requests that their requesters haven't
+    /// cancelled, oldest first.
+    pub fn held(&self) -> Vec<Resource> {
+        let mut state = self.state.lock();
+        state.pending.retain(|_, pending| !pending.responder.is_cancelled());
+        state.pending.values().map(|pending| pending.resource.clone()).collect()
+    }
+
+    /// Takes the oldest held request that `predicate` accepts, for the test
+    /// to answer.
+    pub fn take_first(&self, predicate: impl Fn(&Resource) -> bool) -> Option<(Resource, Responder)> {
+        let mut state = self.state.lock();
+        state.pending.retain(|_, pending| !pending.responder.is_cancelled());
+        let id = state.pending.iter().find(|(_, pending)| predicate(&pending.resource)).map(|(id, _)| *id)?;
+        state.pending.remove(&id).map(|pending| (pending.resource, pending.responder))
+    }
+
+    /// Takes the newest held request.
+    pub fn take_newest(&self) -> Option<(Resource, Responder)> {
+        let mut state = self.state.lock();
+        state.pending.retain(|_, pending| !pending.responder.is_cancelled());
+        let id = state.pending.keys().next_back().copied()?;
+        state.pending.remove(&id).map(|pending| (pending.resource, pending.responder))
+    }
+
+    /// Takes every held request, oldest first.
+    pub fn take_held(&self) -> Vec<(Resource, Responder)> {
+        let mut state = self.state.lock();
+        std::mem::take(&mut state.pending)
+            .into_iter()
+            .map(|(_, pending)| (pending.resource, pending.responder))
+            .collect()
+    }
+
+    /// Waits until a request is held, and takes the oldest.
+    pub fn wait_for_held(&self) -> (Resource, Responder) {
+        let mut state = self.state.lock();
+        loop {
+            state.pending.retain(|_, pending| !pending.responder.is_cancelled());
+            if let Some(id) = state.pending.keys().next().copied()
+                && let Some(pending) = state.pending.remove(&id)
+            {
+                return (pending.resource, pending.responder);
+            }
+            self.held.wait(&mut state);
+        }
+    }
+
+    /// Answers each held request that `answer` has a response for, which
+    /// [`respond_again`](Self::respond_again) may answer again; the others
+    /// stay held.
+    pub fn respond_held(&self, mut answer: impl FnMut(&Resource) -> Option<Response>) {
+        let pending = std::mem::take(&mut self.state.lock().pending);
+        for (_, pending) in pending {
+            if pending.responder.is_cancelled() {
+                continue;
+            }
+            match answer(&pending.resource) {
+                Some(response) => {
+                    pending.responder.send(response);
+                    self.state.lock().answered.push((pending.resource, pending.responder));
+                }
+                None => self.hold(pending.resource, pending.answer, pending.responder),
+            }
+        }
+    }
+
+    /// Answers again each request that [`respond_held`](Self::respond_held)
+    /// answered, that its requester still waits on, and that `answer` has a
+    /// response for, as a source answers a request again when its data
+    /// changes.
+    pub fn respond_again(&self, mut answer: impl FnMut(&Resource) -> Option<Response>) {
+        let answered = {
+            let mut state = self.state.lock();
+            state.answered.retain(|(_, responder)| !responder.is_cancelled());
+            state.answered.clone()
+        };
+        for (resource, responder) in answered {
+            if let Some(response) = answer(&resource) {
+                responder.send(response);
+            }
+        }
+    }
+
+    /// Holds a request until a test or a poll answers it.
+    fn hold(&self, resource: Resource, answer: Option<Answer>, responder: Responder) {
+        let mut state = self.state.lock();
+        state.next_id += 1;
+        let id = state.next_id;
+        state.pending.insert(id, Pending { resource, answer, responder });
+        self.held.notify_all();
+    }
+
     fn ask_for_poll(&self) {
         let waker = {
             let mut state = self.state.lock();
@@ -198,19 +316,21 @@ impl StubFileSource {
 
 impl FileSource for StubFileSource {
     fn load(&self, resource: &Resource, responder: Responder) {
-        let (id, answer) = {
+        let cancelled = Arc::clone(&self.cancelled);
+        let cancelled_resource = resource.clone();
+        responder.on_cancel(move || cancelled.lock().push(cancelled_resource));
+        let answer = {
             let mut state = self.state.lock();
-            state.next_id += 1;
-            (state.next_id, state.response.clone())
+            state.requests.push(resource.clone());
+            state.response.clone()
         };
         match self.kind {
-            ResponseType::Synchronous => {
-                if let Some(res) = self.answer(answer.as_ref(), resource) {
-                    responder.send(res);
-                }
-            }
+            ResponseType::Synchronous => match self.answer(answer.as_ref(), resource) {
+                Some(res) => responder.send(res),
+                None => self.hold(resource.clone(), answer, responder),
+            },
             ResponseType::Asynchronous | ResponseType::Manual => {
-                self.state.lock().pending.insert(id, Pending { resource: resource.clone(), answer, responder });
+                self.hold(resource.clone(), answer, responder);
                 if self.kind == ResponseType::Asynchronous {
                     self.ask_for_poll();
                 }

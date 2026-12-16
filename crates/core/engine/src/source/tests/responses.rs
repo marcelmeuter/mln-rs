@@ -6,19 +6,21 @@ use std::sync::Arc;
 use mln_style::geo::LatLng;
 use mln_style::tile_id::CanonicalTileID;
 use mln_style::tileset::PartialTileset;
+use rstest::rstest;
 
 use super::{SourceTest, Tiled, tiles_tileset};
+use crate::camera::ViewProjection;
 use crate::map::MapMode;
 use crate::storage::response::{Reason, ResourceError};
 use crate::storage::stub_file_source::{ResponseType, StubFileSource};
 use crate::storage::{FileSource, Kind, Response};
-use crate::tile::OverscaledTileID;
+use crate::tile::DataTileID;
 use crate::tile_store::contents::Contents;
 use crate::tile_store::store::{StoreEvent, TileStore};
 
 /// The errors `store` reported, with their sources and tiles, and whether
 /// it reported a change.
-fn take_errors(store: &mut TileStore) -> (Vec<(String, OverscaledTileID, String)>, bool) {
+fn take_errors(store: &mut TileStore) -> (Vec<(String, DataTileID, String)>, bool) {
     let mut changed = false;
     let mut errors = Vec::new();
     for event in store.take_events() {
@@ -41,12 +43,9 @@ fn a_tile_answer_becomes_a_change_or_the_tiles_error() {
         Change,
         Error(Option<&'static str>),
     }
-    let empty = || Response { no_content: true, ..Response::new() };
-    let failed = || Response {
-        error: Some(Box::new(ResourceError::new(Reason::Other, "Failed by the test case"))),
-        ..Response::new()
-    };
-    let corrupt = || Response { data: Some(Arc::new(b"CORRUPTED".to_vec())), ..Response::new() };
+    let empty = Response::no_content;
+    let failed = || Response::error(ResourceError::new(Reason::Other, "Failed by the test case"));
+    let corrupt = || Response::ok(Arc::new(b"CORRUPTED".to_vec()));
     let cases = [
         (Tiled::Raster, empty(), Reported::Change),
         (Tiled::RasterDem, empty(), Reported::Change),
@@ -73,7 +72,7 @@ fn a_tile_answer_becomes_a_change_or_the_tiles_error() {
         test.turn_until(&mut store, |store| render_source.is_loaded(store));
 
         let (errors, changed) = take_errors(&mut store);
-        let root = OverscaledTileID::from_zxy(0, 0, 0);
+        let root = DataTileID::from_zxy(0, 0, 0);
         match reported {
             Reported::Change => {
                 assert!(changed, "{kind:?}");
@@ -114,16 +113,20 @@ fn a_source_without_a_cover_is_loaded() {
     assert_eq!(take_errors(&mut store).0, []);
 }
 
-/// Raster-dem tiles that meet at the antimeridian, in two copies of the
-/// world, backfill each other's borders as neighbours in one copy do.
-#[test]
-fn raster_dem_borders_across_a_world_wrap() {
+/// Raster-dem tiles that meet at the antimeridian backfill each other's
+/// borders both in two copies of the world (Mercator) and at wrap 0 (full
+/// globe).
+#[rstest]
+#[case::mercator(ViewProjection::mercator(), 1)]
+#[case::globe(ViewProjection::vertical_perspective(), 0)]
+fn raster_dem_borders_across_a_world_wrap(#[case] projection: ViewProjection, #[case] expected_wrap_delta: i16) {
     let mut test = SourceTest::new();
+    test.transform.set_projection(projection);
     test.look_at(LatLng::new(0.0, 180.0).unwrap(), 2.0);
     let file_source = StubFileSource::on_queue(&test.run_loop, ResponseType::Asynchronous);
     file_source.set_response(Kind::Tile, |resource| {
         let tile = resource.tile_data.as_ref()?;
-        Some(Response { data: Some(crate::tests::dem_png(tile.x as u32)), ..Response::new() })
+        Some(Response::ok(crate::tests::dem_png(tile.x)))
     });
     let layers = Tiled::RasterDem.layers();
     let source = Tiled::RasterDem.source(tiles_tileset());
@@ -145,18 +148,23 @@ fn raster_dem_borders_across_a_world_wrap() {
 
     let source = store.source(key).expect("the source's tiles");
     let tile = |x| {
-        let tile = source
-            .slots()
-            .map(|slot| &slot.tile)
-            .find(|tile| tile.id.canonical == CanonicalTileID::new(2, x, 1))
-            .unwrap_or_else(|| panic!("no tile 2/{x}/1"));
-        let Some(Contents::Dem(dem)) = tile.contents() else { panic!("tile 2/{x}/1 has no DEM") };
-        (tile.id.wrap, dem.dem())
+        let canonical = CanonicalTileID::new(2, x, 1);
+        let matching: Vec<_> =
+            source.slots().map(|slot| &slot.tile).filter(|tile| tile.id.canonical == canonical).collect();
+        assert_eq!(matching.len(), 1, "one canonical tile for 2/{x}/1");
+        let Some(Contents::Dem(dem)) = matching[0].contents() else { panic!("tile 2/{x}/1 has no DEM") };
+        let wrap = source
+            .rendered()
+            .find(|rendered| rendered.id.canonical == canonical)
+            .unwrap_or_else(|| panic!("no rendered entry for 2/{x}/1"))
+            .id
+            .wrap;
+        (wrap, dem.dem())
     };
     // The east edge of a copy of the world, and the west edge of the copy
     // east of it.
     let ((east_wrap, east), (west_wrap, west)) = (tile(3), tile(0));
-    assert_eq!(west_wrap, east_wrap + 1);
+    assert_eq!(west_wrap, east_wrap + expected_wrap_delta);
     for y in 0..16 {
         assert_eq!(east.get(16, y), west.get(0, y), "row {y} of the east tile's border");
         assert_eq!(west.get(-1, y), east.get(15, y), "row {y} of the west tile's border");

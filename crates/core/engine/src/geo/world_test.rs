@@ -6,12 +6,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use approx::{assert_abs_diff_eq, assert_relative_eq};
 use mln_style::constants::{LATITUDE_MAX, TILE_SIZE_D};
-use mln_style::crs::{CrsBounds, CrsConverter, CrsLatLng, CrsPoint, DistanceMetric, WorldMapping};
+use mln_style::crs::{
+    CrsBounds, CrsConverter, CrsLatLng, CrsPoint, DistanceMetric, GroundFrame, MERCATOR, WorldMapping,
+};
 use mln_style::geo::{LatLng, LatLngBounds};
 use mln_style::geometry::Point;
+use mln_style::tile_id::CanonicalTileID;
 
 use crate::geo::constants::EARTH_RADIUS_M;
-use crate::geo::projection::Projection;
+use crate::geo::world_size;
 use crate::tests::crs::{self, crs, identity, mapping};
 
 fn ll(lat: f64, lng: f64) -> LatLng {
@@ -20,6 +23,10 @@ fn ll(lat: f64, lng: f64) -> LatLng {
 
 fn lat_lng(world: &WorldMapping, x: f64, y: f64) -> LatLng {
     world.lat_lng_from_world(&Point::new(x, y)).unwrap()
+}
+
+fn equirectangular() -> WorldMapping {
+    mapping(crs::equirectangular("test:equirectangular"))
 }
 
 /// Locations near the poles, at the origin and in cities on several
@@ -107,7 +114,7 @@ fn the_identity_takes_lng_lat_as_its_coordinates() {
 fn mercator_measures_the_ground_in_closed_form() {
     let mercator = WorldMapping::default();
     for latitude in [0.0, 45.0, -60.0, LATITUDE_MAX, 89.0] {
-        let expected = Projection::meters_per_pixel_at_latitude(latitude, 0.0) * TILE_SIZE_D;
+        let expected = MERCATOR.height_meters_per_world_unit(&ll(latitude, 0.0));
         for step in [[1e-3, 0.0], [0.0, 1e-3], [0.5, 0.5]] {
             let measured = mercator.ground_meters_per_world_unit(CrsLatLng::new(latitude, 10.0), step);
             assert_relative_eq!(expected, measured, max_relative = 1e-15);
@@ -116,12 +123,12 @@ fn mercator_measures_the_ground_in_closed_form() {
 }
 
 // In a registered projection, a world unit spans the ground distance across
-// a step over the step's length, which can change with the direction: the
-// identity's world unit is 180 degrees of latitude along y, and of longitude
-// along x, whose length shrinks with the latitude.
+// a step over the step's length, which can change with the direction: an
+// equirectangular world unit is 180 degrees of latitude along y, and of
+// longitude along x, whose length shrinks with the latitude.
 #[test]
-fn the_identity_measures_the_ground_across_a_step() {
-    let world = identity();
+fn an_equirectangular_projection_measures_the_ground_across_a_step() {
+    let world = equirectangular();
     let half_meridian = std::f64::consts::PI * 6_371_008.8;
     let step = 1e-4;
     let along_x = |latitude| world.ground_meters_per_world_unit(CrsLatLng::new(latitude, 0.0), [step, 0.0]);
@@ -324,16 +331,17 @@ fn declared_latitude_range_units_wraps_and_distance_metric() {
     eq.wraps = true;
     let eq = mapping(eq);
     assert!(eq.wraps());
-    assert!(!eq.is_mercator());
+    assert_ne!(eq, MERCATOR);
     assert_eq!(Point::new(0.0, 0.0), eq.valid_world_box().min);
     assert_eq!(Point::new(1.0, 0.5), eq.valid_world_box().max);
+    assert_eq!(eq.valid_world_box(), eq.elastic_world_box());
+    assert!(MERCATOR.elastic_world_box().min.y < 0.0);
+    assert!(MERCATOR.elastic_world_box().max.y > 1.0);
     // 270° E is -90° + 1 world copy -> world.x = 0.25 + 1.0 = 1.25.
     assert_abs_diff_eq!(1.25, eq.world_from_lat_lng(&ll(0.0, 270.0)).x, epsilon = 1e-12);
     let back = eq.lat_lng_from_world(&Point::new(1.25, 0.25)).unwrap();
     assert_abs_diff_eq!(270.0, back.longitude(), epsilon = 1e-12);
     assert_abs_diff_eq!(0.0, back.latitude(), epsilon = 1e-12);
-    // Hillshade lat_range stays [0, 0] for non-Mercator even when wraps == true.
-    assert_eq!([0.0, 0.0], crate::geo::lat_range(&crate::tile::UnwrappedTileID::new(2, 0, 0), &eq));
 }
 
 #[test]
@@ -496,7 +504,7 @@ fn mercator_converts_points_as_the_closed_forms_do() {
     for longitude in SWEEP_LONGITUDES {
         for latitude in sweep_latitudes() {
             let location = ll(latitude, longitude);
-            let expected = Projection::meters_per_pixel_at_latitude(latitude, 0.0) * TILE_SIZE_D;
+            let expected = MERCATOR.height_meters_per_world_unit(&ll(latitude, 0.0));
             assert_close(
                 expected,
                 mercator.height_meters_per_world_unit(&location),
@@ -542,16 +550,11 @@ fn mercator_converts_points_as_the_closed_forms_do() {
 fn a_mercator_view_keeps_its_center() {
     use mln_style::geo::WrapMode;
     use mln_style::size::Size;
-    use mln_style::types::{ProjectionDefinition, ProjectionType};
 
-    use crate::camera::{Camera, LogicalExtent, MapView, ProjectionMode, Viewport, zoom_scale};
+    use crate::camera::{Camera, LogicalExtent, MapView, ViewProjection, Viewport, zoom_scale};
 
-    for (projection, zoom) in [
-        (ProjectionType::Mercator, 1.7),
-        (ProjectionType::Mercator, 12.5),
-        (ProjectionType::VerticalPerspective, 3.5),
-        (ProjectionType::VerticalPerspective, 10.0),
-    ] {
+    for (globe, zoom) in [(false, 1.7), (false, 12.5), (true, 3.5), (true, 10.0)] {
+        let projection = if globe { ViewProjection::vertical_perspective() } else { ViewProjection::mercator() };
         for latitude in [-79.5, -33.8688, 0.0, 10.0, 37.7749, 79.5] {
             for longitude in [-200.0, -122.4194, 151.2093] {
                 let at = [latitude, longitude, zoom];
@@ -559,20 +562,20 @@ fn a_mercator_view_keeps_its_center() {
                 let view = MapView {
                     camera: Camera { center, zoom, fov: 36.87, ..Camera::default() },
                     extent: LogicalExtent::new(Size::new(512, 512), 1.0),
-                    projection_mode: ProjectionMode::default(),
                     viewport: Viewport::default(),
-                    projection: ProjectionDefinition::new(projection).into(),
+                    projection: projection.clone(),
                 }
                 .to_view()
                 .unwrap();
-                assert_eq!(projection == ProjectionType::VerticalPerspective, view.is_globe());
+                assert_eq!(globe, view.is_globe());
                 let (x, y) = formulas::center_offset(&center, zoom_scale(zoom));
                 assert_close(x, view.x(), zoom_scale(zoom) * TILE_SIZE_D, "x", at);
                 assert_close(y, view.y(), zoom_scale(zoom) * TILE_SIZE_D, "y", at);
                 let actual = view.center(WrapMode::Unwrapped);
                 assert_abs_diff_eq!(latitude, actual.latitude(), epsilon = 1e-12);
                 assert_abs_diff_eq!(longitude, actual.longitude(), epsilon = 1e-12);
-                let meters = Projection::meters_per_pixel_at_latitude(latitude, view.zoom());
+                let meters =
+                    MERCATOR.height_meters_per_world_unit(&ll(latitude, 0.0)) / world_size(2.0f64.powf(view.zoom()));
                 assert_close(meters, view.meters_per_pixel(), 0.0, "meters per pixel", at);
             }
         }
@@ -586,30 +589,6 @@ fn mappings_are_equal_when_they_are_the_same_one() {
     assert_ne!(a, identity());
     assert_ne!(a, WorldMapping::default());
     assert_eq!(WorldMapping::default(), WorldMapping::default());
-}
-
-#[test]
-fn a_world_that_doesnt_wrap_has_no_latitude_range() {
-    let id = crate::tile::UnwrappedTileID::new(12, 758, 100);
-    assert_eq!([0.0, 0.0], crate::geo::lat_range(&id, &identity()));
-    // The same tile row in Mercator is past 84 N, where the shader divides
-    // slopes by the cosine of the latitude.
-    let mercator = crate::geo::lat_range(&id, &WorldMapping::default());
-    assert!(mercator[1] > 84.0, "{mercator:?}");
-    assert!(mercator[0] > mercator[1], "{mercator:?}");
-}
-
-// The bottom row's south edge is the world's, not its north edge again.
-#[test]
-fn a_tile_of_the_bottom_row_spans_to_the_worlds_south_edge() {
-    let world = WorldMapping::default();
-    let max = LATITUDE_MAX as f32;
-    let whole = crate::geo::lat_range(&crate::tile::UnwrappedTileID::new(0, 0, 0), &world);
-    assert_abs_diff_eq!(whole[0], max, epsilon = 1e-4);
-    assert_abs_diff_eq!(whole[1], -max, epsilon = 1e-4);
-    let south = crate::geo::lat_range(&crate::tile::UnwrappedTileID::new(1, 1, 1), &world);
-    assert_abs_diff_eq!(south[0], 0.0, epsilon = 1e-4);
-    assert_abs_diff_eq!(south[1], -max, epsilon = 1e-4);
 }
 
 #[test]
@@ -647,4 +626,129 @@ fn spherical_ground_scale_handles_narrow_invertible_band_and_isolated_points() {
     let wrap_expected = 360.0 * (std::f64::consts::PI / 180.0) * radius_m;
     let wrap_actual = wrap_world.ground_meters_per_world_unit(CrsLatLng::new(0.0, -180.0), [-1e-4, 0.0]);
     assert_relative_eq!(wrap_expected, wrap_actual, max_relative = 1e-6);
+}
+
+/// The ground frame at `lat_lng`'s place in `world`.
+fn ground_frame(world: &WorldMapping, lat: f64, lng: f64) -> Option<GroundFrame> {
+    let place = world.world_from_lat_lng(&ll(lat, lng));
+    let mut frames = [None];
+    world.ground_frames(&[[place.x, place.y]], &mut frames);
+    frames[0]
+}
+
+// On Mercator, a meter spans the scale at the latitude in every direction:
+// east right and north up the square.
+#[test]
+fn a_mercator_ground_frame_is_the_scale_at_the_latitude() {
+    let mercator = WorldMapping::default();
+    for latitude in [0.0, 45.0, -60.0] {
+        let per_meter = 1.0 / MERCATOR.height_meters_per_world_unit(&ll(latitude, 0.0));
+        let frame = ground_frame(&mercator, latitude, 10.0).unwrap();
+        assert_relative_eq!(per_meter, frame.east[0], max_relative = 1e-12);
+        assert_relative_eq!(-per_meter, frame.north[1], max_relative = 1e-12);
+        assert_eq!([0.0, 0.0], [frame.east[1], frame.north[0]]);
+    }
+}
+
+// In a projection that stretches parallels, a meter east spans more of the
+// world than a meter north: an equirectangular parallel at 60° is half as long
+// as its meridian, on the sphere of its distance metric. Poles have no frame
+// even when they map to a line rather than a point.
+#[test]
+fn an_equirectangular_ground_frame_stretches_east_with_the_latitude() {
+    let world = equirectangular();
+    let half_meridian = std::f64::consts::PI * 6_371_008.8;
+    for (latitude, stretch) in [(0.0, 1.0), (60.0, 2.0)] {
+        let frame = ground_frame(&world, latitude, 20.0).unwrap();
+        assert_relative_eq!(stretch / half_meridian, frame.east[0], max_relative = 1e-6);
+        assert_relative_eq!(-1.0 / half_meridian, frame.north[1], max_relative = 1e-6);
+        assert_abs_diff_eq!(0.0, frame.east[1]);
+        assert_abs_diff_eq!(0.0, frame.north[0]);
+    }
+    assert_eq!(None, ground_frame(&world, 90.0, 20.0));
+    assert_eq!(None, ground_frame(&world, -90.0, 20.0));
+}
+
+// Around a pole, north points at the pole from wherever the place is, and a
+// conformal projection keeps east square to it and as long.
+#[test]
+fn a_polar_ground_frame_points_north_at_the_pole() {
+    let world = mapping(crs::north_polar_stereographic("test:north-polar"));
+    let pole = world.world_from_lat_lng(&ll(90.0, 0.0));
+    for longitude in [-135.0, -45.0, 0.0, 60.0, 170.0] {
+        let place = world.world_from_lat_lng(&ll(75.0, longitude));
+        let frame = ground_frame(&world, 75.0, longitude).unwrap();
+        let toward_pole = [pole.x - place.x, pole.y - place.y];
+        let [north, east] = [frame.north, frame.east];
+        let cross = north[0] * toward_pole[1] - north[1] * toward_pole[0];
+        let along = north[0] * toward_pole[0] + north[1] * toward_pole[1];
+        assert!(along > 0.0, "{longitude}");
+        assert_abs_diff_eq!(
+            0.0,
+            cross / (north[0].hypot(north[1]) * toward_pole[0].hypot(toward_pole[1])),
+            epsilon = 1e-6
+        );
+        assert_abs_diff_eq!(
+            0.0,
+            east[0] * north[0] + east[1] * north[1],
+            epsilon = 1e-6 * north[0].hypot(north[1]).powi(2)
+        );
+        assert_relative_eq!(east[0].hypot(east[1]), north[0].hypot(north[1]), max_relative = 1e-6);
+        // East is a quarter turn clockwise from north on the map, with y down.
+        assert!(north[0] * east[1] - north[1] * east[0] > 0.0, "{longitude}");
+    }
+    // At the exact pole, polar stereographic is smooth: ground_frames falls back
+    // to a right-handed, grid-aligned metric frame matching the polar scale.
+    let pole_frame = ground_frame(&world, 90.0, 0.0).unwrap();
+    let near_pole = ground_frame(&world, 89.99, 0.0).unwrap();
+    let near_scale = near_pole.north[0].hypot(near_pole.north[1]);
+    assert_relative_eq!(near_scale, pole_frame.east[0], max_relative = 1e-4);
+    assert_relative_eq!(-near_scale, pole_frame.north[1], max_relative = 1e-4);
+    assert_eq!([0.0, 0.0], [pole_frame.east[1], pole_frame.north[0]]);
+}
+
+// On a plane, a meter spans the same in every direction: one over the
+// world's width in meters.
+#[test]
+fn a_planar_ground_frame_measures_in_crs_meters() {
+    let mut floor = crs("test:floor-frame", |p| p, |p| p, [0.0, 200.0], 200.0);
+    floor.meters_per_unit = 0.3048;
+    floor.distance_metric = DistanceMetric::Planar;
+    let floor = mapping(floor);
+    let per_meter = 1.0 / (200.0 * 0.3048);
+    let frame = ground_frame(&floor, 50.0, 30.0).unwrap();
+    assert_relative_eq!(per_meter, frame.east[0], max_relative = 1e-9);
+    assert_relative_eq!(-per_meter, frame.north[1], max_relative = 1e-9);
+}
+
+// A place where the projection has no location of its own has no frame.
+#[test]
+fn a_place_without_a_location_has_no_ground_frame() {
+    let world = mapping(crs::disc("test:disc-frame"));
+    let mut frames = [Some(GroundFrame { east: [1.0, 0.0], north: [0.0, -1.0] })];
+    world.ground_frames(&[[0.99, 0.99]], &mut frames);
+    assert_eq!([None], frames);
+}
+
+// A tile's frames are the world's in the tile's units.
+#[test]
+fn tile_ground_frames_are_in_the_tiles_units() {
+    let mercator = WorldMapping::default();
+    let tile = CanonicalTileID::new(3, 4, 2);
+    let point = [4096i16, 2048];
+    let place = [(4.0 + 0.5) / 8.0, (2.0 + 0.25) / 8.0];
+    let mut world = [None];
+    mercator.ground_frames(&[place], &mut world);
+    let world = world[0].unwrap();
+    let tile_frame = mercator.tile_ground_frames(&tile, &[point])[0].unwrap();
+    assert_relative_eq!(world.east[0] * 8.0 * 8192.0, tile_frame.east[0], max_relative = 1e-12);
+    assert_relative_eq!(world.north[1] * 8.0 * 8192.0, tile_frame.north[1], max_relative = 1e-12);
+
+    let single = mercator.tile_ground_frame(&tile, [4096.0, 2048.0]).unwrap();
+    assert_relative_eq!(tile_frame.east[0], single.east[0], max_relative = 1e-12);
+    assert_relative_eq!(tile_frame.north[1], single.north[1], max_relative = 1e-12);
+
+    // High zoom levels do not shift-overflow.
+    let deep = CanonicalTileID::new(32, 0, 0);
+    assert!(mercator.tile_ground_frame(&deep, [0.0, 0.0]).is_some());
 }

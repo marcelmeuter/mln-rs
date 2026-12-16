@@ -7,8 +7,8 @@ a sector for its heading, a circle for its accuracy in meters, and a shadow.
 Every shape is drawn in its fragment shader, so it needs no images and stays
 crisp at any pixel ratio.
 
-An app adds it to the registry it starts its runtime with
-(`mln_rs::Runtime::with_registry`):
+An app adds it to the registry it starts its context with
+(`mln_rs::Context::with_registry`):
 
 ```rust,ignore
 let mut builder = mln_rs::mln_engine::RegistryBuilder::new();

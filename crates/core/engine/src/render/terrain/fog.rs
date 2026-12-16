@@ -17,7 +17,7 @@ pub(crate) fn terrain_fog(sky: Option<&EvaluatedSky>, view: &View) -> TerrainFog
     let Some(sky) = sky else {
         return TerrainFog::NONE;
     };
-    let pitch = view.pitch().to_degrees();
+    let pitch = view.upright_pitch_and_roll().0.to_degrees();
     let opacity = ((pitch - 60.0) / 10.0).clamp(0.0, 1.0) * (1.0 - view.projection_transition()).clamp(0.0, 1.0);
     if opacity <= 0.0 {
         return TerrainFog::NONE;
@@ -26,7 +26,7 @@ pub(crate) fn terrain_fog(sky: Option<&EvaluatedSky>, view: &View) -> TerrainFog
     TerrainFog {
         fog_color: linear(sky.fog_color.uniform(), opacity),
         horizon_color: linear(sky.horizon_color.uniform(), opacity),
-        depth_range: [view.camera_to_sea_level_distance() as f32, view.far_z() as f32],
+        depth_range: [view.camera_to_sea_level_distance() as f32, view.terrain_far_z() as f32],
         ground_blend: sky.fog_ground_blend.uniform().clamp(0.0, 1.0),
         horizon_blend: sky.horizon_fog_blend.uniform().clamp(0.0, 1.0),
     }
@@ -46,13 +46,13 @@ fn linear(color: &Color, opacity: f32) -> [f32; 4] {
 #[cfg(test)]
 mod tests {
     use approx::assert_abs_diff_eq;
-    use mln_style::geo::LatLng;
+    use mln_style::MapProjection;
+    use mln_style::geo::UnwrappedLatLng;
     use mln_style::property::evaluated::Evaluated;
     use mln_style::size::Size;
-    use mln_style::types::ProjectionDefinition;
 
     use super::*;
-    use crate::camera::TransformState;
+    use crate::camera::{CameraLimits, TransformState, ViewProjection};
 
     /// A sky of a translucent orange fog that starts halfway through the
     /// depth, toward a blue horizon from 0.8.
@@ -69,8 +69,9 @@ mod tests {
     /// A view of terrain pitched `pitch` degrees, its center 1 km up.
     fn pitched(pitch: f64) -> TransformState {
         let mut state = TransformState::default();
+        state.set_limits(CameraLimits::widest()).unwrap();
         state.set_size(Size::new(512, 384));
-        state.set_lat_lng_zoom(&LatLng::new(46.5, 7.9).unwrap(), 12.0);
+        state.set_lat_lng_zoom(&UnwrappedLatLng::new(46.5, 7.9).unwrap(), 12.0);
         state.set_center_altitude(1000.0);
         state.set_pitch(pitch.to_radians());
         state.set_terrain_min_elevation(Some(500.0));
@@ -81,20 +82,23 @@ mod tests {
     /// to the globe; there is none without a sky.
     #[test]
     fn the_fog_fades_in_with_the_pitch_and_out_toward_the_globe() {
-        let between = |transition| ProjectionDefinition::between_names("mercator", "vertical-perspective", transition);
+        let between = |transition| {
+            ViewProjection::between(MapProjection::mercator(), MapProjection::vertical_perspective(), transition)
+                .unwrap()
+        };
         let cases = [
-            (Some(sky()), 30.0, ProjectionDefinition::default(), None),
-            (Some(sky()), 60.0, ProjectionDefinition::default(), None),
-            (Some(sky()), 65.0, ProjectionDefinition::default(), Some(0.5)),
-            (Some(sky()), 70.0, ProjectionDefinition::default(), Some(1.0)),
-            (Some(sky()), 85.0, ProjectionDefinition::default(), Some(1.0)),
+            (Some(sky()), 30.0, ViewProjection::mercator(), None),
+            (Some(sky()), 60.0, ViewProjection::mercator(), None),
+            (Some(sky()), 65.0, ViewProjection::mercator(), Some(0.5)),
+            (Some(sky()), 70.0, ViewProjection::mercator(), Some(1.0)),
+            (Some(sky()), 85.0, ViewProjection::mercator(), Some(1.0)),
             (Some(sky()), 85.0, between(0.25), Some(0.75)),
-            (Some(sky()), 85.0, ProjectionDefinition::from_name("vertical-perspective"), None),
-            (None, 85.0, ProjectionDefinition::default(), None),
+            (Some(sky()), 85.0, ViewProjection::vertical_perspective(), None),
+            (None, 85.0, ViewProjection::mercator(), None),
         ];
         for (sky, pitch, projection, expected) in cases {
             let mut state = pitched(pitch);
-            state.set_projection(projection.into());
+            state.set_projection(projection.clone());
             let fog = terrain_fog(sky.as_ref(), state.view());
             match expected {
                 Some(opacity) => assert_abs_diff_eq!(fog.horizon_color[3], opacity, epsilon = 1e-6),

@@ -5,16 +5,16 @@ use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use mln_gfx::gpu::validation::{
-    self, BindingsTags, BufferInfo, GeometryTags, LayoutTags, Lookup, PipelineTags, ShaderBinding, TextureInfo,
-    no_pass, open_pass,
+    self, BindingsTags, BufferInfo, GeometryTags, LayoutTags, Lookup, PipelineTags, SamplerInfo, ShaderBinding,
+    TextureInfo, no_pass, open_pass,
 };
 use mln_gfx::gpu::{
     BindGroupEntry, BindingsDesc, BindingsId, BufferDesc, BufferId, BufferRange, BufferSlice, BufferUsage, Caps,
-    ClipDepthRange, Draw, DynamicState, GeometryDesc, GeometryId, Gpu, GpuError, LoadOp, PassDesc, PassState,
-    PipelineDesc, PipelineId, ReadbackId, ResourceId, SamplerId, Scissor, ShaderId, ShaderKey, SlotMap,
-    StencilClearMethod, StoreOp, TextureDesc, TextureFormat, TextureId, TextureRegion, TextureUsage,
+    ClipDepthRange, Draw, DynamicState, FramebufferOrigin, GeometryDesc, GeometryId, Gpu, GpuError, LoadOp, PageSlot,
+    Pages as GfxPages, PassDesc, PassState, PipelineDesc, PipelineId, ReadbackId, ResourceId, SamplerId, Scissor,
+    ShaderId, ShaderKey, SlotMap, StencilClearMethod, StoreOp, TextureDesc, TextureFormat, TextureId, TextureRegion,
+    TextureUsage,
 };
-use mln_gfx::shaders::bindings::BufferBinding;
 use mln_gfx::texture2d::SamplerState;
 use mln_gfx::types::{TextureFilterType, TextureWrapType};
 use mln_gfx::{Rgba, Size};
@@ -23,7 +23,7 @@ use crate::bundles::{self, BundleCache, BundleDraw, BundleFormats, MIN_BUNDLE_DR
 use crate::index_table::IndexTable;
 use crate::mipmaps::Mipmapper;
 use crate::shaders::declaration;
-use crate::shaders::shader_program::{self, BindingInfo, BindingType, ShaderProgram, validated};
+use crate::shaders::shader_program::{self, ShaderProgram, validated, wgpu_error};
 use crate::writes::Writes;
 use crate::{CustomLayerEncoder, CustomLayerPass, Device};
 
@@ -62,112 +62,18 @@ struct Buffer {
     /// over them. `None` for a buffer of its own.
     written: Option<u64>,
     /// Of a buffer in a page, the page's kind and the slot it takes there.
-    slot: Option<(PageKind, Slot)>,
+    slot: Option<(PageKind, PageSlot)>,
 }
 
 /// The kinds of pages that small buffers share.
 #[derive(Clone, Copy)]
 enum PageKind {
-    /// Uniform and storage buffers.
+    /// Uniform buffers (mostly static per-layer blocks).
     Uniform,
+    /// Storage buffers (per-draw blocks rewritten as the camera moves).
+    Storage,
     /// Vertex and index buffers.
     Geometry,
-}
-
-/// The bytes of a page that a small buffer takes.
-struct Slot {
-    page: usize,
-    range: Range<u64>,
-}
-
-/// A buffer that small buffers share, and which of its bytes are free: those
-/// from `tail` on, and the holes before it that given-back slots left. The
-/// bytes that aligning a slot skips are free again once the page empties.
-struct Page {
-    buffer: wgpu::Buffer,
-    /// The holes, in order, neither overlapping nor touching nor reaching
-    /// `tail`.
-    holes: Vec<Range<u64>>,
-    tail: u64,
-    /// How many slots are taken, retired ones included.
-    taken: usize,
-    /// Whether the page was empty at the last release.
-    idle: bool,
-}
-
-impl Page {
-    fn new(buffer: wgpu::Buffer) -> Page {
-        Page { buffer, holes: Vec::new(), tail: 0, taken: 0, idle: false }
-    }
-
-    /// `size` bytes at a multiple of `alignment` after `tail`, if they fit.
-    fn take_tail(&mut self, size: u64, alignment: u64) -> Option<u64> {
-        let start = self.tail.next_multiple_of(alignment);
-        if start + size > PAGE {
-            return None;
-        }
-        self.tail = start + size;
-        Some(self.took(start))
-    }
-
-    /// `size` bytes at a multiple of `alignment` in the first hole they fit
-    /// in, if there is one.
-    fn take_hole(&mut self, size: u64, alignment: u64) -> Option<u64> {
-        let (i, start) = self.holes.iter().enumerate().find_map(|(i, range)| {
-            let start = range.start.next_multiple_of(alignment);
-            (start + size <= range.end).then_some((i, start))
-        })?;
-        let Range { start: before, end: after } = self.holes[i].clone();
-        let end = start + size;
-        match (before < start, end < after) {
-            (false, false) => drop(self.holes.remove(i)),
-            (true, false) => self.holes[i] = before..start,
-            (false, true) => self.holes[i] = end..after,
-            (true, true) => {
-                self.holes[i] = before..start;
-                self.holes.insert(i + 1, end..after);
-            }
-        }
-        Some(self.took(start))
-    }
-
-    fn took(&mut self, start: u64) -> u64 {
-        self.taken += 1;
-        self.idle = false;
-        start
-    }
-
-    /// Frees `range`, which a slot took.
-    fn give_back(&mut self, range: Range<u64>) {
-        self.taken = self.taken.saturating_sub(1);
-        if self.taken == 0 {
-            self.holes.clear();
-            self.tail = 0;
-            return;
-        }
-        if range.end == self.tail {
-            self.tail = range.start;
-            if let Some(last) = self.holes.last()
-                && last.end == self.tail
-            {
-                self.tail = last.start;
-                self.holes.pop();
-            }
-            return;
-        }
-        let i = self.holes.partition_point(|hole| hole.start < range.start);
-        let joins_before = i > 0 && self.holes[i - 1].end == range.start;
-        let joins_after = self.holes.get(i).is_some_and(|hole| hole.start == range.end);
-        match (joins_before, joins_after) {
-            (true, true) => {
-                self.holes[i - 1].end = self.holes[i].end;
-                self.holes.remove(i);
-            }
-            (true, false) => self.holes[i - 1].end = range.end,
-            (false, true) => self.holes[i].start = range.start,
-            (false, false) => self.holes.insert(i, range),
-        }
-    }
 }
 
 /// The pages that small buffers of one kind share. A destroyed buffer's
@@ -178,91 +84,63 @@ impl Page {
 struct Pages {
     label: &'static str,
     usage: wgpu::BufferUsages,
-    /// By number; `None` where a page was dropped.
-    pages: Vec<Option<Page>>,
-    /// The page the last slot came from, which the next tries first, so
-    /// that buffers made together sit together and their writes join.
-    current: usize,
-    /// The slots of destroyed buffers. Until the work recorded before the
-    /// destroy is submitted, that work may still read them, and a write to
-    /// them would land ahead of it.
-    retired: Vec<Slot>,
+    inner: GfxPages<wgpu::Buffer>,
 }
 
 impl Pages {
     fn new(label: &'static str, usage: wgpu::BufferUsages) -> Pages {
-        Pages { label, usage, pages: Vec::new(), current: 0, retired: Vec::new() }
+        Pages { label, usage, inner: GfxPages::new(PAGE as usize) }
     }
 
-    /// `size` bytes at a multiple of `alignment` in a page, a new one where
-    /// none has room: the page and the slot. An empty buffer takes a slot of
-    /// a word, so that every slot holds bytes of its own to give back.
-    fn allocate(&mut self, device: &wgpu::Device, size: u64, alignment: u64) -> Result<(wgpu::Buffer, Slot), GpuError> {
-        let size = size.max(wgpu::COPY_BUFFER_ALIGNMENT);
-        let slot = |page: usize, offset: u64| Slot { page, range: offset..offset + size };
-        // A tail first, where slots taken one after another sit together and
-        // their writes join one copy; then the holes, before a new page.
-        let tails = std::iter::once(self.current).chain(0..self.pages.len()).map(|n| (n, false));
-        let holes = (0..self.pages.len()).map(|n| (n, true));
-        for (n, hole) in tails.chain(holes) {
-            let Some(Some(page)) = self.pages.get_mut(n) else {
-                continue;
-            };
-            let taken = if hole { page.take_hole(size, alignment) } else { page.take_tail(size, alignment) };
-            if let Some(offset) = taken {
-                self.current = n;
-                return Ok((page.buffer.clone(), slot(n, offset)));
-            }
-        }
-        let buffer = validated(device, || {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(self.label),
-                size: PAGE,
-                usage: self.usage,
-                mapped_at_creation: false,
+    fn allocate(
+        &mut self,
+        device: &wgpu::Device,
+        size: u64,
+        alignment: u64,
+    ) -> Result<(wgpu::Buffer, PageSlot), GpuError> {
+        let size = size.max(wgpu::COPY_BUFFER_ALIGNMENT) as usize;
+        let label = self.label;
+        let usage = self.usage;
+        self.inner.allocate(size, alignment as usize, |page_size| {
+            validated(device, || {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size: page_size as u64,
+                    usage,
+                    mapped_at_creation: false,
+                })
             })
+            .map_err(|error| GpuError::Invalid(format!("{label}: {error}")))
         })
-        .map_err(|error| GpuError::Invalid(format!("{}: {error}", self.label)))?;
-        let mut page = Page::new(buffer.clone());
-        let offset =
-            page.take_tail(size, alignment).ok_or_else(|| GpuError::Invalid(format!("{size} bytes in a page")))?;
-        let n = self.pages.iter().position(Option::is_none).unwrap_or(self.pages.len());
-        match self.pages.get_mut(n) {
-            Some(empty) => *empty = Some(page),
-            None => self.pages.push(Some(page)),
-        }
-        self.current = n;
-        Ok((buffer, slot(n, offset)))
     }
 
-    /// Frees the retired slots, once the work that may read them is
-    /// submitted, and drops the pages that were empty at the last release
-    /// and still are.
+    fn retire(&mut self, slot: PageSlot) {
+        self.inner.retire(slot, 0);
+    }
+
     fn release(&mut self) {
-        for Slot { page, range } in self.retired.drain(..) {
-            if let Some(Some(page)) = self.pages.get_mut(page) {
-                page.give_back(range);
-            }
-        }
-        for slot in &mut self.pages {
-            if let Some(page) = slot
-                && page.taken == 0
-            {
-                if page.idle {
-                    *slot = None;
-                } else {
-                    page.idle = true;
-                }
-            }
-        }
-        while matches!(self.pages.last(), Some(None)) {
-            self.pages.pop();
+        #[cfg(target_family = "wasm")]
+        self.inner.release_with(0, true, |buffer| buffer.destroy());
+        #[cfg(not(target_family = "wasm"))]
+        self.inner.release(0, true);
+    }
+}
+
+#[cfg(target_family = "wasm")]
+impl Drop for Pages {
+    fn drop(&mut self) {
+        for buffer in self.inner.drain_buffers() {
+            buffer.destroy();
         }
     }
 }
 
 struct Texture {
     texture: wgpu::Texture,
+    /// Whether this backend created the texture (so it owns its GPU storage,
+    /// unlike imported host or surface textures).
+    #[cfg(target_family = "wasm")]
+    owned: bool,
     /// The view of every level, which shaders sample.
     view: wgpu::TextureView,
     /// Of a texture with mips, a view of each level, which passes draw into
@@ -278,12 +156,6 @@ impl Texture {
     fn attachment(&self) -> &wgpu::TextureView {
         self.levels.first().unwrap_or(&self.view)
     }
-}
-
-/// A compiled program, and what it reads from its bindings.
-struct Shader {
-    program: ShaderProgram,
-    reads: Vec<ShaderBinding>,
 }
 
 struct Pipeline {
@@ -415,8 +287,10 @@ pub struct WebGpu {
     caps: Caps,
     index_table: IndexTable,
     buffers: SlotMap<BufferId, Buffer>,
-    /// The pages that small uniform and storage buffers take slots of.
+    /// The pages that small uniform buffers take slots of.
     uniform_pages: Pages,
+    /// The pages that small storage buffers take slots of.
+    storage_pages: Pages,
     /// The pages that small vertex and index buffers take slots of.
     geometry_pages: Pages,
     /// The alignment of the offset a storage buffer binds at, which a small
@@ -424,8 +298,8 @@ pub struct WebGpu {
     storage_alignment: u64,
     writes: Writes,
     textures: SlotMap<TextureId, Texture>,
-    samplers: SlotMap<SamplerId, wgpu::Sampler>,
-    shaders: SlotMap<ShaderId, Shader>,
+    samplers: SlotMap<SamplerId, (wgpu::Sampler, bool)>,
+    shaders: SlotMap<ShaderId, ShaderProgram>,
     layout_tags: LayoutTags,
     pipelines: SlotMap<PipelineId, Pipeline>,
     bindings: SlotMap<BindingsId, Bindings>,
@@ -445,6 +319,12 @@ pub struct WebGpu {
     pending_draws: Vec<BundleDraw>,
     /// Cached `wgpu::RenderBundle`s for steady-state draw runs.
     bundles: BundleCache,
+    /// Owned buffers and textures retired since the last submit, explicitly
+    /// destroyed once any commands referencing them have been submitted.
+    #[cfg(target_family = "wasm")]
+    retired_buffers: Vec<wgpu::Buffer>,
+    #[cfg(target_family = "wasm")]
+    retired_textures: Vec<wgpu::Texture>,
     /// The first error reported asynchronously by a browser submit error
     /// scope, drained on the next flush.
     #[cfg(target_family = "wasm")]
@@ -465,7 +345,10 @@ impl WebGpu {
     /// How many pages small buffers share.
     #[cfg(test)]
     pub(crate) fn page_count(&self) -> usize {
-        [&self.uniform_pages, &self.geometry_pages].iter().map(|pages| pages.pages.iter().flatten().count()).sum()
+        [&self.uniform_pages, &self.storage_pages, &self.geometry_pages]
+            .iter()
+            .map(|pages| pages.inner.page_count())
+            .sum()
     }
 
     #[must_use]
@@ -478,7 +361,7 @@ impl WebGpu {
             max_texture_size: limits.max_texture_dimension_2d,
             half_float_render_targets: true,
             clip_depth: ClipDepthRange::ZeroToOne,
-            render_target_depth: Some(TextureFormat::Depth32Float),
+            framebuffer_origin: FramebufferOrigin::TopLeft,
             stencil_clear: StencilClearMethod::Draw,
             cpu_rasterizer: device.adapter_info().device_type == wgpu::DeviceType::Cpu,
             max_line_width: 1.0,
@@ -492,6 +375,10 @@ impl WebGpu {
             buffers: SlotMap::with_key(),
             uniform_pages: Pages::new(
                 "uniform page",
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            ),
+            storage_pages: Pages::new(
+                "storage page",
                 wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             ),
             geometry_pages: Pages::new(
@@ -519,6 +406,10 @@ impl WebGpu {
             pending_draws: Vec::new(),
             bundles: BundleCache::default(),
             #[cfg(target_family = "wasm")]
+            retired_buffers: Vec::new(),
+            #[cfg(target_family = "wasm")]
+            retired_textures: Vec::new(),
+            #[cfg(target_family = "wasm")]
             pending_error: Arc::default(),
         }
     }
@@ -538,7 +429,41 @@ impl WebGpu {
     /// reference.
     pub fn import_texture(&mut self, texture: &wgpu::Texture) -> TextureId {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.textures.insert(Texture { texture: texture.clone(), view, levels: Vec::new(), mip_groups: Vec::new() })
+        self.textures.insert(Texture {
+            texture: texture.clone(),
+            #[cfg(target_family = "wasm")]
+            owned: false,
+            view,
+            levels: Vec::new(),
+            mip_groups: Vec::new(),
+        })
+    }
+
+    /// Retires an owned texture (such as `SurfaceTarget`'s depth-stencil
+    /// texture): destroys it immediately when no unsubmitted commands or writes
+    /// are pending, or queues it until after the next submission.
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn retire_texture(&mut self, texture: wgpu::Texture) {
+        if self.pass.is_none() && self.encoder.is_none() && self.writes.is_empty() {
+            texture.destroy();
+        } else {
+            self.retired_textures.push(texture);
+        }
+    }
+
+    /// Explicitly destroys retired owned buffers and textures on the web,
+    /// where wgpu's `Drop` does not release GPU memory until JS GC runs.
+    /// Must be called only when no unsubmitted commands or writes reference
+    /// them.
+    #[cfg(target_family = "wasm")]
+    fn destroy_retired(&mut self) {
+        for buffer in self.retired_buffers.drain(..) {
+            buffer.destroy();
+        }
+        for texture in self.retired_textures.drain(..) {
+            texture.destroy();
+        }
+        self.index_table.destroy_retired();
     }
 
     /// The wgpu texture of `texture`.
@@ -620,7 +545,10 @@ impl WebGpu {
         };
         self.writes.submitted();
         self.uniform_pages.release();
+        self.storage_pages.release();
         self.geometry_pages.release();
+        #[cfg(target_family = "wasm")]
+        self.destroy_retired();
         #[cfg(feature = "bench")]
         if let Some(measured) = measured {
             crate::bench::Queries::read_back(measured);
@@ -725,16 +653,23 @@ impl WebGpu {
         waited.map(drop).map_err(|error| GpuError::Invalid(format!("waiting for the GPU: {error}")))
     }
 
-    /// `size` bytes of a page that small uniform and storage buffers share:
+    /// `size` bytes of a page that small uniform buffers share:
     /// the page, and the slot, at a multiple of [`UNIFORM_ALIGNMENT`].
-    fn allocate_uniform(&mut self, size: u64) -> Result<(wgpu::Buffer, Slot), GpuError> {
+    fn allocate_uniform(&mut self, size: u64) -> Result<(wgpu::Buffer, PageSlot), GpuError> {
         let size = size.next_multiple_of(UNIFORM_ALIGNMENT);
         self.uniform_pages.allocate(self.device.device(), size, UNIFORM_ALIGNMENT)
     }
 
+    /// `size` bytes of a page that small storage buffers share:
+    /// the page, and the slot, at a multiple of [`UNIFORM_ALIGNMENT`].
+    fn allocate_storage(&mut self, size: u64) -> Result<(wgpu::Buffer, PageSlot), GpuError> {
+        let size = size.next_multiple_of(UNIFORM_ALIGNMENT);
+        self.storage_pages.allocate(self.device.device(), size, UNIFORM_ALIGNMENT)
+    }
+
     /// `size` bytes of a page that small vertex and index buffers share:
     /// the page, and the slot, at a multiple of `alignment`.
-    fn allocate_geometry(&mut self, size: u64, alignment: u64) -> Result<(wgpu::Buffer, Slot), GpuError> {
+    fn allocate_geometry(&mut self, size: u64, alignment: u64) -> Result<(wgpu::Buffer, PageSlot), GpuError> {
         self.geometry_pages.allocate(self.device.device(), size, alignment)
     }
 
@@ -754,7 +689,7 @@ impl WebGpu {
     /// that `what` names.
     fn validated<T>(&self, what: &str, create: impl FnOnce(&wgpu::Device) -> T) -> Result<T, GpuError> {
         let device = self.device.device();
-        validated(device, || create(device)).map_err(|error| GpuError::Invalid(format!("{what}: {error}")))
+        validated(device, || create(device)).map_err(|error| wgpu_error(what, &error))
     }
 
     /// Encodes the buffered constant-dynamic-state run in `pending_draws` into
@@ -1102,8 +1037,7 @@ fn wgpu_store(store: StoreOp) -> wgpu::StoreOp {
 
 fn texture_format(format: TextureFormat) -> wgpu::TextureFormat {
     match format {
-        // WGSL reads an alpha texture's one channel as red.
-        TextureFormat::R8Unorm | TextureFormat::A8Unorm => wgpu::TextureFormat::R8Unorm,
+        TextureFormat::R8Unorm => wgpu::TextureFormat::R8Unorm,
         TextureFormat::R16Float => wgpu::TextureFormat::R16Float,
         TextureFormat::R32Float => wgpu::TextureFormat::R32Float,
         TextureFormat::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
@@ -1113,45 +1047,11 @@ fn texture_format(format: TextureFormat) -> wgpu::TextureFormat {
         TextureFormat::Rgb10a2Unorm => wgpu::TextureFormat::Rgb10a2Unorm,
         TextureFormat::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
         TextureFormat::Rgba32Float => wgpu::TextureFormat::Rgba32Float,
+        TextureFormat::Depth16Unorm => wgpu::TextureFormat::Depth16Unorm,
         TextureFormat::Depth32Float => wgpu::TextureFormat::Depth32Float,
         TextureFormat::Depth24PlusStencil8 => wgpu::TextureFormat::Depth24PlusStencil8,
         TextureFormat::Depth32FloatStencil8 => wgpu::TextureFormat::Depth32FloatStencil8,
     }
-}
-
-/// What `shader` reads from its bindings, by the shaders' ids.
-fn shader_bindings(shader: &ShaderProgram) -> Result<Vec<ShaderBinding>, GpuError> {
-    let unknown = |info: &BindingInfo| {
-        GpuError::Invalid(format!(
-            "{} reads binding {} of group {}, which binds no buffer id or texture slot",
-            shader.name(),
-            info.binding,
-            info.group
-        ))
-    };
-    let mut bindings = Vec::new();
-    for &group in shader.bind_group_order() {
-        if Some(group) == shader.index_group() {
-            continue;
-        }
-        for info in shader.binding_infos(group) {
-            let binding = match info.kind {
-                BindingType::UniformBuffer | BindingType::ReadOnlyStorageBuffer => {
-                    let id = BufferBinding::new(info.binding as usize).ok_or_else(|| unknown(info))?;
-                    ShaderBinding::Buffer { id, min_size: info.min_size }
-                }
-                BindingType::Sampler
-                | BindingType::NonFilteringSampler
-                | BindingType::Texture
-                | BindingType::UnfilterableTexture => {
-                    let slot = declaration::texture_slot(info.binding).ok_or_else(|| unknown(info))?;
-                    ShaderBinding::Texture { slot }
-                }
-            };
-            ShaderBinding::merge(&mut bindings, binding);
-        }
-    }
-    Ok(bindings)
 }
 
 /// The format of `format`, `None` for a format the interface has no name
@@ -1168,6 +1068,7 @@ pub(crate) fn from_wgpu_format(format: wgpu::TextureFormat) -> Option<TextureFor
         wgpu::TextureFormat::Rgb10a2Unorm => TextureFormat::Rgb10a2Unorm,
         wgpu::TextureFormat::Rgba16Float => TextureFormat::Rgba16Float,
         wgpu::TextureFormat::Rgba32Float => TextureFormat::Rgba32Float,
+        wgpu::TextureFormat::Depth16Unorm => TextureFormat::Depth16Unorm,
         wgpu::TextureFormat::Depth32Float => TextureFormat::Depth32Float,
         wgpu::TextureFormat::Depth24PlusStencil8 => TextureFormat::Depth24PlusStencil8,
         wgpu::TextureFormat::Depth32FloatStencil8 => TextureFormat::Depth32FloatStencil8,
@@ -1190,15 +1091,18 @@ impl Gpu for WebGpu {
                     _ => wgpu::COPY_BUFFER_ALIGNMENT,
                 };
                 let (buffer, slot) = self.allocate_geometry(size, alignment)?;
-                let (offset, written, slot) = (slot.range.start, Some(0), Some((PageKind::Geometry, slot)));
+                let (offset, written, slot) = (slot.range.start as u64, Some(0), Some((PageKind::Geometry, slot)));
                 return Ok(self.buffers.insert(Buffer { buffer, usage: desc.usage, offset, size, written, slot }));
             }
             BufferUsage::Vertex => VERTEX_USAGES,
             BufferUsage::Index => wgpu::BufferUsages::INDEX,
             BufferUsage::Uniform | BufferUsage::Storage => {
                 let (buffer, offset, written, slot) = if size <= PAGE / 4 {
-                    let (page, slot) = self.allocate_uniform(size)?;
-                    (page, slot.range.start, Some(0), Some((PageKind::Uniform, slot)))
+                    let (kind, (page, slot)) = match desc.usage {
+                        BufferUsage::Uniform => (PageKind::Uniform, self.allocate_uniform(size)?),
+                        _ => (PageKind::Storage, self.allocate_storage(size)?),
+                    };
+                    (page, slot.range.start as u64, Some(0), Some((kind, slot)))
                 } else {
                     (self.create_uniform_buffer(desc.label, size)?, 0, None, None)
                 };
@@ -1266,10 +1170,23 @@ impl Gpu for WebGpu {
     }
 
     fn create_texture(&mut self, desc: &TextureDesc<'_>) -> Result<TextureId, GpuError> {
+        // Checked here because in the browser the device reports a texture
+        // it can't make only later, through its error events, and hands back
+        // one that fails every submit that uses it.
+        let max = self.caps.max_texture_size;
+        if desc.size.width == 0 || desc.size.height == 0 || desc.size.width > max || desc.size.height > max {
+            return Err(GpuError::Invalid(format!("{}: a texture of {:?}", desc.label, desc.size)));
+        }
         let mip_level_count = validation::check_mips(desc)?;
+        if desc.usage.sampled && desc.format.has_stencil() {
+            return Err(GpuError::Unsupported(format!("{}: sampling a {:?} texture", desc.label, desc.format)));
+        }
         let mut usage = wgpu::TextureUsages::empty();
         if desc.usage.sampled {
-            usage |= wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+            usage |= wgpu::TextureUsages::TEXTURE_BINDING;
+            if !desc.format.is_depth() {
+                usage |= wgpu::TextureUsages::COPY_DST;
+            }
         }
         let format = texture_format(desc.format);
         // `copyExternalImageToTexture` (`write_texture_from_bitmap`) writes
@@ -1322,7 +1239,14 @@ impl Gpu for WebGpu {
         } else {
             Vec::new()
         };
-        Ok(self.textures.insert(Texture { texture, view, levels, mip_groups: Vec::new() }))
+        Ok(self.textures.insert(Texture {
+            texture,
+            #[cfg(target_family = "wasm")]
+            owned: true,
+            view,
+            levels,
+            mip_groups: Vec::new(),
+        }))
     }
 
     fn write_texture(&mut self, texture: TextureId, region: TextureRegion, data: &[u8]) -> Result<(), GpuError> {
@@ -1448,6 +1372,7 @@ impl Gpu for WebGpu {
             TextureWrapType::Repeat => wgpu::AddressMode::Repeat,
             TextureWrapType::Clamp => wgpu::AddressMode::ClampToEdge,
         };
+        let mipmapped = state.uses_mipmaps();
         let sampler = self.validated("sampler", |device| {
             device.create_sampler(&wgpu::SamplerDescriptor {
                 label: None,
@@ -1456,18 +1381,15 @@ impl Gpu for WebGpu {
                 address_mode_w: wgpu::AddressMode::ClampToEdge,
                 mag_filter: filter,
                 min_filter: filter,
-                mipmap_filter: if state.mipmapped {
-                    wgpu::MipmapFilterMode::Linear
-                } else {
-                    wgpu::MipmapFilterMode::Nearest
-                },
+                mipmap_filter: if mipmapped { wgpu::MipmapFilterMode::Linear } else { wgpu::MipmapFilterMode::Nearest },
                 // Without mips, level 0 only.
-                lod_max_clamp: if state.mipmapped { 32.0 } else { 0.0 },
+                lod_max_clamp: if mipmapped { 32.0 } else { 0.0 },
+                compare: state.compare.map(shader_program::compare_function),
                 anisotropy_clamp: u16::from(state.anisotropy()),
                 ..Default::default()
             })
         })?;
-        Ok(self.samplers.insert(sampler))
+        Ok(self.samplers.insert((sampler, state.compare.is_some())))
     }
 
     fn create_shader(&mut self, key: &ShaderKey) -> Result<ShaderId, GpuError> {
@@ -1475,14 +1397,13 @@ impl Gpu for WebGpu {
         let source =
             declared.sources.wgsl.ok_or_else(|| GpuError::Unsupported(format!("{} has no WGSL", declared.name)))?;
         let program = shader_program::compile(self.device.device(), self.index_table.layout(), key, source)?;
-        let reads = shader_bindings(&program)?;
-        Ok(self.shaders.insert(Shader { program, reads }))
+        Ok(self.shaders.insert(program))
     }
 
     fn create_pipeline(&mut self, desc: &PipelineDesc<'_>) -> Result<PipelineId, GpuError> {
         let shader = self.shaders.require(desc.shader)?;
         let depth_stencil_format = desc.targets.depth_stencil.map(texture_format);
-        let pipeline = shader.program.render_pipeline(
+        let pipeline = shader.render_pipeline(
             desc.vertex_buffers,
             &desc.state,
             desc.targets.color.map(texture_format),
@@ -1505,7 +1426,7 @@ impl Gpu for WebGpu {
         let shader = self.shaders.require(desc.shader)?;
         let elements = {
             let (buffer, texture) = self.info();
-            let sampler = |id| self.samplers.contains_key(id);
+            let sampler = |id| self.samplers.get(id).map(|&(_, compare)| SamplerInfo { compare });
             let lookup = Lookup { buffer: &buffer, texture: &texture, sampler: &sampler };
             validation::check_bindings(
                 desc,
@@ -1515,54 +1436,43 @@ impl Gpu for WebGpu {
                 &lookup,
             )?
         };
-        let program = &shader.program;
         let mut groups = Vec::new();
-        let mut index_slot = None;
-        for &group in program.bind_group_order() {
-            if Some(group) == program.index_group() {
-                index_slot = Some(group);
-                continue;
-            }
-            let layout = program.bind_group_layout(group).ok_or(GpuError::UnknownId("bind group layout"))?;
+        let index_slot = shader.index_group();
+        for (group, layout, reads) in shader.groups() {
             let mut entries = Vec::new();
-            let mut bound = Vec::new();
-            for info in program.binding_infos(group) {
-                let missing = || {
-                    GpuError::Invalid(format!(
-                        "{} reads binding {} of group {}, which no entry binds",
-                        program.name(),
-                        info.binding,
-                        info.group
-                    ))
-                };
-                let resource = match info.kind {
-                    BindingType::UniformBuffer | BindingType::ReadOnlyStorageBuffer => {
-                        let id = BufferBinding::new(info.binding as usize).ok_or_else(missing)?;
+            let mut bound = Vec::with_capacity(reads.len());
+            for &read in reads {
+                let missing = || GpuError::Invalid(format!("{} has no entry for {read:?}", shader.name()));
+                match read {
+                    ShaderBinding::Buffer { id, .. } => {
                         let BufferRange { buffer, offset, size } = desc.buffer(id).ok_or_else(missing)?;
                         bound.push(BindGroupEntry::Buffer { id, buffer, offset, size });
                         let buffer = self.buffers.require(buffer)?;
-                        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &buffer.buffer,
-                            offset: buffer.offset + offset,
-                            size: wgpu::BufferSize::new(size),
-                        })
+                        entries.push(wgpu::BindGroupEntry {
+                            binding: id.index() as u32,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &buffer.buffer,
+                                offset: buffer.offset + offset,
+                                size: wgpu::BufferSize::new(size),
+                            }),
+                        });
                     }
-                    BindingType::Sampler
-                    | BindingType::NonFilteringSampler
-                    | BindingType::Texture
-                    | BindingType::UnfilterableTexture => {
-                        let sampler = matches!(info.kind, BindingType::Sampler | BindingType::NonFilteringSampler);
-                        let texture_slot = declaration::texture_slot(info.binding).ok_or_else(missing)?;
-                        let (texture, texture_sampler) = desc.texture(texture_slot).ok_or_else(missing)?;
-                        bound.push(BindGroupEntry::Texture { slot: texture_slot, texture, sampler: texture_sampler });
-                        if sampler {
-                            wgpu::BindingResource::Sampler(self.samplers.require(texture_sampler)?)
-                        } else {
-                            wgpu::BindingResource::TextureView(&self.textures.require(texture)?.view)
+                    ShaderBinding::Texture { slot, .. } => {
+                        let (texture, sampler) = desc.texture(slot).ok_or_else(missing)?;
+                        let (sampler_binding, binding) = declaration::texture_bindings(slot);
+                        if shader.sampled(slot) {
+                            entries.push(wgpu::BindGroupEntry {
+                                binding: sampler_binding,
+                                resource: wgpu::BindingResource::Sampler(&self.samplers.require(sampler)?.0),
+                            });
                         }
+                        entries.push(wgpu::BindGroupEntry {
+                            binding,
+                            resource: wgpu::BindingResource::TextureView(&self.textures.require(texture)?.view),
+                        });
+                        bound.push(BindGroupEntry::Texture { slot, texture, sampler });
                     }
-                };
-                entries.push(wgpu::BindGroupEntry { binding: info.binding, resource });
+                }
             }
             let bind_group = self.validated(desc.label, |device| {
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1616,20 +1526,42 @@ impl Gpu for WebGpu {
         self.bundles.evict_resource(resource);
         match resource {
             ResourceId::Buffer(id) => {
-                if let Some(Buffer { slot: Some((kind, slot)), .. }) = self.buffers.remove(id) {
-                    match kind {
-                        PageKind::Uniform => self.uniform_pages.retired.push(slot),
-                        PageKind::Geometry => self.geometry_pages.retired.push(slot),
+                if let Some(buffer) = self.buffers.remove(id) {
+                    if let Some((kind, slot)) = buffer.slot {
+                        match kind {
+                            PageKind::Uniform => self.uniform_pages.retire(slot),
+                            PageKind::Storage => self.storage_pages.retire(slot),
+                            PageKind::Geometry => self.geometry_pages.retire(slot),
+                        }
+                    } else {
+                        #[cfg(target_family = "wasm")]
+                        self.retired_buffers.push(buffer.buffer);
                     }
                 }
             }
-            ResourceId::Texture(id) => drop(self.textures.remove(id)),
+            ResourceId::Texture(id) => {
+                if let Some(texture) = self.textures.remove(id) {
+                    #[cfg(target_family = "wasm")]
+                    if texture.owned {
+                        self.retired_textures.push(texture.texture);
+                    }
+                    #[cfg(not(target_family = "wasm"))]
+                    drop(texture);
+                }
+            }
             ResourceId::Sampler(id) => drop(self.samplers.remove(id)),
             ResourceId::Shader(id) => drop(self.shaders.remove(id)),
             ResourceId::Pipeline(id) => drop(self.pipelines.remove(id)),
             ResourceId::Bindings(id) => drop(self.bindings.remove(id)),
             ResourceId::Geometry(id) => drop(self.geometries.remove(id)),
-            ResourceId::Readback(id) => drop(self.readbacks.remove(id)),
+            ResourceId::Readback(id) => {
+                if let Some(readback) = self.readbacks.remove(id) {
+                    #[cfg(target_family = "wasm")]
+                    self.retired_buffers.push(readback.buffer);
+                    #[cfg(not(target_family = "wasm"))]
+                    drop(readback);
+                }
+            }
         }
         Ok(())
     }
@@ -1754,7 +1686,10 @@ impl Gpu for WebGpu {
         if !wait && self.encoder.is_none() && self.writes.is_empty() {
             // The work that read the retired slots is all submitted.
             self.uniform_pages.release();
+            self.storage_pages.release();
             self.geometry_pages.release();
+            #[cfg(target_family = "wasm")]
+            self.destroy_retired();
             return self.take_error();
         }
         let submission = self.submit(|_| {})?;
@@ -1780,14 +1715,22 @@ impl Gpu for WebGpu {
         let size = (padded_bytes_per_row * rows as usize) as u64;
         let buffer = match self.spare_readback.take() {
             Some(buffer) if buffer.size() == size => buffer,
-            _ => self.validated("readback", |device| {
-                device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("readback"),
-                    size,
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                })
-            })?,
+            other => {
+                #[cfg(target_family = "wasm")]
+                if let Some(stale) = other {
+                    self.retired_buffers.push(stale);
+                }
+                #[cfg(not(target_family = "wasm"))]
+                drop(other);
+                self.validated("readback", |device| {
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("readback"),
+                        size,
+                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    })
+                })?
+            }
         };
         let submission = self.submit(|encoder| {
             encoder.copy_texture_to_buffer(
@@ -1847,12 +1790,19 @@ impl Gpu for WebGpu {
         let Readback { buffer, padded_bytes_per_row, bytes_per_row, rows, .. } =
             self.readbacks.remove(readback).ok_or(GpuError::UnknownId("readback"))?;
         if let Err(error) = mapped {
+            #[cfg(target_family = "wasm")]
+            self.retired_buffers.push(buffer);
             return Err(GpuError::Invalid(format!("mapping a readback: {error}")));
         }
         let texels = {
-            let range = buffer
-                .get_mapped_range(..)
-                .map_err(|error| GpuError::Invalid(format!("a readback's range: {error}")))?;
+            let range = match buffer.get_mapped_range(..) {
+                Ok(range) => range,
+                Err(error) => {
+                    #[cfg(target_family = "wasm")]
+                    self.retired_buffers.push(buffer);
+                    return Err(GpuError::Invalid(format!("a readback's range: {error}")));
+                }
+            };
             if padded_bytes_per_row == bytes_per_row {
                 range[..bytes_per_row * rows].to_vec()
             } else {
@@ -1864,7 +1814,38 @@ impl Gpu for WebGpu {
             }
         };
         buffer.unmap();
-        self.spare_readback = Some(buffer);
+        if let Some(replaced) = self.spare_readback.replace(buffer) {
+            #[cfg(target_family = "wasm")]
+            self.retired_buffers.push(replaced);
+            #[cfg(not(target_family = "wasm"))]
+            drop(replaced);
+        }
         Ok(Some(texels))
+    }
+}
+
+#[cfg(target_family = "wasm")]
+impl Drop for WebGpu {
+    fn drop(&mut self) {
+        // Release any unsubmitted pass and encoder before destroying GPU resources.
+        self.pass = None;
+        self.encoder = None;
+        self.destroy_retired();
+        for (_, buffer) in self.buffers.drain() {
+            if buffer.slot.is_none() {
+                buffer.buffer.destroy();
+            }
+        }
+        for (_, texture) in self.textures.drain() {
+            if texture.owned {
+                texture.texture.destroy();
+            }
+        }
+        for (_, readback) in self.readbacks.drain() {
+            readback.buffer.destroy();
+        }
+        if let Some(buffer) = self.spare_readback.take() {
+            buffer.destroy();
+        }
     }
 }

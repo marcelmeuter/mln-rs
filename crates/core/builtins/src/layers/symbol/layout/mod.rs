@@ -16,7 +16,7 @@ use mln_engine::layer::{BuildCx, EvaluatedLayer, Layout, LayoutCx, layers_by_id}
 use mln_engine::placement::Overlap;
 use mln_engine::text::glyph::{GlyphFont, GlyphID};
 use mln_engine::text::shaping::upright_characters;
-use mln_engine::text::tagged_string::SectionOptions;
+use mln_engine::text::tagged_string::{Section, SectionOptions};
 use mln_engine::text::{TaggedString, TextOrientation, shape_arabic};
 use mln_engine::tile::cut::{AncestorFeature, Uncut};
 use mln_style::collections::VecMap;
@@ -66,16 +66,21 @@ impl CutTransform {
 }
 
 /// The ancestor's features within a tile of the cut tile, not in it, whose
-/// first lines connect, end to end, to a first line of one in it: those
-/// whose lines may merge with its features'. In the ancestor's order.
-fn joinable(uncut: Uncut<'_>, len: usize) -> impl Iterator<Item = &AncestorFeature> {
+/// first lines connect, end to end, to a first line of one in it (matching
+/// `include_index`): those whose lines may merge with its features'. In the
+/// ancestor's order.
+fn joinable(
+    uncut: Uncut<'_>,
+    len: usize,
+    include_index: impl Fn(usize) -> bool,
+) -> impl Iterator<Item = &AncestorFeature> {
     fn ends(geometry: &GeometryCollection) -> Option<[(i16, i16); 2]> {
         let line = geometry.first()?;
         let (first, last) = (line.first()?, line.last()?);
         Some([(first.x, first.y), (last.x, last.y)])
     }
     let mut connected: HashSet<(i16, i16)> =
-        (0..len).filter_map(|i| uncut.geometry(i)).filter_map(ends).flatten().collect();
+        (0..len).filter(|&i| include_index(i)).filter_map(|i| uncut.geometry(i)).filter_map(ends).flatten().collect();
     let nearby = || uncut.nearby(i64::from(EXTENT));
     let mut pending: Vec<(usize, [(i16, i16); 2])> =
         nearby().enumerate().filter_map(|(i, feature)| Some((i, ends(feature.geometries().ok()?.as_ref())?))).collect();
@@ -121,7 +126,7 @@ fn create_layout(
     let mut layout = unevaluated.evaluate(&evaluation_parameters);
 
     // Each icon resolves its own `icon-rotation-alignment`, and the
-    // `icon-pitch-alignment` that follows it (`icon_rotates_with_map`).
+    // `icon-pitch-alignment` that follows it (`LabelAlignment::icon`).
     let placement = layout.symbol_placement.clone();
     if *layout.text_rotation_alignment.uniform() == TextRotationAlignmentType::Auto {
         layout.text_rotation_alignment = Evaluated::Constant(if *placement.uniform() == SymbolPlacementType::Point {
@@ -340,11 +345,12 @@ impl SymbolLayout {
         let nearby = uncut
             .filter(|_| placement == SymbolPlacementType::Line)
             .into_iter()
-            .flat_map(|uncut| joinable(uncut, geometry_layer.len()))
+            .flat_map(|uncut| joinable(uncut, geometry_layer.len(), |i| !geometry_layer.is_feature_edited(i)))
             .filter(|feature| selection.evaluates(*feature))
             .map(|feature| {
                 let mut ft = SymbolFeature::new(feature, GeometryCollection::default());
                 ft.set_geometry(feature.geometries().map_or_else(|_| GeometryCollection::default(), Cow::into_owned));
+                ft.in_ancestor_units = true;
                 (ft, true)
             });
         let in_tile = selection.candidates(geometry_layer.len()).filter_map(|i| {
@@ -360,12 +366,15 @@ impl SymbolLayout {
                 Err(error) => return Some(Err(error)),
             };
             ft.index = i;
-            // A cut tile lays labels out along its lines, and in its
-            // polygons, whole: in the ancestor's units.
-            if let Some(whole) = uncut.and_then(|uncut| uncut.geometry(i))
+            // A cut tile lays labels out along its unedited lines, and in its
+            // unedited polygons, whole: in the ancestor's units. Features
+            // edited by a transform stay in the cut tile's units.
+            if !geometry_layer.is_feature_edited(i)
+                && let Some(whole) = uncut.and_then(|uncut| uncut.geometry(i))
                 && (placement != SymbolPlacementType::Point || ft.feature_type() == FeatureType::Polygon)
             {
                 ft.set_geometry(whole.clone());
+                ft.in_ancestor_units = true;
             }
             Some(Ok((ft, false)))
         });
@@ -490,11 +499,15 @@ impl SymbolLayout {
                     && formatted_text.allows_vertical_writing_mode()
                 {
                     let upright = upright_characters(formatted_text.text(), this.allow_vertical_placement, |i| {
-                        formatted_text.sections()[usize::from(formatted_text.section_index(i))].image_id.is_none()
+                        !matches!(
+                            formatted_text.sections()[usize::from(formatted_text.section_index(i))],
+                            Section::Image { .. }
+                        )
                     });
                     for (range, section_index, orientation) in shaping::vertical_runs(&formatted_text, &upright) {
-                        let section = &formatted_text.sections()[usize::from(section_index)];
-                        if section.font != GlyphFont::FontPBF && section.image_id.is_none() {
+                        if let Some(section) = formatted_text.sections()[usize::from(section_index)].options()
+                            && section.font != GlyphFont::FontPBF
+                        {
                             cx.glyphs()
                                 .shapes
                                 .entry(section.font_stack.clone())
@@ -520,10 +533,9 @@ impl SymbolLayout {
                 for run in styled.styles.chunk_by(|a, b| a == b) {
                     let chars = &styled.text[start..start + run.len()];
                     start += run.len();
-                    let section = &formatted_text.sections()[usize::from(run[0])];
-                    if section.image_id.is_some() {
+                    let Some(section) = formatted_text.sections()[usize::from(run[0])].options() else {
                         continue;
-                    }
+                    };
                     let dependencies = cx.glyphs().glyphs.get_or_insert_with(&section.font_stack, Default::default);
                     if section.font == GlyphFont::FontPBF {
                         // Glyph PBFs have no glyphs beyond the BMP.
@@ -647,7 +659,8 @@ mod tests {
         let cut = Cut::of(&CanonicalTileID::new(1, 0, 0), 0).expect("a cut");
         let data = TileData::Cut(Arc::new(CutData::new(ancestor, cut)));
         let layer = data.layer("lines").unwrap().unwrap();
-        let joining: Vec<_> = joinable(layer.uncut().unwrap(), layer.len()).map(GeometryTileFeature::id).collect();
+        let joining: Vec<_> =
+            joinable(layer.uncut().unwrap(), layer.len(), |_| true).map(GeometryTileFeature::id).collect();
         assert_eq!(joining, [Identifier::Uint(1)]);
     }
 }

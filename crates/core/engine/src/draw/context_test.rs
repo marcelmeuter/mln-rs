@@ -57,16 +57,16 @@ fn dynamic_vertices_write_only_what_changed() {
     use mln_gfx::gpu::Gpu as _;
 
     let mut gpu = crate::tests::fake_gpu::FakeGpu::default();
-    let mut context = crate::draw::context::Context::new(*gpu.caps(), 1.0);
+    let mut context = crate::draw::context::Context::new(*gpu.caps());
     let mut vertices = vec![[0u32; 4]; 2048];
     let typed = context.add_dynamic_vertices(&vertices);
     let buffer = context.upload_vertices(&mut gpu, &typed).expect("uploads").expect("a buffer");
-    let size = size_of_val(vertices.as_slice());
+    let size = size_of_val(vertices.as_slice()) as u64;
 
     // The vertices each update changes, whether an upload follows it, and
     // the writes that upload makes: two updates combined into one span before
     // upload, a small middle span, and an unchanged update.
-    let updates: [(&[usize], bool, usize); 4] =
+    let updates: [(&[usize], bool, u64); 4] =
         [(&[100, 1000], false, 0), (&[100, 107, 300], true, 1), (&[500, 505], true, 1), (&[], true, 0)];
     for (changed, upload, writes) in updates {
         for &index in changed {
@@ -112,7 +112,7 @@ fn dynamic_vertices_write_all_again_after_a_failed_submission() {
         assert!(context.update_vertices(&typed, &vertices));
         let before = context.rendering_stats().vertex_update_bytes;
         context.upload_vertices(gpu, &typed).expect("uploads");
-        assert_eq!(context.rendering_stats().vertex_update_bytes - before, size_of_val(&vertices));
+        assert_eq!(context.rendering_stats().vertex_update_bytes - before, size_of_val(&vertices) as u64);
     });
 }
 
@@ -156,7 +156,7 @@ fn a_draw_writes_an_update_of_the_vertices_it_binds() {
             assert!(context.update_vertices(&typed, &[vertex(x), vertex(x), vertex(x)]));
             mesh.upload(gpu, context);
             assert!(context.vertices(&typed).is_some_and(|stored| !stored.needs_upload()), "{x}");
-            assert_eq!(context.rendering_stats().buffer_updates, uploaded + x as usize - 2, "{x}");
+            assert_eq!(context.rendering_stats().buffer_updates, uploaded + x as u64 - 2, "{x}");
         }
         // Without an update, an upload writes nothing.
         mesh.upload(gpu, context);
@@ -200,5 +200,99 @@ fn an_outgrown_storage_buffer_at_least_doubles() {
             .count();
         assert_eq!(replaced, 6);
         assert_eq!(slot.as_ref().map(super::super::buffer::Buffer::size), Some(64 * block));
+    });
+}
+
+// Stored indexes free their CPU copy once uploaded, preserve their count,
+// and share the GPU buffer across subsequent draws.
+#[test]
+fn stored_indexes_free_their_data_and_keep_their_count_once_uploaded() {
+    with_context(|gpu, context| {
+        let indexes = context.add_indexes(crate::draw::indexes::Indexes::new(vec![0u16, 1, 2, 2, 1, 3]));
+        let mut first = DrawIndexes::Shared(indexes.clone());
+        first.upload(gpu, context).expect("uploads");
+        let buffer = first.buffer(context).expect("a buffer");
+        assert!(!first.has_data(context));
+        assert_eq!(first.len(context), 6);
+
+        let mut second = DrawIndexes::Shared(indexes);
+        second.upload(gpu, context).expect("reuses uploaded buffer");
+        assert_eq!(second.buffer(context), Some(buffer));
+        assert!(!second.has_data(context));
+        assert_eq!(second.len(context), 6);
+    });
+}
+
+// A draw binds the buffer of the vertices it reads as a storage buffer,
+// writes dynamic updates to the same buffer, and clears the binding when unset.
+#[test]
+fn a_draw_binds_the_vertices_it_reads_as_a_storage_buffer() {
+    use mln_gfx::shaders::bindings::VerticesBinding;
+    use mln_gfx::shaders::program::{Program, ProgramBuffer, Projection, VertexWord};
+    use mln_gfx::shaders::source::Sources;
+    use mln_gfx::{ColorMode, CullFaceMode, DrawMode};
+
+    use crate::draw::objects::{DrawGeometry, Mesh, Textures};
+    use crate::draw::resources::Resources;
+    use crate::draw::vertex_attribute::{Uniforms, VertexAttributeArray};
+
+    static PULLED: Program = Program {
+        name: "PulledTestProgram",
+        buffers: &[ProgramBuffer::vertices("wallVertices", 0, VertexWord::Uint)],
+        paint_params: None,
+        projection: Projection::None,
+        clip_layer_depth: false,
+        attributes: &[],
+        instance_attributes: &[],
+        textures: &[],
+        properties: &[],
+        defines: &[],
+        sources: Sources::NONE,
+    };
+    const ID: VerticesBinding = PULLED.vertices_binding("wallVertices");
+
+    with_context(|gpu, context| {
+        let variant = mln_gfx::projection_variant::ProjectionVariant::Mercator;
+        let shader = context.shader_key(&PULLED, Uniforms::default(), variant);
+        let vertices = context.add_dynamic_vertices(&[[0u32; 2], [1; 2]]);
+        let geometry = DrawGeometry {
+            vertices: VertexAttributeArray::new(),
+            vertex_count: 4,
+            mode: DrawMode::Triangles(),
+            indexes: DrawIndexes::new(vec![0, 2, 1, 1, 2, 3]),
+            ranges: vec![DrawRange::indexes(0)],
+            instances: None,
+        };
+        let mesh = Mesh::new(
+            context,
+            shader,
+            ColorMode::alpha_blended(),
+            CullFaceMode::back_ccw(),
+            geometry,
+            Textures::default(),
+        );
+        {
+            let res = &mut Resources::new(gpu, context);
+            mesh.read_as_storage(res, ID, Some(vertices.clone()));
+        }
+        assert!(mesh.storage_buffer(context, ID).is_none(), "bound before the upload");
+
+        mesh.upload(gpu, context);
+        let buffer = context.upload_vertices(gpu, &vertices).expect("uploads");
+        assert!(buffer.is_some() && mesh.storage_buffer(context, ID) == buffer);
+        let uploaded = context.rendering_stats().buffer_updates;
+
+        // An update goes to the same buffer.
+        assert!(context.update_vertices(&vertices, &[[2u32; 2], [3; 2]]));
+        mesh.upload(gpu, context);
+        assert_eq!(context.rendering_stats().buffer_updates, uploaded + 1);
+        assert_eq!(mesh.storage_buffer(context, ID), buffer);
+
+        {
+            let res = &mut Resources::new(gpu, context);
+            mesh.read_as_storage(res, ID, None);
+        }
+        mesh.upload(gpu, context);
+        assert!(mesh.storage_buffer(context, ID).is_none());
     });
 }

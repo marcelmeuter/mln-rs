@@ -43,20 +43,24 @@ mln_regex = { package = "mln-rs-regex", path = "../../crates/plugins/regex" }
 mln_gfx = { package = "mln-rs-gfx", path = "../../crates/core/gfx" }
 # The OpenGL backend's renderer name (support/map.rs).
 mln_gl = { package = "mln-rs-gl", path = "../../crates/backends/gl" }
-# The engine's internal stages, through its `bench` entry points (with the
-# online file source over the simulated network, support/network.rs), and
-# the font-face shaper and MLT that the packages that render turn on.
+# The public Rust facade: Context, Map, targets, built-in registry, GeoJSON
+# helpers, and the devices of every backend (which MLN_RENDER_BACKEND picks among).
+mln_rs = { package = "mln-rs", path = "../..", default-features = false, features = [
+  "d3d12",
+  "gl",
+  "metal",
+  "mlt",
+  "sqlite-cache",
+  "vulkan",
+  "webgpu",
+] }
+# The engine's `bench`-gated internal hooks (`mln_engine::bench::*`,
+# `Context::with_pool_and_file_source`, `hold_frame_clock`, `finish_gpu_work`,
+# `rendering_stats`).
 mln_engine = { package = "mln-rs-engine", path = "../../crates/core/engine", default-features = false, features = [
   "bench",
   "font-face-shaper",
   "mlt",
-] }
-# The devices of every backend, which MLN_RENDER_BACKEND picks among, and
-# the runtime's internal stages, through its `bench` entry points.
-mln_runtime = { package = "mln-rs-runtime", path = "../../ffi/runtime", features = [
-  "bench",
-  "default",
-  "webgpu",
 ] }
 # The style, and its edits.
 mln_style = { package = "mln-rs-style", path = "../../crates/core/style" }
@@ -72,7 +76,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
   "std",
   "tracing-log",
 ] }
-# The latency file source's held answers (support/latency.rs), and the
+# The simulated network's held answers (support/network.rs), and the
 # waits for the runtime (support/map.rs).
 parking_lot = "0.12"
 # The paths of the simulated server's files (support/network.rs).

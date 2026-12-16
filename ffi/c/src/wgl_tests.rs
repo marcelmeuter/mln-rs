@@ -19,38 +19,32 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SW_MINIMIZE, SW_SHOWNOACTIVATE, ShowWindow, TranslateMessage, WNDCLASSEXW, WS_POPUP,
 };
 
-use crate::acquired_frame::{
-    frame_info, mln_acquired_frame_get_dxgi_shared_texture, mln_acquired_frame_get_open_gl_texture,
-    mln_acquired_frame_release, mln_render_session_acquire_frame,
-};
+use crate::acquired_frame::{frame_info, mln_acquired_frame_release, mln_map_acquire_frame, texture_of};
 use crate::generated::types::{
+    MLN_ACQUIRED_FRAME_TEXTURE_KIND_DXGI_SHARED_TEXTURE, MLN_ACQUIRED_FRAME_TEXTURE_KIND_OPEN_GL,
     MLN_FRAME_DEMAND_FORCE, MLN_GPU_DEVICE_KIND_WGL, MLN_GPU_DEVICE_OPTION_BACKEND,
     MLN_GPU_DEVICE_OPTION_OPEN_GL_CLIENT_API, MLN_GPU_EXPORT_KIND_DXGI_SHARED_HANDLE,
     MLN_GPU_EXPORT_KIND_FLAG_DXGI_SHARED_HANDLE, MLN_GPU_SYNC_CPU_COMPLETE, MLN_GPU_SYNC_KIND_FLAG_CPU_COMPLETE,
     MLN_OPEN_GL_CLIENT_API_GL, MLN_OPEN_GL_CLIENT_API_GLES, MLN_OPEN_GL_CONTEXT_PROVIDER_FLAG_WGL,
-    MLN_RENDER_BACKEND_OPEN_GL, MLN_RENDER_RESULT_RENDERED, MLN_RENDER_RESULT_TARGET_NOT_READY,
-    MLN_RENDER_SESSION_CAPABILITY_FRAME_ACQUISITION, MLN_RENDER_SESSION_CAPABILITY_PRESENTATION,
-    MLN_RENDER_TARGET_KIND_EXPORTED_RING, MLN_RENDER_TARGET_KIND_FLAG_EXPORTED_RING,
-    MLN_RENDER_TARGET_KIND_FLAG_OFFSCREEN, MLN_RENDER_TARGET_KIND_FLAG_OPEN_GL_BORROWED_TEXTURES,
-    MLN_RENDER_TARGET_KIND_FLAG_OPEN_GL_SURFACE, MLN_RENDER_TARGET_KIND_FLAG_WIN32_WINDOW,
-    MLN_RENDER_TARGET_KIND_OPEN_GL_BORROWED_TEXTURES, MLN_RENDER_TARGET_KIND_OPEN_GL_SURFACE,
-    MLN_RENDER_TARGET_KIND_WIN32_WINDOW, MLN_STATUS_OK, MLN_STATUS_UNSUPPORTED, mln_diagnostic,
-    mln_dxgi_shared_texture_frame, mln_exported_ring_target, mln_gpu_device, mln_gpu_device_capabilities,
-    mln_gpu_device_descriptor, mln_gpu_device_descriptor_data, mln_gpu_device_options, mln_gpu_sync, mln_logical_size,
-    mln_map, mln_open_gl_borrowed_texture, mln_open_gl_borrowed_textures_target, mln_open_gl_surface_target,
-    mln_open_gl_texture_frame, mln_render_session, mln_render_session_capabilities, mln_render_target,
+    MLN_RENDER_BACKEND_OPEN_GL, MLN_RENDER_CAPABILITY_FRAME_ACQUISITION, MLN_RENDER_CAPABILITY_PRESENTATION,
+    MLN_RENDER_RESULT_RENDERED, MLN_RENDER_RESULT_TARGET_NOT_READY, MLN_RENDER_TARGET_KIND_EXPORTED_RING,
+    MLN_RENDER_TARGET_KIND_FLAG_EXPORTED_RING, MLN_RENDER_TARGET_KIND_FLAG_OFFSCREEN,
+    MLN_RENDER_TARGET_KIND_FLAG_OPEN_GL_BORROWED_TEXTURES, MLN_RENDER_TARGET_KIND_FLAG_OPEN_GL_SURFACE,
+    MLN_RENDER_TARGET_KIND_FLAG_WIN32_WINDOW, MLN_RENDER_TARGET_KIND_OPEN_GL_BORROWED_TEXTURES,
+    MLN_RENDER_TARGET_KIND_OPEN_GL_SURFACE, MLN_RENDER_TARGET_KIND_WIN32_WINDOW, MLN_STATUS_OK, MLN_STATUS_UNSUPPORTED,
+    mln_diagnostic, mln_exported_ring_target, mln_gpu_device, mln_gpu_device_capabilities, mln_gpu_device_descriptor,
+    mln_gpu_device_descriptor_data, mln_gpu_device_options, mln_gpu_sync, mln_logical_size, mln_map,
+    mln_open_gl_borrowed_textures_target, mln_open_gl_surface_target, mln_render_capabilities, mln_render_target,
     mln_render_target_data, mln_wgl_context_descriptor, mln_win32_window_target,
 };
-use crate::gpu_device::{
-    mln_gpu_device_create, mln_gpu_device_get_capabilities, mln_gpu_device_release, mln_gpu_device_wrap,
-};
-use crate::map::mln_map_set_style_json;
-use crate::map::tests::{create_map, options, release_map, view};
-use crate::render_session::mln_render_session_get_capabilities;
+use crate::gpu_device::{mln_gpu_device_create, mln_gpu_device_get_capabilities, mln_gpu_device_wrap};
+use crate::map::mln_map_set_style;
+use crate::map::tests::{create_map, options, release_map, style_text};
+use crate::render_session::mln_map_get_render_capabilities;
 use crate::render_session::tests::{
-    attach_options, demand, offscreen_target, read_pixel, release_session, sized, wait_for_result,
+    attach_options, demand, detach_target, offscreen_target, read_pixel, sized, wait_for_result,
 };
-use crate::render_target::{mln_map_attach, mln_open_gl_supported_context_provider_mask};
+use crate::render_target::mln_map_attach_target;
 use crate::runtime::tests::{Waiter, create, release};
 
 const NO_DIAGNOSTIC: *mut mln_diagnostic = core::ptr::null_mut();
@@ -213,37 +207,28 @@ fn red_map(runtime: crate::generated::types::mln_runtime) -> mln_map {
     let style =
         r#"{"version":8,"sources":{},"layers":[{"id":"bg","type":"background","paint":{"background-color":"red"}}]}"#;
     // SAFETY: local arguments.
-    unsafe { mln_map_set_style_json(map, view(style), &raw const styled.descriptor, NO_DIAGNOSTIC) };
+    unsafe { mln_map_set_style(map, &style_text(style), &raw const styled.descriptor, NO_DIAGNOSTIC) };
     assert_eq!(styled.status(), MLN_STATUS_OK);
     map
 }
 
-fn attach(map: mln_map, target: &mln_render_target, device: mln_gpu_device) -> mln_render_session {
-    let options = crate::generated::types::mln_render_session_attach_options {
+fn attach(map: mln_map, target: &mln_render_target, device: mln_gpu_device) {
+    let options = crate::generated::types::mln_render_attach_options {
         producer_sync_kinds: MLN_GPU_SYNC_KIND_FLAG_CPU_COMPLETE,
         ..attach_options()
     };
-    let (mut session, attached) = (0, Waiter::new());
+    let attached = Waiter::new();
     // SAFETY: local arguments.
     let status = unsafe {
-        mln_map_attach(
-            map,
-            target,
-            device,
-            &raw const options,
-            &raw mut session,
-            &raw const attached.descriptor,
-            NO_DIAGNOSTIC,
-        )
+        mln_map_attach_target(map, target, device, &raw const options, &raw const attached.descriptor, NO_DIAGNOSTIC)
     };
     assert_eq!((status, attached.status()), (MLN_STATUS_OK, MLN_STATUS_OK));
-    session
 }
 
-fn capabilities(session: mln_render_session) -> mln_render_session_capabilities {
-    let mut capabilities = sized::<mln_render_session_capabilities>();
+fn capabilities(map: mln_map) -> mln_render_capabilities {
+    let mut capabilities = sized::<mln_render_capabilities>();
     // SAFETY: local capabilities.
-    let status = unsafe { mln_render_session_get_capabilities(session, &raw mut capabilities, NO_DIAGNOSTIC) };
+    let status = unsafe { mln_map_get_render_capabilities(map, &raw mut capabilities, NO_DIAGNOSTIC) };
     assert_eq!(status, MLN_STATUS_OK);
     capabilities
 }
@@ -256,19 +241,19 @@ fn device_capabilities(device: mln_gpu_device) -> mln_gpu_device_capabilities {
     capabilities
 }
 
-fn rendered(session: mln_render_session, token: u64) -> u32 {
-    assert_eq!(demand(session, MLN_FRAME_DEMAND_FORCE, token), MLN_STATUS_OK);
-    let disposition = wait_for_result(session).disposition;
+fn rendered(map: mln_map, token: u64) -> u32 {
+    assert_eq!(demand(map, MLN_FRAME_DEMAND_FORCE, token), MLN_STATUS_OK);
+    let disposition = wait_for_result(map).disposition;
     pump();
     disposition
 }
 
-/// Draws frames of the session, from `token` on, until the window's front
+/// Draws frames of the map, from `token` on, until the window's front
 /// buffer shows red at its center: the system maps a new window after a
 /// while, and a frame that presents before shows nowhere.
-fn wait_until_presented(session: mln_render_session, host: &HostContext, mut token: u64) {
+fn wait_until_presented(map: mln_map, host: &HostContext, mut token: u64) {
     while host.front_center() != RED {
-        assert_eq!(rendered(session, token), MLN_RENDER_RESULT_RENDERED);
+        assert_eq!(rendered(map, token), MLN_RENDER_RESULT_RENDERED);
         token += 1;
     }
 }
@@ -309,10 +294,13 @@ fn window_target(window: HWND) -> mln_render_target {
 // default, and no OpenGL ES.
 #[test]
 fn a_wgl_device_renders_desktop_open_gl_offscreen() {
-    assert_eq!(mln_open_gl_supported_context_provider_mask(), MLN_OPEN_GL_CONTEXT_PROVIDER_FLAG_WGL);
+    assert_eq!(
+        crate::base::tests::library_capabilities().open_gl_context_providers,
+        MLN_OPEN_GL_CONTEXT_PROVIDER_FLAG_WGL
+    );
     assert_eq!(gl_device(Some(MLN_OPEN_GL_CLIENT_API_GLES)), Err(MLN_STATUS_UNSUPPORTED));
     let explicit = gl_device(Some(MLN_OPEN_GL_CLIENT_API_GL)).expect("a desktop OpenGL device");
-    mln_gpu_device_release(explicit);
+    crate::base::tests::dispose(explicit);
     let device = gl_device(None).expect("a WGL device");
     let capabilities = device_capabilities(device);
     assert_eq!(capabilities.backend, MLN_RENDER_BACKEND_OPEN_GL);
@@ -321,12 +309,11 @@ fn a_wgl_device_renders_desktop_open_gl_offscreen() {
 
     let runtime = create();
     let map = red_map(runtime);
-    let session = attach(map, &offscreen_target(WIDTH, HEIGHT), device);
-    assert_eq!(rendered(session, 1), MLN_RENDER_RESULT_RENDERED);
-    assert_eq!(read_pixel(session), (MLN_STATUS_OK, Some((WIDTH, HEIGHT, RED))));
-    release_session(session);
-    mln_gpu_device_release(device);
+    attach(map, &offscreen_target(WIDTH, HEIGHT), device);
+    assert_eq!(rendered(map, 1), MLN_RENDER_RESULT_RENDERED);
+    assert_eq!(read_pixel(map), (MLN_STATUS_OK, Some((WIDTH, HEIGHT, RED))));
     release_map(map);
+    crate::base::tests::dispose(device);
     release(runtime);
 }
 
@@ -339,29 +326,28 @@ fn a_win32_window_target_presents_on_a_wgl_device() {
     let runtime = create();
     let map = red_map(runtime);
     let window = HostWindow::new();
-    let session = attach(map, &window_target(window.0), device);
-    assert_eq!(capabilities(session).flags, MLN_RENDER_SESSION_CAPABILITY_PRESENTATION);
-    assert_eq!(rendered(session, 1), MLN_RENDER_RESULT_RENDERED);
+    attach(map, &window_target(window.0), device);
+    assert_eq!(capabilities(map).flags, MLN_RENDER_CAPABILITY_PRESENTATION);
+    assert_eq!(rendered(map, 1), MLN_RENDER_RESULT_RENDERED);
     // The host's context reads the window's front buffer, in the pixel
-    // format that the session set.
+    // format that the map set.
     let host = HostContext::new(window.0);
     // SAFETY: the window's device context.
     assert_ne!(unsafe { GetPixelFormat(host.dc) }, 0);
-    wait_until_presented(session, &host, 10);
+    wait_until_presented(map, &host, 10);
 
     // SAFETY: the live window.
     unsafe { ShowWindow(window.0, SW_MINIMIZE) };
     pump();
-    assert_eq!(rendered(session, 2), MLN_RENDER_RESULT_TARGET_NOT_READY);
+    assert_eq!(rendered(map, 2), MLN_RENDER_RESULT_TARGET_NOT_READY);
     // SAFETY: as above.
     unsafe { ShowWindow(window.0, SW_SHOWNOACTIVATE) };
     pump();
-    assert_eq!(rendered(session, 3), MLN_RENDER_RESULT_RENDERED);
-    release_session(session);
+    assert_eq!(rendered(map, 3), MLN_RENDER_RESULT_RENDERED);
+    release_map(map);
     drop(host);
     drop(window);
-    mln_gpu_device_release(device);
-    release_map(map);
+    crate::base::tests::dispose(device);
     release(runtime);
 }
 
@@ -417,13 +403,12 @@ fn a_wrapped_wgl_context_renders_into_host_textures_and_surfaces() {
             glFinish();
         }
     });
-    let borrowed = textures.map(|texture| mln_open_gl_borrowed_texture { texture });
     let ring = mln_open_gl_borrowed_textures_target {
         logical_size: mln_logical_size { width: WIDTH, height: HEIGHT },
         physical_width: WIDTH,
         physical_height: HEIGHT,
-        textures: borrowed.as_ptr(),
-        texture_count: borrowed.len(),
+        textures: textures.as_ptr(),
+        texture_count: textures.len(),
         target: GL_TEXTURE_2D,
         depth_textures: core::ptr::null(),
         depth_texture_count: 0,
@@ -433,17 +418,15 @@ fn a_wrapped_wgl_context_renders_into_host_textures_and_surfaces() {
         data: mln_render_target_data { open_gl_borrowed_textures: ring },
         ..sized()
     };
-    let session = attach(map, &target, device);
-    assert_eq!(capabilities(session).flags, MLN_RENDER_SESSION_CAPABILITY_FRAME_ACQUISITION);
+    attach(map, &target, device);
+    assert_eq!(capabilities(map).flags, MLN_RENDER_CAPABILITY_FRAME_ACQUISITION);
     for token in 1..=2 {
-        assert_eq!(rendered(session, token), MLN_RENDER_RESULT_RENDERED);
+        assert_eq!(rendered(map, token), MLN_RENDER_RESULT_RENDERED);
         let mut frame = 0;
         // SAFETY: a local output.
-        assert_eq!(unsafe { mln_render_session_acquire_frame(session, &raw mut frame, NO_DIAGNOSTIC) }, MLN_STATUS_OK);
-        let mut texture = sized::<mln_open_gl_texture_frame>();
-        // SAFETY: as above.
-        let status = unsafe { mln_acquired_frame_get_open_gl_texture(frame, &raw mut texture, NO_DIAGNOSTIC) };
-        assert_eq!(status, MLN_STATUS_OK);
+        assert_eq!(unsafe { mln_map_acquire_frame(map, &raw mut frame, NO_DIAGNOSTIC) }, MLN_STATUS_OK);
+        // SAFETY: the variant that the kind names.
+        let texture = unsafe { texture_of(frame, MLN_ACQUIRED_FRAME_TEXTURE_KIND_OPEN_GL).unwrap().open_gl };
         let info = frame_info(frame);
         assert_eq!((info.width, info.height, texture.target), (WIDTH, HEIGHT, GL_TEXTURE_2D));
         let pixels = host.with(|| {
@@ -463,9 +446,9 @@ fn a_wrapped_wgl_context_renders_into_host_textures_and_surfaces() {
         // SAFETY: a local sync.
         assert_eq!(unsafe { mln_acquired_frame_release(frame, &raw const done, NO_DIAGNOSTIC) }, MLN_STATUS_OK);
     }
-    release_session(session);
+    detach_target(map);
 
-    // The host's device context, which the session presents to.
+    // The host's device context, which the map presents to.
     let surface = mln_open_gl_surface_target {
         logical_size: mln_logical_size { width: WIDTH, height: HEIGHT },
         surface: host.dc,
@@ -475,18 +458,17 @@ fn a_wrapped_wgl_context_renders_into_host_textures_and_surfaces() {
         data: mln_render_target_data { open_gl_surface: surface },
         ..sized()
     };
-    let session = attach(map, &target, device);
-    assert_eq!(capabilities(session).flags, MLN_RENDER_SESSION_CAPABILITY_PRESENTATION);
-    assert_eq!(rendered(session, 3), MLN_RENDER_RESULT_RENDERED);
-    wait_until_presented(session, &host, 4);
-    release_session(session);
+    attach(map, &target, device);
+    assert_eq!(capabilities(map).flags, MLN_RENDER_CAPABILITY_PRESENTATION);
+    assert_eq!(rendered(map, 3), MLN_RENDER_RESULT_RENDERED);
+    wait_until_presented(map, &host, 4);
+    release_map(map);
 
     host.with(|| {
         // SAFETY: the context is current, and the textures are its.
         unsafe { glDeleteTextures(2, textures.as_ptr()) };
     });
-    mln_gpu_device_release(device);
-    release_map(map);
+    crate::base::tests::dispose(device);
     release(runtime);
     drop(host);
     drop(window);
@@ -500,7 +482,7 @@ fn a_wgl_exported_ring_shares_dxgi_textures() {
     let caps = device_capabilities(device);
     if caps.export_kinds & MLN_GPU_EXPORT_KIND_FLAG_DXGI_SHARED_HANDLE == 0 {
         assert_eq!(caps.target_kinds & MLN_RENDER_TARGET_KIND_FLAG_EXPORTED_RING, 0);
-        mln_gpu_device_release(device);
+        crate::base::tests::dispose(device);
         return;
     }
     assert_ne!(caps.target_kinds & MLN_RENDER_TARGET_KIND_FLAG_EXPORTED_RING, 0);
@@ -521,46 +503,37 @@ fn a_wgl_exported_ring_shares_dxgi_textures() {
     let map = red_map(runtime);
     // WGL exported rings unlock their interop textures for DXGI readers and
     // expose no OpenGL texture, so keeping depth is unsupported.
-    let depth_options = crate::generated::types::mln_render_session_attach_options {
+    let depth_options = crate::generated::types::mln_render_attach_options {
         producer_sync_kinds: MLN_GPU_SYNC_KIND_FLAG_CPU_COMPLETE,
         keep_depth: true,
         ..attach_options()
     };
-    let (mut depth_session, depth_attached) = (0, Waiter::new());
+    let depth_attached = Waiter::new();
     // SAFETY: local arguments.
     let depth_status = unsafe {
-        mln_map_attach(
+        mln_map_attach_target(
             map,
             &raw const target,
             device,
             &raw const depth_options,
-            &raw mut depth_session,
             &raw const depth_attached.descriptor,
             NO_DIAGNOSTIC,
         )
     };
     assert_eq!(depth_status, MLN_STATUS_UNSUPPORTED);
-    let session = attach(map, &target, device);
-    let session_caps = capabilities(session);
-    assert_eq!(session_caps.export_kind, MLN_GPU_EXPORT_KIND_DXGI_SHARED_HANDLE);
-    assert_eq!(session_caps.flags, MLN_RENDER_SESSION_CAPABILITY_FRAME_ACQUISITION);
+    attach(map, &target, device);
+    let render_caps = capabilities(map);
+    assert_eq!(render_caps.export_kind, MLN_GPU_EXPORT_KIND_DXGI_SHARED_HANDLE);
+    assert_eq!(render_caps.flags, MLN_RENDER_CAPABILITY_FRAME_ACQUISITION);
     for token in 1..=4 {
-        assert_eq!(rendered(session, token), MLN_RENDER_RESULT_RENDERED);
+        assert_eq!(rendered(map, token), MLN_RENDER_RESULT_RENDERED);
         let mut frame = 0;
         // SAFETY: local output.
-        assert_eq!(unsafe { mln_render_session_acquire_frame(session, &raw mut frame, NO_DIAGNOSTIC) }, MLN_STATUS_OK);
-        let mut gl_texture = sized::<mln_open_gl_texture_frame>();
-        // SAFETY: local output.
-        assert_eq!(
-            unsafe { mln_acquired_frame_get_open_gl_texture(frame, &raw mut gl_texture, NO_DIAGNOSTIC) },
-            MLN_STATUS_UNSUPPORTED
-        );
-        let mut shared = sized::<mln_dxgi_shared_texture_frame>();
-        // SAFETY: local output.
-        assert_eq!(
-            unsafe { mln_acquired_frame_get_dxgi_shared_texture(frame, &raw mut shared, NO_DIAGNOSTIC) },
-            MLN_STATUS_OK
-        );
+        assert_eq!(unsafe { mln_map_acquire_frame(map, &raw mut frame, NO_DIAGNOSTIC) }, MLN_STATUS_OK);
+        assert_eq!(texture_of(frame, MLN_ACQUIRED_FRAME_TEXTURE_KIND_OPEN_GL).err(), Some(MLN_STATUS_UNSUPPORTED));
+        let shared = texture_of(frame, MLN_ACQUIRED_FRAME_TEXTURE_KIND_DXGI_SHARED_TEXTURE).unwrap();
+        // SAFETY: the variant that the kind names.
+        let shared = unsafe { shared.dxgi_shared_texture };
         let info = frame_info(frame);
         assert_eq!((info.width, info.height), (WIDTH, HEIGHT));
         assert!(!shared.handle.is_null());
@@ -568,9 +541,8 @@ fn a_wgl_exported_ring_shares_dxgi_textures() {
         // SAFETY: local sync.
         assert_eq!(unsafe { mln_acquired_frame_release(frame, &raw const done, NO_DIAGNOSTIC) }, MLN_STATUS_OK);
     }
-    release_session(session);
-    mln_gpu_device_release(device);
     release_map(map);
+    crate::base::tests::dispose(device);
     release(runtime);
 }
 
@@ -678,7 +650,7 @@ fn a_wgl_exported_ring_flushes_frames_for_cross_device_dxgi_reads() {
     let device = gl_device(None).expect("a WGL device");
     let caps = device_capabilities(device);
     if caps.export_kinds & MLN_GPU_EXPORT_KIND_FLAG_DXGI_SHARED_HANDLE == 0 {
-        mln_gpu_device_release(device);
+        crate::base::tests::dispose(device);
         return;
     }
     let ring = mln_exported_ring_target {
@@ -696,7 +668,7 @@ fn a_wgl_exported_ring_flushes_frames_for_cross_device_dxgi_reads() {
     };
     let runtime = create();
     let map = create_map(runtime, &options(1.0));
-    let session = attach(map, &target, device);
+    attach(map, &target, device);
     let mut reader: Option<D3d11Reader> = None;
 
     let colors = [("#ff0000", [0u8, 0, 255, 255]), ("#00ff00", [0u8, 255, 0, 255]), ("#0000ff", [255u8, 0, 0, 255])];
@@ -706,19 +678,16 @@ fn a_wgl_exported_ring_flushes_frames_for_cross_device_dxgi_reads() {
         );
         let styled = Waiter::new();
         // SAFETY: local arguments.
-        unsafe { mln_map_set_style_json(map, view(&style), &raw const styled.descriptor, NO_DIAGNOSTIC) };
+        unsafe { mln_map_set_style(map, &style_text(&style), &raw const styled.descriptor, NO_DIAGNOSTIC) };
         assert_eq!(styled.status(), MLN_STATUS_OK);
 
-        assert_eq!(rendered(session, (index + 1) as u64), MLN_RENDER_RESULT_RENDERED);
+        assert_eq!(rendered(map, (index + 1) as u64), MLN_RENDER_RESULT_RENDERED);
         let mut frame = 0;
         // SAFETY: local output.
-        assert_eq!(unsafe { mln_render_session_acquire_frame(session, &raw mut frame, NO_DIAGNOSTIC) }, MLN_STATUS_OK);
-        let mut shared = sized::<mln_dxgi_shared_texture_frame>();
-        // SAFETY: local output.
-        assert_eq!(
-            unsafe { mln_acquired_frame_get_dxgi_shared_texture(frame, &raw mut shared, NO_DIAGNOSTIC) },
-            MLN_STATUS_OK
-        );
+        assert_eq!(unsafe { mln_map_acquire_frame(map, &raw mut frame, NO_DIAGNOSTIC) }, MLN_STATUS_OK);
+        let shared = texture_of(frame, MLN_ACQUIRED_FRAME_TEXTURE_KIND_DXGI_SHARED_TEXTURE).unwrap();
+        // SAFETY: the variant that the kind names.
+        let shared = unsafe { shared.dxgi_shared_texture };
         let reader = reader.get_or_insert_with(|| {
             D3d11Reader::open_for_handle(shared.handle).expect("a separate D3D11 device on the WGL adapter")
         });
@@ -729,8 +698,7 @@ fn a_wgl_exported_ring_flushes_frames_for_cross_device_dxgi_reads() {
         assert_eq!(bgra, *expected_bgra, "frame {} ({css}) should be visible immediately after acquire", index + 1);
     }
 
-    release_session(session);
-    mln_gpu_device_release(device);
     release_map(map);
+    crate::base::tests::dispose(device);
     release(runtime);
 }

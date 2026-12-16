@@ -3,16 +3,15 @@ use std::sync::Once;
 use mln_engine::draw::rows::{FeatureRowVertex, pad_layer_rows, upload_rows};
 use mln_engine::layer::binders::{
     CrossFadedPaintPropertyBinder, InterleavedVertexBuffer, InterleavedVertexData, LayerBinders, PaintPropertyBinder,
-    PaintPropertyBinderBase, PatternDependency,
+    PaintPropertyBinderBase, PopulateContext,
 };
 use mln_engine::layer::{Bucket, EvaluatedLayer, GeometryVec, Upload};
-use mln_engine::text::atlas::ImagePositions;
 use mln_engine::tile::OverscaledTileID;
 use mln_engine::tile::feature::numeric_value_f64;
 use mln_gfx::gfx_types::AttributeDataType;
 use mln_style::color::Color;
 use mln_style::crs::WorldMapping;
-use mln_style::expression::{EvaluationContext, Image, Value};
+use mln_style::expression::{EvaluationContext, Image};
 use mln_style::feature::{GeometryCoordinates, GeometryTileFeature};
 use mln_style::geometry::{FeatureType, Point};
 use mln_style::layers::Line;
@@ -151,18 +150,7 @@ impl PaintPropertyBinderBase for DashArrayBinder {
         }
     }
 
-    fn populate(
-        &mut self,
-        buffer: &mut InterleavedVertexBuffer,
-        feature: &dyn GeometryTileFeature,
-        length: usize,
-        _index: usize,
-        _pattern_positions: &ImagePositions,
-        _pattern_dependencies: Option<&PatternDependency>,
-        canonical: &CanonicalTileID,
-        world: &WorldMapping,
-        _formatted_section: &Value,
-    ) {
+    fn populate(&mut self, buffer: &mut InterleavedVertexBuffer, cx: &PopulateContext<'_>) {
         let DashArrayBinder::PerFeature(dashes) = self else {
             return;
         };
@@ -170,15 +158,15 @@ impl PaintPropertyBinderBase for DashArrayBinder {
         let Some(vertex_offset) = vertex_data.offset() else {
             return;
         };
-        let context = EvaluationContext::with_zoom_feature(f64::from(*zoom), Some(feature))
-            .with_canonical_tile_id(Some(canonical))
-            .with_world(Some(world));
+        let context = EvaluationContext::with_zoom_feature(f64::from(*zoom), Some(cx.feature))
+            .with_canonical_tile_id(Some(cx.canonical))
+            .with_world(Some(cx.world));
         let dasharray = expression.evaluate(&context, default_value.clone());
         let cap =
             if cap.evaluate(&context) == LineCapType::Round { LinePatternCap::Round } else { LinePatternCap::Square };
         let entry = atlas.add(&dasharray, cap);
         let value = [entry.y, entry.height, entry.width, 0.0];
-        buffer.fill(buffer.vertex_count..length, vertex_offset, bytemuck::cast_slice(&value));
+        buffer.fill(buffer.vertex_count..cx.length, vertex_offset, bytemuck::cast_slice(&value));
     }
 
     fn binder_vertex_count(&self, buffer: &InterleavedVertexBuffer) -> usize {
@@ -264,7 +252,10 @@ impl LineBucket {
         let offset = evaluated_or_max(
             evaluated.line_offset.constant(),
             LinePaintProperties::default_line_offset(),
-            binders.and_then(|b| b.line_offset.statistics.max()),
+            binders.and_then(|b| {
+                let statistics = &b.line_offset.statistics;
+                Some(statistics.min()?.abs().max(statistics.max()?.abs()))
+            }),
         );
         let mut line_width = evaluated_or_max(
             evaluated.line_width.constant(),

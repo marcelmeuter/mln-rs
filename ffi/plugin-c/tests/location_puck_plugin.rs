@@ -5,17 +5,18 @@
 //! - Runs rendered-feature query tests (filter, spatial `within`, layer order
 //!   with tile features) driven 100% through `libmaplibre_native_c`'s C API.
 
-mod common;
-
 use std::path::Path;
 
-use common::{Registry, RegistryBuilder};
 use mln_location_puck::LocationPuckPlugin;
+use mln_projections::{Epsg3413Plugin, Epsg4326Plugin};
+
+use crate::common::{Registry, RegistryBuilder};
 
 fn build_puck_registry() -> Registry {
-    let mut builder = RegistryBuilder::new().expect("registry builder");
-    builder.register_builtins().expect("register style-spec builtins");
+    let mut builder = RegistryBuilder::with_builtins().expect("registry builder");
     builder.register_layer(LocationPuckPlugin::new()).expect("register location-puck plugin");
+    builder.register_projection(Epsg3413Plugin::new()).expect("register EPSG:3413");
+    builder.register_projection(Epsg4326Plugin::new()).expect("register EPSG:4326");
     builder.build().expect("build registry")
 }
 
@@ -54,9 +55,9 @@ const SIDE: u32 = 256;
 const PUCK_LAYER: &str = r#"{"id": "puck", "type": "org.maplibre.location-puck", "paint": {"puck-position": [-1, 0]}}"#;
 const CIRCLE_LAYER: &str = r#"{"id": "circle", "type": "circle", "source": "point", "paint": {"circle-radius": 20}}"#;
 
-fn render_c_map(layers: &[&str]) -> (Registry, common::CMapHost) {
+fn render_c_map(layers: &[&str]) -> (Registry, crate::common::CMapHost) {
     let registry = build_puck_registry();
-    let host = common::CMapHost::new(&registry, SIDE, SIDE);
+    let host = crate::common::CMapHost::new(&registry, SIDE, SIDE);
     let style = format!(
         r#"{{"version": 8, "zoom": 3, "layers": [{}], "sources": {{
             "point": {{"type": "geojson", "data": {{"type": "Point", "coordinates": [-1, 0]}}}}
@@ -68,7 +69,7 @@ fn render_c_map(layers: &[&str]) -> (Registry, common::CMapHost) {
     (registry, host)
 }
 
-fn query_layers_at_puck(host: &common::CMapHost, filter: &str) -> Vec<String> {
+fn query_layers_at_puck(host: &crate::common::CMapHost, filter: &str) -> Vec<String> {
     let x = f64::from(SIDE) / 2.0 - 4096.0 / 360.0;
     let y = f64::from(SIDE) / 2.0;
     host.query_point(x, y, Some(filter)).into_iter().map(|f| f.layer_id).collect()

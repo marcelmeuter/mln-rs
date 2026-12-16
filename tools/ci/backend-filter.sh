@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Prints the nextest filterset of the tests that depend on <backend>, as
-# MLN_RENDER_BACKEND names it: the render suites, mln-rs-runtime's tests, and
-# the backend's own crate. CI's backend jobs (`mise run ci:test
-# --backend-only`) and target backend jobs (`mise run ci:target
-# --backend-only`) run these.
+# MLN_RENDER_BACKEND names it: the render suites, mln-rs's `backend::`
+# integration tests, mln-rs-runtime's integration tests except its `actor`
+# ones, which draw nothing, and the backend's own crate. CI's backend jobs
+# (`mise run ci:test --backend-only`) and target backend jobs (`mise run
+# ci:target --backend-only`) run these.
 #
 # Usage: backend-filter.sh <backend>
 set -euo pipefail
@@ -19,4 +20,4 @@ case "${1:-}" in
         exit 1
         ;;
 esac
-echo "package(mln-rs-render-test) | package(mln-rs-runtime) | package($package) | test(=render_tests)"
+echo "package(mln-rs-render-test) | (binary_id(mln-rs::integration) & test(/^backend::/)) | (binary_id(mln-rs-runtime::integration) & not test(/^actor::/)) | package($package) | test(=render_tests)"

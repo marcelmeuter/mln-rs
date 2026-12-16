@@ -113,7 +113,7 @@ static void operation_and_command_completions_reach_the_queue(void) {
   mln_completion completion = capturing_completion(
     queue.handle, &operation_tag, &captured, capture_result
   );
-  MLN_TEST_OK(mln_runtime_clear_resource_transform(runtime, &completion, NULL));
+  MLN_TEST_OK(mln_runtime_set_resource_transform(runtime, NULL, &completion, NULL));
   await_capture(queue.handle, &captured, &operation_tag);
   MLN_TEST_OK(captured.status);
   TEST_ASSERT_EQUAL_UINT64(0, captured.generation);
@@ -122,8 +122,8 @@ static void operation_and_command_completions_reach_the_queue(void) {
 
   completion =
     capturing_completion(queue.handle, &command_tag, &captured, capture_result);
-  MLN_TEST_OK(mln_map_set_style_json(
-    map, mln_test_background_style_json, &completion, NULL
+  MLN_TEST_OK(mln_map_set_style(
+    map, MLN_TEST_JSON_TEXT(mln_test_background_style_json), &completion, NULL
   ));
   await_capture(queue.handle, &captured, &command_tag);
   MLN_TEST_OK(captured.status);
@@ -152,22 +152,22 @@ static void a_rejected_submission_queues_nothing(void) {
   mln_completion completion = mln_test_queue_completion(queue.handle, NULL);
 
   MLN_TEST_INVALID(
-    mln_runtime_clear_resource_transform(MLN_HANDLE_NULL, &completion, NULL)
+    mln_runtime_set_resource_transform(MLN_HANDLE_NULL, NULL, &completion, NULL)
   );
 
   // A queue does not stand in for the callback.
   completion.callback = NULL;
   MLN_TEST_INVALID(
-    mln_runtime_clear_resource_transform(runtime, &completion, NULL)
+    mln_runtime_set_resource_transform(runtime, NULL, &completion, NULL)
   );
   completion = (mln_completion){.size = sizeof(mln_completion)};
   MLN_TEST_INVALID(
-    mln_runtime_clear_resource_transform(runtime, &completion, NULL)
+    mln_runtime_set_resource_transform(runtime, NULL, &completion, NULL)
   );
 
   completion = mln_test_queue_completion(runtime, NULL);
   MLN_TEST_INVALID(
-    mln_runtime_clear_resource_transform(runtime, &completion, NULL)
+    mln_runtime_set_resource_transform(runtime, NULL, &completion, NULL)
   );
 
   TEST_ASSERT_EQUAL_INT(0, atomic_load(&queue.wakes));
@@ -177,7 +177,7 @@ static void a_rejected_submission_queues_nothing(void) {
   completion = mln_test_queue_completion(queue.handle, NULL);
   MLN_TEST_STATUS(
     MLN_STATUS_INVALID_STATE,
-    mln_runtime_clear_resource_transform(runtime, &completion, NULL)
+    mln_runtime_set_resource_transform(runtime, NULL, &completion, NULL)
   );
   mln_test_destroy_runtime(runtime);
 }
@@ -187,8 +187,10 @@ static void a_command_validates_a_present_completion(void) {
   mln_map map = mln_test_create_map(runtime);
 
   const mln_completion completion = {.size = sizeof(mln_completion)};
-  MLN_TEST_INVALID(mln_map_cancel_camera_transitions(map, &completion, NULL));
-  MLN_TEST_OK(mln_map_cancel_camera_transitions(map, NULL, NULL));
+  MLN_TEST_INVALID(
+    mln_map_cancel_camera_transitions(map, NULL, &completion, NULL)
+  );
+  MLN_TEST_OK(mln_map_cancel_camera_transitions(map, NULL, NULL, NULL));
   mln_test_destroy_map(map);
   mln_test_destroy_runtime(runtime);
 }
@@ -204,13 +206,13 @@ static void a_later_completion_follows_earlier_queued_completions(void) {
 
   const mln_completion command =
     mln_test_queue_completion(queue.handle, &command_tag);
-  MLN_TEST_OK(
-    mln_map_set_style_json(map, mln_test_background_style_json, &command, NULL)
-  );
-  MLN_TEST_OK(mln_map_cancel_camera_transitions(map, NULL, NULL));
+  MLN_TEST_OK(mln_map_set_style(
+    map, MLN_TEST_JSON_TEXT(mln_test_background_style_json), &command, NULL
+  ));
+  MLN_TEST_OK(mln_map_cancel_camera_transitions(map, NULL, NULL, NULL));
   const mln_completion later =
     mln_test_queue_completion(queue.handle, &later_tag);
-  MLN_TEST_OK(mln_map_cancel_camera_transitions(map, &later, NULL));
+  MLN_TEST_OK(mln_map_cancel_camera_transitions(map, NULL, &later, NULL));
 
   mln_test_dispatch_until_calls(queue.handle, 2);
   TEST_ASSERT_EQUAL_size_t(2, mln_test_calls.count);

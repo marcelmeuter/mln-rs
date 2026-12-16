@@ -17,11 +17,13 @@ use std::sync::{Arc, LazyLock, OnceLock, Weak};
 
 use ash::vk;
 use mln_gfx::util_hash::HashMap;
-use mln_gfx::{DepthStencilFormat, DepthStencilFormats, Error, ExportKinds, SyncKind, SyncKinds, SyncPlan};
+use mln_gfx::{
+    DepthStencilFormat, DepthStencilFormats, Error, ExportKinds, PowerPreference, SyncKind, SyncKinds, SyncPlan,
+};
 use parking_lot::Mutex;
 
 use crate::log_target;
-use crate::pipeline_cache::DevicePipelineCache;
+use crate::pipeline_cache::{DevicePipelineCache, Persistence};
 
 const VALIDATION_LAYER: &CStr = c"VK_LAYER_KHRONOS_validation";
 
@@ -190,32 +192,34 @@ unsafe extern "system" fn debug_utils_callback(
     callback_data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
     user_data: *mut c_void,
 ) -> vk::Bool32 {
-    // SAFETY: the layer passes a valid callback data struct, whose message
-    // is a NUL-terminated string or null.
-    let message = unsafe {
-        callback_data
-            .as_ref()
-            .and_then(|data| data.message_as_c_str())
-            .map(|message| message.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    };
-    let is_error = severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR);
-    if is_error && !user_data.is_null() {
-        // Written to the stream itself: the test harness captures what
-        // `eprintln!` prints, and drops it when the process aborts.
-        let backtrace = std::backtrace::Backtrace::force_capture();
-        let _ = writeln!(std::io::stderr(), "Vulkan validation error: {message}\n{backtrace}");
-        std::process::abort();
-    }
-    if is_error {
-        tracing::error!(target: log_target::RENDER, detail = %message, "Vulkan validation message");
-    } else if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::WARNING) {
-        tracing::warn!(target: log_target::RENDER, detail = %message, "Vulkan validation message");
-    } else if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::INFO) {
-        tracing::info!(target: log_target::RENDER, detail = %message, "Vulkan validation message");
-    } else {
-        tracing::debug!(target: log_target::RENDER, detail = %message, "Vulkan validation message");
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: the layer passes a valid callback data struct, whose message
+        // is a NUL-terminated string or null.
+        let message = unsafe {
+            callback_data
+                .as_ref()
+                .and_then(|data| data.message_as_c_str())
+                .map(|message| message.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        let is_error = severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR);
+        if is_error && !user_data.is_null() {
+            // Written to the stream itself: the test harness captures what
+            // `eprintln!` prints, and drops it when the process aborts.
+            let backtrace = std::backtrace::Backtrace::force_capture();
+            let _ = writeln!(std::io::stderr(), "Vulkan validation error: {message}\n{backtrace}");
+            std::process::abort();
+        }
+        if is_error {
+            tracing::error!(target: log_target::RENDER, detail = %message, "Vulkan validation message");
+        } else if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::WARNING) {
+            tracing::warn!(target: log_target::RENDER, detail = %message, "Vulkan validation message");
+        } else if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::INFO) {
+            tracing::info!(target: log_target::RENDER, detail = %message, "Vulkan validation message");
+        } else {
+            tracing::debug!(target: log_target::RENDER, detail = %message, "Vulkan validation message");
+        }
+    }));
     vk::FALSE
 }
 
@@ -238,11 +242,37 @@ pub enum AdapterId {
 /// Which GPU the library's device renders on.
 #[derive(Clone, Copy, Debug)]
 enum Selector {
-    /// The GPU at an index of `vkEnumeratePhysicalDevices`, or the first
-    /// that can render, discrete GPUs first.
-    Index(Option<usize>),
+    /// The GPU at an index of `vkEnumeratePhysicalDevices`.
+    Index(usize),
+    /// The first GPU that can render, in the order [`rank`] gives.
+    Preferred(PowerPreference),
     Id(AdapterId),
 }
+
+/// Where a GPU of `device_type` comes in the order that the library's
+/// device tries GPUs in, for `preference`: lowest first. Integrated GPUs
+/// come first for [`PowerPreference::LowPower`], and discrete ones
+/// otherwise; GPUs of other types, such as CPU rasterizers, come last.
+fn rank(device_type: vk::PhysicalDeviceType, preference: PowerPreference) -> u8 {
+    let (first, second) = match preference {
+        PowerPreference::LowPower => (vk::PhysicalDeviceType::INTEGRATED_GPU, vk::PhysicalDeviceType::DISCRETE_GPU),
+        PowerPreference::Default | PowerPreference::HighPerformance => {
+            (vk::PhysicalDeviceType::DISCRETE_GPU, vk::PhysicalDeviceType::INTEGRATED_GPU)
+        }
+    };
+    if device_type == first {
+        0
+    } else if device_type == second {
+        1
+    } else {
+        2
+    }
+}
+
+/// Whether renderers draw wide lines where the device enables `wideLines`.
+/// Android leaves them off for their limited device support, and macOS
+/// because Metal has no wide lines.
+const WIDE_LINES: bool = !cfg!(any(target_os = "android", target_os = "macos"));
 
 /// The raw handles of a device, for a host to make objects on it with.
 #[derive(Clone, Copy, Debug)]
@@ -276,6 +306,21 @@ pub struct HostDevice {
     /// no way to ask a device for them, so renderers export memory and use
     /// sync files only through the ones listed here.
     pub enabled_extensions: Vec<CString>,
+    /// The device features that the host enabled on `device`. Vulkan has no
+    /// way to ask a device for them either, so renderers use only the ones
+    /// set here.
+    pub enabled_features: EnabledFeatures,
+}
+
+/// The device features that a device was created with.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EnabledFeatures {
+    /// Vulkan 1.0's features. Renderers use `samplerAnisotropy` and
+    /// `wideLines`.
+    pub features: vk::PhysicalDeviceFeatures,
+    /// `timelineSemaphore`, of Vulkan 1.2 or `VK_KHR_timeline_semaphore`,
+    /// which timeline sync needs.
+    pub timeline_semaphore: bool,
 }
 
 /// The library's instance, with the extensions its devices use and, when the
@@ -553,11 +598,14 @@ pub(crate) struct Shared {
     export_kinds: OnceLock<ExportKinds>,
     /// The kinds that the device has exported a depth image of, probed once.
     depth_export_kinds: OnceLock<ExportKinds>,
+    /// Why the device was lost, once a call on it reported
+    /// `VK_ERROR_DEVICE_LOST`.
+    lost: OnceLock<String>,
     physical_device: vk::PhysicalDevice,
     device: ash::Device,
     properties: vk::PhysicalDeviceProperties,
-    /// The features renderers may use: those the library enabled, or those
-    /// a host's GPU has of the ones the library would enable.
+    /// The Vulkan 1.0 features that renderers use, which the device has
+    /// enabled.
     enabled_features: vk::PhysicalDeviceFeatures,
     features: Features,
     queue_family_index: u32,
@@ -640,6 +688,47 @@ fn graphics_queue_family(instance: &ash::Instance, candidate: vk::PhysicalDevice
     }
 }
 
+/// The GPU's Vulkan driver ID, when `vkGetPhysicalDeviceProperties2` and
+/// `VkPhysicalDeviceDriverProperties` are available.
+///
+/// Pass `Some(api_version)` when the instance's requested API version is known,
+/// or `None` for a host's Vulkan 1.1+ instance whose requested version is
+/// unknown (so only the advertised `VK_KHR_driver_properties` extension is
+/// used).
+pub(crate) fn driver_id(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    properties: &vk::PhysicalDeviceProperties,
+    instance_api_version: Option<u32>,
+) -> Option<vk::DriverId> {
+    if properties.api_version < vk::API_VERSION_1_1
+        || instance_api_version.is_some_and(|version| version < vk::API_VERSION_1_1)
+    {
+        return None;
+    }
+    let core_1_2 = instance_api_version.is_some_and(|version| version >= vk::API_VERSION_1_2)
+        && properties.api_version >= vk::API_VERSION_1_2;
+    // SAFETY: `physical_device` belongs to `instance`.
+    let supported = core_1_2
+        || unsafe { instance.enumerate_device_extension_properties(physical_device) }
+            .is_ok_and(|extensions| extension_names(&extensions).contains(&ash::khr::driver_properties::NAME));
+    if !supported {
+        return None;
+    }
+    let mut driver = vk::PhysicalDeviceDriverProperties::default();
+    let mut properties2 = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+    // SAFETY: `physical_device` belongs to `instance`,
+    // `vkGetPhysicalDeviceProperties2` is available, and the instance and
+    // physical device support Vulkan 1.2 or `VK_KHR_driver_properties`.
+    unsafe { instance.get_physical_device_properties2(physical_device, &mut properties2) };
+    (driver.driver_id != vk::DriverId::from_raw(0)).then_some(driver.driver_id)
+}
+
+/// Whether the device's pipeline cache persists across devices.
+fn pipeline_cache_persistence(driver: Option<vk::DriverId>) -> Persistence {
+    if driver == Some(vk::DriverId::MOLTENVK) { Persistence::DeviceOnly } else { Persistence::Shared }
+}
+
 /// Whether `physical_device` exports (`export`) or imports semaphores as
 /// sync files.
 fn sync_fd_support(instance: &ash::Instance, physical_device: vk::PhysicalDevice) -> (bool, bool) {
@@ -686,7 +775,14 @@ impl Device {
     /// `adapter_index`, and with [`ErrorKind::Failed`](mln_gfx::ErrorKind)
     /// when a Vulkan call fails.
     pub fn new(adapter_index: Option<usize>) -> Result<Device, Error> {
-        Self::create(Selector::Index(adapter_index))
+        Self::create(adapter_index.map_or(Selector::Preferred(PowerPreference::Default), Selector::Index))
+    }
+
+    /// The library's device on the first GPU that can render, integrated
+    /// GPUs first for [`PowerPreference::LowPower`] and discrete ones
+    /// otherwise. Fails as [`new`](Self::new) does.
+    pub fn with_power_preference(preference: PowerPreference) -> Result<Device, Error> {
+        Self::create(Selector::Preferred(preference))
     }
 
     /// The library's device on the GPU that `id` names, by the IDs that
@@ -732,6 +828,7 @@ impl Device {
         let (queue, properties) = unsafe {
             (device.get_device_queue(queue_family_index, 0), instance.get_physical_device_properties(physical_device))
         };
+        let driver = driver_id(&instance, physical_device, &properties, Some(library.api_version));
         let name = properties.device_name_as_c_str().map(CStr::to_string_lossy).unwrap_or_default();
         tracing::info!(target: log_target::RENDER, device = %name, "graphics device uses a Vulkan physical device");
         let get_instance_proc_addr = entry.static_fn().get_instance_proc_addr;
@@ -753,6 +850,7 @@ impl Device {
             dxgi: OnceLock::new(),
             export_kinds: OnceLock::new(),
             depth_export_kinds: OnceLock::new(),
+            lost: OnceLock::new(),
             physical_device,
             device,
             properties,
@@ -765,7 +863,7 @@ impl Device {
             get_device_proc_addr,
             instance_extensions: Some(extensions),
             device_extensions: device_extensions.iter().map(|name| (*name).to_owned()).collect(),
-            pipeline_cache: DevicePipelineCache::new(),
+            pipeline_cache: DevicePipelineCache::new(pipeline_cache_persistence(driver)),
             owned: true,
         });
         Ok(Device { shared, host_lock: None })
@@ -788,7 +886,7 @@ impl Device {
         }
         let required = [STORAGE_BUFFER_STORAGE_CLASS];
         let candidates: Vec<vk::PhysicalDevice> = match selector {
-            Selector::Index(Some(index)) => {
+            Selector::Index(index) => {
                 let count = gpus.len();
                 vec![
                     *gpus
@@ -796,13 +894,11 @@ impl Device {
                         .ok_or_else(|| Error::not_found(format!("adapter_index {index} is past the {count} GPUs")))?,
                 ]
             }
-            Selector::Index(None) => {
+            Selector::Preferred(preference) => {
                 let mut ranked = gpus;
                 // SAFETY: plain queries of the GPUs.
-                ranked.sort_by_key(|&gpu| match unsafe { instance.get_physical_device_properties(gpu) }.device_type {
-                    vk::PhysicalDeviceType::DISCRETE_GPU => 0,
-                    vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
-                    _ => 2,
+                ranked.sort_by_key(|&gpu| {
+                    rank(unsafe { instance.get_physical_device_properties(gpu) }.device_type, preference)
                 });
                 ranked
             }
@@ -897,9 +993,7 @@ impl Device {
         }
 
         let mut enabled = vk::PhysicalDeviceFeatures::default();
-        // WideLines is left off on Android (limited device support) and macOS
-        // (Metal has no wide lines).
-        if !cfg!(any(target_os = "android", target_os = "macos")) {
+        if WIDE_LINES {
             if supported.wide_lines == vk::TRUE {
                 enabled.wide_lines = vk::TRUE;
             } else {
@@ -962,12 +1056,15 @@ impl Device {
 
     /// The host's instance, device and queue, which renderers on the device
     /// render on and submit to, under the host's queue lock. A renderer uses
-    /// the extensions the host enabled on the device: `VK_KHR_swapchain` to
-    /// present, and timeline semaphores, and those of `enabled_extensions`
-    /// that it lists: `VK_KHR_external_semaphore_fd` for sync files,
-    /// `VK_KHR_external_memory_fd` for opaque file descriptors, that with
-    /// `VK_EXT_external_memory_dma_buf` and `VK_EXT_image_drm_format_modifier`
-    /// for dmabufs, `VK_KHR_external_memory_win32` for DXGI shared textures,
+    /// the features of `enabled_features`: `samplerAnisotropy` for
+    /// anisotropic filtering, `wideLines` for lines wider than a pixel, and
+    /// `timelineSemaphore` for timeline sync. It uses the extensions the
+    /// host enabled on the device: `VK_KHR_swapchain` to present, and those
+    /// of `enabled_extensions` that it lists: `VK_KHR_external_semaphore_fd`
+    /// for sync files, `VK_KHR_external_memory_fd` for opaque file
+    /// descriptors, that with `VK_EXT_external_memory_dma_buf` and
+    /// `VK_EXT_image_drm_format_modifier` for dmabufs,
+    /// `VK_KHR_external_memory_win32` for DXGI shared textures,
     /// `VK_KHR_external_semaphore_win32` for D3D12 fences, and
     /// `VK_ANDROID_external_memory_android_hardware_buffer` with
     /// `VK_EXT_queue_family_foreign` for Android hardware buffers.
@@ -975,7 +1072,8 @@ impl Device {
     /// Fails with [`ErrorKind::Unsupported`](mln_gfx::ErrorKind) without a
     /// Vulkan library to look the functions up in, with
     /// [`ErrorKind::InvalidArgument`](mln_gfx::ErrorKind) for a queue family
-    /// that the GPU lacks or that has no graphics queue, and with
+    /// that the GPU lacks or that has no graphics queue, or for an enabled
+    /// feature that the GPU lacks, and with
     /// [`ErrorKind::Failed`](mln_gfx::ErrorKind) when the device's core
     /// functions can't be looked up.
     ///
@@ -997,6 +1095,7 @@ impl Device {
             queue,
             queue_lock,
             enabled_extensions,
+            enabled_features: host_features,
         } = host;
         let enabled = |name: &CStr| enabled_extensions.iter().any(|enabled| enabled.as_c_str() == name);
         let entry = match get_instance_proc_addr {
@@ -1074,10 +1173,28 @@ impl Device {
             )
         };
         let mut timeline_supported = vk::PhysicalDeviceTimelineSemaphoreFeatures::default();
-        if instance_has(c"vkGetPhysicalDeviceFeatures2") {
+        if host_features.timeline_semaphore && instance_has(c"vkGetPhysicalDeviceFeatures2") {
             let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut timeline_supported);
             // SAFETY: a plain query of the GPU.
             unsafe { instance.get_physical_device_features2(physical_device, &mut features) };
+        }
+        // The host could only have enabled the features its GPU has, so a
+        // report of others is wrong, and so may be the rest of it.
+        let host_enabled = host_features.features;
+        for (name, enabled, supported) in [
+            ("samplerAnisotropy", host_enabled.sampler_anisotropy, supported.sampler_anisotropy),
+            ("wideLines", host_enabled.wide_lines, supported.wide_lines),
+            (
+                "timelineSemaphore",
+                vk::Bool32::from(host_features.timeline_semaphore),
+                timeline_supported.timeline_semaphore,
+            ),
+        ] {
+            if enabled == vk::TRUE && supported != vk::TRUE {
+                return Err(Error::invalid_argument(format!(
+                    "the host reports enabling {name}, which the Vulkan device's GPU lacks"
+                )));
+            }
         }
         // DRM format modifiers need VK_KHR_image_format_list before Vulkan 1.2.
         let dma_buf = external_memory_fd
@@ -1101,7 +1218,7 @@ impl Device {
             };
         // Vulkan 1.2's, or VK_KHR_timeline_semaphore's: renderers only create
         // timelines and submit with them, which both share.
-        let timeline_semaphores = timeline_supported.timeline_semaphore == vk::TRUE
+        let timeline_semaphores = host_features.timeline_semaphore
             && (device_lookup(c"vkGetSemaphoreCounterValue") || device_lookup(c"vkGetSemaphoreCounterValueKHR"));
         let external_memory_win32 = enabled(ash::khr::external_memory_win32::NAME)
             && device_lookup(c"vkGetMemoryWin32HandlePropertiesKHR")
@@ -1125,9 +1242,7 @@ impl Device {
             timeline_semaphores,
             export_sync_fd: export_sync_fd && device_lookup(c"vkGetSemaphoreFdKHR"),
             import_sync_fd: import_sync_fd && device_lookup(c"vkImportSemaphoreFdKHR"),
-            // The host may not have enabled VK_EXT_queue_family_foreign, and
-            // Vulkan offers no way to ask.
-            foreign_queue_family: false,
+            foreign_queue_family: enabled(ash::ext::queue_family_foreign::NAME),
             external_memory_fd,
             dma_buf,
             android_hardware_buffer,
@@ -1141,17 +1256,16 @@ impl Device {
         let semaphore_win32 = (export_d3d12_fence || import_d3d12_fence)
             .then(|| ash::khr::external_semaphore_win32::Device::new(&instance, &ash_device));
         let metal_objects = metal_shared_event.then(|| ash::ext::metal_objects::Device::new(&instance, &ash_device));
-        // The features the library would enable, where the GPU has them. A
-        // host that didn't enable one gets the validation layer's warning.
+        // Of the features the host enabled, those the library's own devices
+        // would use on this platform.
         let enabled_features = vk::PhysicalDeviceFeatures {
-            wide_lines: if cfg!(any(target_os = "android", target_os = "macos")) {
-                vk::FALSE
-            } else {
-                supported.wide_lines
-            },
-            sampler_anisotropy: supported.sampler_anisotropy,
+            wide_lines: if WIDE_LINES { host_enabled.wide_lines } else { vk::FALSE },
+            sampler_anisotropy: host_enabled.sampler_anisotropy,
             ..Default::default()
         };
+        let driver = instance_has(c"vkGetPhysicalDeviceProperties2")
+            .then(|| driver_id(&instance, physical_device, &properties, None))
+            .flatten();
         let shared = Arc::new(Shared {
             entry,
             instance,
@@ -1169,6 +1283,7 @@ impl Device {
             dxgi: OnceLock::new(),
             export_kinds: OnceLock::new(),
             depth_export_kinds: OnceLock::new(),
+            lost: OnceLock::new(),
             physical_device,
             device: ash_device,
             properties,
@@ -1181,7 +1296,7 @@ impl Device {
             get_device_proc_addr,
             instance_extensions: None,
             device_extensions: enabled_extensions,
-            pipeline_cache: DevicePipelineCache::new(),
+            pipeline_cache: DevicePipelineCache::new(pipeline_cache_persistence(driver)),
             owned: false,
         });
         Ok(Device { shared, host_lock: queue_lock.map(LockHold::new) })
@@ -1219,7 +1334,7 @@ impl Device {
         f: impl FnOnce(vk::Queue) -> ash::prelude::VkResult<T>,
     ) -> ash::prelude::VkResult<T> {
         let _guard = self.shared.queue_mutex.lock();
-        let Some(hold) = &self.host_lock else { return f(self.shared.queue) };
+        let Some(hold) = &self.host_lock else { return self.note_loss("using its queue", f(self.shared.queue)) };
         // Held through the call, so a revoke waits for it.
         let lock = hold.0.lock();
         let Some(lock) = &*lock else { return Err(vk::Result::ERROR_DEVICE_LOST) };
@@ -1228,6 +1343,23 @@ impl Device {
         }
         let result = f(self.shared.queue);
         lock.unlock();
+        self.note_loss("using its queue", result)
+    }
+
+    /// Why the device was lost, once a call on it reported
+    /// `VK_ERROR_DEVICE_LOST`: nothing renders on it again. A revoked hold
+    /// on the host's queue lock doesn't lose it.
+    #[must_use]
+    pub fn lost(&self) -> Option<&str> {
+        self.shared.lost.get().map(String::as_str)
+    }
+
+    /// Passes on `result`, the result of `what`, recording that the device
+    /// was lost when it says so.
+    pub(crate) fn note_loss<T>(&self, what: &str, result: ash::prelude::VkResult<T>) -> ash::prelude::VkResult<T> {
+        if matches!(result, Err(vk::Result::ERROR_DEVICE_LOST)) {
+            let _ = self.shared.lost.set(format!("the Vulkan device was lost while {what}"));
+        }
         result
     }
 
@@ -1244,7 +1376,9 @@ impl Device {
             device.create_fence(&vk::FenceCreateInfo::default(), None).is_ok_and(|fence| {
                 let done = self
                     .with_queue(|queue| device.queue_submit(queue, &[], fence))
-                    .and_then(|()| device.wait_for_fences(&[fence], true, u64::MAX))
+                    .and_then(|()| {
+                        self.note_loss("waiting for its queue", device.wait_for_fences(&[fence], true, u64::MAX))
+                    })
                     .is_ok();
                 device.destroy_fence(fence, None);
                 done
@@ -1381,6 +1515,16 @@ impl Device {
     #[must_use]
     pub fn enabled_extensions(&self) -> &[CString] {
         &self.shared.device_extensions
+    }
+
+    /// The device features that renderers on the device use, which the
+    /// device has enabled.
+    #[must_use]
+    pub fn enabled_features(&self) -> EnabledFeatures {
+        EnabledFeatures {
+            features: self.shared.enabled_features,
+            timeline_semaphore: self.shared.features.timeline_semaphores,
+        }
     }
 
     /// The kinds of exported ring that the device shares its images in: those
@@ -1575,4 +1719,34 @@ pub(crate) fn depth_vk_format(format: DepthStencilFormat) -> vk::Format {
 #[must_use]
 pub fn depth_stencil_format(format: vk::Format) -> Option<DepthStencilFormat> {
     DepthStencilFormat::BY_PREFERENCE.into_iter().find(|candidate| depth_vk_format(*candidate) == format)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The device types in the order that the library's device tries them
+    /// for `preference`.
+    fn tried(preference: PowerPreference) -> Vec<vk::PhysicalDeviceType> {
+        let mut types = vec![
+            vk::PhysicalDeviceType::CPU,
+            vk::PhysicalDeviceType::DISCRETE_GPU,
+            vk::PhysicalDeviceType::VIRTUAL_GPU,
+            vk::PhysicalDeviceType::INTEGRATED_GPU,
+        ];
+        types.sort_by_key(|&device_type| rank(device_type, preference));
+        types
+    }
+
+    #[test]
+    fn the_library_device_tries_gpus_in_the_order_its_power_preference_asks() {
+        use vk::PhysicalDeviceType as Type;
+        let discrete_first = [Type::DISCRETE_GPU, Type::INTEGRATED_GPU, Type::CPU, Type::VIRTUAL_GPU];
+        assert_eq!(tried(PowerPreference::Default), discrete_first);
+        assert_eq!(tried(PowerPreference::HighPerformance), discrete_first);
+        assert_eq!(
+            tried(PowerPreference::LowPower),
+            [Type::INTEGRATED_GPU, Type::DISCRETE_GPU, Type::CPU, Type::VIRTUAL_GPU]
+        );
+    }
 }

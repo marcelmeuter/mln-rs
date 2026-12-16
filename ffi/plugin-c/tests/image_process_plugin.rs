@@ -2,11 +2,9 @@
 //! (`mln_plugin_c`), running `crates/plugins/image-process/render-tests/manifest.json`
 //! through `mln_image_process::register`.
 
-mod common;
-
 use std::path::Path;
 
-use common::RegistryBuilder;
+use crate::common::RegistryBuilder;
 
 #[test]
 #[cfg_attr(
@@ -14,8 +12,7 @@ use common::RegistryBuilder;
     ignore = "reads crates/plugins/image-process's render tests, which a device's copy of this package lacks"
 )]
 fn image_process_render_tests_via_c_plugin_abi() {
-    let mut builder = RegistryBuilder::new().expect("registry builder");
-    builder.register_builtins().expect("register builtins");
+    let mut builder = RegistryBuilder::with_builtins().expect("registry builder");
     builder.load_plugin(|reg| mln_image_process::register(reg)).expect("register image-process plugin");
     let registry = builder.build().expect("build registry");
     let extracted = maplibre_native_c::extract_registry(registry.raw()).expect("resolve registry handle");

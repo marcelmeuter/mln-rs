@@ -3,6 +3,7 @@
 //! (`mln_engine::bench`). Built only with the `bench` feature, and hidden
 //! from the documentation: they aren't API.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use mln_engine::UpdateParameters;
@@ -24,13 +25,10 @@ use crate::layers::symbol::placement::{PlacedTile, SymbolLayer, SymbolPlacement,
 /// for the view, and the view's update.
 pub struct SymbolView {
     update: Arc<UpdateParameters>,
-    /// The style's symbol layers that lead or draw a bucket of the tiles,
-    /// in the style's order.
-    layers: Vec<SymbolLayer>,
     /// Those that lead a bucket, as placement gets them.
     placing: Vec<PlacingLayer>,
     /// The participant that places them.
-    placement: SymbolPlacement,
+    placement: Cell<SymbolPlacement>,
     /// The keys of the buckets `HeldBuckets` holds for the view.
     held: Vec<mln_engine::placement::BucketKey>,
 }
@@ -59,7 +57,8 @@ impl SymbolView {
         let mut held = Vec::new();
         for layer in update.style.layers() {
             let base = layer.style().base();
-            if base.source != source || base.visibility == VisibilityType::None || layer.info().name != "symbol" {
+            if base.source != source || base.visibility == VisibilityType::None || layer.style().type_name() != "symbol"
+            {
                 continue;
             }
             let style = LayerStyle::<Symbol>::recover(layer.style())
@@ -85,8 +84,8 @@ impl SymbolView {
 
         let placing: Vec<_> = layers.iter().filter(|layer| layer.places()).map(SymbolLayer::placing).collect();
         let placing = placing_layers(&placing, update.cross_source_collisions);
-        let placement = SymbolPlacement::with_layers(layers.clone());
-        Ok(SymbolView { update: Arc::new(update), layers, placing, placement, held })
+        let placement = Cell::new(SymbolPlacement::with_layers(layers));
+        Ok(SymbolView { update: Arc::new(update), placing, placement, held })
     }
 
     /// Adds the view's symbol buckets to `index`, as a renderer does before
@@ -95,15 +94,10 @@ impl SymbolView {
     /// drops the buckets of each layer that the view no longer has. Returns
     /// how many layers added a bucket.
     pub fn index(&self, index: &mut SymbolIndex) -> usize {
-        let longitude = self.update.view.center(mln_style::geo::WrapMode::Unwrapped).longitude() as f32;
-        let mut added = 0;
-        let mut buckets = HeldBuckets::take();
-        for layer in self.layers.iter().rev() {
-            let result = layer.index(&mut index.0, longitude, &self.update.view, &mut buckets.placement());
-            if result.buckets_added {
-                added += 1;
-            }
-        }
+        let buckets = HeldBuckets::take();
+        let mut placement = self.placement.take();
+        let added = placement.index_with(&mut index.0, &self.update.view, &buckets);
+        self.placement.set(placement);
         buckets.restore();
         added
     }
@@ -115,11 +109,12 @@ impl SymbolView {
     /// without one shows nowhere.
     #[must_use]
     pub fn place(&mut self) -> usize {
-        let mut buckets = HeldBuckets::take();
-        self.placement.prepare_alone(&self.placing, &buckets);
-        place_alone(&mut self.placement, &self.placing, &self.update, &mut buckets);
+        let buckets = HeldBuckets::take();
+        let placement = self.placement.get_mut();
+        placement.prepare_alone(&self.placing, &buckets);
+        place_alone(placement, &self.placing, &self.update, &buckets);
         buckets.restore();
-        self.placement.shown()
+        placement.shown()
     }
 }
 
@@ -132,15 +127,15 @@ pub struct SymbolIndex(CrossTileSymbolIndex);
 #[cfg(test)]
 mod tests {
     use geo_types::{Geometry, LineString, Point};
+    use mln_engine::UpdateId;
     use mln_engine::bench::TileLayout;
     use mln_engine::camera::TransformState;
     use mln_engine::map::{MapMode, TerrainOptions};
     use mln_engine::tile::TileData;
-    use mln_engine::tile_store::TileLodMode;
     use mln_style::Style;
     use mln_style::bitmap::PremultipliedImage;
     use mln_style::feature::{Feature, Identifier, PropertyMap, Value};
-    use mln_style::geo::LatLng;
+    use mln_style::geo::UnwrappedLatLng;
     use mln_style::size::Size;
 
     use super::*;
@@ -189,7 +184,7 @@ mod tests {
     fn update(style: &Style, zoom: f64, (width, height): (u32, u32)) -> UpdateParameters {
         let mut state = TransformState::default();
         state.set_size(Size::new(width, height));
-        state.set_lat_lng_zoom(&LatLng::new(0.0, 0.0).unwrap(), zoom);
+        state.set_lat_lng_zoom(&UnwrappedLatLng::new(0.0, 0.0).unwrap(), zoom);
         UpdateParameters {
             style_loaded: true,
             mode: MapMode::Continuous,
@@ -205,19 +200,15 @@ mod tests {
             feature_states: Arc::default(),
             file_source: None,
             prefetch_zoom_delta: 0,
-            still_image_request: false,
-            still_image_request_id: 0,
-            update_id: 0,
+            still_image: None,
+            update_id: UpdateId::default(),
             cross_source_collisions: true,
             fade_duration: None,
             fades: true,
             terrain: TerrainOptions::default(),
             elevation: None,
-            tile_lod_min_radius: 3.0,
-            tile_lod_scale: 1.0,
-            tile_lod_pitch_threshold: mln_style::math::deg2rad(60.0),
+            tile_lod_zoom_tolerance: mln_engine::tile_store::DEFAULT_ZOOM_TOLERANCE,
             tile_lod_zoom_shift: 0.0,
-            tile_lod_mode: TileLodMode::Default,
             subdivision_granularity: style.projection().subdivision_granularity(),
             host_expression_epochs: Arc::default(),
         }

@@ -337,6 +337,12 @@ fn channel_255(c: f32) -> f64 {
 }
 
 impl Color {
+    /// The default of a color property that has no color until a style gives
+    /// it one, where another color stands in for it, as the walls' does for
+    /// a roof's. No color a style gives is equal to it, and an expression
+    /// that gives a feature no color gives it this.
+    pub const NONE: Color = Color { r: f32::MIN, g: 0.0, b: 0.0, a: 0.0 };
+
     /// A straight extended-sRGB color with alpha in `0..=1`.
     #[must_use]
     pub const fn rgba(r: f32, g: f32, b: f32, a: f32) -> Self {
@@ -344,10 +350,11 @@ impl Color {
         Color { r: normalize_zero(r), g: normalize_zero(g), b: normalize_zero(b), a: normalize_zero(a) }
     }
 
-    /// A straight extended-sRGB color from `f64` channels.
+    /// A straight extended-sRGB color from `f64` channels, its alpha
+    /// clamped to `0..=1`, as a blend past either end leaves it.
     #[must_use]
     pub(crate) fn from_straight(rgb: [f64; 3], alpha: f64) -> Color {
-        Color::rgba(rgb[0] as f32, rgb[1] as f32, rgb[2] as f32, alpha as f32)
+        Color::rgba(rgb[0] as f32, rgb[1] as f32, rgb[2] as f32, crate::math::clamp_f64(alpha, 0.0, 1.0) as f32)
     }
 
     /// The alpha channel, in `0..=1`.
@@ -608,6 +615,19 @@ mod tests {
         assert_eq!(transparent.to_array(), [127.5, 0.0, 127.5, 0.0]);
         let crossed: Color = mln_wire::from_slice(&mln_wire::to_vec(&red).unwrap()).unwrap();
         assert_eq!(crossed, red);
+    }
+
+    /// An overshooting easing blends past either end, and the alpha stays
+    /// in `0..=1` in every color space.
+    #[test]
+    fn a_blend_past_either_end_keeps_its_alpha_in_range() {
+        let transparent = Color::parse("rgba(0,0,0,0)").unwrap();
+        for space in [ColorSpace::Rgb, ColorSpace::Lab, ColorSpace::Hcl, ColorSpace::Oklch, ColorSpace::Oklab] {
+            for (t, alpha) in [(1.625, 1.0), (-0.625, 0.0)] {
+                let blend = Color::interpolate(&transparent, &Color::black(), t, space);
+                assert_eq!(blend.straight_rgba()[3], alpha, "{space:?} at {t}");
+            }
+        }
     }
 
     /// A color outside sRGB clips channel by channel, and interpolation reads

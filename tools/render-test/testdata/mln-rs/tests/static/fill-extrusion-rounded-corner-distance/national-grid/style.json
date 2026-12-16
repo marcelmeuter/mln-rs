@@ -1,0 +1,121 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "description": "On Ordnance Survey's National Grid, EPSG:27700, which the runner registers, a flat roof's extrusion has its corners rounded 4 m of the projection's own meters, as on the Mercator map.",
+      "width": 256,
+      "height": 192
+    }
+  },
+  "sources": {
+    "geojson": {
+      "type": "geojson",
+      "data": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {},
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -1.500321362,
+                    51.999937048
+                  ],
+                  [
+                    -1.50005843,
+                    51.999937048
+                  ],
+                  [
+                    -1.50005843,
+                    52.000062952
+                  ],
+                  [
+                    -1.500321362,
+                    52.000062952
+                  ],
+                  [
+                    -1.500321362,
+                    51.999937048
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {},
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -1.49994157,
+                    51.999937048
+                  ],
+                  [
+                    -1.499678638,
+                    51.999937048
+                  ],
+                  [
+                    -1.499678638,
+                    52.0
+                  ],
+                  [
+                    -1.499810104,
+                    52.0
+                  ],
+                  [
+                    -1.499810104,
+                    52.000062952
+                  ],
+                  [
+                    -1.49994157,
+                    52.000062952
+                  ],
+                  [
+                    -1.49994157,
+                    51.999937048
+                  ]
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "center": [
+    -1.5,
+    52.0
+  ],
+  "zoom": 13.55,
+  "pitch": 50,
+  "bearing": -20,
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "#e8e4dc"
+      }
+    },
+    {
+      "id": "extrusion",
+      "type": "fill-extrusion",
+      "source": "geojson",
+      "paint": {
+        "fill-extrusion-height": 12,
+        "fill-extrusion-color": "#d9cfc0"
+      },
+      "layout": {
+        "fill-extrusion-rounded-corner-distance": 4
+      }
+    }
+  ],
+  "projection": {
+    "type": "EPSG:27700"
+  }
+}

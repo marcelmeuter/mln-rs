@@ -3,7 +3,7 @@ use crate::expression::dsl::{format, get, literal_str};
 use crate::expression::{EvaluationContext, Formatted};
 use crate::feature::Value;
 use crate::tests::util::{StubGeometryTileFeature, parse_json, property_map};
-use crate::types::{LineJoinType, VariableAnchorOffsetCollection};
+use crate::types::{FillExtrusionRoofShapeType, LineJoinType, VariableAnchorOffsetCollection};
 
 fn convert_json<T>(json: &str, allow_data_expressions: bool) -> Result<PropertyValue<T>, String>
 where
@@ -14,9 +14,7 @@ where
     convert_property_value::<T>(
         &Convertible::from(&value),
         &mut error,
-        allow_data_expressions,
-        false,
-        T::INTERPOLATED,
+        ParseOptions { allow_data_expressions, convert_tokens: false, interpolated: T::INTERPOLATED },
         &Functions::with_builtins(),
     )
     .ok_or(error.message)
@@ -57,6 +55,26 @@ fn an_invalid_value_is_refused_with_a_reason() {
         assert_eq!(Err(error.to_owned()), convert_json::<f32>(json, false).map(|_| ()), "{json}");
     }
     assert!(convert_json::<f32>(r#"{"stops":[[-1,-1]]}"#, false).is_ok());
+}
+
+/// A roof shape that the spec doesn't have is a flat roof, as a constant and
+/// as what an expression gives a feature, rather than an error.
+#[test]
+fn a_roof_shape_the_spec_lacks_is_flat() {
+    let constant =
+        |json: &str| convert_json::<FillExtrusionRoofShapeType>(json, true).map(|v| v.as_constant().copied());
+    assert_eq!(constant(r#""gabled""#), Ok(Some(FillExtrusionRoofShapeType::Gabled)));
+    assert_eq!(constant(r#""onion""#), Ok(Some(FillExtrusionRoofShapeType::Flat)));
+    assert_eq!(constant("3"), Err("value must be a string".to_owned()));
+
+    let by_feature = convert_json::<FillExtrusionRoofShapeType>(r#"["get", "shape"]"#, true).unwrap();
+    let shape = |name: &str| {
+        let feature = StubGeometryTileFeature::new(property_map(&[("shape", Value::String(name.to_owned()))]));
+        let context = EvaluationContext::from_feature(Some(&feature));
+        by_feature.as_expression().unwrap().evaluate(&context, FillExtrusionRoofShapeType::Flat)
+    };
+    assert_eq!(shape("hipped"), FillExtrusionRoofShapeType::Hipped);
+    assert_eq!(shape("onion"), FillExtrusionRoofShapeType::Flat);
 }
 
 /// A formatted property's identity function formats the property it reads.
@@ -178,9 +196,7 @@ fn array_properties_interpolate_and_coerce_as_their_spec_says() {
     let reparsed = convert_property_value::<ColorArray>(
         &Convertible::from(&serialized),
         &mut Error::default(),
-        false,
-        false,
-        true,
+        ParseOptions { allow_data_expressions: false, convert_tokens: false, interpolated: true },
         &Functions::with_builtins(),
     )
     .unwrap();
@@ -206,9 +222,7 @@ fn wide_gamut_and_rgba_stops_round_trip_through_json() {
         let reparsed = convert_property_value::<Color>(
             &Convertible::from(&serialized),
             &mut Error::default(),
-            false,
-            false,
-            true,
+            ParseOptions { allow_data_expressions: false, convert_tokens: false, interpolated: true },
             &Functions::with_builtins(),
         )
         .unwrap();
@@ -230,9 +244,7 @@ fn wide_gamut_and_rgba_stops_round_trip_through_json() {
         let reparsed = convert_property_value::<ColorArray>(
             &Convertible::from(&serialized),
             &mut Error::default(),
-            false,
-            false,
-            true,
+            ParseOptions { allow_data_expressions: false, convert_tokens: false, interpolated: true },
             &Functions::with_builtins(),
         )
         .unwrap();
@@ -259,9 +271,7 @@ fn wide_gamut_and_rgba_stops_round_trip_through_json() {
     let reparsed = convert_property_value::<ColorArray>(
         &Convertible::from(&serialized),
         &mut Error::default(),
-        false,
-        false,
-        true,
+        ParseOptions { allow_data_expressions: false, convert_tokens: false, interpolated: true },
         &Functions::with_builtins(),
     )
     .unwrap();
@@ -280,6 +290,52 @@ fn wide_gamut_and_rgba_stops_round_trip_through_json() {
         Color::parse("rgba(127.4, 0, 0, 0.5)").unwrap(),
     ]);
     assert_eq!(to_string(&ExprValue::ColorArray(wide)), r#"["rgba(0,255,0,1)","rgba(127,0,0,0.5)"]"#);
+}
+
+/// `json`, a zoom expression of a `T` property, and what its serialization
+/// parses back to.
+fn through_json<T>(json: &str) -> [PropertyValue<T>; 2]
+where
+    T: Converter + ValueConverter + Clone,
+{
+    let original = convert_json::<T>(json, false).unwrap();
+    let serialized = original.as_expression().unwrap().expression().serialize();
+    let mut error = Error::default();
+    let reparsed = convert_property_value::<T>(
+        &Convertible::from(&serialized),
+        &mut error,
+        ParseOptions { allow_data_expressions: false, convert_tokens: false, interpolated: T::INTERPOLATED },
+        &Functions::with_builtins(),
+    )
+    .unwrap_or_else(|| panic!("{serialized:?}: {}", error.message));
+    [original, reparsed]
+}
+
+/// A padding and a transition between two projections are arrays in JSON,
+/// which an expression takes for a call unless `literal` holds them.
+#[test]
+fn padding_and_projection_literals_round_trip_through_json() {
+    use crate::padding::Padding;
+    use crate::types::ProjectionDefinition;
+
+    let [original, reparsed] =
+        through_json::<Padding>(r#"["step", ["zoom"], ["literal", [4, 4, 4, 4]], 10, ["literal", [2, 1]]]"#);
+    for (zoom, padding) in [(0.0, Padding::uniform(4.0)), (10.0, Padding::new(2.0, 1.0, 2.0, 1.0))] {
+        let cx = EvaluationContext::new(zoom);
+        assert_eq!(original.as_expression().unwrap().evaluate(&cx, Padding::default()), padding, "zoom {zoom}");
+        assert_eq!(reparsed.as_expression().unwrap().evaluate(&cx, Padding::default()), padding, "zoom {zoom}");
+    }
+
+    let [original, reparsed] = through_json::<ProjectionDefinition>(
+        r#"["step", ["zoom"], ["literal", ["mercator", "vertical-perspective", 0.5]], 10, "mercator"]"#,
+    );
+    let between = ProjectionDefinition::between("mercator", "vertical-perspective", 0.5);
+    for (zoom, projection) in [(0.0, between), (10.0, ProjectionDefinition::new("mercator"))] {
+        let cx = EvaluationContext::new(zoom);
+        let default = ProjectionDefinition::new("vertical-perspective");
+        assert_eq!(original.as_expression().unwrap().evaluate(&cx, default.clone()), projection, "zoom {zoom}");
+        assert_eq!(reparsed.as_expression().unwrap().evaluate(&cx, default), projection, "zoom {zoom}");
+    }
 }
 
 /// `["elevation"]` reads in the properties whose spec gives it, and fails in

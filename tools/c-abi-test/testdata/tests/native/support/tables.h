@@ -6,7 +6,7 @@
 // diagnostic must contain. A failing row reports its label.
 //
 //   static void with_zero_size(void* descriptor) {
-//     ((mln_map_viewport_options*)descriptor)->size = 0;
+//     ((mln_map_options*)descriptor)->size = 0;
 //   }
 //
 //   static const mln_test_validation_case cases[] = {

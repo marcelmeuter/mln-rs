@@ -1,0 +1,175 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 320,
+      "height": 192,
+      "description": "Roof colors and wall colors from feature properties. The west roof is green over tan walls: its color below zoom 19, where the roof color steps to a property that no feature has. The other features have no roof color, and each one's roof has its own walls' color: blue in the middle, red in the east."
+    }
+  },
+  "sources": {
+    "geojson": {
+      "type": "geojson",
+      "data": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {
+              "roof": "#4f8f5f",
+              "wall": "#d9cfc0"
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -0.00024255,
+                    -7.187e-05
+                  ],
+                  [
+                    -0.00011678,
+                    -7.187e-05
+                  ],
+                  [
+                    -0.00011678,
+                    7.187e-05
+                  ],
+                  [
+                    -0.00024255,
+                    7.187e-05
+                  ],
+                  [
+                    -0.00024255,
+                    -7.187e-05
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "wall": "#5b7fb0"
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -6.288e-05,
+                    -7.187e-05
+                  ],
+                  [
+                    6.288e-05,
+                    -7.187e-05
+                  ],
+                  [
+                    6.288e-05,
+                    7.187e-05
+                  ],
+                  [
+                    -6.288e-05,
+                    7.187e-05
+                  ],
+                  [
+                    -6.288e-05,
+                    -7.187e-05
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "wall": "#b4533a"
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    0.00011678,
+                    -7.187e-05
+                  ],
+                  [
+                    0.00024255,
+                    -7.187e-05
+                  ],
+                  [
+                    0.00024255,
+                    7.187e-05
+                  ],
+                  [
+                    0.00011678,
+                    7.187e-05
+                  ],
+                  [
+                    0.00011678,
+                    -7.187e-05
+                  ]
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "center": [
+    0.0,
+    5.389891743126024e-05
+  ],
+  "zoom": 18,
+  "pitch": 50,
+  "bearing": -20,
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "#e8e4dc"
+      }
+    },
+    {
+      "id": "extrusion",
+      "type": "fill-extrusion",
+      "source": "geojson",
+      "paint": {
+        "fill-extrusion-height": 12,
+        "fill-extrusion-color": [
+          "to-color",
+          [
+            "get",
+            "wall"
+          ]
+        ],
+        "fill-extrusion-roof-color": [
+          "step",
+          [
+            "zoom"
+          ],
+          [
+            "to-color",
+            [
+              "get",
+              "roof"
+            ]
+          ],
+          19,
+          [
+            "to-color",
+            [
+              "get",
+              "roof-from-19"
+            ]
+          ]
+        ]
+      },
+      "layout": {
+        "fill-extrusion-roof-shape": "half_hipped"
+      }
+    }
+  ]
+}

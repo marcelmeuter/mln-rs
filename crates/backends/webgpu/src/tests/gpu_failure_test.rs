@@ -1,9 +1,9 @@
 // Frames that fail on the GPU, through a GPU that fails a kind of pass, the
 // draws in one, or a shader, as a device out of memory or a backend that
-// rejects a shader would: a still image ends with the error, and the next
-// one draws once the device works; a continuous map whose draw always fails
-// reports it once, shows what did draw, and goes idle; and a terrain whose
-// shader fails draws flat.
+// refuses a shader would: a still image ends with the error, and the next
+// one draws once the device works, but fails again on a shader the backend
+// refused; a continuous map whose draw always fails reports it once, shows
+// what did draw, and goes idle; and a terrain whose shader fails draws flat.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -116,8 +116,11 @@ enum Fail {
     /// The draws in the passes of this label, which begin.
     DrawsIn(&'static str),
     /// Making the shaders whose program's name starts so, as a backend that
-    /// rejects them would: "Line" for the line layer's.
+    /// refuses them would: "Line" for the line layer's.
     Shaders(&'static str),
+    /// Making the shaders whose program's name starts so, as a device out
+    /// of memory would.
+    ShadersOutOfMemory(&'static str),
     /// Submitting the frame.
     Submits,
     /// Handing off the frame at `end_frame`.
@@ -161,6 +164,9 @@ impl Gpu for Failing<'_> {
     fn create_shader(&mut self, key: &ShaderKey) -> Result<ShaderId, GpuError> {
         match self.fail {
             Fail::Shaders(name) if key.program().name.starts_with(name) => failed(),
+            Fail::ShadersOutOfMemory(name) if key.program().name.starts_with(name) => {
+                Err(GpuError::OutOfMemory("failed on purpose".to_owned()))
+            }
             _ => self.gpu.create_shader(key),
         }
     }
@@ -180,12 +186,9 @@ impl Gpu for Failing<'_> {
         match self.fail {
             Fail::Passes(label) if desc.label == label => return failed(),
             Fail::DrawsIn(label) => self.failing_pass = desc.label == label,
-            Fail::Passes(_) | Fail::Shaders(_) | Fail::Submits | Fail::Handoff => {}
+            Fail::Passes(_) | Fail::Shaders(_) | Fail::ShadersOutOfMemory(_) | Fail::Submits | Fail::Handoff => {}
         }
         self.gpu.begin_pass(desc)
-    }
-    fn attaches_with_any_color(&self, depth_stencil: TextureId) -> bool {
-        self.gpu.attaches_with_any_color(depth_stencil)
     }
     fn draw(&mut self, draw: &Draw) -> Result<(), GpuError> {
         if self.failing_pass {
@@ -252,11 +255,7 @@ impl FailingMap {
         let size = Size::new(SIDE, SIDE);
         let file_source = Arc::new(StubFileSource::new(ResponseType::Synchronous));
         let dem = Arc::new(sea_level_png());
-        file_source.set_response(Kind::Tile, move |_: &Resource| {
-            let mut response = Response::new();
-            response.data = Some(Arc::clone(&dem));
-            Some(response)
-        });
+        file_source.set_response(Kind::Tile, move |_: &Resource| Some(Response::ok(Arc::clone(&dem))));
         let options = MapOptions { map_mode: mode, size, ..Default::default() };
         let mut map = Map::with_file_source(file_source, options, mln_builtins::registry(), &pool).unwrap();
         let clock = Instant::now();
@@ -308,21 +307,36 @@ impl FailingMap {
             } else {
                 self.renderer.render(gpu, &image, frame)
             };
-            // A frame fails through a shader only once it draws with it, and a
-            // handoff failure arrives after `render`.
+            // A frame fails through a shader only once it draws with it, and
+            // after the frames that fail it, through one the backend refused;
+            // submission and handoff failures arrive in `end_frame`.
             let failed = drawn.error().is_some();
-            let shader = matches!(self.fail, Fail::Shaders(_));
-            let handoff_fail = matches!(self.fail, Fail::Handoff);
+            let refused = matches!(self.fail, Fail::Shaders(_));
+            let shader = refused || matches!(self.fail, Fail::ShadersOutOfMemory(_));
+            let end_frame_fail = matches!(self.fail, Fail::Submits | Fail::Handoff);
             assert!(
-                failed == (failing && !handoff_fail) || (failing && shader),
+                failed == (failing && !end_frame_fail) || (shader && (failing || refused)),
                 "{:?} failed: {:?}",
                 self.fail,
                 drawn.error()
             );
-            let handoff = self.target.end_frame(gpu);
-            self.shown = Some(self.target.read_image(gpu).expect("the frame's pixels").data);
-            let handoff =
-                if failing && handoff_fail { Err(mln_gfx::Error::failed("failed on purpose")) } else { handoff };
+            let handoff = if failing && matches!(self.fail, Fail::Submits) {
+                Failing { gpu, fail: self.fail, failing_pass: false }
+                    .flush(false)
+                    .map(|()| mln_gfx::frame::Handoff::ReadBack)
+                    .map_err(|error| mln_gfx::Error::failed(error.to_string()))
+            } else {
+                self.target.end_frame(gpu)
+            };
+            if handoff.is_ok() {
+                self.shown = Some(self.target.read_image(gpu).expect("the frame's pixels").data);
+            }
+            let handoff = if failing && matches!(self.fail, Fail::Handoff) {
+                Err(mln_gfx::Error::failed("failed on purpose"))
+            } else {
+                handoff
+            };
+            assert_eq!(handoff.is_err(), failing && end_frame_fail, "{:?} handoff: {:?}", self.fail, handoff);
             self.renderer.finish_frame(gpu, drawn, handoff);
         }
     }
@@ -340,7 +354,7 @@ impl FailingMap {
     fn still(&mut self) -> Option<Result<Vec<u8>, Error>> {
         self.pool.run_all();
         self.map.process_events();
-        self.map.render_still().unwrap();
+        self.map.request_still_image().unwrap();
         for _ in 0..2_000 {
             self.pool.run_all();
             self.map.process_events();
@@ -372,7 +386,7 @@ impl FailingMap {
     }
 
     /// The frames the renderer drew.
-    fn frames(&self) -> i32 {
+    fn frames(&self) -> u64 {
         self.renderer.rendering_stats().num_frames
     }
 }
@@ -398,7 +412,7 @@ const FAILURES: [Fail; 7] = [
     Fail::Passes("render target"),
     Fail::DrawsIn("main buffer"),
     Fail::DrawsIn("render target"),
-    Fail::Shaders("Line"),
+    Fail::ShadersOutOfMemory("Line"),
     Fail::Submits,
     Fail::Handoff,
 ];
@@ -423,6 +437,20 @@ fn a_still_whose_frame_fails_ends_with_the_error() {
         assert_eq!(2, map.frames(), "{fail:?}");
         assert!(new == image, "the next still after {fail:?} draws other pixels than a new map's");
     }
+}
+
+/// A still whose line's shader the backend refused ends with the error, and
+/// so does the next one, without a frame that fails through the GPU again.
+#[test]
+fn a_still_through_a_refused_shader_fails_again() {
+    let Some(mut map) = FailingMap::new(MapMode::Static, Fail::Shaders("Line")) else {
+        return;
+    };
+    map.failing = 1;
+    assert_failed(map.still(), map.fail);
+    assert_eq!((0, 1), (map.failing, map.frames()));
+    assert_failed(map.still(), map.fail);
+    assert_eq!(2, map.frames());
 }
 
 fn idle(events: &[MapEvent]) -> bool {
@@ -490,4 +518,23 @@ fn a_still_without_the_terrains_shader_draws_flat() {
     let image = map.still().expect("the still never ended").expect("the still");
     assert!(flat == image, "the still draws other pixels than a flat map's");
     assert_eq!(None, map.map.transform_state().view().terrain_min_elevation(), "the camera stands on ground");
+}
+
+/// A terrain whose shader the backend refused draws flat until the renderer
+/// reduces its memory use, which builds the shader again.
+#[test]
+fn a_terrain_whose_shader_was_refused_draws_after_reducing_memory_use() {
+    let style = style().replacen(r#""version": 8,"#, r#""version": 8, "terrain": {"source": "dem"},"#, 1);
+    let Some(mut map) = FailingMap::with_style(MapMode::Static, &style, Fail::Shaders("TerrainShader")) else {
+        return;
+    };
+    let grounded = |map: &FailingMap| map.map.transform_state().view().terrain_min_elevation().is_some();
+    map.failing = 1;
+    map.still().expect("the first still never ended").expect("the first still");
+    assert!(!grounded(&map), "the first still drew terrain");
+    map.still().expect("the second still never ended").expect("the second still");
+    assert!(!grounded(&map), "the refused shader was built again");
+    map.renderer.reduce_memory_use(map.backend.gpu());
+    map.still().expect("the third still never ended").expect("the third still");
+    assert!(grounded(&map), "the terrain didn't draw after reducing memory use");
 }

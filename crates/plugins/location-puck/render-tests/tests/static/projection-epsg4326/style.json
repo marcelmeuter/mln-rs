@@ -1,0 +1,106 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 128,
+      "height": 128,
+      "description": "In EPSG:4326 at 60°N, the 250 m accuracy circle stretches twice as wide east-west to fit inside the 500 m ground box, while the pixel-sized puck, 45° bearing arrow and sector keep their shape and point along the projected 63.4° northeast diagonal."
+    }
+  },
+  "projection": {
+    "type": "EPSG:4326"
+  },
+  "center": [10.0, 60.0],
+  "zoom": 12,
+  "pitch": 0,
+  "bearing": 0,
+  "sources": {
+    "footprint": {
+      "type": "geojson",
+      "data": {
+        "type": "Feature",
+        "properties": {},
+        "geometry": {
+          "type": "LineString",
+          "coordinates": [
+            [9.9955034, 59.9977517],
+            [10.0044966, 59.9977517],
+            [10.0044966, 60.0022483],
+            [9.9955034, 60.0022483],
+            [9.9955034, 59.9977517]
+          ]
+        }
+      }
+    },
+    "meridian": {
+      "type": "geojson",
+      "data": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {},
+            "geometry": {
+              "type": "LineString",
+              "coordinates": [
+                [10.0, 59.0],
+                [10.0, 61.0]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {},
+            "geometry": {
+              "type": "LineString",
+              "coordinates": [
+                [9.9955034, 59.9977517],
+                [10.0044966, 60.0022483]
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "#e8eef5"
+      }
+    },
+    {
+      "id": "meridian",
+      "type": "line",
+      "source": "meridian",
+      "paint": {
+        "line-color": "#555555",
+        "line-width": 1
+      }
+    },
+    {
+      "id": "footprint",
+      "type": "line",
+      "source": "footprint",
+      "paint": {
+        "line-color": "#d62728",
+        "line-width": 2
+      }
+    },
+    {
+      "id": "puck",
+      "type": "org.maplibre.location-puck",
+      "paint": {
+        "puck-position": [10.0, 60.0],
+        "puck-bearing": 45,
+        "puck-bearing-visible": true,
+        "puck-bearing-accuracy": 25,
+        "puck-bearing-accuracy-radius": 64,
+        "puck-accuracy-radius": 250,
+        "puck-accuracy-border-width": 2
+      }
+    }
+  ]
+}

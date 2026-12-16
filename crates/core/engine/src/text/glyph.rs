@@ -179,6 +179,9 @@ pub struct Glyph {
 }
 
 impl Glyph {
+    /// Largest width or height of a glyph in pixels, excluding the SDF border.
+    pub(crate) const MAX_DIMENSION: u32 = 255;
+
     /// The SDF border around each glyph bitmap. We're using this value
     /// throughout the Mapbox GL ecosystem. If this is different, the glyphs
     /// also need to be reencoded.
@@ -188,11 +191,19 @@ impl Glyph {
 pub(crate) type Glyphs = BTreeMap<GlyphID, Option<Arc<Glyph>>>;
 pub type GlyphMap = VecMap<FontStackHash, Glyphs>;
 
+/// What a [`PositionedGlyph`] draws.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PositionedContent {
+    Glyph(GlyphID),
+    /// An inline image, by its ID.
+    Image(String),
+}
+
 /// A glyph or an inline image of a shaped label, placed relative to the
 /// label's anchor, in pixels at a font size of `ONE_EM`.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PositionedGlyph {
-    pub glyph: GlyphID,
+    pub content: PositionedContent,
     pub x: f32,
     pub y: f32,
     /// Whether the glyph stands upright in a vertical line rather than
@@ -202,8 +213,6 @@ pub struct PositionedGlyph {
     /// Where the glyph or image is in its atlas.
     pub rect: RectU16,
     pub metrics: GlyphMetrics,
-    /// The image an image section draws.
-    pub image_id: Option<String>,
     /// The index of the glyph's section in its `TaggedString`.
     pub section_index: usize,
 }
@@ -456,6 +465,17 @@ impl mln_style::font_face::FontCoverage for FontFace {
 }
 
 pub type FontFaces = Vec<FontFace>;
+
+/// Whether `a` and `b` are equal faces: the same list, or one that has the
+/// same faces, as a style that loads again makes.
+#[must_use]
+pub(crate) fn same_font_faces(a: Option<&Arc<FontFaces>>, b: Option<&Arc<FontFaces>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+        (None, None) => true,
+        _ => false,
+    }
+}
 
 /// The faces that a map draws a style's text with: the style's own
 /// `font-faces`, then `fallback`, the app's. `None` when the style has no

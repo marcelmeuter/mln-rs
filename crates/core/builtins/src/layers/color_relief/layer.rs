@@ -15,13 +15,12 @@ use std::rc::Rc;
 
 use half::f16;
 use half::slice::HalfFloatSliceExt as _;
-use mln_engine::draw::projection::{TileTransform, tile_projection};
+use mln_engine::draw::projection::{TileTransform, tile_projection_ubo};
 use mln_engine::draw::{Draw, Draws, Mesh, MeshDesc, Resources, Texture, Textures, Uniforms, VertexBinding};
 use mln_engine::layer::{
-    DemContents, EvaluateCx, Evaluation, FrameTile, ImageId, Layer, LayerValues, OnTerrain, PrepareCx,
-    RasterLayoutVertex, TileCx, TileData,
+    DemContents, DemTiles, EvaluateCx, Evaluation, FrameTile, ImageId, Layer, LayerValues, OnTerrain, PrepareCx,
+    RasterLayoutVertex, ShadersCx, TileCx, TileData,
 };
-use mln_engine::source::DemTiles;
 use mln_engine::tile::dem::DemUnpack;
 use mln_gfx::gpu::TextureFormat;
 use mln_gfx::shaders::bindings::TextureSlot;
@@ -277,25 +276,35 @@ struct Strip {
 }
 
 /// The heights of the border of a DEM's `image`, whose texels decode by
-/// `unpack`: its first and last rows, then the rest of its first and last
-/// columns. Empty for an image too small to have a border.
+/// `unpack`: its first and last two rows, then the rest of its first and last
+/// two columns. Empty for an image too small to have a two-pixel border.
 fn border(unpack: DemUnpack, image: &PremultipliedImage) -> Vec<Strip> {
     let (width, height) = (image.size.width, image.size.height);
     let texels = image.data.as_chunks::<4>().0;
-    if width < 2 || height < 2 || texels.len() != width as usize * height as usize {
+    if width < 4 || height < 4 || texels.len() != width as usize * height as usize {
         return Vec::new();
     }
-    let row = |y: u32| Strip {
-        heights: half_heights(unpack, &texels[(y * width) as usize..((y + 1) * width) as usize]),
+    let rows = |y: u32| Strip {
+        heights: half_heights(unpack, &texels[(y * width) as usize..((y + 2) * width) as usize]),
         x: 0,
         y,
-        size: mln_gfx::Size::new(width, 1),
+        size: mln_gfx::Size::new(width, 2),
     };
-    let column = |x: u32| {
-        let column: Vec<[u8; 4]> = (1..height - 1).map(|y| texels[(y * width + x) as usize]).collect();
-        Strip { heights: half_heights(unpack, &column), x, y: 1, size: mln_gfx::Size::new(1, height - 2) }
-    };
-    vec![row(0), row(height - 1), column(0), column(width - 1)]
+    let mut strips = vec![rows(0), rows(height - 2)];
+    if height > 4 {
+        let columns = |x: u32| {
+            let mut column = Vec::with_capacity(2 * (height as usize - 4));
+            for y in 2..height - 2 {
+                let row = (y * width + x) as usize;
+                column.push(texels[row]);
+                column.push(texels[row + 1]);
+            }
+            Strip { heights: half_heights(unpack, &column), x, y: 2, size: mln_gfx::Size::new(2, height - 4) }
+        };
+        strips.push(columns(0));
+        strips.push(columns(width - 2));
+    }
+    strips
 }
 
 /// The heights in meters of `texels`, which decode by `unpack`, as half
@@ -327,6 +336,7 @@ impl Layer for RenderColorReliefLayer {
     type Input = DemTiles;
     type Tile = ReliefTile;
     const TERRAIN: OnTerrain = OnTerrain::Drapes;
+    const RETAIN_DRAWS: bool = true;
 
     fn new(values: &LayerValues<ColorRelief>) -> Self {
         // Initialize color ramp data with RGBA format (4 floats per stop)
@@ -361,6 +371,12 @@ impl Layer for RenderColorReliefLayer {
         Evaluation { drapes_by_zoom: false, ..evaluation }
     }
 
+    /// The shader that colors the DEM.
+    fn shaders(&self, cx: &mut ShadersCx<'_, '_, Self>) {
+        let key = cx.res.shader_key(&programs::COLOR_RELIEF, Uniforms::default(), cx.projection);
+        cx.add(key);
+    }
+
     /// The draw that colors a tile's DEM with the ramps, with the DEM's
     /// texture of the tile's previous value where that is of the same DEM;
     /// none for a tile without a DEM to draw, or before the ramps have
@@ -391,8 +407,8 @@ impl Layer for RenderColorReliefLayer {
         let tile_id = tile.draw_id();
         let dem_data = dem.dem();
         let tile_props = ColorReliefTilePropsUBO {
-            // Use stride (dim + 2) for dimension, as the texture includes a
-            // 1-pixel border
+            // Use stride (dim + 4) for dimension, as the texture includes a
+            // 2-pixel border
             dimension: [dem_data.stride as f32, dem_data.stride as f32],
             color_ramp_size: *color_ramp_size as i32,
             pad_tile0: 0.0,
@@ -400,7 +416,7 @@ impl Layer for RenderColorReliefLayer {
         let dem_texture = dem_texture(previous.map(|previous| previous.dem), res, dem);
 
         let TileGeometry { vertices, vertex_count, indexes, ranges } =
-            geometry.of_mask(res, cx.base.projection_variant, &tile_id.canonical, dem.masking.mask());
+            geometry.of_mask(res, cx.base.projection_variant, &tile_id.canonical, tile.mask());
         let mut draw_textures = Textures::default();
         draw_textures[IMAGE_SLOT] = Some(dem_texture.texture.clone());
         draw_textures[ELEVATION_STOPS_SLOT] = Some(elevation_stops_texture.clone());
@@ -471,11 +487,10 @@ impl Layer for RenderColorReliefLayer {
             for (slot, texture) in textures {
                 cached.mesh.set_texture(res, slot, Some(texture));
             }
-            let projection = tile_projection(&tile_id.to_unwrapped(), cx.frame, TileTransform::NONE);
-            let drawable = ColorReliefDrawableUBO { matrix: projection.fallback_matrix.as_mat4().to_cols_array() };
+            let projection = tile_projection_ubo(&tile_id.to_unwrapped(), cx.frame, TileTransform::NONE);
+            let drawable = ColorReliefDrawableUBO { matrix: projection.fallback_matrix };
             cached.mesh.set_color_mode(res, color_mode);
             let draw = Draw { order: cached.mesh.seq(), ..draw };
-            let projection = projection.ubo();
             out.main().push_at(&cached.mesh, tile_id, &projection, draw, (drawable, cached.tile_props));
         }
 
@@ -490,13 +505,13 @@ mod tests {
 
     use super::*;
 
-    /// A bordered DEM image 6 texels a side, of distinct heights, whose
-    /// border texels have `border` for green.
+    /// A bordered DEM image 8 texels a side, of distinct heights, whose
+    /// two-pixel border texels have `border` for green.
     fn dem_image(border: u8) -> PremultipliedImage {
-        let mut image = PremultipliedImage::new(Size::new(6, 6));
+        let mut image = PremultipliedImage::new(Size::new(8, 8));
         for (i, texel) in image.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let (x, y) = (i % 6, i / 6);
-            let edge = x == 0 || y == 0 || x == 5 || y == 5;
+            let (x, y) = (i % 8, i / 8);
+            let edge = x < 2 || y < 2 || x >= 6 || y >= 6;
             *texel = [1, if edge { border } else { i as u8 }, (i * 7) as u8, 255];
         }
         image
@@ -512,7 +527,7 @@ mod tests {
         for Strip { heights: strip, x, y, size } in border(unpack, &backfilled) {
             let texels = (0..size.height).flat_map(|row| (0..size.width).map(move |column| (x + column, y + row)));
             for ((x, y), height) in texels.zip(strip) {
-                heights[(y * 6 + x) as usize] = height;
+                heights[(y * 8 + x) as usize] = height;
             }
         }
         assert_eq!(heights, half_heights(unpack, backfilled.data.as_chunks().0));

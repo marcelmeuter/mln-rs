@@ -1,33 +1,29 @@
-//! `runtime.h`'s transforms: the resource transform, which rewrites a
-//! request's URL or fails the request, and the HTTP header transform, which
-//! adds headers to it. Each is a host callback or a table of rules that the
-//! library applies itself.
+//! `runtime.h`'s resource transform: the host's callback that rewrites a
+//! network request's URL, adds HTTP headers to it, or fails it, and the
+//! request handles it answers through.
 
 use core::ffi::c_void;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use mln_engine::storage::ResourceError;
 use mln_engine::storage::chrono::Timestamp;
-use mln_engine::storage::http_header_transform::HttpHeaders;
 use mln_engine::storage::resource::Kind;
-use mln_engine::storage::resource_transform::{FinishedCallback, TransformResult};
+use mln_engine::storage::resource_transform::{FinishedCallback, TransformResult, Transformed};
 use mln_engine::storage::response::Reason;
-use mln_style::hash::HashMap;
 use parking_lot::Mutex;
 
-use crate::buffer::LentText;
-use crate::callback::{Registration, UserData};
+use crate::buffer::{self, LentText};
+use crate::callback::Registration;
 use crate::completion::PendingCompletion;
 use crate::error::Error;
 use crate::generated::abi::KNOWN_RESOURCE_TRANSFORM_ERROR_FIELDS;
 use crate::generated::types::{
     MLN_RESOURCE_TRANSFORM_ERROR_RETRY_AFTER, MLN_STATUS_OK, mln_buffer_view, mln_completion, mln_diagnostic,
-    mln_http_header_transform, mln_http_header_transform_response, mln_resource_kind, mln_resource_transform,
-    mln_resource_transform_error, mln_resource_transform_request, mln_runtime, mln_status,
+    mln_resource_kind, mln_resource_transform, mln_resource_transform_error, mln_resource_transform_request,
+    mln_resource_transform_response, mln_runtime, mln_status,
 };
-use crate::handles::{self, HandleKind, HandleTable};
-use crate::url_rules::{self, HeaderRules, QueryRules, abi_kind};
+use crate::handles::{HandleKind, HandleTable};
+use crate::resources::abi_kind;
 use crate::{abi, resources, runtime};
 
 /// A transform's request that waits for the host's answer.
@@ -46,9 +42,10 @@ impl Drop for TransformRequest {
 
 static TRANSFORM_REQUESTS: HandleTable<TransformRequest> = HandleTable::new(HandleKind::ResourceTransformRequest);
 
-/// Ends `request`, which fails it if no answer came first.
-pub(crate) fn release(request: mln_resource_transform_request) -> Result<(), Error> {
-    TRANSFORM_REQUESTS.remove(request).map(drop)
+/// Ends `request`, which fails it if no answer came first, as
+/// `mln_handle_dispose()` does.
+pub(crate) fn dispose(request: mln_resource_transform_request) -> Result<(), Error> {
+    TRANSFORM_REQUESTS.retire(request).map(drop)
 }
 
 /// A handle that a queued call carries: dropping the call before it runs
@@ -66,7 +63,7 @@ impl PendingRequest {
 
 impl Drop for PendingRequest {
     fn drop(&mut self) {
-        let _ = release(self.0);
+        let _ = dispose(self.0);
     }
 }
 
@@ -107,70 +104,37 @@ pub(crate) unsafe extern "C" fn mln_runtime_set_resource_transform(
 ) -> mln_status {
     export!(out_diagnostic, {
         let object = runtime::resolve(runtime)?;
-        // SAFETY: the caller's contract.
-        let transform = unsafe { abi::read_sized(transform) }?;
-        let Some(callback) = transform.callback else {
-            if transform.rule_count == 0 {
-                return Err(Error::invalid_argument(
-                    "a transform requires a callback or rules; use the clear function",
-                ));
-            }
-            if !transform.user_data.is_null()
-                || transform.release_user_data.is_some()
-                || transform.queue != handles::NULL
-            {
-                return Err(Error::invalid_argument(
-                    "a rules resource transform must not carry user_data, release_user_data, or a queue",
-                ));
-            }
-            // SAFETY: the caller's contract.
-            let rules = unsafe { QueryRules::copy(transform.rules, transform.rule_count) }?;
+        if transform.is_null() {
             // SAFETY: the caller's contract.
             let pending = unsafe { PendingCompletion::optional(completion) }?;
-            let command = object.runtime.set_resource_transform(move |kind, url: &str, finished: FinishedCallback| {
-                finished(Ok(rules.apply(kind, url)));
-            });
-            return runtime::complete_command(command, pending);
-        };
-        if transform.rule_count != 0 {
-            return Err(Error::invalid_argument("a resource transform callback takes no rules"));
+            object.runtime.clear_resource_transform(runtime::command_reply(pending))?;
+            return Ok(());
         }
-        let registration = Arc::new(Registration::new(
-            "resource transform",
-            true,
+        // SAFETY: the caller's contract.
+        let transform = unsafe { abi::read_sized(transform) }?;
+        let (callback, registration) = Registration::new(
+            "transform",
+            transform.callback,
             transform.user_data,
             transform.release_user_data,
             transform.queue,
-        )?);
+        )?;
+        let registration = Arc::new(registration);
         // SAFETY: the caller's contract.
         let pending = unsafe { PendingCompletion::optional(completion) }?;
         // As for a resource provider, the runtime owns the user data from
         // before the command goes out.
-        registration.accept();
-        let command = object.runtime.set_resource_transform(host_transform(Arc::clone(&registration), callback));
-        if command.is_err() {
-            registration.revoke();
+        let claim = registration.claim();
+        let command = object.runtime.set_resource_transform(
+            host_transform(Arc::clone(&registration), callback),
+            runtime::command_reply(pending),
+        );
+        if command.is_ok() {
+            claim.commit();
+        } else {
+            drop(claim);
         }
-        runtime::complete_command(command, pending)
-    })
-}
-
-/// `mln_runtime_clear_resource_transform()`.
-///
-/// # Safety
-///
-/// Each pointer is null or valid for the header's use of it.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_runtime_clear_resource_transform(
-    runtime: mln_runtime,
-    completion: *const mln_completion,
-    out_diagnostic: *mut mln_diagnostic,
-) -> mln_status {
-    export!(out_diagnostic, {
-        let object = runtime::resolve(runtime)?;
-        // SAFETY: the caller's contract.
-        let pending = unsafe { PendingCompletion::optional(completion) }?;
-        runtime::complete_command(object.runtime.clear_resource_transform(), pending)
+        command.map_err(Error::from)
     })
 }
 
@@ -183,28 +147,90 @@ fn answer(request: mln_resource_transform_request, result: TransformResult) -> R
     Ok(())
 }
 
+/// An HTTP header's name and value: a field name that neither the library
+/// nor the platform manages, and a field value. A failure's message names
+/// the header but never its value.
+///
+/// # Safety
+///
+/// As for [`buffer::bytes`] on both views.
+unsafe fn http_header(name: mln_buffer_view, value: mln_buffer_view) -> Result<(String, String), Error> {
+    // SAFETY: the caller's contract.
+    let name = unsafe { buffer::bytes(name, "HTTP header name") }?;
+    // SAFETY: the caller's contract.
+    let value = unsafe { buffer::bytes(value, "HTTP header value") }?;
+    let is_token = |byte: &u8| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(byte);
+    if name.is_empty() || !name.iter().all(is_token) {
+        return Err(Error::invalid_argument("HTTP header name is not a valid field name"));
+    }
+    if !value.iter().all(|&byte| byte == b'\t' || (byte >= 0x20 && byte != 0x7F)) {
+        return Err(Error::invalid_argument("HTTP header value contains a disallowed control byte"));
+    }
+    let value =
+        core::str::from_utf8(value).map_err(|_| Error::invalid_argument("HTTP header value must be valid UTF-8"))?;
+    // A field name is ASCII.
+    let name = String::from_utf8_lossy(name).into_owned();
+    if ::mln_runtime::is_managed_http_header(&name) {
+        return Err(Error::invalid_argument(format!(
+            "HTTP header \"{name}\" is managed by the library or the platform transport"
+        )));
+    }
+    Ok((name, value.to_owned()))
+}
+
+/// The changes to a request that a host's answer describes: none for a null
+/// one.
+///
+/// # Safety
+///
+/// `response` is null or points to a readable `mln_resource_transform_response`
+/// of the `size` it declares, whose views and headers are valid.
+unsafe fn host_response(response: *const mln_resource_transform_response) -> Result<Transformed, Error> {
+    if response.is_null() {
+        return Ok(Transformed::default());
+    }
+    // SAFETY: the caller's contract.
+    let response = unsafe { abi::read_sized(response) }?;
+    // SAFETY: the caller's contract.
+    let url = unsafe { buffer::text(response.url, "url") }?;
+    let headers = if response.header_count == 0 {
+        &[]
+    } else if response.headers.is_null() {
+        return Err(Error::invalid_argument("headers must not be null with a nonzero header_count"));
+    } else {
+        // SAFETY: non-null, and the caller's contract.
+        unsafe { core::slice::from_raw_parts(response.headers, response.header_count) }
+    };
+    let headers = headers
+        .iter()
+        .enumerate()
+        .map(|(index, header)| {
+            // SAFETY: the caller's contract.
+            unsafe { http_header(header.name, header.value) }
+                .map_err(|error| Error::invalid_argument(format!("header {index}: {}", error.message())))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(Transformed { url: (!url.is_empty()).then(|| url.to_owned()), headers })
+}
+
 /// `mln_resource_transform_request_complete()`.
 ///
 /// # Safety
 ///
-/// `url` is a valid view, and `out_diagnostic` is null or valid for the
-/// header's use of it.
+/// Each pointer is null or valid for the header's use of it.
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn mln_resource_transform_request_complete(
     request: mln_resource_transform_request,
-    url: mln_buffer_view,
+    response: *const mln_resource_transform_response,
     out_diagnostic: *mut mln_diagnostic,
 ) -> mln_status {
     let status = export!(out_diagnostic, {
         // SAFETY: the caller's contract.
-        let url = unsafe { url_rules::c_text(url, "url") }?;
-        if url.is_empty() {
-            return Err(Error::invalid_argument("url must not be empty"));
-        }
-        answer(request, Ok(url.to_owned()))
+        let transformed = unsafe { host_response(response) }?;
+        answer(request, Ok(transformed))
     });
     if status != MLN_STATUS_OK {
-        let _ = release(request);
+        let _ = dispose(request);
     }
     status
 }
@@ -235,7 +261,7 @@ pub(crate) unsafe extern "C" fn mln_resource_transform_request_fail(
             )));
         }
         // SAFETY: the caller's contract.
-        let message = unsafe { url_rules::c_text(error.message, "message") }?;
+        let message = unsafe { buffer::text(error.message, "message") }?;
         let message = if message.is_empty() { "resource transform failed" } else { message };
         let retry_after = fields
             .get(MLN_RESOURCE_TRANSFORM_ERROR_RETRY_AFTER, error.retry_after_unix_ms)
@@ -243,228 +269,58 @@ pub(crate) unsafe extern "C" fn mln_resource_transform_request_fail(
         answer(request, Err(resources::resource_error(error.reason, message.to_owned(), retry_after)))
     });
     if status != MLN_STATUS_OK {
-        let _ = release(request);
+        let _ = dispose(request);
     }
     status
-}
-
-/// `mln_resource_transform_request_release()`.
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn mln_resource_transform_request_release(request: mln_resource_transform_request) {
-    crate::export::catch_and_log(|| drop(release(request)));
-}
-
-/// The headers that header transform callbacks are setting now, by the
-/// `context` of their `mln_http_header_transform_response`. An ID rather than
-/// a pointer, so that a response kept past its callback names nothing.
-static COLLECTING: Mutex<Option<HashMap<usize, HttpHeaders>>> = Mutex::new(None);
-static NEXT_COLLECTION: AtomicUsize = AtomicUsize::new(1);
-
-/// The headers that one callback sets, from its start until [`finish`].
-struct Collection(usize);
-
-impl Collection {
-    fn start() -> Self {
-        let id = NEXT_COLLECTION.fetch_add(1, Ordering::Relaxed);
-        COLLECTING.lock().get_or_insert_with(HashMap::default).insert(id, HttpHeaders::new());
-        Self(id)
-    }
-
-    fn finish(self) -> HttpHeaders {
-        COLLECTING.lock().as_mut().and_then(|collecting| collecting.remove(&self.0)).unwrap_or_default()
-    }
-}
-
-impl Drop for Collection {
-    fn drop(&mut self) {
-        if let Some(collecting) = COLLECTING.lock().as_mut() {
-            collecting.remove(&self.0);
-        }
-    }
-}
-
-type HeaderCallback = unsafe extern "C" fn(
-    *mut c_void,
-    mln_resource_kind,
-    mln_buffer_view,
-    *mut mln_http_header_transform_response,
-) -> mln_status;
-
-/// A host's header transform callback. Its registration releases the user
-/// data once the runtime drops the transform.
-struct HostHeaders {
-    registration: Registration,
-    user_data: UserData,
-    callback: HeaderCallback,
-}
-
-impl HostHeaders {
-    /// The headers that the callback sets, or none when it fails or the
-    /// process is exiting.
-    fn headers(&self, kind: Kind, url: &str) -> HttpHeaders {
-        if crate::process_exit::exiting() {
-            return HttpHeaders::new();
-        }
-        let url = LentText::new(url);
-        let collection = Collection::start();
-        let mut response = mln_http_header_transform_response {
-            size: size_of::<mln_http_header_transform_response>() as u32,
-            context: collection.0 as *mut c_void,
-        };
-        // SAFETY: the host's header callback, with its user data, and a URL
-        // and response that outlive the call.
-        let status = unsafe { (self.callback)(self.user_data.get(), abi_kind(kind), url.view(), &raw mut response) };
-        let headers = collection.finish();
-        if status == MLN_STATUS_OK { headers } else { HttpHeaders::new() }
-    }
-}
-
-/// `mln_runtime_set_http_header_transform()`.
-///
-/// # Safety
-///
-/// Each pointer is null or valid for the header's use of it.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_runtime_set_http_header_transform(
-    runtime: mln_runtime,
-    transform: *const mln_http_header_transform,
-    completion: *const mln_completion,
-    out_diagnostic: *mut mln_diagnostic,
-) -> mln_status {
-    export!(out_diagnostic, {
-        let object = runtime::resolve(runtime)?;
-        // SAFETY: the caller's contract.
-        let transform = unsafe { abi::read_sized(transform) }?;
-        let Some(callback) = transform.callback else {
-            if transform.rule_count == 0 {
-                return Err(Error::invalid_argument(
-                    "a transform requires a callback or rules; use the clear function",
-                ));
-            }
-            if !transform.user_data.is_null() || transform.release_user_data.is_some() {
-                return Err(Error::invalid_argument(
-                    "a rules HTTP header transform must not carry user_data or release_user_data",
-                ));
-            }
-            // SAFETY: the caller's contract.
-            let rules = unsafe { HeaderRules::copy(transform.rules, transform.rule_count) }?;
-            // SAFETY: the caller's contract.
-            let pending = unsafe { PendingCompletion::optional(completion) }?;
-            let command = object.runtime.set_http_header_transform(move |kind, url| rules.headers(kind, url));
-            return runtime::complete_command(command, pending);
-        };
-        if transform.rule_count != 0 {
-            return Err(Error::invalid_argument("an HTTP header transform callback takes no rules"));
-        }
-        let registration = Registration::new(
-            "HTTP header transform",
-            true,
-            transform.user_data,
-            transform.release_user_data,
-            handles::NULL,
-        )?;
-        // SAFETY: the caller's contract.
-        let pending = unsafe { PendingCompletion::optional(completion) }?;
-        let host = Arc::new(HostHeaders { registration, user_data: UserData::new(transform.user_data), callback });
-        // As for a resource provider, the runtime owns the user data from
-        // before the command goes out.
-        host.registration.accept();
-        let command = object.runtime.set_http_header_transform({
-            let host = Arc::clone(&host);
-            move |kind, url| host.headers(kind, url)
-        });
-        if command.is_err() {
-            host.registration.revoke();
-        }
-        runtime::complete_command(command, pending)
-    })
-}
-
-/// `mln_runtime_clear_http_header_transform()`.
-///
-/// # Safety
-///
-/// Each pointer is null or valid for the header's use of it.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_runtime_clear_http_header_transform(
-    runtime: mln_runtime,
-    completion: *const mln_completion,
-    out_diagnostic: *mut mln_diagnostic,
-) -> mln_status {
-    export!(out_diagnostic, {
-        let object = runtime::resolve(runtime)?;
-        // SAFETY: the caller's contract.
-        let pending = unsafe { PendingCompletion::optional(completion) }?;
-        runtime::complete_command(object.runtime.clear_http_header_transform(), pending)
-    })
-}
-
-/// `mln_http_header_transform_response_set_header()`.
-///
-/// # Safety
-///
-/// `response` is null or valid for the header's use of it, `name` and
-/// `value` are valid views, and `out_diagnostic` is null or valid.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn mln_http_header_transform_response_set_header(
-    response: *mut mln_http_header_transform_response,
-    name: mln_buffer_view,
-    value: mln_buffer_view,
-    out_diagnostic: *mut mln_diagnostic,
-) -> mln_status {
-    export!(out_diagnostic, {
-        // SAFETY: the caller's contract.
-        let response = unsafe { abi::read_sized(response.cast_const()) }?;
-        // SAFETY: the caller's contract.
-        let (name, value) = unsafe { url_rules::http_header(name, value) }?;
-        let mut collecting = COLLECTING.lock();
-        let headers = collecting.as_mut().and_then(|collecting| collecting.get_mut(&(response.context as usize)));
-        let Some(headers) = headers else {
-            return Err(Error::invalid_state("HTTP headers can only be set during an HTTP header transform callback"));
-        };
-        match headers.iter_mut().find(|(existing, _)| existing.eq_ignore_ascii_case(&name)) {
-            Some(existing) => *existing = (name, value),
-            None => headers.push((name, value)),
-        }
-        Ok(())
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::generated::types::{MLN_STATUS_INVALID_ARGUMENT, MLN_STATUS_INVALID_STATE};
+    use crate::generated::types::{MLN_STATUS_INVALID_STATE, mln_http_header};
 
-    fn view(text: &str) -> mln_buffer_view {
+    fn view(text: &[u8]) -> mln_buffer_view {
         mln_buffer_view { data: text.as_ptr().cast(), size: text.len() }
     }
 
-    fn set(response: &mut mln_http_header_transform_response, name: &str, value: &str) -> mln_status {
-        // SAFETY: a local response and views, and a null diagnostic.
+    #[test]
+    fn headers_must_be_fields_the_library_does_not_manage() {
+        // SAFETY: each view names a live slice.
         unsafe {
-            mln_http_header_transform_response_set_header(response, view(name), view(value), core::ptr::null_mut())
+            assert_eq!(http_header(view(b"X-Token"), view(b"a b")).unwrap(), ("X-Token".into(), "a b".into()));
+            let refused: [(&[u8], &[u8]); 6] = [
+                (b"Bad Name", b"v"),
+                (b"", b"v"),
+                (b"X", b"bad\r\nvalue"),
+                (b"range", b"bytes=0-1"),
+                (b"X", b"\xff"),
+                (b"X", b"a\0b"),
+            ];
+            for (name, value) in refused {
+                let error = http_header(view(name), view(value)).unwrap_err();
+                assert!(!error.message().contains("value\""), "{error}");
+            }
+            let null = mln_buffer_view { data: core::ptr::null(), size: 1 };
+            assert!(http_header(null, view(b"v")).is_err());
         }
     }
 
     #[test]
-    fn headers_are_set_only_during_their_callback() {
-        let collection = Collection::start();
-        let mut response = mln_http_header_transform_response {
-            size: size_of::<mln_http_header_transform_response>() as u32,
-            context: collection.0 as *mut c_void,
+    fn an_answer_names_a_refused_header_but_not_its_value() {
+        let headers = [
+            mln_http_header { name: view(b"X-Token"), value: view(b"token") },
+            mln_http_header { name: view(b"Authorization"), value: view(b"secret\r\n") },
+        ];
+        let response = mln_resource_transform_response {
+            size: size_of::<mln_resource_transform_response>() as u32,
+            url: view(b""),
+            headers: headers.as_ptr(),
+            header_count: headers.len(),
         };
-        assert_eq!(set(&mut response, "X-Token", "a"), MLN_STATUS_OK);
-        assert_eq!(set(&mut response, "x-token", "b"), MLN_STATUS_OK);
-        assert_eq!(set(&mut response, "User-Agent", "MyApp/1.0"), MLN_STATUS_OK);
-        assert_eq!(set(&mut response, "Range", "bytes=0-1"), MLN_STATUS_INVALID_ARGUMENT);
-        assert_eq!(
-            collection.finish(),
-            vec![("x-token".to_owned(), "b".to_owned()), ("User-Agent".to_owned(), "MyApp/1.0".to_owned())]
-        );
-        // A finished collection, and one that never started, take nothing.
-        assert_eq!(set(&mut response, "X-Token", "a"), MLN_STATUS_INVALID_STATE);
-        response.context = core::ptr::null_mut();
-        assert_eq!(set(&mut response, "X-Token", "a"), MLN_STATUS_INVALID_STATE);
+        // SAFETY: a local response whose views name live slices.
+        let error = unsafe { host_response(&raw const response) }.unwrap_err();
+        assert!(error.message().starts_with("header 1:"), "{error}");
+        assert!(!error.message().contains("secret"), "{error}");
     }
 
     #[test]
@@ -472,12 +328,12 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         let finished: FinishedCallback = Box::new(move |result| sender.send(result).unwrap());
         let request = TRANSFORM_REQUESTS.insert(Arc::new(TransformRequest(Mutex::new(Some(finished))))).unwrap();
-        mln_resource_transform_request_release(request);
+        crate::base::tests::dispose(request);
         let error = receiver.try_recv().unwrap().unwrap_err();
         assert!(error.message.contains("without an answer"), "{error}");
         // SAFETY: a local view and a null diagnostic.
         let again =
-            unsafe { mln_resource_transform_request_complete(request, view("custom://a"), core::ptr::null_mut()) };
+            unsafe { mln_resource_transform_request_complete(request, core::ptr::null(), core::ptr::null_mut()) };
         assert_eq!(again, MLN_STATUS_INVALID_STATE);
         assert!(receiver.try_recv().is_err());
     }

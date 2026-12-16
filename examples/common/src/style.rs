@@ -93,12 +93,15 @@ pub fn add_terrain(map: &mut mln_engine::map::Map, terrain: &Terrain) -> Result<
 }
 
 /// Sets the style's `projection` to `projection`, or for `None` back to the
-/// style document's own. Does nothing while no style is loaded. Fails for a
-/// type other than `mercator`, `vertical-perspective`, and `globe`.
+/// style document's own. A style whose own projection isn't geographic
+/// ([`style_projection_is_geographic`]) keeps it. Does nothing while no style
+/// is loaded. Fails for a type other than `mercator`, `vertical-perspective`,
+/// and `globe`.
 pub fn set_projection(map: &mut mln_engine::map::Map, projection: Option<&str>) -> Result<(), Error> {
     if !map.style_document_loaded() {
         return Ok(());
     }
+    let projection = projection.filter(|_| style_projection_is_geographic(map));
     let json = match projection {
         Some(kind @ ("mercator" | "vertical-perspective" | "globe")) => format!(r#"{{"type":"{kind}"}}"#),
         Some(kind) => return Err(Error::invalid_argument(format!("no projection type {kind:?}"))),
@@ -110,6 +113,22 @@ pub fn set_projection(map: &mut mln_engine::map::Map, projection: Option<&str>) 
             .unwrap_or_else(|| "null".to_owned()),
     };
     map.edit_loaded_style(|style| style.set_root_property_json("projection", &json))
+}
+
+/// Whether the style's projection puts its features at places on the Earth,
+/// which Mercator and the globe ([`set_projection`]) can draw too. A
+/// projection with a plane that isn't geographic, such as
+/// `org.maplibre.planar`, gives its features stand-in longitudes and
+/// latitudes that are no places on the Earth. `set_projection` keeps such a
+/// projection, so this answers for the style document's own projection too.
+#[must_use]
+pub fn style_projection_is_geographic(map: &mln_engine::map::Map) -> bool {
+    let style = map.style();
+    style
+        .projection()
+        .plain_name()
+        .and_then(|name| style.registry().projection(name))
+        .is_none_or(|projection| projection.world().is_geographic())
 }
 
 #[cfg(test)]
@@ -145,5 +164,30 @@ mod tests {
         assert!(Terrain::parse(r#"{"exaggeration":1}"#).is_err());
         assert!(Terrain::parse(&format!("{{{source}}}")).is_err());
         assert!(Terrain::parse(&format!(r#"{{{source},"exaggeration":1,"hillshade":{{"before":42}}}}"#)).is_err());
+    }
+
+    /// The projection a style draws in after `set_projection(override)`,
+    /// with whether its own projection is geographic.
+    fn projection_after_override(style_projection: Option<&str>, projection: &str) -> (String, bool) {
+        let pool = mln_engine::exec::pool::Pool::new(1);
+        let mut map =
+            mln_engine::map::Map::new(mln_engine::map::MapOptions::default(), crate::registry(), &pool).unwrap();
+        let declared =
+            style_projection.map_or_else(String::new, |name| format!(r#","projection":{{"type":"{name}"}}"#));
+        map.set_style_json(&format!(r#"{{"version":8,"sources":{{}},"layers":[]{declared}}}"#)).unwrap();
+        let geographic = style_projection_is_geographic(&map);
+        set_projection(&mut map, Some(projection)).unwrap();
+        (map.style().projection().plain_name().unwrap_or_default().to_owned(), geographic)
+    }
+
+    #[test]
+    fn only_a_geographic_style_projection_gives_way_to_an_override() {
+        assert_eq!(projection_after_override(None, "globe"), ("globe".to_owned(), true));
+        assert_eq!(projection_after_override(Some("EPSG:3413"), "globe"), ("globe".to_owned(), true));
+        assert_eq!(projection_after_override(Some("identity"), "globe"), ("identity".to_owned(), false));
+        assert_eq!(
+            projection_after_override(Some(mln_projections::PLANAR_NAME), "mercator"),
+            (mln_projections::PLANAR_NAME.to_owned(), false)
+        );
     }
 }

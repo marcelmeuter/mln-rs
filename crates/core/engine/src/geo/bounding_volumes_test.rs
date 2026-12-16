@@ -7,21 +7,6 @@ use glam::dvec3;
 use super::*;
 
 #[test]
-fn an_aabbs_quadrants_split_it_in_x_and_y() {
-    let aabb = Aabb::new(dvec3(0.0, 0.0, 0.0), dvec3(2.0, 4.0, 16.0));
-
-    let quadrant0 = Aabb::new(dvec3(0.0, 0.0, 0.0), dvec3(1.0, 2.0, 16.0));
-    let quadrant1 = Aabb::new(dvec3(1.0, 0.0, 0.0), dvec3(2.0, 2.0, 16.0));
-    let quadrant2 = Aabb::new(dvec3(0.0, 2.0, 0.0), dvec3(1.0, 4.0, 16.0));
-    let quadrant3 = Aabb::new(dvec3(1.0, 2.0, 0.0), dvec3(2.0, 4.0, 16.0));
-
-    assert_eq!(aabb.quadrant(0), quadrant0);
-    assert_eq!(aabb.quadrant(1), quadrant1);
-    assert_eq!(aabb.quadrant(2), quadrant2);
-    assert_eq!(aabb.quadrant(3), quadrant3);
-}
-
-#[test]
 fn the_distance_to_an_aabb_is_zero_inside_it() {
     let aabb = Aabb::new(dvec3(-1.0, -1.0, -1.0), dvec3(1.0, 1.0, 1.0));
 
@@ -211,7 +196,7 @@ fn metres_frustum_agrees_with_the_tile_unit_frustum_on_flat_boxes() {
                 let min = dvec3(center + f64::from(i) * 0.37 + 0.011, center + f64::from(j) * 0.41 + 0.013, 0.0);
                 let aabb = Aabb::new(min, min + dvec3(0.3, 0.3, 0.0));
                 let result = tiles.intersects(&aabb);
-                assert_eq!(result, metres.intersects_box(&aabb), "pitch {pitch}, box {aabb:?}");
+                assert_eq!(result, metres.intersects(&aabb), "pitch {pitch}, box {aabb:?}");
                 separate += usize::from(result == IntersectionResult::Separate);
                 contained += usize::from(result == IntersectionResult::Contains);
             }
@@ -243,7 +228,7 @@ fn raised_box_below_the_bottom_edge_is_kept_and_raising_does_not_keep_one_past_t
             dvec3(center + 0.05, y.max(y + toward_camera * 0.1), height),
         )
     };
-    let visible = |aabb: Aabb| frustum.intersects_box(&aabb) != IntersectionResult::Separate;
+    let visible = |aabb: Aabb| frustum.intersects(&aabb) != IntersectionResult::Separate;
     assert!(visible(strip(0, 0.0, 0.0)));
     let bottom = (0..100).find(|&step| !visible(strip(step, 0.0, 0.0))).expect("a box below the bottom edge");
     let top =

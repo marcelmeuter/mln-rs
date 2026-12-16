@@ -58,7 +58,7 @@ int main(void) {
   probe_require(mln_runtime_create(&options, &runtime, NULL), "create runtime");
   probe_latch creation;
   const mln_completion created = probe_latch_completion(&creation);
-  mln_map_options map_options = {.size = sizeof(mln_map_options)};
+  mln_map_create_options map_options = {.size = sizeof(mln_map_create_options)};
   map_options.initial_extent =
     (mln_logical_extent){.width = 256, .height = 256, .scale_factor = 1.0};
   mln_map map = MLN_HANDLE_NULL;

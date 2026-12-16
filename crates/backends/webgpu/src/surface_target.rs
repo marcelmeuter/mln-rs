@@ -80,6 +80,8 @@ struct State {
     depth_stencil_format: wgpu::TextureFormat,
     /// The size of the frames, as the host last reported it.
     size: Size,
+    /// The device's `max_texture_dimension_2d`, cached at target creation.
+    max_texture_dimension_2d: u32,
     /// The size the surface is configured at; `None` before the first frame
     /// and once the surface has to be configured again.
     configured: Option<Size>,
@@ -172,6 +174,8 @@ impl SurfaceTarget {
             wgpu::TextureFormat::Depth24PlusStencil8
         };
 
+        let max_texture_dimension_2d = device.device().limits().max_texture_dimension_2d;
+
         Ok(SurfaceTarget {
             state: Box::new(State {
                 current: None,
@@ -183,6 +187,7 @@ impl SurfaceTarget {
                 present_mode: if options.cap_frame_rate { vsync_present_mode } else { wgpu::PresentMode::Immediate },
                 depth_stencil_format,
                 size: framebuffer_size,
+                max_texture_dimension_2d,
                 configured: None,
                 color_import: None,
                 depth_import: None,
@@ -227,6 +232,28 @@ impl SurfaceTarget {
     }
 }
 
+/// Scales `size` proportionally so neither dimension exceeds `max_dim`,
+/// preserving aspect ratio and keeping non-zero dimensions at least 1.
+/// Returns `size` unchanged when either dimension is 0, `max_dim` is 0, or
+/// both dimensions already fit.
+pub(crate) fn clamp_size_to_limit(size: Size, max_dim: u32) -> Size {
+    if size.width == 0 || size.height == 0 || max_dim == 0 {
+        return size;
+    }
+    let largest = size.width.max(size.height);
+    if largest <= max_dim {
+        return size;
+    }
+    let scale = f64::from(max_dim) / f64::from(largest);
+    if size.width >= size.height {
+        let height = ((f64::from(size.height) * scale).round() as u32).clamp(1, max_dim);
+        Size::new(max_dim, height)
+    } else {
+        let width = ((f64::from(size.width) * scale).round() as u32).clamp(1, max_dim);
+        Size::new(width, max_dim)
+    }
+}
+
 impl State {
     /// The size of the frame's surface texture, which is acquired, first
     /// configuring the surface, if the frame has none yet. `None` when the
@@ -236,7 +263,7 @@ impl State {
         if let Some(current) = &self.current {
             return Some(size_of(current));
         }
-        let size = self.size;
+        let size = clamp_size_to_limit(self.size, self.max_texture_dimension_2d);
         // wgpu rejects a configuration without area, which a minimized
         // window reports.
         if self.configured != Some(size) && size.width != 0 && size.height != 0 {
@@ -267,17 +294,28 @@ impl State {
             | wgpu::CurrentSurfaceTexture::Occluded
             | wgpu::CurrentSurfaceTexture::Validation => return None,
         };
-        Some(size_of(self.current.insert(texture)))
+        let actual = size_of(&texture);
+        if actual.width == 0 || actual.height == 0 {
+            return None;
+        }
+        self.current = Some(texture);
+        Some(actual)
     }
 
     /// The depth and stencil texture of `size`, imported into `gpu`.
     fn depth_stencil_import(&mut self, gpu: &mut WebGpu, size: Size) -> TextureId {
         let texture = match self.depth_stencil.take() {
             Some(texture) if (texture.width(), texture.height()) == (size.width, size.height) => texture,
-            _ => {
+            old => {
                 if let Some(import) = self.depth_import.take() {
                     destroy_unused(gpu, [ResourceId::Texture(import)]);
                 }
+                #[cfg(target_family = "wasm")]
+                if let Some(old) = old {
+                    gpu.retire_texture(old);
+                }
+                #[cfg(not(target_family = "wasm"))]
+                drop(old);
                 self.device.device().create_texture(&wgpu::TextureDescriptor {
                     label: Some("surface depth and stencil"),
                     size: wgpu::Extent3d { width: size.width, height: size.height, depth_or_array_layers: 1 },
@@ -369,6 +407,10 @@ impl FrameTarget for SurfaceTarget {
         }
         let imports = [state.color_import.take(), state.depth_import.take()].into_iter().flatten();
         destroy_unused(gpu, imports.map(ResourceId::Texture));
+        #[cfg(target_family = "wasm")]
+        if let Some(depth_stencil) = state.depth_stencil.take() {
+            gpu.retire_texture(depth_stencil);
+        }
     }
 }
 
@@ -382,16 +424,31 @@ impl State {
             color: from_wgpu_format(self.format),
             depth_stencil: from_wgpu_format(self.depth_stencil_format),
         };
-        Some(FrameImage { size, color, depth_stencil: Some(depth_stencil), keeps_depth: false, targets })
+        Some(FrameImage {
+            size,
+            color,
+            depth_stencil: Some(depth_stencil),
+            keeps_depth: false,
+            depth_attachable_to_any_color: true,
+            targets,
+        })
     }
 
     fn end_frame(&mut self, gpu: &mut WebGpu) -> Result<Handoff, Error> {
+        let Some(current) = self.current.take() else {
+            if let Some(color) = self.color_import.take() {
+                destroy_unused(gpu, [ResourceId::Texture(color)]);
+            }
+            return Ok(Handoff::Dropped);
+        };
+        let flushed = gpu.flush(false);
         if let Some(color) = self.color_import.take() {
             destroy_unused(gpu, [ResourceId::Texture(color)]);
         }
-        let Some(current) = self.current.take() else {
-            return Ok(Handoff::Dropped);
-        };
+        if let Err(error) = flushed {
+            tracing::error!(target: log_target::RENDER, error = %error, "Submitting the frame failed");
+            return Err(Error::failed(format!("Submitting the frame failed: {error}")));
+        }
         if let Some(overlay) = self.overlay.as_mut() {
             let view = current.texture.create_view(&wgpu::TextureViewDescriptor::default());
             overlay(&OverlayTarget {
@@ -427,5 +484,20 @@ impl Drop for State {
         drop(self.overlay.take());
         // Runs the callbacks still outstanding.
         let _ = self.device.device().poll(wgpu::PollType::Poll);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_size_to_limit_scales_proportionally_and_preserves_bounds() {
+        assert_eq!(clamp_size_to_limit(Size::new(16384, 8000), 16384), Size::new(16384, 8000));
+        assert_eq!(clamp_size_to_limit(Size::new(0, 20000), 16384), Size::new(0, 20000));
+        assert_eq!(clamp_size_to_limit(Size::new(20000, 10000), 0), Size::new(20000, 10000));
+        assert_eq!(clamp_size_to_limit(Size::new(36000, 8000), 16384), Size::new(16384, 3641));
+        assert_eq!(clamp_size_to_limit(Size::new(8000, 36000), 16384), Size::new(3641, 16384));
+        assert_eq!(clamp_size_to_limit(Size::new(100_000, 1), 4096), Size::new(4096, 1));
     }
 }

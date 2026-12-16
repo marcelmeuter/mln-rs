@@ -1,0 +1,82 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 256,
+      "height": 192,
+      "description": "A roof is no higher than its extrusion is from its base: the hipped roof of 20 m over an extrusion from 8 m to 12 m is 4 m high."
+    }
+  },
+  "sources": {
+    "geojson": {
+      "type": "geojson",
+      "data": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {},
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -8.085e-05,
+                    -6.288e-05
+                  ],
+                  [
+                    8.085e-05,
+                    -6.288e-05
+                  ],
+                  [
+                    8.085e-05,
+                    6.288e-05
+                  ],
+                  [
+                    -8.085e-05,
+                    6.288e-05
+                  ],
+                  [
+                    -8.085e-05,
+                    -6.288e-05
+                  ]
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "center": [
+    0.0,
+    5.389891743126024e-05
+  ],
+  "zoom": 18,
+  "pitch": 50,
+  "bearing": -20,
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "#e8e4dc"
+      }
+    },
+    {
+      "id": "extrusion",
+      "type": "fill-extrusion",
+      "source": "geojson",
+      "paint": {
+        "fill-extrusion-height": 12,
+        "fill-extrusion-color": "#d9cfc0",
+        "fill-extrusion-roof-color": "#b4533a",
+        "fill-extrusion-base": 8,
+        "fill-extrusion-roof-height": 20
+      },
+      "layout": {
+        "fill-extrusion-roof-shape": "hipped"
+      }
+    }
+  ]
+}

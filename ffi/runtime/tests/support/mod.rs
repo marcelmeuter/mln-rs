@@ -1,20 +1,19 @@
-use std::fmt::Write as _;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Once};
 
 use mln_engine::map::MapMode;
 use mln_engine::storage::Response;
 use mln_runtime::{
-    AttachOptions, BackendType, Completion, DemandMode, DemandOrigin, Device, DeviceOptions, Error, ErrorKind,
-    FrameDemand, FrameResult, Map, MapOptions, RenderSession, RenderTarget, ResourceRequest, Runtime, RuntimeEvent,
+    Applied, AttachOptions, BackendType, DemandMode, DemandOrigin, Device, DeviceOptions, Error, ErrorKind,
+    FrameDemand, FrameResult, Map, MapOptions, RenderTarget, Reply, ResourceRequest, Runtime, RuntimeEvent,
     RuntimeOptions, Wake,
 };
+use mln_style::bitmap::PremultipliedImage;
 use mln_style::size::Size;
 use parking_lot::{Condvar, Mutex};
 
 pub(crate) mod lends;
-pub(crate) mod still;
 
 pub(crate) const EMPTY_STYLE: &str = r#"{"version":8,"sources":{},"layers":[]}"#;
 
@@ -46,8 +45,9 @@ impl Drop for TestRuntime {
             return;
         }
         loop {
-            match self.0.release() {
-                Ok(released) => {
+            let (reply, released) = ReplyWaiter::pair();
+            match self.0.release(reply) {
+                Ok(()) => {
                     released.wait().expect("the runtime shuts down");
                     return;
                 }
@@ -69,11 +69,23 @@ pub(crate) fn map_options() -> MapOptions {
     }
 }
 
-/// A map that the runtime has built.
-pub(crate) fn map(runtime: &Runtime) -> Map {
-    let (map, created) = runtime.create_map(map_options()).unwrap();
+#[track_caller]
+pub(crate) fn create_map(runtime: &Runtime, options: MapOptions) -> (Map, ReplyWaiter<Applied>) {
+    let (reply, created) = ReplyWaiter::pair();
+    let map = runtime.create_map(options, reply).unwrap();
+    (map, created)
+}
+
+#[track_caller]
+pub(crate) fn map_with(runtime: &Runtime, options: MapOptions) -> Map {
+    let (map, created) = create_map(runtime, options);
     created.wait().unwrap();
     map
+}
+
+/// A map that the runtime has built.
+pub(crate) fn map(runtime: &Runtime) -> Map {
+    map_with(runtime, map_options())
 }
 
 /// A style of one background of `color`, whose changes don't transition.
@@ -90,20 +102,48 @@ pub(crate) fn solid_map(runtime: &Runtime, mode: MapMode, color: &str) -> Map {
         map: mln_engine::map::MapOptions { size: Size::new(256, 256), map_mode: mode, ..Default::default() },
         ..Default::default()
     };
-    let (map, created) = runtime.create_map(options).unwrap();
-    result_of(created).unwrap();
-    wait(map.set_style_json(solid_style(color)));
+    let map = map_with(runtime, options);
+    wait(|r| map.set_style_json(solid_style(color), r));
     map
 }
 
-/// A device of `backend`, or `None` where this build or machine has none.
+/// The backend that `MLN_RENDER_BACKEND` names (`webgpu`, `metal`, `vulkan`,
+/// `d3d12`, `gl` or `gl-desktop`), with the options its devices are made
+/// with, or `None` without it.
+pub(crate) fn selected_backend() -> Option<(BackendType, DeviceOptions)> {
+    mln_engine::target::backend_from_env().expect("valid MLN_RENDER_BACKEND")
+}
+
+/// Whether the tests may make devices of `backend`: without
+/// `MLN_RENDER_BACKEND`, every backend, and with it, the one it names.
+pub(crate) fn backend_selected(backend: BackendType) -> bool {
+    selected_backend().is_none_or(|(selected, _)| selected == backend)
+}
+
+/// The device the tests render on: one of the backend that
+/// `MLN_RENDER_BACKEND` names, or without it `None`, the platform's default.
+pub(crate) fn test_device() -> Option<Device> {
+    let (backend, options) = selected_backend()?;
+    Some(Device::with_backend(backend, options).expect("a device of MLN_RENDER_BACKEND's backend"))
+}
+
+/// An offscreen target of `size` on [`test_device`].
+pub(crate) fn offscreen(size: Size) -> RenderTarget {
+    RenderTarget::Offscreen { size, device: test_device() }
+}
+
+/// A device of `backend`, or `None` where this build, machine, or
+/// `MLN_RENDER_BACKEND` leaves it out.
 pub(crate) fn device_of(backend: BackendType) -> Option<Device> {
     device_with(backend, DeviceOptions::default())
 }
 
-/// A device of `backend` made with `options`, or `None` where this build or
-/// machine has none.
+/// A device of `backend` made with `options`, or `None` where this build,
+/// machine, or `MLN_RENDER_BACKEND` leaves it out.
 pub(crate) fn device_with(backend: BackendType, options: DeviceOptions) -> Option<Device> {
+    if !backend_selected(backend) {
+        return None;
+    }
     match Device::with_backend(backend, options) {
         Ok(device) => Some(device),
         Err(error) if error.kind == ErrorKind::Unsupported => {
@@ -114,11 +154,22 @@ pub(crate) fn device_with(backend: BackendType, options: DeviceOptions) -> Optio
     }
 }
 
-/// The premultiplied RGBA of the center pixel of the frame that `session`
+/// The pixel at `x`, `y`.
+pub(crate) fn pixel(image: &PremultipliedImage, x: u32, y: u32) -> [u8; 4] {
+    let offset = y as usize * image.stride() + x as usize * 4;
+    image.data[offset..offset + 4].try_into().expect("four channels")
+}
+
+/// The pixel in the image's center.
+pub(crate) fn center_pixel(image: &PremultipliedImage) -> [u8; 4] {
+    pixel(image, image.size.width / 2, image.size.height / 2)
+}
+
+/// The premultiplied RGBA of the center pixel of the frame that `map`
 /// rendered last.
 #[track_caller]
-pub(crate) fn drawn_center(session: &RenderSession) -> [u8; 4] {
-    still::center_pixel(&wait(session.read_texture()))
+pub(crate) fn drawn_center(map: &Map) -> [u8; 4] {
+    center_pixel(&wait(|r| map.read_texture(r)))
 }
 
 /// A style centered on 10° N, 20° E at zoom 12 and pitch 60, over the
@@ -129,21 +180,26 @@ pub(crate) const LEVEL_TERRAIN_STYLE: &str = r##"{"version":8,"center":[20,10],"
 /// 1000 m high everywhere, in the Mapbox encoding:
 /// (1 · 65536 + 173 · 256 + 176) · 0.1 − 10000.
 pub(crate) fn serve_level_dem(runtime: &Runtime) {
-    let mut dem = mln_style::bitmap::PremultipliedImage::new(Size::new(4, 4));
+    let mut dem = PremultipliedImage::new(Size::new(4, 4));
     for pixel in dem.data.as_chunks_mut::<4>().0 {
         pixel.copy_from_slice(&[1, 173, 176, 255]);
     }
     let dem = Arc::new(mln_engine::image::encode_png(&dem));
-    wait(runtime.set_resource_provider(move |request: ResourceRequest| {
-        let _ = request.respond(Response { data: Some(Arc::clone(&dem)), ..Response::default() });
-    }));
+    wait(|r| {
+        runtime.set_resource_provider(
+            move |request: ResourceRequest| {
+                let _ = request.respond(Response::ok(Arc::clone(&dem)));
+            },
+            r,
+        )
+    });
 }
 
 /// A 256 by 256 still map of [`LEVEL_TERRAIN_STYLE`] on `runtime`, which
 /// [`serve_level_dem`] serves, whose center the terrain doesn't clamp, so
-/// it stays at sea level, and the offscreen session that draws its stills.
-/// It has drawn none yet.
-pub(crate) fn level_terrain_map(runtime: &Runtime) -> (Map, RenderSession) {
+/// it stays at sea level, with an attached offscreen target. It has drawn none
+/// yet.
+pub(crate) fn level_terrain_map(runtime: &Runtime) -> Map {
     let options = MapOptions {
         map: mln_engine::map::MapOptions {
             size: Size::new(256, 256),
@@ -153,36 +209,61 @@ pub(crate) fn level_terrain_map(runtime: &Runtime) -> (Map, RenderSession) {
         },
         ..Default::default()
     };
-    let (map, created) = runtime.create_map(options).unwrap();
-    result_of(created).unwrap();
-    wait(map.set_style_json(LEVEL_TERRAIN_STYLE));
-    let target = RenderTarget::Offscreen { size: Size::new(256, 256), device: None };
-    let (session, attached) = map.attach(target, AttachOptions::default()).unwrap();
-    result_of(attached).unwrap();
-    (map, session)
+    let map = map_with(runtime, options);
+    wait(|r| map.set_style_json(LEVEL_TERRAIN_STYLE, r));
+    wait(|r| map.attach_target(offscreen(Size::new(256, 256)), AttachOptions::default(), r));
+    map
 }
 
-/// Waits for the result of `completion`, on any thread but the one that
-/// resolves it.
+/// A receiver paired with a [`Reply`] for tests that inspect or await an
+/// asynchronous command's result later.
+pub(crate) struct ReplyWaiter<T>(std::sync::mpsc::Receiver<Result<T, Error>>);
+
+impl<T: Send + 'static> ReplyWaiter<T> {
+    pub(crate) fn pair() -> (Reply<T>, Self) {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let reply = Reply::callback(move |result| {
+            let _ = sender.send(result);
+        });
+        (reply, Self(receiver))
+    }
+
+    #[track_caller]
+    pub(crate) fn wait(self) -> Result<T, Error> {
+        self.0.recv().expect("the reply completes")
+    }
+
+    pub(crate) fn try_recv(&self) -> Result<Result<T, Error>, std::sync::mpsc::TryRecvError> {
+        self.0.try_recv()
+    }
+}
+
+/// Sends a command whose completion the test will check later.
 #[track_caller]
-pub(crate) fn result_of<T: Send + 'static>(completion: Completion<T>) -> Result<T, Error> {
-    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-    completion.on_complete(move |result| {
-        let _ = sender.send(result);
-    });
-    receiver.recv().expect("the completion completes")
+pub(crate) fn start<T: Send + 'static>(f: impl FnOnce(Reply<T>) -> Result<(), Error>) -> ReplyWaiter<T> {
+    let (reply, waiter) = ReplyWaiter::pair();
+    f(reply).unwrap();
+    waiter
+}
+
+/// Sends a command with a fresh [`Reply`] and returns its completion result.
+#[track_caller]
+pub(crate) fn send<T: Send + 'static>(f: impl FnOnce(Reply<T>) -> Result<(), Error>) -> Result<T, Error> {
+    let (reply, waiter) = ReplyWaiter::pair();
+    f(reply)?;
+    waiter.wait()
 }
 
 /// The result of a command that was sent.
 #[track_caller]
-pub(crate) fn wait<T: Send + 'static>(completion: Result<Completion<T>, Error>) -> T {
-    result_of(completion.unwrap()).unwrap()
+pub(crate) fn wait<T: Send + 'static>(f: impl FnOnce(Reply<T>) -> Result<(), Error>) -> T {
+    send(f).unwrap()
 }
 
 /// The error a command that was sent completes with.
 #[track_caller]
-pub(crate) fn wait_err<T: Send + 'static + std::fmt::Debug>(completion: Result<Completion<T>, Error>) -> Error {
-    result_of(completion.unwrap()).unwrap_err()
+pub(crate) fn wait_err<T: Send + 'static + std::fmt::Debug>(f: impl FnOnce(Reply<T>) -> Result<(), Error>) -> Error {
+    start(f).wait().unwrap_err()
 }
 
 /// Waits until `done` holds, polling it between other threads' turns, for a
@@ -248,10 +329,10 @@ pub(crate) fn until(count: &Count, mut done: impl FnMut() -> bool) {
     }
 }
 
-/// A render session whose frame wake counts its calls, so that a test can
-/// wait for its frame results.
+/// A map with an attached render target whose frame wake counts its calls, so
+/// that a test can wait for its frame results.
 pub(crate) struct Session {
-    pub(crate) session: RenderSession,
+    pub(crate) map: Map,
     /// The calls of the frame wake.
     pub(crate) frame_wakes: Count,
     /// The token of the next frame that [`next_frame`](Self::next_frame)
@@ -261,30 +342,31 @@ pub(crate) struct Session {
 
 impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Session").field("session", &self.session).finish_non_exhaustive()
+        f.debug_struct("Session").field("map", &self.map).finish_non_exhaustive()
     }
 }
 
 impl std::ops::Deref for Session {
-    type Target = RenderSession;
+    type Target = Map;
 
-    fn deref(&self) -> &RenderSession {
-        &self.session
+    fn deref(&self) -> &Map {
+        &self.map
     }
 }
 
 impl Session {
-    /// Attaches a session to `map` as [`Map::attach`] does, whose frame wake
-    /// counts its calls after it calls the one of `options`.
+    /// Attaches a render target to `map` as [`Map::attach_target`] does, whose
+    /// frame wake counts its calls after it calls the one of `options`.
     pub(crate) fn attach(
         map: &Map,
         target: RenderTarget,
         mut options: AttachOptions,
-    ) -> Result<(Session, Completion<()>), Error> {
+    ) -> Result<(Session, ReplyWaiter<()>), Error> {
         let frame_wakes = Count::default();
         options.frame_wake = Some(frame_wakes.wake_after(options.frame_wake.take()));
-        let (session, attached) = map.attach(target, options)?;
-        Ok((Session { session, frame_wakes, next_token: AtomicU64::new(1 << 32) }, attached))
+        let (reply, attached) = ReplyWaiter::pair();
+        map.attach_target(target, options, reply)?;
+        Ok((Session { map: map.clone(), frame_wakes, next_token: AtomicU64::new(1 << 32) }, attached))
     }
 
     /// Waits until the session has `count` frame results, and takes them,
@@ -328,10 +410,12 @@ impl Session {
         self.frame(mode, self.next_token.fetch_add(1, Ordering::Relaxed))
     }
 
-    /// Demands frames until `done` takes the result of one: the first in
-    /// `mode`, then one for each update of the map.
+    /// Demands frames until `done` takes the result of one: the first forced,
+    /// then one for each update of the map.
+    #[cfg(any(has_native_webgpu, has_vulkan, target_os = "linux", target_os = "android"))]
     #[track_caller]
-    pub(crate) fn frames_from<T>(&self, mut mode: DemandMode, mut done: impl FnMut(FrameResult) -> Option<T>) -> T {
+    pub(crate) fn frames_until<T>(&self, mut done: impl FnMut(FrameResult) -> Option<T>) -> T {
+        let mut mode = DemandMode::Force;
         loop {
             if let Some(value) = done(self.next_frame(mode)) {
                 return value;
@@ -339,78 +423,6 @@ impl Session {
             mode = DemandMode::WaitForUpdate;
         }
     }
-
-    /// [`frames_from`](Self::frames_from), starting with a frame drawn even
-    /// if nothing changed: for a map whose last frame may have shown
-    /// everything already.
-    #[track_caller]
-    pub(crate) fn frames_until<T>(&self, done: impl FnMut(FrameResult) -> Option<T>) -> T {
-        self.frames_from(DemandMode::Force, done)
-    }
-
-    /// Draws frames, as [`frames_until`](Self::frames_until) does, until one
-    /// shows everything loaded with nothing left to animate. Returns that
-    /// frame's result.
-    #[track_caller]
-    pub(crate) fn settle(&self) -> FrameResult {
-        self.settle_from(DemandMode::Force)
-    }
-
-    /// [`settle`](Self::settle), starting with a frame in `mode`.
-    #[track_caller]
-    pub(crate) fn settle_from(&self, mode: DemandMode) -> FrameResult {
-        self.frames_from(mode, |result| {
-            (result.mode == mln_engine::RenderMode::Full && !result.needs_repaint).then_some(result)
-        })
-    }
-}
-
-/// The warnings logged so far in the test's process, from any thread, each
-/// its message followed by ` name=value` for each of its fields; the first
-/// call makes the test binary's subscriber record them. Tests that share a
-/// process, as `cargo test` runs them, see each other's.
-pub(crate) fn warnings() -> Vec<String> {
-    static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    /// An event's message and fields, as one line.
-    #[derive(Default)]
-    struct Line {
-        message: String,
-        fields: String,
-    }
-    impl tracing::field::Visit for Line {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            if field.name() == "message" {
-                self.message = format!("{value:?}");
-            } else {
-                let _ = write!(self.fields, " {}={value:?}", field.name());
-            }
-        }
-
-        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-            if field.name() == "message" {
-                value.clone_into(&mut self.message);
-            } else {
-                let _ = write!(self.fields, " {}={value}", field.name());
-            }
-        }
-    }
-    struct Warnings;
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
-        fn on_event(&self, event: &tracing::Event<'_>, _cx: tracing_subscriber::layer::Context<'_, S>) {
-            if *event.metadata().level() <= tracing::Level::WARN {
-                let mut line = Line::default();
-                event.record(&mut line);
-                WARNINGS.lock().push(format!("{}{}", line.message, line.fields));
-            }
-        }
-    }
-    static INSTALL: Once = Once::new();
-    INSTALL.call_once(|| {
-        use tracing_subscriber::layer::SubscriberExt;
-        tracing::subscriber::set_global_default(tracing_subscriber::registry().with(Warnings))
-            .expect("the test has no other subscriber");
-    });
-    WARNINGS.lock().clone()
 }
 
 /// The events that a runtime's handler received.
@@ -424,7 +436,7 @@ impl EventLog {
     pub(crate) fn install(runtime: &Runtime) -> EventLog {
         let log = EventLog::default();
         let recorder = log.clone();
-        wait(runtime.set_event_handler(move |events| recorder.push(events)));
+        wait(|r| runtime.set_event_handler(move |events| recorder.push(events), r));
         log
     }
 
@@ -484,11 +496,14 @@ impl Drop for TempDir {
 }
 
 /// Loads the system's EGL library, or `MLN_EGL_LIBRARY` / `libEGL.dylib` on
-/// macOS.
+/// macOS. Returns `None` when `MLN_RENDER_BACKEND` selects another backend.
 #[cfg(all(has_gl_device, unix))]
 #[expect(unsafe_code, reason = "loading EGL through khronos-egl is FFI")]
 pub(crate) fn load_egl() -> Option<khronos_egl::DynamicInstance<khronos_egl::EGL1_4>> {
     type Egl = khronos_egl::DynamicInstance<khronos_egl::EGL1_4>;
+    if !backend_selected(BackendType::OpenGL) {
+        return None;
+    }
     #[cfg(target_os = "macos")]
     {
         if let Some(path) = std::env::var_os("MLN_EGL_LIBRARY").filter(|path| !path.is_empty()) {

@@ -16,7 +16,7 @@ MLN_TEST_BORROWED_EDITS(metal_borrowed_textures, metal)
 
 static void ring_without_texture(void* call) {
   mln_test_target_call* edited = call;
-  edited->textures.metal[0].texture = NULL;
+  edited->textures.metal[0] = NULL;
   edited->descriptor.target.data.metal_borrowed_textures.textures =
     edited->textures.metal;
 }
@@ -32,7 +32,7 @@ static void* other_format_texture = NULL;
 
 static void ring_with_two_pixel_formats(void* call) {
   mln_test_target_call* edited = call;
-  edited->textures.metal[1].texture = other_format_texture;
+  edited->textures.metal[1] = other_format_texture;
   edited->descriptor.target.data.metal_borrowed_textures.textures =
     edited->textures.metal;
   edited->descriptor.target.data.metal_borrowed_textures.texture_count = 2;
@@ -72,7 +72,7 @@ static void* second_texture = NULL;
 
 static void ring_with_another_depth(void* call) {
   mln_test_target_call* edited = call;
-  edited->textures.metal[1].texture = second_texture;
+  edited->textures.metal[1] = second_texture;
   edited->descriptor.target.data.metal_borrowed_textures.textures =
     edited->textures.metal;
   edited->descriptor.target.data.metal_borrowed_textures.texture_count = 2;
@@ -83,7 +83,7 @@ static void ring_with_another_depth(void* call) {
 // reads the textures' size and format when it checks a ring against its
 // device, so there the ring names a real texture.
 static void describe_ring(mln_test_target_call* call, void* texture) {
-  call->textures.metal[0] = (mln_metal_borrowed_texture){.texture = texture};
+  call->textures.metal[0] = texture;
   call->descriptor.target = (mln_render_target){
     .size = sizeof(mln_render_target),
     .kind = MLN_RENDER_TARGET_KIND_METAL_BORROWED_TEXTURES,
@@ -99,7 +99,7 @@ static void describe_ring(mln_test_target_call* call, void* texture) {
 }
 
 static bool metal_build(void) {
-  return (mln_supported_render_backend_mask() &
+  return (mln_test_library_capabilities().render_backends &
           MLN_RENDER_BACKEND_FLAG_METAL) != 0;
 }
 
@@ -151,7 +151,7 @@ static void metal_attach_rejects_malformed_calls(void) {
   );
 
 #if defined(MLN_FFI_TEST_BACKEND_METAL)
-  mln_gpu_device_release(call.device);
+  mln_handle_dispose(call.device, NULL);
   release_object(other_format_texture);
   other_format_texture = NULL;
   mln_test_graphics_texture_destroy(texture);
@@ -168,7 +168,7 @@ static void metal_set_target_rejects_malformed_replacements(void) {
   mln_map map = mln_test_create_map(runtime);
   mln_test_target_call call =
     mln_test_target_call_default(map, MLN_RENDER_DRIVER_CORE_WORKER);
-  call.session = mln_test_create_disposed_session(map);
+  call.map = mln_test_create_disposed_map(runtime);
 #if defined(MLN_FFI_TEST_BACKEND_METAL)
   // The ring-depth row needs a live ring, whose device makes the textures.
   mln_test_render_fixture fixture = {0};
@@ -205,7 +205,7 @@ static void metal_set_target_rejects_malformed_replacements(void) {
   );
 
 #if defined(MLN_FFI_TEST_BACKEND_METAL)
-  call.session = fixture.session;
+  call.map = fixture.map;
   static const mln_test_validation_case session_rows[] = {
     {"more textures than the session's ring has slots", ring_with_another_depth,
      MLN_STATUS_INVALID_ARGUMENT, "ring depth"},

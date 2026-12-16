@@ -37,11 +37,20 @@ pub struct Tileset {
     pub raster_encoding: Option<RasterEncoding>,
     pub vector_encoding: Option<VectorEncoding>,
     pub bounds: Option<crate::geo::LatLngBounds>,
-    /// The source's `sparse`. When it's set, an empty tile
-    /// response (HTTP 204, or no tile data from an archive such as PMTiles) means the tileset has
-    /// no tile there at that zoom level, and a tile from a lower zoom level may be drawn in its
-    /// place. Otherwise it's a tile with nothing at that place.
+    /// The source's `sparse`: whether the tileset leaves tiles out. A tile
+    /// that the tileset doesn't have, which a server answers with a 404, is
+    /// then drawn from its nearest ancestor that the tileset has, at most
+    /// [`SPARSE_REACH`](Self::SPARSE_REACH) zoom levels up and not below the
+    /// tileset's minimum zoom, and is empty without one; otherwise it's
+    /// empty. Either way, a response without content, such as a 204, is a
+    /// tile with nothing in it.
     pub sparse: bool,
+}
+
+impl Tileset {
+    /// How many zoom levels up a sparse tileset's ancestor may stand in for
+    /// a tile the tileset doesn't have.
+    pub const SPARSE_REACH: u8 = 10;
 }
 
 impl Default for Tileset {

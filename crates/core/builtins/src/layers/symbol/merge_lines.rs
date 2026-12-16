@@ -4,11 +4,11 @@ use mln_style::hash::HashMap;
 use crate::layers::symbol::feature::SymbolFeature;
 
 /// A line's end: the index of its feature's text among the distinct texts,
-/// and the end point.
-type End = (usize, i16, i16);
+/// whether its coordinates are in ancestor tile units, and the end point.
+type End = (usize, bool, i16, i16);
 
-fn end(text: usize, point: GeometryCoordinate) -> End {
-    (text, point.x, point.y)
+fn end(text: usize, in_ancestor_units: bool, point: GeometryCoordinate) -> End {
+    (text, in_ancestor_units, point.x, point.y)
 }
 
 /// The index of each feature's text among the distinct texts, if it has
@@ -63,9 +63,10 @@ pub(crate) fn merge_lines(features: &mut [SymbolFeature]) -> Vec<usize> {
         // TODO: the key should include the text's formatting, so that lines
         // whose text is formatted differently don't merge.
         let Some(text) = text else { continue };
+        let in_ancestor_units = features[k].in_ancestor_units;
         let Some(line) = features[k].geometry().first() else { continue };
         let (Some(&first), Some(&last)) = (line.first(), line.last()) else { continue };
-        let (start, finish) = (end(text, first), end(text, last));
+        let (start, finish) = (end(text, in_ancestor_units, first), end(text, in_ancestor_units, last));
 
         match (by_end.get(&start).copied(), by_start.get(&finish).copied()) {
             (Some(before), Some(after)) if before != after => {
@@ -77,7 +78,7 @@ pub(crate) fn merge_lines(features: &mut [SymbolFeature]) -> Vec<usize> {
                 by_end.remove(&start);
                 by_start.remove(&finish);
                 if let Some(&last) = features[before].geometry()[0].last() {
-                    by_end.insert(end(text, last), before);
+                    by_end.insert(end(text, in_ancestor_units, last), before);
                 }
             }
             (Some(before), _) => {
@@ -133,6 +134,7 @@ mod tests {
     use mln_engine::text::{SectionOptions, TaggedString};
     use mln_style::feature::GeometryCollection;
     use mln_style::geometry::FeatureType;
+    use rstest::rstest;
 
     use super::*;
     use crate::layers::test_support::{TestFeature, collection};
@@ -146,52 +148,48 @@ mod tests {
 
     type Line<'a> = &'a [(i16, i16)];
 
-    #[test]
-    fn lines_with_the_same_text_join_where_one_ends_and_another_starts() {
-        let empty: Line<'_> = &[];
-        for (input, expected) in [
-            (
-                vec![
-                    (&[(0, 0), (1, 0), (2, 0)][..], "a"),
-                    (&[(4, 0), (5, 0), (6, 0)], "b"),
-                    (&[(8, 0), (9, 0)], "a"),
-                    (&[(2, 0), (3, 0), (4, 0)], "a"),
-                    (&[(6, 0), (7, 0), (8, 0)], "a"),
-                    (&[(5, 0), (6, 0)], "a"),
-                ],
-                vec![
-                    &[(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)][..],
-                    &[(4, 0), (5, 0), (6, 0)],
-                    &[(5, 0), (6, 0), (7, 0), (8, 0), (9, 0)],
-                    empty,
-                    empty,
-                    empty,
-                ],
-            ),
-            // A line that joins two others at both its ends.
-            (
-                vec![
-                    (&[(0, 0), (1, 0), (2, 0)][..], "a"),
-                    (&[(4, 0), (5, 0), (6, 0)], "a"),
-                    (&[(2, 0), (3, 0), (4, 0)], "a"),
-                ],
-                vec![&[(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0)][..], empty, empty],
-            ),
-            // Lines that close a circle.
-            (
-                vec![(&[(0, 0), (1, 0), (2, 0)][..], "a"), (&[(2, 0), (3, 0), (4, 0)], "a"), (&[(4, 0), (0, 0)], "a")],
-                vec![&[(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (0, 0)][..], empty, empty],
-            ),
-            (vec![(empty, "a")], vec![empty]),
-        ] {
-            let mut features: Vec<SymbolFeature> =
-                input.iter().map(|&(line, text)| labeled(collection(&[line]), text)).collect();
-            merge_lines(&mut features);
-            let merged: Vec<GeometryCollection> =
-                features.into_iter().map(|feature| feature.geometry().clone()).collect();
-            let expected: Vec<GeometryCollection> = expected.iter().map(|line| collection(&[line])).collect();
-            assert_eq!(merged, expected, "{input:?}");
-        }
+    #[rstest]
+    #[case::only_lines_of_the_same_text(
+        vec![
+            (&[(0, 0), (1, 0), (2, 0)][..], "a"),
+            (&[(4, 0), (5, 0), (6, 0)], "b"),
+            (&[(8, 0), (9, 0)], "a"),
+            (&[(2, 0), (3, 0), (4, 0)], "a"),
+            (&[(6, 0), (7, 0), (8, 0)], "a"),
+            (&[(5, 0), (6, 0)], "a"),
+        ],
+        vec![
+            &[(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)][..],
+            &[(4, 0), (5, 0), (6, 0)],
+            &[(5, 0), (6, 0), (7, 0), (8, 0), (9, 0)],
+            &[],
+            &[],
+            &[],
+        ],
+    )]
+    #[case::a_line_joining_two_others_at_both_its_ends(
+        vec![
+            (&[(0, 0), (1, 0), (2, 0)][..], "a"),
+            (&[(4, 0), (5, 0), (6, 0)], "a"),
+            (&[(2, 0), (3, 0), (4, 0)], "a"),
+        ],
+        vec![&[(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0)][..], &[], &[]],
+    )]
+    #[case::lines_closing_a_circle(
+        vec![(&[(0, 0), (1, 0), (2, 0)][..], "a"), (&[(2, 0), (3, 0), (4, 0)], "a"), (&[(4, 0), (0, 0)], "a")],
+        vec![&[(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (0, 0)][..], &[], &[]],
+    )]
+    #[case::an_empty_line(vec![(&[][..], "a")], vec![&[][..]])]
+    fn lines_with_the_same_text_join_where_one_ends_and_another_starts(
+        #[case] input: Vec<(Line<'_>, &str)>,
+        #[case] expected: Vec<Line<'_>>,
+    ) {
+        let mut features: Vec<SymbolFeature> =
+            input.iter().map(|&(line, text)| labeled(collection(&[line]), text)).collect();
+        merge_lines(&mut features);
+        let merged: Vec<GeometryCollection> = features.into_iter().map(|feature| feature.geometry().clone()).collect();
+        let expected: Vec<GeometryCollection> = expected.iter().map(|line| collection(&[line])).collect();
+        assert_eq!(merged, expected);
     }
 
     #[test]

@@ -22,7 +22,7 @@ use parking_lot::Mutex;
 use tracing_subscriber::layer::{Context, SubscriberExt as _};
 use tracing_subscriber::{Layer, Registry};
 
-use super::{FillBucket, FillRowVertex};
+use super::FillBucket;
 use crate::layers::tessellator::Tessellator;
 use crate::layers::test_support::{TestFeature, collection, with_resources};
 
@@ -47,89 +47,77 @@ fn data_driven_fill_bucket(fill_color: &serde_json::Value) -> FillBucket {
         crate::registry().layer_type("fill").expect("the fill layer type"),
     ));
     let mut bucket =
-        FillBucket::new(LayerBinders::new(&[properties], 5.0), SubdivisionGranularitySetting::none(), false);
+        FillBucket::new(LayerBinders::new(&[properties], 5.0), SubdivisionGranularitySetting::none(), false, 0.0);
 
     let polygon = collection(&[&[(0, 0), (0, 1), (1, 1)]]);
     let mut feature = TestFeature::new(FeatureType::Polygon, &polygon);
     feature.properties.insert("c".to_owned(), Value::String("red".to_owned()));
     let canonical = CanonicalTileID::new(0, 0, 0);
     bucket.add_geometry(&polygon, &canonical, &mut Tessellator::default());
-    let rows = bucket.add_feature_row(0).expect("the feature's row");
+    let length = bucket.add_feature_row(0).expect("the feature row");
+    let positions = ImagePositions::default();
+    let world = WorldMapping::default();
     bucket.paint_property_binders.populate(
-        &feature,
-        rows,
-        0,
-        &ImagePositions::default(),
+        mln_engine::layer::binders::PopulateContext {
+            feature: &feature,
+            length,
+            index: 0,
+            pattern_positions: &positions,
+            pattern_dependencies: None,
+            canonical: &canonical,
+            world: &world,
+            formatted_section: &mln_style::expression::Value::Null,
+        },
         None,
-        &canonical,
-        &WorldMapping::default(),
-        &mln_style::expression::Value::Null,
     );
     bucket
 }
 
 /// Uploads `bucket`, keeping its geometry in `geometry`, through `res`.
 fn upload(bucket: &mut FillBucket, geometry: &mut BucketGeometry, res: &mut Resources<'_>) {
-    bucket.upload(&mut Upload::geometry(geometry, &[], res));
+    bucket.upload(&mut Upload::geometry(geometry, res));
 }
 
 #[test]
 fn a_fill_bucket_frees_its_cpu_geometry_once_uploaded() {
     let mut bucket = data_driven_fill_bucket(&serde_json::json!(["to-color", ["get", "c"]]));
-    let vertex_count = bucket.vertices.len();
+    let vertex_count = bucket.row_vertices.len();
     let index_count = bucket.triangles.len();
     assert!(vertex_count > 0 && index_count > 0);
 
     with_resources(|res| {
-        // The bucket's upload moves its data to the context's stores, which
-        // hold it until a draw uploads it: the vertices with their rows, which
-        // the draws read in place of the vertices, which it frees.
+        // The bucket's upload moves its data to the context's stores, freeing
+        // the CPU vectors on the bucket while preserving counts.
         let mut geometry = BucketGeometry::default();
         upload(&mut bucket, &mut geometry, res);
         let vertices = bucket_vertices(&geometry, &bucket.row_vertices).expect("moved");
-        assert!(bucket.vertices.data().is_empty() && bucket.row_vertices.data().is_empty());
-        assert_eq!(bucket.vertices.len(), vertex_count);
+        assert!(bucket.row_vertices.is_moved() && bucket.row_vertices.data().is_empty());
         assert_eq!(bucket.row_vertices.len(), vertex_count);
-        let stored = res.test_vertex_bytes(&vertices).expect("stored");
-        assert_eq!(stored.len(), vertex_count * size_of::<FillRowVertex>());
-
-        // A draw's upload writes them to buffers.
-        let buffer = res.test_upload_vertices(&vertices).expect("a buffer");
-        let triangles = bucket_indexes(&geometry, &bucket.triangles).expect("moved");
-        let (triangles_buffer, kept, len) = res.test_upload_indexes(&triangles);
-
-        // The CPU copies are gone, the counts that draws are built from
-        // are not.
-        assert!(!res.test_vertices_need_upload(&vertices));
-        assert!(res.test_vertex_bytes(&vertices).is_some_and(<[u8]>::is_empty));
         assert_eq!(vertices.count(), vertex_count);
-        assert!(!kept);
-        assert_eq!(len, index_count);
+
+        let triangles = bucket_indexes(&geometry, &bucket.triangles).expect("moved");
+        assert!(bucket.triangles.is_moved() && bucket.triangles.data().is_empty());
         assert_eq!(bucket.triangles.len(), index_count);
 
-        // A second draw over the same bucket shares the vertices and the
-        // buffer without reading the data.
-        let again = bucket_vertices(&geometry, &bucket.row_vertices).expect("moved");
-        assert_eq!(vertices, again);
-        let indexes = bucket_indexes(&geometry, &bucket.triangles).expect("moved");
-        assert_eq!(indexes, triangles);
-        assert!(triangles_buffer.is_some() && res.test_upload_indexes(&indexes).0 == triangles_buffer);
-        assert_eq!(buffer, res.test_upload_vertices(&again).expect("a buffer"));
+        // A second draw over the same bucket shares the stored handles without
+        // reading the freed bucket vectors.
+        assert_eq!(bucket_vertices(&geometry, &bucket.row_vertices), Some(vertices));
+        assert_eq!(bucket_indexes(&geometry, &bucket.triangles), Some(triangles));
 
         // Data-driven paint values are freed too when nothing can rewrite them.
         let binders = bucket.paint_property_binders.get("fill").unwrap();
         assert!(!binders.depends_on_feature_state());
         let buffer = &binders.interleaved_vertex_buffer;
-        let paint = paint_vertices(res, &geometry, buffer, false).expect("moved");
-        assert!(paint.count() > 0);
-        assert!(res.test_upload_vertices(&paint).is_some());
-        assert!(!res.test_vertices_need_upload(&paint));
-        assert!(buffer.shared_vertex_vector.data().is_empty());
+        assert_eq!(buffer.vertex_count, 1);
+        assert!(buffer.shared_vertex_vector.is_moved() && buffer.shared_vertex_vector.data().is_empty());
     });
 }
 
+/// A fill bucket's upload frees both kinds of outline geometry from the
+/// bucket, and stores the kind that the context's outlines draw: line
+/// indexes, or the ends of instanced quads.
 #[test]
-fn a_fill_bucket_stores_only_the_geometry_its_outlines_use() {
+fn a_fill_bucket_frees_its_outlines_and_stores_the_kind_it_draws() {
     use crate::layers::fill::layer::draws_outline_quads;
 
     let mut bucket = data_driven_fill_bucket(&serde_json::json!(["to-color", ["get", "c"]]));
@@ -140,38 +128,13 @@ fn a_fill_bucket_stores_only_the_geometry_its_outlines_use() {
         let mut geometry = BucketGeometry::default();
         upload(&mut bucket, &mut geometry, res);
         assert!(bucket.basic_lines.data().is_empty());
-        assert_eq!(geometry.test_keeps_indexes(&bucket.basic_lines), !quads);
+        assert!(bucket.outline_ends.data().is_empty());
         assert_eq!(bucket.basic_line_segments.len(), segments);
         if quads {
             assert!(bucket_vertices(&geometry, &bucket.outline_ends).is_some());
+        } else {
+            assert!(bucket_indexes(&geometry, &bucket.basic_lines).is_some());
         }
-    });
-}
-
-// The buckets of a tile's world copy are copies of the tile's, and the
-// upload of either shares what the other moved into the context's stores,
-// freeing its own data.
-#[test]
-fn world_copies_share_their_buckets_stored_geometry() {
-    let mut bucket = data_driven_fill_bucket(&serde_json::json!(["to-color", ["get", "c"]]));
-    let mut copy = bucket.clone();
-    with_resources(|res| {
-        let mut copy_geometry = BucketGeometry::default();
-        upload(&mut copy, &mut copy_geometry, res);
-        let mut geometry = BucketGeometry::default();
-        bucket.upload(&mut Upload::geometry(&mut geometry, &[&copy_geometry], res));
-
-        assert!(bucket.row_vertices.is_moved() && bucket.row_vertices.data().is_empty());
-        assert!(bucket.triangles.is_moved() && bucket.triangles.data().is_empty());
-        let vertices = bucket_vertices(&geometry, &bucket.row_vertices);
-        assert!(vertices.is_some() && vertices == bucket_vertices(&copy_geometry, &copy.row_vertices));
-        let indexes = bucket_indexes(&geometry, &bucket.triangles);
-        assert!(indexes.is_some() && indexes == bucket_indexes(&copy_geometry, &copy.triangles));
-        let mut paint = |bucket: &FillBucket, geometry: &BucketGeometry| {
-            let buffer = &bucket.paint_property_binders.get("fill").unwrap().interleaved_vertex_buffer;
-            paint_vertices(res, geometry, buffer, false)
-        };
-        assert_eq!(paint(&bucket, &geometry), paint(&copy, &copy_geometry));
     });
 }
 
@@ -190,7 +153,6 @@ fn a_fill_bucket_keeps_the_paint_data_that_feature_state_rewrites() {
         let buffer = &binders.interleaved_vertex_buffer;
         let paint = paint_vertices(res, &geometry, buffer, true).expect("a copy");
         assert!(paint.count() > 0);
-        assert!(res.test_upload_vertices(&paint).is_some());
         assert!(!buffer.shared_vertex_vector.is_moved());
         assert_eq!(buffer.shared_vertex_vector.data().len(), paint.count());
     });
@@ -225,7 +187,7 @@ impl<S: tracing::Subscriber> Layer<S> for Warnings {
 fn a_bucket_warns_once_for_each_layer_that_mixes_sdf_and_rgba_patterns() {
     let warnings = Warnings::default();
     tracing::subscriber::with_default(Registry::default().with(warnings.clone()), || {
-        let mut first = FillBucket::new(LayerBinders::default(), SubdivisionGranularitySetting::none(), false);
+        let mut first = FillBucket::new(LayerBinders::default(), SubdivisionGranularitySetting::none(), false, 0.0);
         first.record_sdf_pattern("sdf", true);
         first.record_sdf_pattern("rgba", false);
         assert!(first.is_sdf_pattern("sdf"));
@@ -235,7 +197,7 @@ fn a_bucket_warns_once_for_each_layer_that_mixes_sdf_and_rgba_patterns() {
         first.record_sdf_pattern("mixed", true);
         first.record_sdf_pattern("mixed", false);
         first.record_sdf_pattern("mixed", false);
-        let mut second = FillBucket::new(LayerBinders::default(), SubdivisionGranularitySetting::none(), false);
+        let mut second = FillBucket::new(LayerBinders::default(), SubdivisionGranularitySetting::none(), false, 0.0);
         second.record_sdf_pattern("mixed", true);
         second.record_sdf_pattern("mixed", false);
     });

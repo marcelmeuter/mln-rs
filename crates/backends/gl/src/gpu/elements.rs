@@ -1,0 +1,182 @@
+//! Storage-buffer element windows and uniform buffer upload tracking for OpenGL.
+
+use std::ops::Range;
+
+use glow::HasContext;
+use mln_gfx::gpu::{BufferUsage, GpuError, Id, IdData};
+
+use crate::bytes::Bytes;
+use crate::shaders::shader_source::ElementArray;
+use crate::state::State;
+use crate::types::{BufferID, Gl};
+
+/// A storage buffer's bytes. OpenGL ES 3.0 has no storage buffers, so a
+/// draw binds a window of the elements around the one at its global index
+/// as a uniform block of an array of them ([`ElementArray`]), which the
+/// shader indexes. The element size and the windows are those of the block
+/// that reads the buffer, so the GL buffer is made by the first draw that
+/// reads it.
+pub(super) struct Elements {
+    /// The GL buffer, made by the first draw that reads the elements.
+    pub(super) object: Option<BufferID>,
+    pub(super) data: Vec<u8>,
+    /// The bytes of `data` written since its upload, which the next one
+    /// uploads: empty where none were.
+    pub(super) dirty: Range<usize>,
+    /// The element size and the windows the GL buffer holds the elements
+    /// for; `None` before the first upload.
+    pub(super) layout: Option<(usize, ElementArray)>,
+    /// The bytes the GL buffer holds.
+    pub(super) capacity: usize,
+}
+
+impl Elements {
+    /// Notes that `data` is to be written at `offset`: false where the bytes
+    /// there are `data` already.
+    pub(super) fn write(&mut self, offset: usize, data: &[u8]) -> bool {
+        let end = offset + data.len();
+        if self.data[offset..end] == *data {
+            return false;
+        }
+        self.data[offset..end].copy_from_slice(data);
+        self.dirty =
+            if self.dirty.is_empty() { offset..end } else { self.dirty.start.min(offset)..self.dirty.end.max(end) };
+        true
+    }
+
+    /// The GL buffer that holds the elements, of `element_size` bytes, in
+    /// `windows`, uploaded where they changed. `gl`'s context is current,
+    /// `state` is its state, and `uploads` hands it the bytes. `spaced` is
+    /// scratch for the elements spaced out, where the windows space them,
+    /// which grows to the largest upload.
+    pub(super) fn upload(
+        &mut self,
+        (gl, state, uploads): (&Gl, &mut State, Bytes<'_>),
+        spaced: &mut Vec<u8>,
+        element_size: usize,
+        windows: ElementArray,
+    ) -> Result<BufferID, GpuError> {
+        let layout = Some((element_size, windows));
+        if let Some(object) = self.object
+            && self.layout == layout
+            && self.dirty.is_empty()
+        {
+            return Ok(object);
+        }
+        let count = self.data.len() / element_size;
+        let unsupported = || GpuError::Unsupported(format!("a GL buffer of {count} elements of {element_size} bytes"));
+        let size = windows.buffer_size(count).ok_or_else(unsupported)?;
+        let gl_size = i32::try_from(size).map_err(|_| unsupported())?;
+        let allocate = self.object.is_none() || self.capacity < size;
+        // Bytes past the last whole element are no element's. New storage
+        // starts undefined on OpenGL ES, and writes of the bytes `data`
+        // holds already mark nothing, so new storage and a new layout take
+        // every element; otherwise only the bytes written since the last
+        // upload change.
+        let whole = count * element_size;
+        let range = if allocate || self.layout != layout {
+            0..whole
+        } else {
+            self.dirty.start.min(whole)..self.dirty.end.min(whole)
+        };
+        let object = match self.object {
+            Some(object) => object,
+            // SAFETY: the context is current.
+            None => unsafe { gl.create_buffer() }.map_err(GpuError::Invalid)?,
+        };
+        // The written elements, at the windows' stride.
+        let (offset, bytes): (usize, &[u8]) = if windows.stride == element_size {
+            (range.start, &self.data[range])
+        } else {
+            let first = range.start / element_size;
+            let elements = &self.data[first * element_size..range.end.next_multiple_of(element_size).min(whole)];
+            let len = elements.len() / element_size * windows.stride;
+            if spaced.len() < len {
+                spaced.resize(len, 0);
+            }
+            // The bytes between elements are never read.
+            let spaced = &mut spaced[..len];
+            for (target, source) in spaced.chunks_exact_mut(windows.stride).zip(elements.chunks_exact(element_size)) {
+                target[..element_size].copy_from_slice(source);
+            }
+            (first * windows.stride, spaced)
+        };
+        // SAFETY: the buffer is alive, or new, and holds the bytes written,
+        // whose offset fits the size. Where its storage is replaced, the
+        // cached bindings of it are forgotten.
+        unsafe {
+            gl.bind_buffer(glow::UNIFORM_BUFFER, Some(object));
+            if allocate {
+                state.forget_uniform_buffer(object);
+                gl.buffer_data_size(glow::UNIFORM_BUFFER, gl_size, glow::DYNAMIC_DRAW);
+                self.capacity = size;
+            }
+            if !bytes.is_empty() {
+                uploads.buffer_sub_data(glow::UNIFORM_BUFFER, offset as i32, bytes);
+            }
+        }
+        self.object = Some(object);
+        self.dirty = 0..0;
+        self.layout = layout;
+        Ok(object)
+    }
+}
+
+/// The key of a storage buffer's [`Elements`] in [`GlGpu::elements`].
+#[derive(Clone, Copy)]
+pub(super) struct ElementsId(IdData);
+
+impl Id for ElementsId {
+    const KIND: &'static str = "buffer";
+
+    fn from_data(data: IdData) -> ElementsId {
+        ElementsId(data)
+    }
+
+    fn data(self) -> IdData {
+        self.0
+    }
+}
+
+/// What a buffer is to GL.
+#[derive(Clone, Copy)]
+pub(super) enum BufferObject {
+    /// A GL buffer.
+    Buffer(BufferID),
+    /// A storage buffer's elements in [`GlGpu::elements`], which draws
+    /// upload.
+    Elements(ElementsId),
+}
+
+pub(super) struct Buffer {
+    pub(super) object: BufferObject,
+    pub(super) usage: BufferUsage,
+    pub(super) size: u64,
+    /// A uniform buffer's bytes that GL holds, of `uploaded`, so that a
+    /// write of the bytes it holds already skips the upload.
+    pub(super) contents: Vec<u8>,
+    /// The bytes of `contents` that were uploaded, empty for another
+    /// buffer.
+    pub(super) uploaded: Range<usize>,
+}
+
+impl Buffer {
+    /// Notes that `data` is to be written at `offset` of a uniform buffer:
+    /// false where GL holds those bytes there already.
+    pub(super) fn write_uniform(&mut self, offset: usize, data: &[u8]) -> bool {
+        let end = offset + data.len();
+        let uploaded = &self.uploaded;
+        if uploaded.start <= offset && end <= uploaded.end && self.contents[offset..end] == *data {
+            return false;
+        }
+        self.contents[offset..end].copy_from_slice(data);
+        // The bytes known stay one range: the write's, joined to those it
+        // touches.
+        self.uploaded = if uploaded.is_empty() || end < uploaded.start || uploaded.end < offset {
+            offset..end
+        } else {
+            uploaded.start.min(offset)..uploaded.end.max(end)
+        };
+        true
+    }
+}

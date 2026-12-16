@@ -2,22 +2,22 @@
 //! and `RegistryBuilder` dynamic registration hooks.
 
 use std::any::Any;
-use std::sync::{Arc, OnceLock};
+use std::borrow::Cow;
+use std::num::NonZeroU64;
+use std::sync::Arc;
 use std::time::Duration;
 
 use mln_gfx::projection_variant::ProjectionVariant;
+use mln_style::Style;
 use mln_style::error::Error;
 use mln_style::feature::{FeatureState, GeometryCollection, GeometryTileFeature, Identifier, PropertyMap, Value};
 use mln_style::layer::dynamic::{DynamicDefault, DynamicLayerDesc, DynamicPropertyDesc, DynamicStyleLayerType};
 use mln_style::layer::{LayerTypeInfo, PropertyScope, SourceKind};
 use mln_style::size::Size;
-use mln_style::source::SourceTypeInfo;
-use mln_style::source::dynamic::{DynamicSourceData, DynamicStyleSourceType};
 use mln_style::time::Instant;
-use mln_style::{Source, Style};
 use parking_lot::Mutex;
 
-use super::{TestRenderer, update_parameters};
+use super::{TestRenderer, still, update_parameters};
 use crate::RegistryBuilder;
 use crate::camera::transform::Transform;
 use crate::camera::{CameraOptions, ConstrainMode};
@@ -30,13 +30,9 @@ use crate::layer::dynamic::{
 use crate::layer::{Evaluation, Hit};
 use crate::map::MapMode;
 use crate::query::feature_index::QueryRegion;
-use crate::render::events::RendererEvent;
+use crate::render::events::{RendererEvent, Repaint};
 use crate::render::update_parameters::UpdateParameters;
-use crate::source::dynamic::{
-    DynamicLoadContext, DynamicOrigin, DynamicOriginUpdate, DynamicSourceHandler, DynamicSourceType,
-    DynamicSourceTypeError, DynamicTileItem, DynamicWorldCopy,
-};
-use crate::source::{Cover, SourceSummary};
+use crate::source::{TileReply, TileRequest, TileSourceOptions, TileSourceType};
 use crate::tile::{GeoJsonFeature, TileData};
 
 // -- Dynamic SourceKind::None layer (e.g., animated overlay / puck) --
@@ -67,11 +63,11 @@ impl DynamicLayerInstance for OverlayInstance {
         let now = cx.time_point();
         let mut probe = self.probe.lock();
         probe.evaluate_times.push(now);
-        let needs_repaint = match (now, probe.repaint_until) {
-            (Some(now), Some(until)) => now < until,
-            _ => false,
+        let repaint = match (now, probe.repaint_until) {
+            (Some(now), Some(until)) if now < until => Repaint::Now,
+            _ => Repaint::Idle,
         };
-        Evaluation { needs_repaint, ..Evaluation::TRANSLUCENT }
+        Evaluation { repaint, ..Evaluation::TRANSLUCENT }
     }
 
     fn prepare(&mut self, cx: &mut DynamicPrepareCx<'_, '_>, _tiles: &[DynamicFrameTile<'_>], _out: &mut Draws) {
@@ -92,72 +88,32 @@ fn single_point_tile_data(radius: f64) -> TileData {
     TileData::Features(Arc::new(vec![feature]))
 }
 
-struct ReplyPayload {
-    radius: f64,
-}
-
 #[derive(Default)]
 struct SourceProbe {
     options_seen: Vec<String>,
-    replies_unwrapped: usize,
+    tiles_served: usize,
 }
 
-struct StubDynamicOrigin {
-    radius: f64,
-    probe: Arc<Mutex<SourceProbe>>,
-}
-
-impl DynamicOrigin for StubDynamicOrigin {
-    fn kind(&self) -> SourceKind {
-        SourceKind::Geometry
-    }
-
-    fn update(&mut self, update: &mut DynamicOriginUpdate<'_>) -> Option<Cover> {
-        if let Some(data) = DynamicSourceData::recover(update.source()) {
-            self.probe.lock().options_seen.push(data.options_json().to_owned());
-        }
-        Some(Cover {
-            tile_size: 512,
-            zoom_range: mln_style::range::Range::new(0, 1),
-            bounds: None,
-            round_zoom: false,
-            overscale: true,
-            prefetch: false,
-            synchronous: false,
-        })
-    }
-
-    fn start(&mut self, cx: &mut DynamicLoadContext<'_, '_>, _copy: Option<DynamicWorldCopy<'_>>) -> Box<dyn Any> {
-        // Send a typed Box<dyn Any + Send> through Replier to verify DynamicOriginAdapter unwraps the double box.
-        let replier = cx.begin_load();
-        let payload: Box<dyn Any + Send> = Box::new(ReplyPayload { radius: self.radius });
-        replier.send(payload);
-        Box::new(())
-    }
-
-    fn receive(&mut self, _tile: &mut dyn Any, reply: Box<dyn Any + Send>, cx: &mut DynamicLoadContext<'_, '_>) {
-        let payload = reply.downcast::<ReplyPayload>().expect("DynamicOriginAdapter must unwrap Replier's outer box");
-        self.probe.lock().replies_unwrapped += 1;
-        cx.deliver(Some(DynamicTileItem::Geometry(single_point_tile_data(payload.radius))));
-    }
-}
-
-struct StubSourceHandler {
-    probe: Arc<Mutex<SourceProbe>>,
-}
-
-impl DynamicSourceHandler for StubSourceHandler {
-    fn supply(&self, source: &Source) -> Box<dyn DynamicOrigin> {
-        let radius = DynamicSourceData::recover(source)
-            .and_then(|d| serde_json::from_str::<serde_json::Value>(d.options_json()).ok())
+fn register_stub_geometry_source(builder: &mut RegistryBuilder, name: &str, probe: Option<Arc<Mutex<SourceProbe>>>) {
+    TileSourceType::register_json(builder, name, SourceKind::Geometry, move |_id, json| {
+        let radius = serde_json::from_str::<serde_json::Value>(json)
+            .ok()
             .and_then(|v| v.get("radius").and_then(serde_json::Value::as_f64))
             .unwrap_or(10.0);
-        Box::new(StubDynamicOrigin { radius, probe: Arc::clone(&self.probe) })
-    }
-
-    fn summary(&self, _source: &Source) -> SourceSummary {
-        SourceSummary::default()
-    }
+        if let Some(probe) = &probe {
+            probe.lock().options_seen.push(json.to_owned());
+        }
+        let probe = probe.clone();
+        let options =
+            TileSourceOptions { tile_size: 512, zoom_range: mln_style::range::Range::new(0, 1), ..Default::default() };
+        Ok((options, move |req: TileRequest| {
+            if let Some(probe) = &probe {
+                probe.lock().tiles_served += 1;
+            }
+            req.respond(Ok(TileReply::Data(crate::source::TilePayload::Geometry(single_point_tile_data(radius)))));
+        }))
+    })
+    .unwrap();
 }
 
 #[derive(Default)]
@@ -254,7 +210,7 @@ fn render_frame(
     transform: &Transform,
     mode: MapMode,
     time_point: Option<Instant>,
-) -> (bool, Option<Instant>) {
+) -> Repaint {
     let params = UpdateParameters {
         time_point,
         fade_duration: Some(Duration::ZERO),
@@ -264,9 +220,9 @@ fn render_frame(
         .frame(&Arc::new(params))
         .into_iter()
         .find_map(|event| match event {
-            RendererEvent::RenderFrameFinished { needs_repaint, repaint_at, error, .. } => {
+            RendererEvent::RenderFrameFinished { repaint, error, .. } => {
                 assert!(error.is_none(), "frame failed: {error:?}");
-                Some((needs_repaint, repaint_at))
+                Some(repaint)
             }
             _ => None,
         })
@@ -275,47 +231,30 @@ fn render_frame(
 
 #[test]
 fn registry_builder_tracks_and_deduplicates_dynamic_types_and_rejects_source_kind_none() {
-    let bad_style_src = DynamicStyleSourceType::leak(
-        SourceTypeInfo { name: "test:none-src", layer_kind: SourceKind::None, from_json: true },
-        None,
-    )
-    .unwrap();
-    let dummy_probe = Arc::new(Mutex::new(SourceProbe::default()));
-    assert_eq!(
-        DynamicSourceType::leak(bad_style_src, Arc::new(StubSourceHandler { probe: Arc::clone(&dummy_probe) }))
-            .unwrap_err(),
-        DynamicSourceTypeError::InvalidSourceKind("test:none-src".to_owned())
-    );
-
-    let style_layer = DynamicStyleLayerType::leak(DynamicLayerDesc {
-        info: LayerTypeInfo { name: "test:reg-layer", source: SourceKind::None, from_json: true },
+    let style_layer = DynamicStyleLayerType::new(DynamicLayerDesc {
+        info: LayerTypeInfo::borrowed("test:reg-layer", SourceKind::None, true),
         properties: vec![],
         reports_content_elevation: false,
     })
     .unwrap();
-    let engine_layer = DynamicLayerType::leak(
+    let engine_layer = DynamicLayerType::new(
         DynamicLayerConfig::new(style_layer),
         Arc::new(OverlayHandler { probe: Arc::new(Mutex::new(OverlayProbe::default())) }),
     );
-    let style_src = DynamicStyleSourceType::leak(
-        SourceTypeInfo { name: "test:reg-src", layer_kind: SourceKind::Geometry, from_json: true },
-        None,
-    )
-    .unwrap();
-    let engine_src = DynamicSourceType::leak(style_src, Arc::new(StubSourceHandler { probe: dummy_probe })).unwrap();
 
     let mut builder = RegistryBuilder::new();
+    assert!(TileSourceType::register(&mut builder, "test:none-src", SourceKind::None).is_err());
     assert!(!builder.has_layer_type("test:reg-layer"));
     assert!(!builder.has_source_type("test:reg-src"));
 
-    builder.add_dynamic_layer_type(engine_layer).unwrap();
-    builder.add_dynamic_source_type(engine_src).unwrap();
+    builder.add_dynamic_layer_type(engine_layer.clone()).unwrap();
+    TileSourceType::register(&mut builder, "test:reg-src", SourceKind::Geometry).unwrap();
     assert!(builder.has_layer_type("test:reg-layer"));
     assert!(builder.has_source_type("test:reg-src"));
 
     // Duplicate registrations are rejected.
     assert!(builder.add_dynamic_layer_type(engine_layer).is_err());
-    assert!(builder.add_dynamic_source_type(engine_src).is_err());
+    assert!(TileSourceType::register(&mut builder, "test:reg-src", SourceKind::Geometry).is_err());
 }
 
 #[test]
@@ -325,10 +264,10 @@ fn dynamic_overlay_layer_receives_time_point_and_signals_repaints_through_render
     let until = t0 + Duration::from_millis(200);
     probe.lock().repaint_until = Some(until);
 
-    let style_layer = DynamicStyleLayerType::leak(DynamicLayerDesc {
-        info: LayerTypeInfo { name: "test:dyn-overlay", source: SourceKind::None, from_json: true },
+    let style_layer = DynamicStyleLayerType::new(DynamicLayerDesc {
+        info: LayerTypeInfo::borrowed("test:dyn-overlay", SourceKind::None, true),
         properties: vec![DynamicPropertyDesc {
-            name: "pulse",
+            name: Cow::Borrowed("pulse"),
             scope: PropertyScope::Paint,
             data_driven: false,
             default: DynamicDefault::Float(1.0),
@@ -340,7 +279,7 @@ fn dynamic_overlay_layer_receives_time_point_and_signals_repaints_through_render
         reports_content_elevation: false,
     })
     .unwrap();
-    let engine_layer = DynamicLayerType::leak(
+    let engine_layer = DynamicLayerType::new(
         DynamicLayerConfig::new(style_layer),
         Arc::new(OverlayHandler { probe: Arc::clone(&probe) }),
     );
@@ -363,10 +302,10 @@ fn dynamic_overlay_layer_receives_time_point_and_signals_repaints_through_render
     transform.resize(Size::new(64, 64)).unwrap();
     transform.jump_to(&CameraOptions::default());
 
-    let (repaint_0, _) = render_frame(&mut renderer, &style, &transform, MapMode::Continuous, Some(t0));
-    assert!(repaint_0, "before deadline should request repaint");
-    let (repaint_1, _) = render_frame(&mut renderer, &style, &transform, MapMode::Continuous, Some(until));
-    assert!(!repaint_1, "at deadline should stop requesting repaint");
+    let repaint_0 = render_frame(&mut renderer, &style, &transform, MapMode::Continuous, Some(t0));
+    assert_eq!(repaint_0, Repaint::Now, "before deadline should request repaint");
+    let repaint_1 = render_frame(&mut renderer, &style, &transform, MapMode::Continuous, Some(until));
+    assert_eq!(repaint_1, Repaint::Idle, "at deadline should stop requesting repaint");
 
     let recorded = probe.lock();
     assert_eq!(recorded.evaluate_times, vec![Some(t0), Some(until)]);
@@ -375,43 +314,32 @@ fn dynamic_overlay_layer_receives_time_point_and_signals_repaints_through_render
 
 #[test]
 fn dynamic_geometry_source_and_layer_deliver_tiles_build_buckets_and_prepare() {
-    static STYLE_LAYER: OnceLock<&'static DynamicStyleLayerType> = OnceLock::new();
     let src_probe = Arc::new(Mutex::new(SourceProbe::default()));
     let layer_probe = Arc::new(Mutex::new(GeomLayerProbe::default()));
 
-    let style_src = DynamicStyleSourceType::leak(
-        SourceTypeInfo { name: "test:dyn-geom-src", layer_kind: SourceKind::Geometry, from_json: true },
-        None,
-    )
+    let style_layer = DynamicStyleLayerType::new(DynamicLayerDesc {
+        info: LayerTypeInfo::borrowed("test:dyn-geom-layer", SourceKind::Geometry, true),
+        properties: vec![DynamicPropertyDesc {
+            name: Cow::Borrowed("dot-radius"),
+            scope: PropertyScope::Paint,
+            data_driven: true,
+            default: DynamicDefault::Float(4.0),
+            attribute: Some("a_radius"),
+            paint_lays_out: false,
+            resource: None,
+            transitions: true,
+        }],
+        reports_content_elevation: false,
+    })
     .unwrap();
-    let engine_src =
-        DynamicSourceType::leak(style_src, Arc::new(StubSourceHandler { probe: Arc::clone(&src_probe) })).unwrap();
-
-    let style_layer = *STYLE_LAYER.get_or_init(|| {
-        DynamicStyleLayerType::leak(DynamicLayerDesc {
-            info: LayerTypeInfo { name: "test:dyn-geom-layer", source: SourceKind::Geometry, from_json: true },
-            properties: vec![DynamicPropertyDesc {
-                name: "dot-radius",
-                scope: PropertyScope::Paint,
-                data_driven: true,
-                default: DynamicDefault::Float(4.0),
-                attribute: Some("a_radius"),
-                paint_lays_out: false,
-                resource: None,
-                transitions: true,
-            }],
-            reports_content_elevation: false,
-        })
-        .unwrap()
-    });
-    let engine_layer = DynamicLayerType::leak(
+    let engine_layer = DynamicLayerType::new(
         DynamicLayerConfig::new(style_layer),
         Arc::new(GeomLayerHandler { probe: Arc::clone(&layer_probe) }),
     );
 
     let mut builder = RegistryBuilder::new();
     mln_style::expression::functions::register_builtin_functions(builder.functions_mut()).unwrap();
-    builder.add_dynamic_source_type(engine_src).unwrap();
+    register_stub_geometry_source(&mut builder, "test:dyn-geom-src", Some(Arc::clone(&src_probe)));
     builder.add_dynamic_layer_type(engine_layer).unwrap();
     let registry = builder.build();
 
@@ -446,7 +374,7 @@ fn dynamic_geometry_source_and_layer_deliver_tiles_build_buckets_and_prepare() {
     }
 
     assert!(src_probe.lock().options_seen.iter().any(|s| s.contains("\"radius\":14")));
-    assert!(src_probe.lock().replies_unwrapped >= 1, "Replier reply must unwrap and reach DynamicOrigin::receive");
+    assert!(src_probe.lock().tiles_served >= 1, "TileSourceType provider must serve tile requests");
     assert!(layer_probe.lock().buckets_built >= 1, "DynamicLayerHandler::build_bucket must run on delivered geometry");
     assert!(layer_probe.lock().tiles_created >= 1, "DynamicLayerInstance::tile must create per-tile state");
     assert!(
@@ -570,16 +498,9 @@ fn a_draw_resource_loads_after_its_tile_draws_and_remakes_the_tiles_resources() 
     use crate::storage::stub_file_source::{ResponseType, StubFileSource};
 
     let probe = Arc::new(Mutex::new(ModelProbe::default()));
-    let style_src = DynamicStyleSourceType::leak(
-        SourceTypeInfo { name: "test:model-src", layer_kind: SourceKind::Geometry, from_json: true },
-        None,
-    )
-    .unwrap();
-    let source_probe = Arc::new(Mutex::new(SourceProbe::default()));
-    let engine_src = DynamicSourceType::leak(style_src, Arc::new(StubSourceHandler { probe: source_probe })).unwrap();
     let mut builder = RegistryBuilder::new();
     mln_style::expression::functions::register_builtin_functions(builder.functions_mut()).unwrap();
-    builder.add_dynamic_source_type(engine_src).unwrap();
+    register_stub_geometry_source(&mut builder, "test:model-src", None);
     builder.add_layer_plugin(ModelPlugin { probe: Arc::clone(&probe) }).unwrap();
     let registry = builder.build();
     let style = Arc::new(
@@ -605,9 +526,7 @@ fn a_draw_resource_loads_after_its_tile_draws_and_remakes_the_tiles_resources() 
     let recorded = Arc::clone(&requests);
     stub.set_response(crate::storage::Kind::Plugin, move |resource| {
         recorded.lock().push(resource.url.clone());
-        let mut response = crate::storage::Response::new();
-        response.data = Some(Arc::new(b"car".to_vec()));
-        Some(response)
+        Some(crate::storage::Response::ok(Arc::new(b"car".to_vec())))
     });
     let file_source: Arc<dyn crate::storage::FileSource> = Arc::<StubFileSource>::clone(&stub);
 
@@ -659,19 +578,9 @@ fn literal_match_over_file_url_is_trusted() {
     use crate::storage::stub_file_source::{ResponseType, StubFileSource};
 
     let probe_match = Arc::new(Mutex::new(ModelProbe::default()));
-    let style_src = DynamicStyleSourceType::leak(
-        SourceTypeInfo { name: "test:model-src-match", layer_kind: SourceKind::Geometry, from_json: true },
-        None,
-    )
-    .unwrap();
-    let engine_src = DynamicSourceType::leak(
-        style_src,
-        Arc::new(StubSourceHandler { probe: Arc::new(Mutex::new(SourceProbe::default())) }),
-    )
-    .unwrap();
     let mut builder = RegistryBuilder::new();
     mln_style::expression::functions::register_builtin_functions(builder.functions_mut()).unwrap();
-    builder.add_dynamic_source_type(engine_src).unwrap();
+    register_stub_geometry_source(&mut builder, "test:model-src-match", None);
     builder.add_layer_plugin(ModelPlugin { probe: Arc::clone(&probe_match) }).unwrap();
     let registry = builder.build();
 
@@ -697,9 +606,7 @@ fn literal_match_over_file_url_is_trusted() {
 
     let stub = Arc::new(StubFileSource::new(ResponseType::Synchronous));
     stub.set_response(crate::storage::Kind::Plugin, |resource| {
-        let mut response = crate::storage::Response::new();
-        response.data = Some(Arc::new(resource.url.as_bytes().to_vec()));
-        Some(response)
+        Some(crate::storage::Response::ok(Arc::new(resource.url.as_bytes().to_vec())))
     });
     let file_source: Arc<dyn crate::storage::FileSource> = Arc::<StubFileSource>::clone(&stub);
     let pool = crate::exec::pool::Pool::local();
@@ -811,21 +718,10 @@ fn layout_resources_wait_for_decode_once_and_supply_draw() {
     use crate::render::events::RenderMode;
     use crate::storage::stub_file_source::{ResponseType, StubFileSource};
 
-    let style_src = DynamicStyleSourceType::leak(
-        SourceTypeInfo { name: "test:layout-model-src", layer_kind: SourceKind::Geometry, from_json: true },
-        None,
-    )
-    .unwrap();
-    let engine_src = DynamicSourceType::leak(
-        style_src,
-        Arc::new(StubSourceHandler { probe: Arc::new(Mutex::new(SourceProbe::default())) }),
-    )
-    .unwrap();
-
     let decl_probe = Arc::new(Mutex::new(LayoutModelProbe::default()));
     let mut builder = RegistryBuilder::new();
     mln_style::expression::functions::register_builtin_functions(builder.functions_mut()).unwrap();
-    builder.add_dynamic_source_type(engine_src).unwrap();
+    register_stub_geometry_source(&mut builder, "test:layout-model-src", None);
     builder.add_layer_plugin(LayoutModelPlugin { probe: Arc::clone(&decl_probe) }).unwrap();
     let registry = builder.build();
 
@@ -850,11 +746,7 @@ fn layout_resources_wait_for_decode_once_and_supply_draw() {
     );
 
     let stub = Arc::new(StubFileSource::new(ResponseType::Manual));
-    stub.set_response(crate::storage::Kind::Plugin, |_| {
-        let mut response = crate::storage::Response::new();
-        response.data = Some(Arc::new(b"oak".to_vec()));
-        Some(response)
-    });
+    stub.set_response(crate::storage::Kind::Plugin, |_| Some(crate::storage::Response::ok(Arc::new(b"oak".to_vec()))));
     let file_source: Arc<dyn crate::storage::FileSource> = Arc::<StubFileSource>::clone(&stub);
     let pool = crate::exec::pool::Pool::local();
     let mut renderer = TestRenderer::with_registry(Size::new(64, 64), Arc::clone(&registry), &pool);
@@ -970,14 +862,11 @@ fn paint_resources_load_switch_hide_and_retry_on_new_still() {
     let fail_down_cb = Arc::clone(&fail_down);
     let stub = Arc::new(StubFileSource::new(ResponseType::Manual));
     stub.set_response(crate::storage::Kind::Plugin, move |resource| {
-        let mut response = crate::storage::Response::new();
         if resource.url.contains("down") && fail_down_cb.load(std::sync::atomic::Ordering::Relaxed) {
-            response.error = Some(Box::new(crate::storage::response::ResourceError {
-                reason: crate::storage::response::Reason::Connection,
-                message: "connection failed".to_owned(),
-                retry_after: None,
-            }));
-            return Some(response);
+            return Some(crate::storage::Response::error(crate::storage::response::ResourceError::new(
+                crate::storage::response::Reason::Connection,
+                "connection failed",
+            )));
         }
         let body = if resource.url.contains("puck") {
             b"puck".to_vec()
@@ -986,8 +875,7 @@ fn paint_resources_load_switch_hide_and_retry_on_new_still() {
         } else {
             b"recovered".to_vec()
         };
-        response.data = Some(Arc::new(body));
-        Some(response)
+        Some(crate::storage::Response::ok(Arc::new(body)))
     });
     let file_source: Arc<dyn crate::storage::FileSource> = Arc::<StubFileSource>::clone(&stub);
     let pool = crate::exec::pool::Pool::local();
@@ -1020,8 +908,7 @@ fn paint_resources_load_switch_hide_and_retry_on_new_still() {
     let still1 = UpdateParameters {
         fade_duration: Some(Duration::ZERO),
         file_source: Some(Arc::clone(&file_source)),
-        still_image_request: true,
-        still_image_request_id: 1,
+        still_image: Some(still(1)),
         ..update_parameters(Arc::clone(&down_style), transform.view().clone(), MapMode::Static)
     };
     let (rendered, _) = renderer.try_frame(&Arc::new(still1.clone()));
@@ -1034,8 +921,7 @@ fn paint_resources_load_switch_hide_and_retry_on_new_still() {
     let still2 = UpdateParameters {
         fade_duration: Some(Duration::ZERO),
         file_source: Some(Arc::clone(&file_source)),
-        still_image_request: true,
-        still_image_request_id: 2,
+        still_image: Some(still(2)),
         ..update_parameters(Arc::clone(&down_style), transform.view().clone(), MapMode::Static)
     };
     let (rendered, _) = renderer.try_frame(&Arc::new(still2.clone()));
@@ -1115,21 +1001,10 @@ fn feature_state_change_updates_dynamic_paint_binders_and_signals_tile_paint_cha
         }
     }
 
-    let style_src = DynamicStyleSourceType::leak(
-        SourceTypeInfo { name: "test:fs-wake-src", layer_kind: SourceKind::Geometry, from_json: true },
-        None,
-    )
-    .unwrap();
-    let engine_src = DynamicSourceType::leak(
-        style_src,
-        Arc::new(StubSourceHandler { probe: Arc::new(Mutex::new(SourceProbe::default())) }),
-    )
-    .unwrap();
-
-    let style_layer = DynamicStyleLayerType::leak(DynamicLayerDesc {
-        info: LayerTypeInfo { name: "test:fs-wake-layer", source: SourceKind::Geometry, from_json: true },
+    let style_layer = DynamicStyleLayerType::new(DynamicLayerDesc {
+        info: LayerTypeInfo::borrowed("test:fs-wake-layer", SourceKind::Geometry, true),
         properties: vec![DynamicPropertyDesc {
-            name: "alpha",
+            name: Cow::Borrowed("alpha"),
             scope: PropertyScope::Paint,
             data_driven: true,
             default: DynamicDefault::Float(1.0),
@@ -1143,11 +1018,11 @@ fn feature_state_change_updates_dynamic_paint_binders_and_signals_tile_paint_cha
     .unwrap();
     let probe = Arc::new(Mutex::new(FsProbe::default()));
     let engine_layer =
-        DynamicLayerType::leak(DynamicLayerConfig::new(style_layer), Arc::new(FsHandler(Arc::clone(&probe))));
+        DynamicLayerType::new(DynamicLayerConfig::new(style_layer), Arc::new(FsHandler(Arc::clone(&probe))));
 
     let mut builder = RegistryBuilder::new();
     mln_style::expression::functions::register_builtin_functions(builder.functions_mut()).unwrap();
-    builder.add_dynamic_source_type(engine_src).unwrap();
+    register_stub_geometry_source(&mut builder, "test:fs-wake-src", None);
     builder.add_dynamic_layer_type(engine_layer).unwrap();
     let registry = builder.build();
 
@@ -1260,14 +1135,14 @@ fn prepare_request_repaint_and_repaint_after_drive_frames() {
     }
 
     let probe = Arc::new(Mutex::new(PrepRepaintProbe { mode: Mode::Immediate, eval_count: 0, prepare_count: 0 }));
-    let style_layer = DynamicStyleLayerType::leak(DynamicLayerDesc {
-        info: LayerTypeInfo { name: "test:prep-repaint", source: SourceKind::None, from_json: true },
+    let style_layer = DynamicStyleLayerType::new(DynamicLayerDesc {
+        info: LayerTypeInfo::borrowed("test:prep-repaint", SourceKind::None, true),
         properties: vec![],
         reports_content_elevation: false,
     })
     .unwrap();
     let engine_layer =
-        DynamicLayerType::leak(DynamicLayerConfig::new(style_layer), Arc::new(PrepRepaintHandler(Arc::clone(&probe))));
+        DynamicLayerType::new(DynamicLayerConfig::new(style_layer), Arc::new(PrepRepaintHandler(Arc::clone(&probe))));
 
     let mut builder = RegistryBuilder::new();
     mln_style::expression::functions::register_builtin_functions(builder.functions_mut()).unwrap();
@@ -1288,33 +1163,29 @@ fn prepare_request_repaint_and_repaint_after_drive_frames() {
     transform.jump_to(&CameraOptions::default());
 
     let t0 = crate::tests::start_time();
-    let (needs_0, at_0) = render_frame(&mut renderer, &style, &transform, MapMode::Continuous, Some(t0));
-    assert!(needs_0, "request_repaint() in prepare must set needs_repaint");
-    assert_eq!(at_0, None);
+    let repaint_0 = render_frame(&mut renderer, &style, &transform, MapMode::Continuous, Some(t0));
+    assert_eq!(repaint_0, Repaint::Now, "request_repaint() in prepare must repaint now");
     assert_eq!(probe.lock().eval_count, 1);
 
     // Switch to delayed repaint from prepare: next frame must re-evaluate (due to previous immediate repaint)
-    // and report repaint_at = Some(t1 + 100ms).
+    // and report At(t1 + 100ms).
     let t1 = t0 + Duration::from_millis(16);
     probe.lock().mode = Mode::After(Duration::from_millis(100));
-    let (needs_1, at_1) = render_frame(&mut renderer, &style, &transform, MapMode::Continuous, Some(t1));
-    assert!(!needs_1);
-    assert_eq!(at_1, Some(t1 + Duration::from_millis(100)));
+    let repaint_1 = render_frame(&mut renderer, &style, &transform, MapMode::Continuous, Some(t1));
+    assert_eq!(repaint_1, Repaint::At(t1 + Duration::from_millis(100)));
     assert_eq!(probe.lock().eval_count, 2);
 
     // Before the deadline: evaluate must NOT run, deadline stays scheduled.
     let t2 = t1 + Duration::from_millis(50);
     probe.lock().mode = Mode::Idle;
-    let (needs_2, at_2) = render_frame(&mut renderer, &style, &transform, MapMode::Continuous, Some(t2));
-    assert!(!needs_2);
-    assert_eq!(at_2, Some(t1 + Duration::from_millis(100)));
+    let repaint_2 = render_frame(&mut renderer, &style, &transform, MapMode::Continuous, Some(t2));
+    assert_eq!(repaint_2, Repaint::At(t1 + Duration::from_millis(100)));
     assert_eq!(probe.lock().eval_count, 2);
 
     // At the deadline: evaluate runs and clears the schedule.
     let t3 = t1 + Duration::from_millis(100);
-    let (needs_3, at_3) = render_frame(&mut renderer, &style, &transform, MapMode::Continuous, Some(t3));
-    assert!(!needs_3);
-    assert_eq!(at_3, None);
+    let repaint_3 = render_frame(&mut renderer, &style, &transform, MapMode::Continuous, Some(t3));
+    assert_eq!(repaint_3, Repaint::Idle);
     assert_eq!(probe.lock().eval_count, 3);
 }
 
@@ -1358,19 +1229,8 @@ fn reads_style_images_triggers_missing_event_and_exposes_cpu_images() {
         }
     }
 
-    let style_src = DynamicStyleSourceType::leak(
-        SourceTypeInfo { name: "test:img-src", layer_kind: SourceKind::Geometry, from_json: true },
-        None,
-    )
-    .unwrap();
-    let engine_src = DynamicSourceType::leak(
-        style_src,
-        Arc::new(StubSourceHandler { probe: Arc::new(Mutex::new(SourceProbe::default())) }),
-    )
-    .unwrap();
-
-    let style_layer = DynamicStyleLayerType::leak(DynamicLayerDesc {
-        info: LayerTypeInfo { name: "test:img-layer", source: SourceKind::Geometry, from_json: true },
+    let style_layer = DynamicStyleLayerType::new(DynamicLayerDesc {
+        info: LayerTypeInfo::borrowed("test:img-layer", SourceKind::Geometry, true),
         properties: vec![],
         reports_content_elevation: false,
     })
@@ -1378,11 +1238,11 @@ fn reads_style_images_triggers_missing_event_and_exposes_cpu_images() {
     let probe = Arc::new(Mutex::new(ImgProbe::default()));
     let mut config = DynamicLayerConfig::new(style_layer);
     config.reads_style_images = true;
-    let engine_layer = DynamicLayerType::leak(config, Arc::new(ImgHandler(Arc::clone(&probe))));
+    let engine_layer = DynamicLayerType::new(config, Arc::new(ImgHandler(Arc::clone(&probe))));
 
     let mut builder = RegistryBuilder::new();
     mln_style::expression::functions::register_builtin_functions(builder.functions_mut()).unwrap();
-    builder.add_dynamic_source_type(engine_src).unwrap();
+    register_stub_geometry_source(&mut builder, "test:img-src", None);
     builder.add_dynamic_layer_type(engine_layer).unwrap();
     let registry = builder.build();
 
@@ -1516,7 +1376,7 @@ fn dynamic_placement_collides_by_sort_key_overlap_and_cross_tile_key() {
                     elevation: 0.0,
                     base_box_px: [-12.0, -12.0, 12.0, 12.0],
                     sort_key: 0.0,
-                    cross_tile_key: 0,
+                    cross_tile_key: None,
                     feature_index: 0,
                 });
             } else {
@@ -1526,7 +1386,7 @@ fn dynamic_placement_collides_by_sort_key_overlap_and_cross_tile_key() {
                     elevation: 0.0,
                     base_box_px: [-12.0, -12.0, 12.0, 12.0],
                     sort_key: 20.0,
-                    cross_tile_key: 0,
+                    cross_tile_key: None,
                     feature_index: 0,
                 });
                 // Item 1: center, sort_key 5.0 (wins within bottom layer)
@@ -1535,7 +1395,7 @@ fn dynamic_placement_collides_by_sort_key_overlap_and_cross_tile_key() {
                     elevation: 0.0,
                     base_box_px: [-12.0, -12.0, 12.0, 12.0],
                     sort_key: 5.0,
-                    cross_tile_key: 0,
+                    cross_tile_key: None,
                     feature_index: 1,
                 });
                 // Item 2: distant, cross_tile_key 999 (places)
@@ -1544,7 +1404,7 @@ fn dynamic_placement_collides_by_sort_key_overlap_and_cross_tile_key() {
                     elevation: 0.0,
                     base_box_px: [-8.0, -8.0, 8.0, 8.0],
                     sort_key: 1.0,
-                    cross_tile_key: 999,
+                    cross_tile_key: NonZeroU64::new(999),
                     feature_index: 2,
                 });
                 // Item 3: another distant location with the SAME cross_tile_key 999 (deduped)
@@ -1553,7 +1413,7 @@ fn dynamic_placement_collides_by_sort_key_overlap_and_cross_tile_key() {
                     elevation: 0.0,
                     base_box_px: [-8.0, -8.0, 8.0, 8.0],
                     sort_key: 2.0,
-                    cross_tile_key: 999,
+                    cross_tile_key: NonZeroU64::new(999),
                     feature_index: 3,
                 });
             }
@@ -1589,50 +1449,39 @@ fn dynamic_placement_collides_by_sort_key_overlap_and_cross_tile_key() {
                 p.collision_shape_count = cx.frame.collision_shapes().len();
             }
             for t in tiles {
-                if let DynamicTileData::Geometry { bucket, .. } = t.data() {
-                    p.states_by_layer.insert(self.layer_id.clone(), bucket.placement_states.clone());
-                    p.versions_by_layer.insert(self.layer_id.clone(), bucket.placement_version);
+                if matches!(t.data(), DynamicTileData::Geometry { .. }) {
+                    p.states_by_layer.insert(self.layer_id.clone(), t.placement_states().to_vec());
+                    p.versions_by_layer.insert(self.layer_id.clone(), t.placement_version());
                 }
             }
         }
     }
 
-    let style_src = DynamicStyleSourceType::leak(
-        SourceTypeInfo { name: "test:place-src", layer_kind: SourceKind::Geometry, from_json: true },
-        None,
-    )
-    .unwrap();
-    let engine_src = DynamicSourceType::leak(
-        style_src,
-        Arc::new(StubSourceHandler { probe: Arc::new(Mutex::new(SourceProbe::default())) }),
-    )
-    .unwrap();
-
-    let style_layer = DynamicStyleLayerType::leak(DynamicLayerDesc {
-        info: LayerTypeInfo { name: "test:place-layer", source: SourceKind::Geometry, from_json: true },
+    let style_layer = DynamicStyleLayerType::new(DynamicLayerDesc {
+        info: LayerTypeInfo::borrowed("test:place-layer", SourceKind::Geometry, true),
         properties: vec![
             DynamicPropertyDesc {
-                name: "role",
+                name: Cow::Borrowed("role"),
                 scope: PropertyScope::Layout,
                 data_driven: false,
-                default: DynamicDefault::String("bottom"),
+                default: DynamicDefault::String(Cow::Borrowed("bottom")),
                 attribute: None,
                 paint_lays_out: false,
                 resource: None,
                 transitions: false,
             },
             DynamicPropertyDesc {
-                name: "overlap",
+                name: Cow::Borrowed("overlap"),
                 scope: PropertyScope::Paint,
                 data_driven: false,
-                default: DynamicDefault::String("never"),
+                default: DynamicDefault::String(Cow::Borrowed("never")),
                 attribute: None,
                 paint_lays_out: false,
                 resource: None,
                 transitions: false,
             },
             DynamicPropertyDesc {
-                name: "ignore-placement",
+                name: Cow::Borrowed("ignore-placement"),
                 scope: PropertyScope::Paint,
                 data_driven: false,
                 default: DynamicDefault::Bool(false),
@@ -1648,11 +1497,11 @@ fn dynamic_placement_collides_by_sort_key_overlap_and_cross_tile_key() {
     let probe = Arc::new(Mutex::new(PlacementProbe::default()));
     let mut config = DynamicLayerConfig::new(style_layer);
     config.participates_in_placement = true;
-    let engine_layer = DynamicLayerType::leak(config, Arc::new(PlacingHandler { probe: Arc::clone(&probe) }));
+    let engine_layer = DynamicLayerType::new(config, Arc::new(PlacingHandler { probe: Arc::clone(&probe) }));
 
     let mut builder = RegistryBuilder::new();
     mln_style::expression::functions::register_builtin_functions(builder.functions_mut()).unwrap();
-    builder.add_dynamic_source_type(engine_src).unwrap();
+    register_stub_geometry_source(&mut builder, "test:place-src", None);
     builder.add_dynamic_layer_type(engine_layer).unwrap();
     let registry = builder.build();
 
@@ -1804,7 +1653,7 @@ fn dynamic_placement_continuous_fade_and_opacity_change() {
                 elevation: 0.0,
                 base_box_px: [-10.0, -10.0, 10.0, 10.0],
                 sort_key: 1.0,
-                cross_tile_key: 0,
+                cross_tile_key: None,
                 feature_index: 0,
             });
             Ok(Some(bucket))
@@ -1850,42 +1699,31 @@ fn dynamic_placement_continuous_fade_and_opacity_change() {
                 if cx.take_tile_changes(&t.id()).opacity {
                     p.opacity_changes += 1;
                 }
-                if let DynamicTileData::Geometry { bucket, .. } = t.data()
-                    && let Some(&first) = bucket.placement_states.first()
+                if matches!(t.data(), DynamicTileData::Geometry { .. })
+                    && let Some(&first) = t.placement_states().first()
                 {
                     p.states.push(first);
-                    p.versions.push(bucket.placement_version);
+                    p.versions.push(t.placement_version());
                 }
             }
         }
     }
 
-    let style_src = DynamicStyleSourceType::leak(
-        SourceTypeInfo { name: "test:fade-src", layer_kind: SourceKind::Geometry, from_json: true },
-        None,
-    )
-    .unwrap();
-    let engine_src = DynamicSourceType::leak(
-        style_src,
-        Arc::new(StubSourceHandler { probe: Arc::new(Mutex::new(SourceProbe::default())) }),
-    )
-    .unwrap();
-
-    let style_layer = DynamicStyleLayerType::leak(DynamicLayerDesc {
-        info: LayerTypeInfo { name: "test:fade-layer", source: SourceKind::Geometry, from_json: true },
+    let style_layer = DynamicStyleLayerType::new(DynamicLayerDesc {
+        info: LayerTypeInfo::borrowed("test:fade-layer", SourceKind::Geometry, true),
         properties: vec![
             DynamicPropertyDesc {
-                name: "role",
+                name: Cow::Borrowed("role"),
                 scope: PropertyScope::Layout,
                 data_driven: false,
-                default: DynamicDefault::String("fader"),
+                default: DynamicDefault::String(Cow::Borrowed("fader")),
                 attribute: None,
                 paint_lays_out: false,
                 resource: None,
                 transitions: false,
             },
             DynamicPropertyDesc {
-                name: "block",
+                name: Cow::Borrowed("block"),
                 scope: PropertyScope::Paint,
                 data_driven: false,
                 default: DynamicDefault::Bool(false),
@@ -1901,11 +1739,11 @@ fn dynamic_placement_continuous_fade_and_opacity_change() {
     let probe = Arc::new(Mutex::new(FadeProbe::default()));
     let mut config = DynamicLayerConfig::new(style_layer);
     config.participates_in_placement = true;
-    let engine_layer = DynamicLayerType::leak(config, Arc::new(FadeHandler { probe: Arc::clone(&probe) }));
+    let engine_layer = DynamicLayerType::new(config, Arc::new(FadeHandler { probe: Arc::clone(&probe) }));
 
     let mut builder = RegistryBuilder::new();
     mln_style::expression::functions::register_builtin_functions(builder.functions_mut()).unwrap();
-    builder.add_dynamic_source_type(engine_src).unwrap();
+    register_stub_geometry_source(&mut builder, "test:fade-src", None);
     builder.add_dynamic_layer_type(engine_layer).unwrap();
     let registry = builder.build();
 
@@ -1945,16 +1783,27 @@ fn dynamic_placement_continuous_fade_and_opacity_change() {
 
     let t0 = crate::tests::start_time();
     let fade_dur = Duration::from_millis(300);
-    // Load and place fader initially at t0 (blocker has ignore_placement = true).
+    // Load and place fader initially at t0 (blocker has ignore_placement = true),
+    // before the map fades, as a map that hasn't gone idle yet doesn't.
+    let mut first_placement_repaint = None;
     for step_ms in [0u64, 0, 400, 400] {
         let params = UpdateParameters {
             time_point: Some(t0 + Duration::from_millis(step_ms)),
             fade_duration: Some(fade_dur),
+            fades: false,
             ..update_parameters(Arc::clone(&style), transform.view().clone(), MapMode::Continuous)
         };
-        renderer.frame(&Arc::new(params));
+        for event in renderer.frame(&Arc::new(params)) {
+            if let RendererEvent::RenderFrameFinished { placement_changed: true, repaint, .. } = event {
+                first_placement_repaint.get_or_insert(repaint);
+            }
+        }
         pool.run_all();
     }
+    // The first placement shows its item at once, but the item hasn't
+    // faded in, so it places again one fade later: the frame that commits
+    // it says so rather than leaving the map idle.
+    assert!(matches!(first_placement_repaint, Some(Repaint::At(_))), "{first_placement_repaint:?}");
     let version_placed = *probe.lock().versions.last().expect("placement version after initial placement");
     assert!(version_placed >= 1);
 
@@ -2071,21 +1920,10 @@ fn layout_resource_and_late_style_image_dependency_resolve_in_two_stages() {
         }
     }
 
-    let style_src = DynamicStyleSourceType::leak(
-        SourceTypeInfo { name: "test:two-stage-src", layer_kind: SourceKind::Geometry, from_json: true },
-        None,
-    )
-    .unwrap();
-    let engine_src = DynamicSourceType::leak(
-        style_src,
-        Arc::new(StubSourceHandler { probe: Arc::new(Mutex::new(SourceProbe::default())) }),
-    )
-    .unwrap();
-
     let probe = Arc::new(Mutex::new(StageProbe::default()));
     let mut builder = RegistryBuilder::new();
     mln_style::expression::functions::register_builtin_functions(builder.functions_mut()).unwrap();
-    builder.add_dynamic_source_type(engine_src).unwrap();
+    register_stub_geometry_source(&mut builder, "test:two-stage-src", None);
     builder.add_layer_plugin(StagePlugin(Arc::clone(&probe))).unwrap();
     let registry = builder.build();
 
@@ -2109,9 +1947,7 @@ fn layout_resource_and_late_style_image_dependency_resolve_in_two_stages() {
 
     let stub = Arc::new(StubFileSource::new(ResponseType::Manual));
     stub.set_response(crate::storage::Kind::Plugin, |_resource| {
-        let mut response = crate::storage::Response::new();
-        response.data = Some(Arc::new(b"late-badge".to_vec()));
-        Some(response)
+        Some(crate::storage::Response::ok(Arc::new(b"late-badge".to_vec())))
     });
     let file_source: Arc<dyn crate::storage::FileSource> = Arc::<StubFileSource>::clone(&stub);
     let pool = crate::exec::pool::Pool::local();
@@ -2226,21 +2062,10 @@ fn hit_cx_evaluates_global_state_layout_property() {
         }
     }
 
-    let style_src = DynamicStyleSourceType::leak(
-        SourceTypeInfo { name: "test:gs-hit-src", layer_kind: SourceKind::Geometry, from_json: true },
-        None,
-    )
-    .unwrap();
-    let engine_src = DynamicSourceType::leak(
-        style_src,
-        Arc::new(StubSourceHandler { probe: Arc::new(Mutex::new(SourceProbe::default())) }),
-    )
-    .unwrap();
-
     let seen = Arc::new(Mutex::new(None));
     let mut builder = RegistryBuilder::new();
     mln_style::expression::functions::register_builtin_functions(builder.functions_mut()).unwrap();
-    builder.add_dynamic_source_type(engine_src).unwrap();
+    register_stub_geometry_source(&mut builder, "test:gs-hit-src", None);
     builder.add_layer_plugin(GlobalStateHitPlugin(Arc::clone(&seen))).unwrap();
     let registry = builder.build();
 
@@ -2353,21 +2178,10 @@ fn hit_cx_evaluates_layout_at_tile_zoom_and_paint_at_camera_zoom() {
         }
     }
 
-    let style_src = DynamicStyleSourceType::leak(
-        SourceTypeInfo { name: "test:zoom-hit-src", layer_kind: SourceKind::Geometry, from_json: true },
-        None,
-    )
-    .unwrap();
-    let engine_src = DynamicSourceType::leak(
-        style_src,
-        Arc::new(StubSourceHandler { probe: Arc::new(Mutex::new(SourceProbe::default())) }),
-    )
-    .unwrap();
-
     let probe = Arc::new(Mutex::new(ZoomHitProbe::default()));
     let mut builder = RegistryBuilder::new();
     mln_style::expression::functions::register_builtin_functions(builder.functions_mut()).unwrap();
-    builder.add_dynamic_source_type(engine_src).unwrap();
+    register_stub_geometry_source(&mut builder, "test:zoom-hit-src", None);
     builder.add_layer_plugin(ZoomHitPlugin(Arc::clone(&probe))).unwrap();
     let registry = builder.build();
 
@@ -2418,4 +2232,149 @@ fn hit_cx_evaluates_layout_at_tile_zoom_and_paint_at_camera_zoom() {
     let p = probe.lock();
     assert_eq!(p.layout_size, Some(10.0), "layout property in hit() must evaluate at tile overscaled_z (0)");
     assert_eq!(p.paint_size, Some(15.0), "paint property in hit() must evaluate at camera zoom (0.5)");
+}
+
+#[test]
+fn update_elevation_bounds_fit_shadow_slab() {
+    #[derive(Default)]
+    struct ShadowSlabProbe {
+        tall_vertex_clip_z: Option<f32>,
+    }
+
+    struct TallShadowPlugin {
+        report_bounds: bool,
+        probe: Arc<Mutex<ShadowSlabProbe>>,
+    }
+
+    struct TallShadowInstance {
+        report_bounds: bool,
+        probe: Arc<Mutex<ShadowSlabProbe>>,
+    }
+
+    impl mln_plugin::LayerPlugin for TallShadowPlugin {
+        type Instance = TallShadowInstance;
+
+        fn desc(&self) -> mln_plugin::LayerDesc<'_> {
+            mln_plugin::LayerDesc {
+                name: "test:tall-shadow-layer",
+                input: mln_plugin::LayerInput::GeometryTiles,
+                is_volume: true,
+                reports_content_elevation: true,
+                ..mln_plugin::LayerDesc::default()
+            }
+        }
+
+        fn create_instance(
+            &self,
+            _evaluated: mln_plugin::EvaluatedLayer<'_>,
+        ) -> mln_plugin::Result<TallShadowInstance> {
+            Ok(TallShadowInstance { report_bounds: self.report_bounds, probe: Arc::clone(&self.probe) })
+        }
+
+        fn build_tile_geometry(
+            &self,
+            cx: &mut mln_plugin::TileBuildCx<'_>,
+            out: &mut mln_plugin::TileGeometryBuilder<'_>,
+        ) -> mln_plugin::Result<()> {
+            if cx.feature_count() > 0 {
+                // Intentionally report a small tile-worker heuristic (10 m),
+                // mimicking a model whose true height is only known after its
+                // draw resource loads.
+                out.add_vertices(&[0u8; 16], 1, 16)?;
+                out.set_max_elevation(10.0)?;
+            }
+            Ok(())
+        }
+    }
+
+    impl mln_plugin::LayerInstance for TallShadowInstance {
+        type TileResources = ();
+
+        fn evaluate(&mut self, _cx: mln_plugin::EvaluateCx<'_>) -> mln_plugin::Evaluation {
+            mln_plugin::Evaluation {
+                casts_shadow: true,
+                ..mln_plugin::Evaluation::passes(mln_plugin::RenderPasses::TRANSLUCENT)
+            }
+        }
+
+        fn update(&mut self, cx: &mut mln_plugin::UpdateCx<'_>) {
+            if self.report_bounds && cx.tile_count() > 0 {
+                let _ = cx.set_elevation_bounds(0.0, 200.0);
+            }
+        }
+
+        fn prepare(&mut self, cx: &mut mln_plugin::PrepareCx<'_, ()>, _out: &mut mln_plugin::Draws<'_>) {
+            let Some(shadow) = cx.frame().shadow() else {
+                return;
+            };
+            let Some(tile) = cx.tile(0) else {
+                return;
+            };
+            if let Ok(proj) = shadow.caster_projection(tile.draw_id(), mln_plugin::TileTransform::default()) {
+                let m = glam::Mat4::from_cols_array(&proj.matrix);
+                let clip = m * glam::Vec4::new(4096.0, 4096.0, 180.0, 1.0);
+                self.probe.lock().tall_vertex_clip_z = Some(clip.z / clip.w);
+            }
+        }
+    }
+
+    let run = |report_bounds: bool| -> f32 {
+        let probe = Arc::new(Mutex::new(ShadowSlabProbe::default()));
+        let mut builder = RegistryBuilder::new();
+        mln_style::expression::functions::register_builtin_functions(builder.functions_mut()).unwrap();
+        register_stub_geometry_source(&mut builder, "test:tall-shadow-src", None);
+        builder.add_layer_plugin(TallShadowPlugin { report_bounds, probe: Arc::clone(&probe) }).unwrap();
+        let registry = builder.build();
+
+        let style = Arc::new(
+            Style::from_json(
+                registry.style(),
+                r#"{
+                    "version": 8,
+                    "light": {
+                        "anchor": "map",
+                        "position": [1.5, 210, 45],
+                        "intensity": 0.6,
+                        "shadow-intensity": 1.0
+                    },
+                    "sources": { "s": { "type": "test:tall-shadow-src" } },
+                    "layers": [{
+                        "id": "tall-shadow",
+                        "type": "test:tall-shadow-layer",
+                        "source": "s",
+                        "source-layer": "pts"
+                    }]
+                }"#,
+            )
+            .unwrap(),
+        );
+
+        let pool = crate::exec::pool::Pool::local();
+        let mut renderer = TestRenderer::with_registry(Size::new(128, 128), Arc::clone(&registry), &pool);
+        let mut transform = Transform::new(ConstrainMode::HeightOnly);
+        transform.resize(Size::new(128, 128)).unwrap();
+        transform.jump_to(&CameraOptions { zoom: Some(15.0), ..CameraOptions::default() });
+
+        for _ in 0..4 {
+            let params = UpdateParameters {
+                fade_duration: Some(Duration::ZERO),
+                ..update_parameters(Arc::clone(&style), transform.view().clone(), MapMode::Continuous)
+            };
+            renderer.frame(&Arc::new(params));
+            pool.run_all();
+        }
+
+        probe.lock().tall_vertex_clip_z.expect("shadow caster projection was observed")
+    };
+
+    let without_bounds = run(false);
+    let with_bounds = run(true);
+    assert!(
+        without_bounds < 0.0 || without_bounds > 1.0,
+        "180 m vertex should clip outside [0, 1] with only a 10 m bucket estimate, got {without_bounds}"
+    );
+    assert!(
+        (0.0..=1.0).contains(&with_bounds),
+        "180 m vertex must stay inside [0, 1] when update() reports 200 m elevation bounds, got {with_bounds}"
+    );
 }

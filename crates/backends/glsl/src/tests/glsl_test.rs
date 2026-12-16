@@ -1,6 +1,5 @@
 //! Parses and validates every program's GLSL with naga, as the backends
-//! compose it: `#version 450`, the `ProgramParameters` defines, a
-//! `HAS_UNIFORM_u_<name>` define per property passed as a uniform,
+//! compose it: `#version 450`, a `HAS_UNIFORM_u_<name>` define per property passed as a uniform,
 //! `PROJECTION_GLOBE` for the globe variant, then the engine's declarations,
 //! the stage's prelude, the program's declarations and the stage's source.
 //! Also checks that the buffers,
@@ -14,21 +13,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mln_builtins::shaders::{every_program, projection_variants};
 use mln_gfx::gfx_types::AttributeDataType;
-use mln_gfx::shaders::bindings::{
-    BUFFER_IDS, BufferBinding, FIRST_UNIFORM_ID, FIRST_VERTICES_ID, FRAGMENT_DRAW_ID, MAX_ATTRIBUTES, PAINT_PARAMS_ID,
-    PROJECTION_ID, TextureSlot, VERTEX_DRAW_ID,
-};
+use mln_gfx::shaders::bindings::{BufferBinding, MAX_ATTRIBUTES, PAINT_PARAMS_ID, TextureSlot};
 use mln_gfx::shaders::layer_ubo::{GlobalPaintParamsUBO, ProjectionUBO};
-use mln_gfx::shaders::program::{Attribute, BufferKind, PAINT_PARAMS, Program, Variants};
+use mln_gfx::shaders::program::{Attribute, BufferKind, Program, Variants};
 use mln_gfx::shaders::source::GlslSource;
 use naga::{AddressSpace, ArraySize, Binding, Interpolation, Module, ScalarKind, StorageAccess, TypeInner};
 
 use crate::front_end::parse;
 use crate::layout::{
     self, DRAWABLE_UNIFORM_COUNT, DRAWABLE_VERTEX_COUNT, DescriptorSetType, GLOBAL_UNIFORM_COUNT, IMAGE_SAMPLER_START,
-    IMAGE_TEXTURE_COUNT, LAYER_STORAGE_COUNT, LAYER_UNIFORM_COUNT, UBO_INDEX_PUSH_CONSTANT_SIZE,
-    drawable_uniform_binding, drawable_vertex_binding, global_uniform_binding, image_sampler_binding,
-    image_texture_binding, layer_storage_binding, layer_uniform_binding,
+    IMAGE_TEXTURE_COUNT, LAYER_STORAGE_COUNT, LAYER_UNIFORM_COUNT, UBO_INDEX_PUSH_CONSTANT_SIZE, buffer_binding,
+    image_sampler_binding, image_texture_binding,
 };
 use crate::variants::variants;
 use crate::{Stage, compose, prelude};
@@ -88,60 +83,6 @@ fn every_stage_validates() {
     assert!(failures.is_empty(), "{} of {} stages failed:\n{}", failures.len(), validated + failures.len(), {
         failures.join("\n\n")
     });
-}
-
-/// A buffer the renderer binds for a shader: the set it is in, with its id.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Buffer {
-    Global(BufferBinding),
-    LayerStorage(BufferBinding),
-    LayerUniform(BufferBinding),
-    DrawableUniform(BufferBinding),
-    /// A vertex buffer that the shader reads as a storage buffer.
-    DrawableVertex(BufferBinding),
-}
-
-impl Buffer {
-    /// The set, the binding in it, and whether it is a storage buffer.
-    fn slot(self) -> (DescriptorSetType, u32, bool) {
-        match self {
-            Buffer::Global(id) => (DescriptorSetType::Global, global_uniform_binding(id).unwrap(), false),
-            Buffer::LayerStorage(id) => (DescriptorSetType::Layer, layer_storage_binding(id).unwrap(), true),
-            Buffer::LayerUniform(id) => (DescriptorSetType::Layer, layer_uniform_binding(id).unwrap(), false),
-            Buffer::DrawableUniform(id) => {
-                (DescriptorSetType::DrawableUniform, drawable_uniform_binding(id).unwrap(), false)
-            }
-            Buffer::DrawableVertex(id) => {
-                (DescriptorSetType::DrawableUniform, drawable_vertex_binding(id).unwrap(), true)
-            }
-        }
-    }
-}
-
-/// The buffers of each shader, as its program declares them, with the size
-/// of what the renderer binds: a uniform block, or an element of a storage
-/// buffer (the union of the layer's blocks where it has several, a word of a
-/// vertex buffer).
-fn buffers(program: &Program) -> Vec<(Buffer, usize)> {
-    let paint_params = program.paint_params.map(|_| &PAINT_PARAMS);
-    let buffers = paint_params.into_iter().chain(program.projection_buffer()).chain(program.buffers);
-    buffers
-        .map(|buffer| {
-            let at = match buffer.kind {
-                BufferKind::Uniform(_) if buffer.id == PAINT_PARAMS.id => Buffer::Global(buffer.id),
-                BufferKind::Uniform(_) => Buffer::LayerUniform(buffer.id),
-                BufferKind::DrawUniform(_) => Buffer::DrawableUniform(buffer.id),
-                BufferKind::Storage { .. } => Buffer::LayerStorage(buffer.id),
-                BufferKind::Vertices(_) => Buffer::DrawableVertex(buffer.id),
-            };
-            let word = match buffer.kind {
-                BufferKind::Vertices(word) => word.size(),
-                _ => size_of::<u32>(),
-            };
-            let size = buffer.stride().or(buffer.block().map(|block| block.size)).unwrap_or(word);
-            (at, size)
-        })
-        .collect()
 }
 
 /// A resource a module declares in a descriptor set.
@@ -266,7 +207,7 @@ fn resources_are_in_the_descriptor_set_layouts() {
                     if let Err(message) = check_layout(set, binding, resource) {
                         fail(message);
                     }
-                    if set == 0 && global_uniform_binding(PAINT_PARAMS_ID.into()) != Some(binding) {
+                    if set == 0 && binding as usize != PAINT_PARAMS_ID.index() {
                         fail(format!("set 0 binding {binding}: not the paint parameters"));
                     }
                 }
@@ -360,16 +301,18 @@ fn buffers_are_the_renderers() {
 
     let mut failures = Vec::new();
     for (program, source) in programs() {
-        let expected: BTreeMap<(u32, u32), (Buffer, Resource)> = buffers(program)
-            .into_iter()
-            .map(|(buffer, size)| {
-                let (set, binding, storage) = buffer.slot();
-                let size = size as u32;
-                let resource = if storage { Resource::Storage(size) } else { Resource::Uniform(size) };
-                ((set.set_index(), binding), (buffer, resource))
-            })
-            .collect();
-        assert_eq!(expected.len(), buffers(program).len(), "{}: two buffers at a binding", program.name);
+        let mut expected = BTreeMap::new();
+        for buffer in program.all_buffers() {
+            let (set, binding) = buffer_binding(&buffer).unwrap();
+            assert_eq!(layout::resource(set.set_index(), binding), Some((set, layout::Resource::Buffer(buffer.id))));
+            let resource = match buffer.kind {
+                BufferKind::Uniform(block) | BufferKind::DrawUniform(block) => Resource::Uniform(block.size as u32),
+                BufferKind::Storage { stride, .. } => Resource::Storage(stride as u32),
+                BufferKind::Vertices(word) => Resource::Storage(word.size() as u32),
+            };
+            let previous = expected.insert((set.set_index(), binding), (buffer.name, resource));
+            assert!(previous.is_none(), "{}: two buffers at a binding", program.name);
+        }
 
         let mut declared = BTreeSet::new();
         for variant in variants(program, projection_variants(program), false) {
@@ -485,7 +428,7 @@ fn vertex_inputs_are_the_programs_attributes() {
         for variant in variants(program, projection_variants(program), true) {
             let unread = |attribute: &Attribute| match attribute.variants {
                 Variants::Standing => !variant.projection.stands(),
-                Variants::Defined(define) => !variant.defines.contains(&format!("#define {define}\n")),
+                Variants::Defined(define) => !variant.defines.lines().any(|line| line == format!("#define {define}")),
                 Variants::All | Variants::PerVertex => false,
             };
             let table: BTreeMap<u32, &Attribute> = program
@@ -511,21 +454,27 @@ fn vertex_inputs_are_the_programs_attributes() {
 }
 
 // A fill extrusion wall reads its next outline vertex from the buffer of its
-// outline vertex, a vertex further on: the two have the same formats.
+// outline vertex, a vertex further on: the two have the same formats. The
+// ground occlusion reads the next vertex's position alone.
 #[test]
 fn a_walls_next_outline_vertex_has_the_formats_of_its_outline_vertex() {
     let instanced: Vec<_> = programs()
         .filter(|(program, _)| program.name.starts_with("FillExtrusion") && !program.instance_attributes.is_empty())
         .collect();
-    assert_eq!(instanced.len(), 4);
+    assert_eq!(instanced.len(), 6);
     for (program, _) in instanced {
         let format = |name: &str| {
             let mut found = program.instance_attributes.iter().filter(|attr| attr.name == name);
-            let attr = found.next().unwrap_or_else(|| panic!("{}: no instance attribute {name}", program.name));
+            let attr = found.next()?;
             assert!(found.next().is_none());
-            attr.format
+            Some(attr.format)
         };
+        let ground = program.name.starts_with("FillExtrusionGroundOcclusion");
         for (name, next) in [("outline_pos", "next_outline_pos"), ("decimals_ed", "next_decimals_ed")] {
+            if ground && next == "next_decimals_ed" {
+                continue;
+            }
+            assert!(format(name).is_some(), "{}: no instance attribute {name}", program.name);
             assert_eq!(format(name), format(next), "{}", program.name);
         }
     }
@@ -556,123 +505,24 @@ fn stages_agree_on_what_passes_between_them() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-// The bindings the GLSL spells out as numbers are the ones the packed ids
-// have: `layerSSBOStartId`, `layerUBOStartId` and `drawableUBOStartId` with
-// the offsets the shader preludes add, and `samplerBindingStartId`.
-fn ids(range: std::ops::Range<usize>) -> impl Iterator<Item = BufferBinding> {
-    range.map(|id| BufferBinding::new(id).unwrap())
-}
-
 #[test]
-fn bindings_follow_from_the_packed_ids() {
-    use mln_builtins::layers::background::programs::BACKGROUND;
-    use mln_builtins::layers::circle::programs::CIRCLE;
-    use mln_builtins::layers::color_relief::programs::COLOR_RELIEF;
-    use mln_builtins::layers::fill::programs::{FILL, FILL_OUTLINE_PULLED, FILL_PATTERN};
-    use mln_builtins::layers::fill_extrusion::programs::{
-        FILL_EXTRUSION, FILL_EXTRUSION_PATTERN, FILL_EXTRUSION_PULLED,
-    };
-    use mln_builtins::layers::heatmap::programs::{HEATMAP, HEATMAP_TEXTURE};
-    use mln_builtins::layers::hillshade::programs::{HILLSHADE, HILLSHADE_PREPARE};
-    use mln_builtins::layers::line::programs::LINE;
-    use mln_builtins::layers::raster::programs::RASTER;
-    use mln_builtins::layers::symbol::programs::SYMBOL_SDF;
-    use mln_engine::shaders::programs::{ATMOSPHERE, SKY};
-
-    assert_eq!(global_uniform_binding(PAINT_PARAMS_ID.into()), Some(0));
-
-    // idDrawableReservedVertexOnlyUBO, idDrawableReservedFragmentOnlyUBO,
-    // idProjectionUBO and drawableReservedUBOCount, from layerSSBOStartId.
-    assert_eq!(layer_storage_binding(VERTEX_DRAW_ID.into()), Some(0));
-    assert_eq!(layer_storage_binding(FRAGMENT_DRAW_ID.into()), Some(1));
-    assert_eq!(layer_storage_binding(PROJECTION_ID.into()), Some(2));
-    assert_eq!(layer_storage_binding(FIRST_UNIFORM_ID.into()), Some(3));
-    for id in [
-        FILL_PATTERN.buffer_id("tilePropsVector"),
-        FILL_EXTRUSION_PATTERN.buffer_id("tilePropsVector"),
-        COLOR_RELIEF.buffer_id("tilePropsVector"),
-    ] {
-        assert_eq!(layer_storage_binding(id), Some(3));
+fn descriptor_slots_resolve_to_the_packed_ids() {
+    use DescriptorSetType::{DrawableUniform, Global, Layer};
+    // A layer storage buffer and a layer uniform can both have id 5.
+    for (set, ids) in
+        [(Global, &[0, 1][..]), (Layer, &[2, 3, 4, 5, 5, 6]), (DrawableUniform, &[2, 3, 4, 5, 6, 7, 8, 9])]
+    {
+        assert_eq!(set.buffer_shape().len(), ids.len());
+        for (binding, &id) in ids.iter().enumerate() {
+            assert_eq!(
+                layout::resource(set.set_index(), binding as u32),
+                Some((set, layout::Resource::Buffer(BufferBinding::new(id).unwrap())))
+            );
+        }
+        assert_eq!(layout::resource(set.set_index(), ids.len() as u32), None);
     }
-    assert_eq!(LAYER_STORAGE_COUNT, 4);
-
-    // layerUBOStartId.
-    for id in [
-        BACKGROUND.buffer_id("props"),
-        CIRCLE.buffer_id("props"),
-        HEATMAP.buffer_id("props"),
-        HEATMAP_TEXTURE.buffer_id("ubo"),
-        HILLSHADE.buffer_id("props"),
-        LINE.buffer_id("props"),
-        RASTER.buffer_id("props"),
-        SKY.buffer_id("sky"),
-        ATMOSPHERE.buffer_id("atmosphere"),
-    ] {
-        assert_eq!(layer_uniform_binding(id), Some(4));
-    }
-    // layerUBOStartId + 1: the layers with a storage buffer that both stages
-    // read.
-    for id in [
-        FILL.buffer_id("props"),
-        FILL_EXTRUSION.buffer_id("props"),
-        COLOR_RELIEF.buffer_id("props"),
-        SYMBOL_SDF.buffer_id("props"),
-    ] {
-        assert_eq!(layer_uniform_binding(id), Some(5));
-    }
-
-    // drawableUBOStartId and its offsets.
-    assert_eq!(drawable_uniform_binding(PROJECTION_ID.into()), Some(2));
-    assert_eq!(drawable_uniform_binding(HILLSHADE_PREPARE.buffer_id("drawable")), Some(0));
-    assert_eq!(drawable_uniform_binding(HILLSHADE_PREPARE.buffer_id("tileProps")), Some(3));
-    // The pulled shaders' vertex buffers, from drawableUBOStartId + 5.
-    assert_eq!(DRAWABLE_UNIFORM_COUNT, 5);
-    assert_eq!(drawable_vertex_binding(FILL_EXTRUSION_PULLED.buffer_id("wallVertices")), Some(5));
-    assert_eq!(drawable_vertex_binding(FILL_EXTRUSION_PULLED.buffer_id("featureRows")), Some(6));
-    assert_eq!(drawable_vertex_binding(FILL_OUTLINE_PULLED.buffer_id("outlineVertices")), Some(5));
-    assert_eq!(drawable_vertex_binding(FILL_OUTLINE_PULLED.buffer_id("outlineEnds")), Some(6));
-
-    // samplerBindingStartId.
-    assert_eq!(IMAGE_SAMPLER_START, 4);
-    assert_eq!(image_texture_binding(TextureSlot::default()), 0);
-    assert_eq!(image_sampler_binding(TextureSlot::default()), 4);
-
-    // Inverse (set, binding) -> Resource round-trip for every valid slot.
-    for id in ids(0..GLOBAL_UNIFORM_COUNT) {
-        let binding = global_uniform_binding(id).unwrap();
-        assert_eq!(
-            layout::resource(DescriptorSetType::Global.set_index(), binding),
-            Some((DescriptorSetType::Global, layout::Resource::Buffer(id)))
-        );
-    }
-    for id in ids(VERTEX_DRAW_ID.index()..VERTEX_DRAW_ID.index() + LAYER_STORAGE_COUNT) {
-        let binding = layer_storage_binding(id).unwrap();
-        assert_eq!(
-            layout::resource(DescriptorSetType::Layer.set_index(), binding),
-            Some((DescriptorSetType::Layer, layout::Resource::Buffer(id)))
-        );
-    }
-    for id in ids(FIRST_UNIFORM_ID.index()..BUFFER_IDS) {
-        let binding = layer_uniform_binding(id).unwrap();
-        assert_eq!(
-            layout::resource(DescriptorSetType::Layer.set_index(), binding),
-            Some((DescriptorSetType::Layer, layout::Resource::Buffer(id)))
-        );
-    }
-    for id in ids(VERTEX_DRAW_ID.index()..BUFFER_IDS) {
-        let binding = drawable_uniform_binding(id).unwrap();
-        assert_eq!(
-            layout::resource(DescriptorSetType::DrawableUniform.set_index(), binding),
-            Some((DescriptorSetType::DrawableUniform, layout::Resource::Buffer(id)))
-        );
-    }
-    for id in ids(FIRST_VERTICES_ID.index()..FIRST_VERTICES_ID.index() + DRAWABLE_VERTEX_COUNT) {
-        let binding = drawable_vertex_binding(id).unwrap();
-        assert_eq!(
-            layout::resource(DescriptorSetType::DrawableUniform.set_index(), binding),
-            Some((DescriptorSetType::DrawableUniform, layout::Resource::Buffer(id)))
-        );
-    }
+    assert!(Layer.buffer_shape().is_storage(3));
+    assert!(!Layer.buffer_shape().is_storage(4));
     for slot in TextureSlot::all() {
         assert_eq!(
             layout::resource(DescriptorSetType::DrawableImage.set_index(), image_texture_binding(slot)),
@@ -684,13 +534,12 @@ fn bindings_follow_from_the_packed_ids() {
         );
     }
     assert_eq!(layout::resource(4, 0), None);
-    assert_eq!(layout::resource(0, GLOBAL_UNIFORM_COUNT as u32), None);
     assert_eq!(layout::resource(3, (IMAGE_SAMPLER_START + IMAGE_TEXTURE_COUNT) as u32), None);
 }
 
 // No program has more attributes and textures than a shader can have. Only
-// the fill extrusion walls, the instanced fill outlines, and the curved
-// globe point grids have instance attributes.
+// the fill extrusion walls, the ground occlusion around them, the instanced
+// fill outlines, and the curved globe point grids have instance attributes.
 #[test]
 fn the_programs_fit_a_shader() {
     for (program, _) in programs() {
@@ -702,6 +551,8 @@ fn the_programs_fit_a_shader() {
                 | "CircleGridRowBufferShader"
                 | "HeatmapGridShader"
                 | "HeatmapGridRowBufferShader"
+                | "FillExtrusionGroundOcclusionShader"
+                | "FillExtrusionGroundOcclusionRowBufferShader"
                 | "FillExtrusionInstancedShader"
                 | "FillExtrusionInstancedRowBufferShader"
                 | "FillExtrusionPatternInstancedShader"
@@ -745,5 +596,6 @@ fn no_stage_flips_y() {
         assert!(!text.contains("gl_Position.y*=-1"), "{}", program.name);
         assert!(!text.contains("applySurfaceTransform"), "{}", program.name);
     }
-    assert!(!prelude::PRELUDE_VERTEX.contains("applySurfaceTransform"));
+    assert!(!prelude::VERTEX.contains("applySurfaceTransform"));
+    assert!(!mln_gfx::shaders::glsl::VERTEX.contains("applySurfaceTransform"));
 }

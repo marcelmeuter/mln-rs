@@ -1,39 +1,41 @@
 //! Render-test suite and runtime integration tests for
 //! `org.maplibre.particle-overlay` (`mln-rs-particles`).
 
-use std::sync::Arc;
 use std::time::Duration;
 
-use mln_engine::RegistryBuilder;
 use mln_engine::map::MapMode;
-use mln_runtime::{
-    AttachOptions, DemandMode, DemandOrigin, FrameDemand, FrameDisposition, Map, MapOptions, RenderSession,
-    RenderTarget, Runtime, RuntimeOptions,
-};
+use mln_engine::target::{DemandMode, FrameDisposition};
+use mln_engine::{Context, ContextOptions, Map, MapOptions, MapTarget, RegistryBuilder};
 use mln_style::bitmap::PremultipliedImage;
 use mln_style::image::StyleImage;
 use mln_style::size::Size;
 use mln_style::time::Instant;
-use parking_lot::{Condvar, Mutex};
+use rstest::rstest;
+
+fn run_render_tests(name: &str, tile_worker_codec: usize) {
+    let (built, tmp) = (env!("CARGO_MANIFEST_DIR"), env!("CARGO_TARGET_TMPDIR"));
+    assert!(
+        render_test::crate_tests_pass(built, tmp, name, tile_worker_codec, |builder| {
+            mln_particles::register(builder)?;
+            builder.add_projection_plugin(mln_projections::Epsg4326Plugin::new())
+        }),
+        "particles render tests failed (tile_worker_codec={tile_worker_codec})"
+    );
+}
 
 #[test]
 fn render_tests() {
-    let (built, tmp) = (env!("CARGO_MANIFEST_DIR"), env!("CARGO_TARGET_TMPDIR"));
-    for (name, tile_worker_codec) in [("particles_render_tests", 0), ("particles_render_tests_through_the_codec", 2)] {
-        assert!(
-            render_test::crate_tests_pass(built, tmp, name, tile_worker_codec, mln_particles::register),
-            "particles render tests failed (tile_worker_codec={tile_worker_codec})"
-        );
-    }
+    run_render_tests("particles_render_tests", 0);
+}
+
+#[test]
+fn render_tests_through_the_codec() {
+    run_render_tests("particles_render_tests_through_the_codec", 2);
 }
 
 struct OffscreenHarness {
-    _runtime: Runtime,
     map: Map,
-    session: RenderSession,
-    frame_wake: Arc<(Mutex<bool>, Condvar)>,
     start: Instant,
-    next_token: u64,
 }
 
 impl OffscreenHarness {
@@ -43,65 +45,39 @@ impl OffscreenHarness {
         mln_particles::register(&mut builder).unwrap();
         let registry = builder.build();
 
-        let runtime = Runtime::with_registry(&RuntimeOptions::default(), registry).unwrap();
-        let options = MapOptions {
-            map: mln_engine::map::MapOptions {
-                map_mode: MapMode::Continuous,
-                size,
-                pixel_ratio: 1.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let (map, created) = runtime.create_map(options).unwrap();
-        created.wait().unwrap();
-        mln_runtime::testing::hold_frame_clock(&map, start);
-        let frame_wake = Arc::new((Mutex::new(false), Condvar::new()));
-        let wake_signal = Arc::clone(&frame_wake);
-        let target = RenderTarget::Offscreen { size, device: Some(render_test::harness_device().unwrap()) };
-        let attach_options = AttachOptions {
-            frame_wake: Some(Arc::new(move || {
-                let (lock, cvar) = &*wake_signal;
-                *lock.lock() = true;
-                cvar.notify_all();
-            })),
-            ..Default::default()
-        };
-        let (session, attached) = map.attach(target, attach_options).unwrap();
-        attached.wait().unwrap();
-        map.set_style_json(style).unwrap().wait().unwrap();
+        let context = Context::with_registry(&ContextOptions::default(), registry).unwrap();
+        let options = MapOptions { map_mode: MapMode::Continuous, size, scale_factor: 1.0, ..Default::default() };
+        let mut map = context.create_map(options).unwrap();
+        map.hold_frame_clock(start);
+        let target = MapTarget::Offscreen { size, device: Some(render_test::harness_device().unwrap()) };
+        map.set_target(target).unwrap();
+        map.set_style_json(style).unwrap();
 
-        Self { _runtime: runtime, map, session, frame_wake, start, next_token: 1 }
+        Self { map, start }
     }
 
-    fn add_image(&self, image: StyleImage) {
-        self.map.set_style_image(image).unwrap().wait().unwrap();
+    fn add_image(&mut self, image: StyleImage) {
+        self.map.set_style_image(image).unwrap();
     }
 
-    fn set_layer_property(&self, layer_id: &str, name: &str, json: &str) {
-        self.map.set_style_layer_property(layer_id, name, json).unwrap().wait().unwrap();
+    fn add_layer(&mut self, json: &str) {
+        self.map.add_style_layer_json(json, None).unwrap();
+    }
+
+    fn remove_layer(&mut self, layer_id: &str) {
+        self.map.remove_style_layer(layer_id).unwrap();
+    }
+
+    fn set_layer_property(&mut self, layer_id: &str, name: &str, json: &str) {
+        self.map.set_style_layer_property(layer_id, name, json).unwrap();
     }
 
     fn render_at(&mut self, offset: Duration) -> PremultipliedImage {
-        let token = self.next_token;
-        self.next_token += 1;
-        mln_runtime::testing::hold_frame_clock(&self.map, self.start + offset);
-        self.map.request_repaint().unwrap().wait().unwrap();
-        self.session.demand_frame(FrameDemand::new(DemandMode::Force, token)).unwrap();
-        let (lock, cvar) = &*self.frame_wake;
-        loop {
-            let results = self.session.drain_frame_results().unwrap();
-            if let Some(frame) = results.into_iter().find(|r| r.origin == DemandOrigin::Host(token)) {
-                assert_eq!(frame.disposition, FrameDisposition::Rendered);
-                break;
-            }
-            let mut ready = lock.lock();
-            while !*ready {
-                cvar.wait(&mut ready);
-            }
-            *ready = false;
-        }
-        self.session.read_texture().unwrap().wait().unwrap()
+        self.map.hold_frame_clock(self.start + offset);
+        self.map.request_repaint().unwrap();
+        let frame = self.map.render(DemandMode::Force).unwrap();
+        assert_eq!(frame.disposition, FrameDisposition::Rendered);
+        self.map.read_pixels().unwrap()
     }
 }
 
@@ -250,6 +226,67 @@ fn host_frame_clock_drives_animation_and_particle_time_freezes_it() {
         "frozen particle overlay should render visible particles"
     );
     assert_eq!(frozen_t0.data, frozen_t1.data, "explicit particle-time >= 0 must freeze animation");
+}
+
+#[test]
+fn a_layer_added_later_animates_on_the_clock_earlier_layers_started() {
+    let size = Size::new(128, 128);
+    let t0 = Instant::now();
+    let layer = |id: &str| {
+        format!(
+            r##"{{"id": "{id}", "type": "org.maplibre.particle-overlay", "paint": {{
+              "particle-density": 14, "particle-color": "#ffffff", "particle-size": 10, "particle-speed": 150
+            }}}}"##
+        )
+    };
+
+    // The first live layer starts the clock at `t0`.
+    let mut harness = OffscreenHarness::new(size, &animation_style(None), t0);
+    harness.render_at(Duration::ZERO);
+
+    // A layer added two seconds later is two seconds into the same simulation,
+    // not at its start.
+    harness.remove_layer("particles");
+    harness.add_layer(&layer("later"));
+    let live = harness.render_at(Duration::from_secs(2));
+    harness.set_layer_property("later", "particle-time", "2");
+    let frozen_at_two = harness.render_at(Duration::from_secs(2));
+    harness.set_layer_property("later", "particle-time", "0");
+    let frozen_at_zero = harness.render_at(Duration::from_secs(2));
+
+    assert_ne!(frozen_at_two.data, frozen_at_zero.data, "the overlay must move between 0 s and 2 s");
+    assert_eq!(live.data, frozen_at_two.data, "a layer added at 2 s must draw as the simulation does at 2 s");
+}
+
+/// A change to the motion starts from where the particles are. Its transition
+/// starts at the old motion, so the next frame draws the particles one frame on
+/// at that motion, exactly as a layer that kept it does, rather than swept
+/// through all the time elapsed at a new one.
+#[rstest]
+#[case::speed("particle-speed", "15")]
+#[case::direction("particle-direction", "180")]
+#[case::elevation("particle-elevation", "60")]
+#[case::spread("particle-spread", "120")]
+fn a_motion_transition_starts_from_where_particles_are(#[case] property: &str, #[case] value: &str) {
+    let size = Size::new(128, 128);
+    let t0 = Instant::now();
+    let frame = Duration::from_millis(16);
+    let render = |change: Option<(&str, &str)>| {
+        let mut harness = OffscreenHarness::new(size, &animation_style(None), t0);
+        // Tilted, so that the direction changes the motion.
+        harness.set_layer_property("particles", "particle-elevation", "-45");
+        harness.render_at(Duration::ZERO);
+        harness.render_at(Duration::from_secs(600));
+        if let Some((property, value)) = change {
+            harness.set_layer_property("particles", property, value);
+        }
+        harness.render_at(Duration::from_secs(600) + frame);
+        harness.render_at(Duration::from_secs(600) + 2 * frame)
+    };
+
+    let kept = render(None);
+    let changed = render(Some((property, value)));
+    assert_eq!(changed.data, kept.data, "the first frame of a {property} transition must not sweep the particles");
 }
 
 fn blend_style(blend_mode: &str) -> String {

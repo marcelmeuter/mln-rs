@@ -66,23 +66,24 @@ pub(crate) fn clip_lines(lines: &GeometryCollection, x1: i16, y1: i16, x2: i16, 
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
     use crate::layers::test_support::collection;
 
-    #[test]
-    fn lines_are_clipped_to_the_box_and_joined_where_they_stay_in_it() {
-        for (lines, expected) in [
-            // Crossing the box, outside it, and entering through its left.
-            (
-                collection(&[&[(-10, 5), (20, 5)], &[(-10, -10), (-5, -5)], &[(-5, 0), (5, 10)]]),
-                collection(&[&[(0, 5), (10, 5)], &[(0, 5), (5, 10)]]),
-            ),
-            (
-                collection(&[&[(1, 1), (2, 2), (3, 3), (20, 3), (20, 4), (4, 4)]]),
-                collection(&[&[(1, 1), (2, 2), (3, 3), (10, 3)], &[(10, 4), (4, 4)]]),
-            ),
-        ] {
-            assert_eq!(clip_lines(&lines, 0, 0, 10, 10), expected);
-        }
+    #[rstest]
+    #[case::crossing_outside_and_entering_from_the_left(
+        collection(&[&[(-10, 5), (20, 5)], &[(-10, -10), (-5, -5)], &[(-5, 0), (5, 10)]]),
+        collection(&[&[(0, 5), (10, 5)], &[(0, 5), (5, 10)]]),
+    )]
+    #[case::leaving_and_coming_back(
+        collection(&[&[(1, 1), (2, 2), (3, 3), (20, 3), (20, 4), (4, 4)]]),
+        collection(&[&[(1, 1), (2, 2), (3, 3), (10, 3)], &[(10, 4), (4, 4)]]),
+    )]
+    fn lines_are_clipped_to_the_box_and_joined_where_they_stay_in_it(
+        #[case] lines: GeometryCollection,
+        #[case] expected: GeometryCollection,
+    ) {
+        assert_eq!(clip_lines(&lines, 0, 0, 10, 10), expected);
     }
 }

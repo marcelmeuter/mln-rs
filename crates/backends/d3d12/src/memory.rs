@@ -2,6 +2,12 @@
 //! large buffers are placed in, and slabs of small buffers in placed buffers
 //! of their own, as a placed buffer takes 64 KiB at least.
 //!
+//! Upload memory is committed in D3D12's upload heap instead, whose CPU page
+//! property the adapter picks. gpu-allocator's upload heaps are
+//! write-combined on every adapter, but on a cache-coherent UMA adapter,
+//! WARP above all, shaders read uniform and storage buffers through the
+//! CPU, and write-combined memory makes each of those reads miss its caches.
+//!
 //! The `Gpu` gives memory back through [`Memory::free_buffer`] and
 //! [`Memory::free_texture`] once the GPU's work with it has finished.
 
@@ -12,11 +18,12 @@ use gpu_allocator::d3d12::{
 use gpu_allocator::{AllocationSizes, AllocatorDebugSettings, MemoryLocation};
 use mln_gfx::gpu::GpuError;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_RANGE, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_NONE,
-    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ,
-    D3D12_RESOURCE_STATES, D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device,
-    ID3D12Resource,
+    D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_HEAP_FLAG_NONE,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_UPLOAD, D3D12_MEMORY_POOL_UNKNOWN, D3D12_RANGE, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATES, D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT,
+    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
@@ -24,6 +31,15 @@ use crate::log_target;
 
 /// The range of a mapping that the CPU reads none of.
 pub(crate) static NO_RANGE: D3D12_RANGE = D3D12_RANGE { Begin: 0, End: 0 };
+
+/// D3D12's upload heap, whose CPU page property the adapter picks.
+static UPLOAD_HEAP: D3D12_HEAP_PROPERTIES = D3D12_HEAP_PROPERTIES {
+    Type: D3D12_HEAP_TYPE_UPLOAD,
+    CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+    MemoryPoolPreference: D3D12_MEMORY_POOL_UNKNOWN,
+    CreationNodeMask: 0,
+    VisibleNodeMask: 0,
+};
 
 /// The slab sizes: 256 bytes, the alignment of a constant buffer, doubling
 /// up to 32 KiB. A larger buffer is placed on its own.
@@ -113,7 +129,19 @@ impl BufferMemory {
     /// No GPU work that runs during the call reads those bytes, and nothing
     /// else writes them.
     pub(crate) unsafe fn write(&self, at: usize, data: &[u8]) {
-        assert!(!self.mapped.is_null() && at + data.len() <= self.size as usize, "a write past upload memory");
+        let in_bounds =
+            !self.mapped.is_null() && at.checked_add(data.len()).is_some_and(|end| end <= self.size as usize);
+        debug_assert!(in_bounds, "a write past upload memory");
+        if !in_bounds {
+            tracing::error!(
+                target: log_target::RENDER,
+                at,
+                len = data.len(),
+                size = self.size,
+                "upload memory write out of bounds"
+            );
+            return;
+        }
         // SAFETY: the bytes are inside the mapping, which lives as long as
         // the memory, and the caller keeps them from the GPU.
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.mapped.add(at), data.len()) };
@@ -169,7 +197,8 @@ impl Memory {
         Ok(Memory { allocator, slabs: Default::default() })
     }
 
-    /// A resource of `desc` placed in a heap of `location`, in `state`.
+    /// A resource of `desc` in `state`, placed in a heap of `location`, or
+    /// committed in D3D12's upload heap for upload memory.
     fn place(
         &mut self,
         name: &str,
@@ -177,6 +206,7 @@ impl Memory {
         desc: &D3D12_RESOURCE_DESC,
         state: D3D12_RESOURCE_STATES,
     ) -> Result<Resource, GpuError> {
+        let upload = ResourceType::Committed { heap_properties: &UPLOAD_HEAP, heap_flags: D3D12_HEAP_FLAG_NONE };
         self.allocator
             .create_resource(&ResourceCreateDesc {
                 name,
@@ -186,7 +216,7 @@ impl Memory {
                 castable_formats: &[],
                 clear_value: None,
                 initial_state_or_layout: ResourceStateOrBarrierLayout::ResourceState(state),
-                resource_type: &ResourceType::Placed,
+                resource_type: if location == MemoryLocation::CpuToGpu { &upload } else { &ResourceType::Placed },
             })
             .map_err(allocation_error(name))
     }

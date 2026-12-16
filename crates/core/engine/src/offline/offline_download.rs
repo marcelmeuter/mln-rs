@@ -12,10 +12,11 @@
 use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use geo_types::Geometry;
 use mln_style::Parser;
-use mln_style::collections::VecMap;
+use mln_style::collections::{VecMap, VecSet};
 use mln_style::crs::{WorldBox, WorldMapping};
 use mln_style::feature::Feature;
 use mln_style::hash::{HashMap, HashSet};
@@ -28,10 +29,12 @@ use mln_style::tile_id::CanonicalTileID;
 use mln_style::tileset::{Tileset, VectorEncoding};
 
 use crate::layer::layer_resource::reads_local_files;
+use crate::offline::scan_cover::cover_world_geometry;
 use crate::registry::Registry;
 use crate::source::OfflineResources;
 use crate::storage::chrono::now;
 use crate::storage::constants::DEFAULT_MAXIMUM_CONCURRENT_REQUESTS;
+use crate::storage::database_file_source::DatabaseQueue;
 use crate::storage::offline::{
     OfflineRegionDefinition, OfflineRegionDownloadState, OfflineRegionObserver, OfflineRegionStatus,
 };
@@ -44,7 +47,7 @@ use crate::text::glyph::{
     glyph_range,
 };
 use crate::tile::tile_range::TileRange;
-use crate::tile_store::tile_cover::{TileCover, covering_zoom_level, tile_count_bounds, tile_count_geometry};
+use crate::tile_store::tile_cover::covering_zoom_level;
 
 const RESOURCES_BATCH_SIZE: usize = 64;
 const MARK_BATCH_SIZE: usize = 200;
@@ -57,12 +60,14 @@ fn covering_zoom_range(
     tile_size: u16,
     zoom_range: Range<u8>,
 ) -> Range<u8> {
-    let min_z = covering_zoom_level(definition.min_zoom(), round_zoom, tile_size).max(i32::from(zoom_range.min));
-    let max_z = covering_zoom_level(definition.max_zoom(), round_zoom, tile_size).min(i32::from(zoom_range.max));
-
-    debug_assert!((0..i32::from(u8::MAX)).contains(&min_z));
-    debug_assert!((0..i32::from(u8::MAX)).contains(&max_z));
-    Range::new(min_z as u8, max_z as u8)
+    // Tiles larger than 512 px cover a view at zoom 0 from a zoom below 0,
+    // where the map shows zoom 0's tiles.
+    let covering = |zoom| covering_zoom_level(zoom, round_zoom, tile_size).clamp(0, i32::from(u8::MAX)) as u8;
+    // Past the source's last zoom, the map shows that zoom's tiles; below
+    // its first, none.
+    let min_z = covering(definition.min_zoom()).max(zoom_range.min).min(zoom_range.max);
+    let max_z = covering(definition.max_zoom()).min(zoom_range.max);
+    Range::new(min_z, max_z)
 }
 
 /// Where a region lies in the world square of a registered projection.
@@ -79,12 +84,8 @@ enum InWorldShape {
 }
 
 impl InWorld {
-    /// Where the region lies in the world square of `world`, for registered
-    /// projections; `None` on Mercator, which covers it in lng/lat.
-    fn new(definition: &OfflineRegionDefinition, world: &WorldMapping) -> Option<Self> {
-        if world.is_mercator() {
-            return None;
-        }
+    /// Where the region lies in the world square of `world`.
+    fn new(definition: &OfflineRegionDefinition, world: &WorldMapping) -> Self {
         let shape = match definition {
             OfflineRegionDefinition::TilePyramid(reg) => InWorldShape::Box(world.lng_lat_box_to_world_box(&reg.bounds)),
             OfflineRegionDefinition::Geometry(reg) => {
@@ -92,7 +93,7 @@ impl InWorld {
                 InWorldShape::Geometry(features.into_iter().next().and_then(|feature| feature.geometry))
             }
         };
-        Some(Self { world: world.clone(), shape })
+        Self { world: world.clone(), shape }
     }
 
     /// Calls `f` with each tile of the square that the region covers at
@@ -103,7 +104,7 @@ impl InWorld {
                 TileRange::from_world_box_for(&self.world, world_box, z, z).for_each_at_zoom(z, f);
             }
             InWorldShape::Geometry(Some(geometry)) => {
-                TileCover::cover_world_geometry(geometry, &self.world, z, f);
+                cover_world_geometry(geometry, &self.world, z, f);
             }
             InWorldShape::Geometry(None) => {}
         }
@@ -135,21 +136,7 @@ fn tile_cover(
     let in_world = InWorld::new(definition, world);
 
     for z in clamped_zoom_range.min..=clamped_zoom_range.max {
-        if let Some(in_world) = &in_world {
-            in_world.cover(z, &mut f);
-            continue;
-        }
-        let cover = match definition {
-            OfflineRegionDefinition::TilePyramid(reg) => Some(TileCover::new_from_bounds(&reg.bounds, z)),
-            OfflineRegionDefinition::Geometry(reg) => TileCover::new_from_geometry(&reg.geometry, z).ok(),
-        };
-        if let Some(mut cover) = cover {
-            while cover.has_next() {
-                if let Some(tile) = cover.next() {
-                    f(tile.canonical);
-                }
-            }
-        }
+        in_world.cover(z, &mut f);
     }
 }
 
@@ -167,39 +154,27 @@ fn tile_count(
 
     let mut result: u64 = 0;
     for z in clamped_zoom_range.min..=clamped_zoom_range.max {
-        let count = match (&in_world, definition) {
-            (Some(in_world), _) => in_world.count(z),
-            (None, OfflineRegionDefinition::TilePyramid(reg)) => tile_count_bounds(&reg.bounds, z),
-            (None, OfflineRegionDefinition::Geometry(reg)) => tile_count_geometry(&reg.geometry, z).unwrap_or(0),
-        };
-        result = result.saturating_add(count);
+        result = result.saturating_add(in_world.count(z));
     }
 
     result
 }
 
-/// A task for the thread that owns a database and its downloads.
-pub(crate) type DownloadTask = Box<dyn FnOnce(&mut OfflineDatabase, &mut Downloads) + Send>;
-
-/// Hands a task to the thread that owns the database and its downloads,
-/// which runs it after what it runs now. Any thread may call it.
-pub(crate) type Post = Arc<dyn Fn(DownloadTask) + Send + Sync>;
-
 /// The downloads of a database's offline regions, by region id, on the
 /// thread that owns the database.
-pub struct Downloads {
+pub(crate) struct Downloads {
     downloads: HashMap<i64, OfflineDownload>,
     network: Option<Arc<dyn FileSource>>,
-    post: Post,
+    queue: DatabaseQueue,
     registry: Arc<Registry>,
 }
 
 impl Downloads {
-    /// Downloads that load through `network`, come back through `post`, and
+    /// Downloads that load through `network`, come back through `queue`, and
     /// read their styles against `registry`.
     #[must_use]
-    pub fn new(network: Option<Arc<dyn FileSource>>, post: Post, registry: Arc<Registry>) -> Self {
-        Downloads { downloads: HashMap::default(), network, post, registry }
+    pub(crate) fn new(network: Option<Arc<dyn FileSource>>, queue: DatabaseQueue, registry: Arc<Registry>) -> Self {
+        Downloads { downloads: HashMap::default(), network, queue, registry }
     }
 
     /// The download of the region `region_id`, made at its first use. Fails
@@ -220,7 +195,7 @@ impl Downloads {
                     region_id,
                     definition,
                     Arc::clone(network),
-                    Arc::clone(&self.post),
+                    self.queue.clone(),
                     Arc::clone(&self.registry),
                 );
                 Ok(entry.insert(download))
@@ -229,7 +204,8 @@ impl Downloads {
     }
 
     /// Adds a download that was made apart, in place of the region's.
-    pub fn insert(&mut self, download: OfflineDownload) {
+    #[cfg(test)]
+    pub(crate) fn insert(&mut self, download: OfflineDownload) {
         self.downloads.insert(download.id, download);
     }
 
@@ -237,6 +213,11 @@ impl Downloads {
     #[cfg(test)]
     pub(crate) fn get_mut(&mut self, region_id: i64) -> Option<&mut OfflineDownload> {
         self.downloads.get_mut(&region_id)
+    }
+
+    /// Stops all downloads and drops their observers.
+    pub(crate) fn clear(&mut self) {
+        self.downloads.clear();
     }
 
     /// Stops and forgets the download of `region_id`.
@@ -299,11 +280,11 @@ struct QueuedTileset {
 }
 
 /// The download of an offline region's resources into the database.
-pub struct OfflineDownload {
+pub(crate) struct OfflineDownload {
     id: i64,
     definition: OfflineRegionDefinition,
     network: Arc<dyn FileSource>,
-    post: Post,
+    queue: DatabaseQueue,
     registry: Arc<Registry>,
     /// How lng/lat maps to the tiles of the region's style, once it's read.
     world: WorldMapping,
@@ -313,7 +294,6 @@ pub struct OfflineDownload {
     observer: Box<dyn OfflineRegionObserver>,
     /// The resources it waits for, by request id.
     requests: VecMap<u64, Pending>,
-    next_request_id: u64,
     required_source_urls: HashSet<String>,
     /// The resources other than tiles left to load, the next one last. They
     /// load before the tiles.
@@ -327,27 +307,26 @@ pub struct OfflineDownload {
 
 impl OfflineDownload {
     /// The download of the region `id`, which loads through `network`, comes
-    /// back through `post`, and reads the region's style against `registry`.
+    /// back through `queue`, and reads the region's style against `registry`.
     #[must_use]
-    pub fn new(
+    pub(crate) fn new(
         id: i64,
         definition: OfflineRegionDefinition,
         network: Arc<dyn FileSource>,
-        post: Post,
+        queue: DatabaseQueue,
         registry: Arc<Registry>,
     ) -> Self {
         OfflineDownload {
             id,
             definition,
             network,
-            post,
+            queue,
             registry,
             world: WorldMapping::default(),
             maximum_concurrent_requests: DEFAULT_MAXIMUM_CONCURRENT_REQUESTS,
             status: OfflineRegionStatus::default(),
             observer: Box::new(NullObserver),
             requests: VecMap::new(),
-            next_request_id: 0,
             required_source_urls: HashSet::default(),
             resources_remaining: Vec::new(),
             tiles_remaining: VecDeque::new(),
@@ -364,7 +343,7 @@ impl OfflineDownload {
 
     /// Sets the download's observer, or the default one that ignores
     /// everything.
-    pub fn set_observer(&mut self, observer: Option<Box<dyn OfflineRegionObserver>>) {
+    pub(crate) fn set_observer(&mut self, observer: Option<Box<dyn OfflineRegionObserver>>) {
         self.observer = observer.unwrap_or_else(|| Box::new(NullObserver));
     }
 
@@ -372,14 +351,15 @@ impl OfflineDownload {
         self.observer.status_changed(self.status);
     }
 
-    fn next_request(&mut self) -> u64 {
-        let id = self.next_request_id;
-        self.next_request_id += 1;
-        id
+    // A response can already be queued when a reset cancels its request.
+    // The new database can reuse region ids, so request ids must outlive a download.
+    fn next_request() -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        NEXT.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Starts or stops the download.
-    pub fn set_state(&mut self, state: OfflineRegionDownloadState) {
+    pub(crate) fn set_state(&mut self, state: OfflineRegionDownloadState) {
         if self.status.download_state == state {
             return;
         }
@@ -411,7 +391,7 @@ impl OfflineDownload {
         let mut parser = Parser::new(self.registry.style());
         // A download reports a style it can't read, and the count stays
         // imprecise.
-        let Some(style_data) = style_response.and_then(|response| response.data) else {
+        let Some(style_data) = style_response.and_then(|response| response.data().cloned()) else {
             return result;
         };
         if parser.parse(&String::from_utf8_lossy(&style_data)).is_err() {
@@ -423,7 +403,7 @@ impl OfflineDownload {
 
         for source in &parser.sources {
             let record = source.clone();
-            let Some(source_type) = self.registry.source_type(record.info().name) else { continue };
+            let Some(source_type) = self.registry.source_type(record.info().name()) else { continue };
             let (tileset, tile_size, round_zoom) = match source_type.offline(&record) {
                 OfflineResources::None => continue,
                 OfflineResources::Source { .. } | OfflineResources::Image { .. } => {
@@ -436,8 +416,9 @@ impl OfflineDownload {
                     result.required_resource_count = result.required_resource_count.saturating_add(1);
                     let source_response = db.get(&Resource::source(&url));
                     let tileset = source_response
-                        .and_then(|response| response.data)
-                        .and_then(|data| source_type.offline_tileset(&record, &data).ok());
+                        .as_ref()
+                        .and_then(Response::data)
+                        .and_then(|data| source_type.offline_tileset(&record, data).ok());
                     // As a download does, count no tiles for a TileJSON that
                     // is missing, can't be read, or has no tile URLs, and
                     // leave the count imprecise.
@@ -455,15 +436,16 @@ impl OfflineDownload {
         }
 
         if !parser.glyph_url.is_empty() {
-            let ttf_count = parser.font_faces.as_ref().map_or(0, |faces| faces.len() as u64); // custom faces
             let per_font_stack = if self.definition.include_ideographs() {
-                u64::from(GLYPH_RANGES_PER_FONT_STACK) + ttf_count
+                u64::from(GLYPH_RANGES_PER_FONT_STACK)
             } else {
-                u64::from(NON_IDEOGRAPH_GLYPH_RANGES_PER_FONT_STACK) + ttf_count
+                u64::from(NON_IDEOGRAPH_GLYPH_RANGES_PER_FONT_STACK)
             };
             result.required_resource_count =
                 result.required_resource_count.saturating_add(parser.font_stacks().len() as u64 * per_font_stack);
         }
+
+        result.required_resource_count = result.required_resource_count.saturating_add(font_urls(&parser).len() as u64);
 
         if !parser.sprites.is_empty() {
             result.required_resource_count =
@@ -494,16 +476,16 @@ impl OfflineDownload {
             Then::Nothing => Ok(()),
             Then::Style => self.on_style_response(response),
             Then::Source { url, source, tile_size, round_zoom } => {
-                let Some(data) = &response.data else {
+                let Some(data) = response.data() else {
                     return Err("the TileJSON has no content".to_owned());
                 };
-                let source_type = self.registry.source_type(source.info().name);
+                let source_type = self.registry.source_type(source.info().name());
                 let source_type = source_type.ok_or_else(|| "a source of a type the registry lacks".to_owned())?;
                 let tileset = source_type.offline_tileset(source, data)?;
                 if tileset.tiles.is_empty() {
                     return Err("the TileJSON has no tile URLs".to_owned());
                 }
-                self.queue_tiles(source.info(), *tile_size, *round_zoom, &tileset);
+                self.queue_tiles(&source.info(), *tile_size, *round_zoom, &tileset);
                 if self.required_source_urls.remove(url) && self.required_source_urls.is_empty() {
                     self.status.required_resource_count_is_precise = true;
                 }
@@ -514,7 +496,7 @@ impl OfflineDownload {
 
     /// Queues the resources that the style lists.
     fn on_style_response(&mut self, style_response: &Response) -> Result<(), String> {
-        let Some(style_data) = &style_response.data else {
+        let Some(style_data) = style_response.data() else {
             return Err("the style has no content".to_owned());
         };
         let mut parser = Parser::new(self.registry.style());
@@ -524,11 +506,11 @@ impl OfflineDownload {
 
         for source in &parser.sources {
             let record = source.clone();
-            let Some(source_type) = self.registry.source_type(record.info().name) else { continue };
+            let Some(source_type) = self.registry.source_type(record.info().name()) else { continue };
             match source_type.offline(&record) {
                 OfflineResources::None => {}
                 OfflineResources::Tiles { tileset, tile_size, round_zoom } => {
-                    self.queue_tiles(record.info(), tile_size, round_zoom, &tileset);
+                    self.queue_tiles(&record.info(), tile_size, round_zoom, &tileset);
                 }
                 OfflineResources::TileJson { url, tile_size, round_zoom } => {
                     self.status.required_resource_count_is_precise = false;
@@ -564,13 +546,11 @@ impl OfflineDownload {
                             (range.first, range.second),
                         ));
                     }
-                    if let Some(faces) = &parser.font_faces {
-                        for face in faces.iter() {
-                            self.queue_resource(Resource::font_face(&face.url));
-                        }
-                    }
                 }
             }
+        }
+        for url in font_urls(&parser) {
+            self.queue_resource(Resource::font_face(url));
         }
 
         if !parser.sprites.is_empty() {
@@ -680,9 +660,9 @@ impl OfflineDownload {
         let mut resource = Resource::tile(
             &tileset.url_template,
             self.definition.pixel_ratio(),
-            tile.x as i32,
-            tile.y as i32,
-            tile.z as i8,
+            tile.x,
+            tile.y,
+            tile.z,
             tileset.addressing,
             tileset.format,
             LoadingMethod::All,
@@ -698,7 +678,7 @@ impl OfflineDownload {
     /// Queues the tiles of `tileset`, of a source of type `source`, that cover
     /// the region, at the zoom level nearest each of its zooms if
     /// `round_zoom`.
-    fn queue_tiles(&mut self, source: SourceTypeInfo, tile_size: u16, round_zoom: bool, tileset: &Tileset) {
+    fn queue_tiles(&mut self, source: &SourceTypeInfo, tile_size: u16, round_zoom: bool, tileset: &Tileset) {
         // A source without tile URLs has no tiles to download.
         let Some(url_template) = tileset.tiles.first() else {
             return;
@@ -739,10 +719,14 @@ impl OfflineDownload {
         debug_assert_eq!(resource.priority, Priority::Low);
         debug_assert_eq!(resource.usage, Usage::Offline);
 
-        let request = self.next_request();
+        let request = Self::next_request();
         self.requests.insert(request, Pending::Queued { resource, then });
         let region = self.id;
-        (self.post)(Box::new(move |db, downloads| downloads.on_ensure(db, region, request)));
+        self.queue.post(move |worker| {
+            if let Some(downloads) = &mut worker.downloads {
+                downloads.on_ensure(&mut worker.db, region, request);
+            }
+        });
     }
 
     /// The queued check of `ensure_resource`.
@@ -780,13 +764,17 @@ impl OfflineDownload {
         let mut online_resource = resource.clone();
         if let Some((stored, _)) = &stale {
             // Lets the server answer 304 Not Modified.
-            online_resource.set_prior(stored);
+            online_resource.prior = Some(crate::storage::Prior::from_response(stored));
         }
 
-        let request = self.next_request();
-        let (region, post) = (self.id, Arc::clone(&self.post));
+        let request = Self::next_request();
+        let (region, queue) = (self.id, self.queue.clone());
         let (handle, responder) = Request::new(move |response: Response| {
-            post(Box::new(move |db, downloads| downloads.on_response(db, region, request, response)));
+            queue.post(move |worker| {
+                if let Some(downloads) = &mut worker.downloads {
+                    downloads.on_response(&mut worker.db, region, request, response);
+                }
+            });
         });
         self.requests.insert(request, Pending::Loading { _request: handle, resource, then, stale });
         self.network.load(&online_resource, responder);
@@ -799,10 +787,12 @@ impl OfflineDownload {
         };
         let (resource, then, stale) = (resource.clone(), then.clone(), stale.clone());
 
-        if let Some(error) = &online_response.error {
-            self.observer.response_error((**error).clone());
-            // Another error keeps the request, which retries.
-            if error.reason == Reason::NotFound {
+        if let Some(error) = online_response.error_ref() {
+            self.observer.response_error(error.clone());
+            // An error that the network retries keeps the request, which
+            // gets the retry's response. Any other is this resource's last
+            // answer.
+            if !error.reason.retries() {
                 self.requests.remove(&request);
                 if let Some(stale) = &stale
                     && then.reads()
@@ -811,9 +801,19 @@ impl OfflineDownload {
                     return;
                 }
 
-                // On error 404, we skip this request and go further.
-                assert!(self.status.required_resource_count > 0);
-                self.status.required_resource_count -= 1;
+                // Skip the resource, so that the region completes without it.
+                if self.status.required_resource_count == 0 {
+                    tracing::warn!(
+                        target: crate::log_target::DATABASE,
+                        url = %resource.url,
+                        "offline required resource count underflow on a failed resource"
+                    );
+                } else {
+                    self.status.required_resource_count -= 1;
+                    if resource.kind == Kind::Tile {
+                        self.status.required_tile_count = self.status.required_tile_count.saturating_sub(1);
+                    }
+                }
                 if resource.kind == Kind::Source
                     && self.required_source_urls.remove(&resource.url)
                     && self.required_source_urls.is_empty()
@@ -831,13 +831,13 @@ impl OfflineDownload {
         if then.reads() {
             // A 304 response has no data, so pass on the stored copy.
             let parsed = match &stale {
-                Some((stored, _)) if online_response.not_modified => self.read(&then, stored),
+                Some((stored, _)) if online_response.is_not_modified() => self.read(&then, stored),
                 _ => self.read(&then, &online_response),
             };
             if let Err(error) = &parsed {
                 self.report_unparsable(&resource, error);
             }
-            if let (Err(_), Some(stale), false) = (&parsed, &stale, online_response.not_modified) {
+            if let (Err(_), Some(stale), false) = (&parsed, &stale, online_response.is_not_modified()) {
                 self.continue_from_stored_copy(db, &resource, &then, stale);
                 return;
             }
@@ -891,6 +891,17 @@ impl OfflineDownload {
     }
 }
 
+/// A font file can serve several faces and any number of glyph ranges.
+fn font_urls(parser: &Parser) -> VecSet<&str> {
+    parser
+        .font_faces
+        .iter()
+        .flat_map(|faces| faces.iter())
+        .map(|face| face.url.as_str())
+        .filter(|url| downloads(url))
+        .collect()
+}
+
 /// Whether a download fetches `url`: local files and inline `data:` URIs have
 /// nothing to download.
 fn downloads(url: &str) -> bool {
@@ -929,7 +940,7 @@ mod in_world_tests {
     }
 
     fn cover_of(def: &OfflineRegionDefinition, world: &WorldMapping, z: u8) -> Vec<CanonicalTileID> {
-        let in_world = InWorld::new(def, world).unwrap();
+        let in_world = InWorld::new(def, world);
         let mut tiles = Vec::new();
         in_world.cover(z, &mut |id| tiles.push(id));
         tiles.sort();

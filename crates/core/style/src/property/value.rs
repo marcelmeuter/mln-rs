@@ -6,7 +6,7 @@ use crate::conversion::to_value::{ValueFactory, make_style_property};
 use crate::conversion::{Converter, Convertible, Error};
 use crate::expression::{Dependency, Functions, Type, ValueConverter, global_state_refs_intersect};
 use crate::layer::PropertyScope;
-use crate::property::convert::{check_camera, check_elevation, check_tile, convert_property_value};
+use crate::property::convert::{ParseOptions, check_camera, check_elevation, check_tile, convert_property_value};
 use crate::property::evaluated::{Evaluated, Evaluation};
 use crate::property::evaluation::PropertyEvaluationParameters;
 use crate::property::expression::PropertyExpression;
@@ -154,9 +154,7 @@ where
 
     fn convert(value: &Convertible<'_>, info: &PropertyInfo, functions: &Arc<Functions>) -> Result<Self, Error> {
         let mut error = Error::default();
-        let value =
-            convert_property_value::<T>(value, &mut error, info.data_driven, info.tokens, info.interpolated, functions)
-                .ok_or(error)?;
+        let value = convert_property_value::<T>(value, &mut error, ParseOptions::from(info), functions).ok_or(error)?;
         let deps = value.dependencies();
         check_elevation(deps, info.elevation)?;
         let defers_to_tile =

@@ -39,16 +39,18 @@ impl GeometryCollection {
     #[must_use]
     pub fn triangles(&self) -> &[u32] {
         match &self.triangles {
-            Some((owner, range)) => &owner[range.clone()],
+            Some((owner, range)) => owner.get(range.clone()).unwrap_or(&[]),
             None => &[],
         }
     }
 
-    /// Sets the triangles to `owner[range]`. Panics if `range` is out of
-    /// bounds.
+    /// Sets the triangles to `owner[range]`, ignoring out-of-bounds ranges.
     pub fn set_triangles(&mut self, owner: Arc<[u32]>, range: Range<usize>) {
-        assert!(range.start <= range.end && range.end <= owner.len());
-        self.triangles = Some((owner, range));
+        if range.start <= range.end && range.end <= owner.len() {
+            self.triangles = Some((owner, range));
+        } else {
+            self.triangles = None;
+        }
     }
 }
 
@@ -112,6 +114,18 @@ pub trait GeometryTileFeature {
     /// can't decode.
     fn geometries(&self) -> Result<Cow<'_, GeometryCollection>, Error> {
         Ok(Cow::Borrowed(&EMPTY_GEOMETRIES))
+    }
+
+    /// A polygon feature's geometries with each polygon whole, in the
+    /// tile's units and past the tile's buffer, where the tile was cut
+    /// through it from a larger area: what a layout lays out over a whole
+    /// polygon, such as a roof, then comes out the same in each tile that
+    /// holds a part of it. A polygon too large for a tile's coordinates is
+    /// the tile's part of it, as in [`geometries`](Self::geometries).
+    /// `None` by default: for a feature of another type, and for a tile
+    /// that holds its features as its source gave them.
+    fn whole_polygons(&self) -> Option<Cow<'_, GeometryCollection>> {
+        None
     }
 }
 

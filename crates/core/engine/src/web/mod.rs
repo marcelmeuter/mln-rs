@@ -1,0 +1,117 @@
+//! The browser build: what a wasm instance needs to run mln-rs in a
+//! browser, on the model of examples/web: wasm32-unknown-unknown without
+//! atomics, one instance per Web Worker, each with its own memory and one
+//! thread.
+//!
+//! - [`pump`]: the instance's work on its own event loop. Its queues and
+//!   pools wake it, and it runs them in slices of a few milliseconds, each a
+//!   task of its own, so that input, worker replies and animation frames
+//!   get in between.
+//! - [`tile_workers`]: the map side of tile workers in other Web Workers,
+//!   for `mln_engine`'s `RemoteWorkers`, multiplexed over `Worker.postMessage`.
+//! - [`tile_worker`]: the side of a Web Worker that runs tile workers, one
+//!   `TileWorkerHost` per session that a map opened. The app's module
+//!   exports its entry point, so that the Web Worker lays out with the
+//!   app's registrations.
+//! - [`shaper`]: the font-face shaper as a second module, which the map's
+//!   instance loads the first time a style declares font faces.
+
+mod frames;
+pub mod pump;
+pub mod shaper;
+pub mod tile_worker;
+pub mod tile_workers;
+
+use std::sync::Arc;
+
+pub use tile_workers::{WebWorkerPlugin, WebWorkerRegistryPlan, WebWorkerRegistryStep};
+
+use crate::exec::queue::Queue;
+use crate::storage::OnlineFileSource;
+use crate::storage::network_status::NetworkStatus;
+use crate::worker::worker_codec::RemoteWorkers;
+use crate::{Registry, log_target};
+
+/// Logs a panic's message to the console, and leaves it in the global
+/// `mlnPanic`, for the JavaScript that runs the instance: wasm32-unknown-unknown
+/// aborts on a panic, which traps the instance, and nothing may call into it
+/// after that.
+#[wasm_bindgen::prelude::wasm_bindgen(js_name = mlnWebSetPanicHook)]
+pub fn set_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let message = wasm_bindgen::JsValue::from_str(&info.to_string());
+        web_sys::console::error_1(&message);
+        let _ = js_sys::Reflect::set(&js_sys::global(), &wasm_bindgen::JsValue::from_str("mlnPanic"), &message);
+    }));
+}
+
+/// Asks the pump for a slice once `queue`'s earliest timed task is due.
+#[doc(hidden)]
+pub fn wake_for_timed<S>(queue: &Queue<S>) {
+    if let Some(deadline) = queue.next_deadline() {
+        pump::wake_at(deadline);
+    }
+}
+
+/// The browser's own network loading, which looks for the host's responses
+/// fetched ahead with `fetch_preloads` first. Its core's queue runs in the
+/// pump's slices until the source drops, and in a slice of its own once a
+/// retry or revalidation is due.
+#[doc(hidden)]
+#[must_use]
+pub fn online(network: Arc<NetworkStatus>, fetch_preloads: Option<js_sys::Function>) -> OnlineFileSource {
+    let (online, queue, mut core) = OnlineFileSource::local(network);
+    core.set_fetch_preloads(fetch_preloads);
+    queue.set_waker(Some(pump::waker()));
+    let mut core = Some(core);
+    pump::add_timed(move |deadline| {
+        let Some(state) = &mut core else { return false };
+        pump::run_queue(&queue, state, deadline);
+        let stopped = queue.is_stopped() && !queue.has_pending();
+        if stopped {
+            queue.close();
+            drop(core.take());
+        } else {
+            wake_for_timed(&queue);
+        }
+        !stopped
+    })
+    .detach();
+    online
+}
+
+/// Tile workers for a renderer, in the instance's tile worker Web Workers,
+/// whose jobs name `registry`'s registrations, or `None` where none start,
+/// which leaves the tiles' jobs on the runtime's pool, in the pump's slices.
+/// A Web Worker that panics is replaced by a new one.
+#[doc(hidden)]
+#[must_use]
+pub fn tile_workers(registry: &Arc<Registry>, plugins: &tile_workers::WebPluginsHandle) -> Option<RemoteWorkers> {
+    let steps = match plugins.get() {
+        tile_workers::StoredWebRegistryPlan::DefaultBuiltins => None,
+        tile_workers::StoredWebRegistryPlan::ReplaySteps(steps) => Some(steps),
+        tile_workers::StoredWebRegistryPlan::LocalOnly => {
+            tracing::info!(
+                target: log_target::GENERAL,
+                "The registry contains in-process plugins that stock tile workers cannot replay; laying out tiles on this thread"
+            );
+            return None;
+        }
+    };
+    let fatal = |instance: usize, message: wasm_bindgen::JsValue| {
+        let message = message.as_string().unwrap_or_else(|| format!("{message:?}"));
+        tracing::error!(target: log_target::GENERAL, instance, error = message, "A tile worker failed");
+    };
+    let on_respawn_error = |instance: usize, error: String| {
+        tracing::error!(target: log_target::GENERAL, instance, error = %error, "No tile worker took a lost one's place");
+    };
+    tile_workers::connect_workers(Arc::clone(registry), steps, fatal, on_respawn_error)
+        .inspect_err(|error| {
+            tracing::warn!(
+                target: log_target::GENERAL,
+                error = %error,
+                "The tile workers didn't start, so tiles load on this thread"
+            );
+        })
+        .ok()
+}

@@ -153,14 +153,12 @@ pub enum ProjectionOverride {
     Style,
     /// Web Mercator (`mercator`).
     Flat,
-    /// Sphere at every zoom (`vertical-perspective`).
+    /// Globe (`globe`, handing off to Web Mercator at high zoom).
     Globe,
-    /// Sphere handing over to Web Mercator between zoom 11 and 12 (`globe`).
-    Handoff,
 }
 
 impl ProjectionOverride {
-    pub const ALL: [Self; 4] = [Self::Style, Self::Flat, Self::Globe, Self::Handoff];
+    pub const ALL: [Self; 3] = [Self::Style, Self::Flat, Self::Globe];
 
     /// Stable key used in controls and URL parameters.
     #[must_use]
@@ -169,7 +167,6 @@ impl ProjectionOverride {
             Self::Style => "style",
             Self::Flat => "flat",
             Self::Globe => "globe",
-            Self::Handoff => "handoff",
         }
     }
 
@@ -178,8 +175,7 @@ impl ProjectionOverride {
     pub fn from_key(key: &str) -> Self {
         match key {
             "flat" | "mercator" => Self::Flat,
-            "globe" | "vertical-perspective" => Self::Globe,
-            "handoff" => Self::Handoff,
+            "globe" => Self::Globe,
             _ => Self::Style,
         }
     }
@@ -190,8 +186,7 @@ impl ProjectionOverride {
         match self {
             Self::Style => None,
             Self::Flat => Some("mercator"),
-            Self::Globe => Some("vertical-perspective"),
-            Self::Handoff => Some("globe"),
+            Self::Globe => Some("globe"),
         }
     }
 

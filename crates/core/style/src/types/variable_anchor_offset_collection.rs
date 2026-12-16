@@ -123,7 +123,7 @@ mod tests {
     use super::*;
     use crate::conversion::{Converter, Convertible, Error};
     use crate::expression::{EvaluationContext, Functions};
-    use crate::property::convert::convert_property_value;
+    use crate::property::convert::{ParseOptions, convert_property_value};
     use crate::property::value::PropertyValue;
 
     fn json(text: &str) -> serde_json::Value {
@@ -180,9 +180,7 @@ mod tests {
             convert_property_value::<VariableAnchorOffsetCollection>(
                 &Convertible::from(&json(text)),
                 &mut error,
-                true,
-                false,
-                true,
+                ParseOptions { allow_data_expressions: true, convert_tokens: false, interpolated: true },
                 &Functions::with_builtins(),
             )
             .ok_or(error.message)

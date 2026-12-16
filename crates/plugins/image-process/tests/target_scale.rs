@@ -10,40 +10,29 @@
 //! - At `pixel_ratio = 1.0`, `max-scale: 2` stays at `1.0` without
 //!   supersampling (matching omitted `max-scale`).
 
-use mln_engine::RegistryBuilder;
 use mln_engine::map::MapMode;
-use mln_runtime::{AttachOptions, MapOptions, RenderTarget, Runtime, RuntimeOptions};
+use mln_engine::{Context, ContextOptions, MapOptions, MapTarget, RegistryBuilder};
 use mln_style::bitmap::PremultipliedImage;
 use mln_style::size::Size;
 
 fn render_still(style: &str, logical: Size, pixel_ratio: f32) -> PremultipliedImage {
-    let device_size = Size::new(
-        (logical.width as f32 * pixel_ratio).round() as u32,
-        (logical.height as f32 * pixel_ratio).round() as u32,
-    );
     let mut builder = RegistryBuilder::new();
     mln_builtins::register_builtins(&mut builder).unwrap();
     mln_image_process::register(&mut builder).unwrap();
     let registry = builder.build();
 
-    let runtime = Runtime::with_registry(&RuntimeOptions::default(), registry).unwrap();
+    let context = Context::with_registry(&ContextOptions::default(), registry).unwrap();
     let options = MapOptions {
-        map: mln_engine::map::MapOptions {
-            map_mode: MapMode::Static,
-            size: logical,
-            pixel_ratio,
-            ..Default::default()
-        },
+        map_mode: MapMode::Static,
+        size: logical,
+        scale_factor: f64::from(pixel_ratio),
         ..Default::default()
     };
-    let (map, created) = runtime.create_map(options).unwrap();
-    created.wait().unwrap();
-    let target = RenderTarget::Offscreen { size: device_size, device: Some(render_test::harness_device().unwrap()) };
-    let (session, attached) = map.attach(target, AttachOptions::default()).unwrap();
-    attached.wait().unwrap();
-    map.set_style_json(style).unwrap().wait().unwrap();
-    map.request_still_image().unwrap().wait().unwrap();
-    session.read_texture().unwrap().wait().unwrap()
+    let mut map = context.create_map(options).unwrap();
+    map.set_target(MapTarget::Offscreen { size: logical, device: Some(render_test::harness_device().unwrap()) })
+        .unwrap();
+    map.set_style_json(style).unwrap();
+    map.render_still().unwrap()
 }
 
 fn target_entry(id: &str, max_scale: Option<&str>) -> String {

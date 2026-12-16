@@ -8,6 +8,8 @@ pub enum ColorBlendEquationType {
     Subtract,
     /// O = dD - sS
     ReverseSubtract,
+    /// O = max(S, D), whatever the factors
+    Max,
 }
 
 /// Color blending factor type

@@ -1,28 +1,26 @@
 use std::sync::Arc;
 
+use mln_engine::target::{AcquiredFrame as EngineFrame, FrameResult};
 use mln_style::error::Error;
 
-use super::shared::{Published, SessionShared, with_unlocked_wakes};
-use super::{RenderSessionState, ThreadEnd};
-use crate::render::frame::FrameResult;
+use super::RenderSessionState;
+use super::shared::{SessionShared, SessionState};
+#[cfg(not(target_family = "wasm"))]
+use crate::render::target::Driver;
 use crate::render::target::{ConsumerSync, FrameTexture, GpuSync, SyncKind};
-use crate::render::worker;
 
 /// A frame of a borrowed ring that the host acquired, until it gives it
 /// back. Dropping it gives it back as [`release`](Self::release) with
 /// [`SyncKind::CpuComplete`] does.
 pub struct AcquiredFrame {
     pub(super) shared: Arc<SessionShared>,
-    /// Dropped after the frame is given back.
-    pub(super) thread_end: ThreadEnd,
-    pub(super) slot: usize,
-    pub(super) frame: Published,
+    pub(super) frame: EngineFrame,
     pub(super) done: bool,
 }
 
 impl std::fmt::Debug for AcquiredFrame {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AcquiredFrame").field("slot", &self.slot).field("frame", &self.frame).finish_non_exhaustive()
+        f.debug_struct("AcquiredFrame").field("frame", &self.frame).finish_non_exhaustive()
     }
 }
 
@@ -30,13 +28,13 @@ impl AcquiredFrame {
     /// The index of the frame's texture in the ring.
     #[must_use]
     pub fn slot(&self) -> usize {
-        self.slot
+        self.frame.slot()
     }
 
     /// The result of the demand that rendered the frame.
     #[must_use]
     pub fn result(&self) -> &FrameResult {
-        &self.frame.result
+        self.frame.result()
     }
 
     /// What to wait for before reading the frame's texture. The object it
@@ -44,49 +42,43 @@ impl AcquiredFrame {
     /// back.
     #[must_use]
     pub fn producer_sync(&self) -> GpuSync {
-        self.frame.sync
+        self.frame.producer_sync()
     }
 
     /// The host's texture that holds the frame.
     #[must_use]
     pub fn texture(&self) -> Option<&FrameTexture> {
-        self.frame.texture.as_ref()
+        self.frame.texture()
     }
 
     /// Whether [`release`](Self::release) takes a sync of `kind`.
     #[must_use]
     pub fn accepts(&self, kind: SyncKind) -> bool {
-        self.shared.capabilities.consumer_sync_kinds.contains(kind)
+        self.frame.accepts(kind)
     }
 
     /// Opens a view of the frame, which keeps the frame's texture and sync
     /// objects in place until the view drops: an
-    /// [`abandon`](super::RenderSession::abandon) fails while one is open, and a
-    /// dispose of the session keeps them until the last view ends. Keep the
+    /// [`abandon_target`](crate::Map::abandon_target) fails while one is open, and a
+    /// dispose of the map keeps them until the last view ends. Keep the
     /// frame until its views end.
     ///
     /// Fails with [`ErrorKind::TargetLost`](mln_style::error::ErrorKind) once the
     /// session can no longer render.
     pub fn view(&self) -> Result<FrameView, Error> {
         let mut state = self.shared.state.lock();
-        if !matches!(
-            state.lifecycle,
-            RenderSessionState::Attaching | RenderSessionState::Attached | RenderSessionState::Detaching
-        ) {
+        if !state.accepts_views() {
             return Err(Error::target_lost("the render session failed, or was detached, abandoned, or disposed"));
         }
         state.views += 1;
-        Ok(FrameView { shared: Arc::clone(&self.shared), _thread_end: self.thread_end.clone() })
+        Ok(FrameView { shared: Arc::clone(&self.shared) })
     }
 
     /// Whether the session can still render: the frame's objects stay valid
     /// until it ends.
     #[must_use]
     pub fn session_live(&self) -> bool {
-        matches!(
-            self.shared.state.lock().lifecycle,
-            RenderSessionState::Attaching | RenderSessionState::Attached | RenderSessionState::Detaching
-        )
+        self.shared.state.lock().accepts_views()
     }
 
     /// Gives the frame back once the host's reads of its texture reach
@@ -102,22 +94,32 @@ impl AcquiredFrame {
         reason = "the error hands back the frame and the consumer's sync, so that the caller can release it another way"
     )]
     pub fn release(mut self, consumer: ConsumerSync) -> Result<(), (AcquiredFrame, ConsumerSync, Error)> {
-        if !self.shared.capabilities.consumer_sync_kinds.contains(consumer.sync.kind) {
+        if !self.accepts(consumer.sync.kind) {
             return Err((self, consumer, Error::unsupported("render backend does not support this gpu sync kind")));
         }
         self.done = true;
-        give_back(&self.shared, self.slot, Some(consumer));
+        give_back(&self.shared, self.slot(), Some(consumer));
         Ok(())
     }
 
     /// Gives the frame up without saying when the host's reads end: the
     /// session never renders into its texture again, even when
-    /// [`set_ring`](super::RenderSession::set_ring) gives the ring the texture
-    /// again, until a [`release_target`](super::RenderSession::release_target) of
+    /// [`set_ring`](crate::Map::set_ring) gives the ring the texture
+    /// again, until a [`release_target`](crate::Map::release_target) of
     /// the ring.
     pub fn discard(mut self) {
         self.done = true;
-        give_back(&self.shared, self.slot, None);
+        give_back(&self.shared, self.slot(), None);
+    }
+}
+
+impl SessionState {
+    fn accepts_views(&self) -> bool {
+        !self.views_closed
+            && matches!(
+                self.lifecycle,
+                RenderSessionState::Attaching | RenderSessionState::Attached | RenderSessionState::Detaching
+            )
     }
 }
 
@@ -125,8 +127,6 @@ impl AcquiredFrame {
 /// it drops.
 pub struct FrameView {
     shared: Arc<SessionShared>,
-    /// Dropped after the view ends.
-    _thread_end: ThreadEnd,
 }
 
 impl std::fmt::Debug for FrameView {
@@ -143,7 +143,17 @@ impl Drop for FrameView {
             state.views == 0 && std::mem::take(&mut state.viewed_teardown)
         };
         if release {
-            worker::post(&self.shared.queue, |worker, _| worker.release_viewed());
+            #[cfg(not(target_family = "wasm"))]
+            if self.shared.driver == Driver::CoreWorker && !mln_engine::exec::thread::is_library_thread() {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+                self.shared.queue.post(move |worker, _| {
+                    worker.release_viewed();
+                    drop(tx);
+                });
+                let _ = rx.recv();
+                return;
+            }
+            self.shared.queue.post(|worker, _| worker.release_viewed());
         }
     }
 }
@@ -151,7 +161,7 @@ impl Drop for FrameView {
 impl Drop for AcquiredFrame {
     fn drop(&mut self) {
         if !self.done {
-            give_back(&self.shared, self.slot, Some(ConsumerSync::of(GpuSync::of(SyncKind::CpuComplete))));
+            give_back(&self.shared, self.slot(), Some(ConsumerSync::of(GpuSync::of(SyncKind::CpuComplete))));
         }
     }
 }
@@ -159,33 +169,20 @@ impl Drop for AcquiredFrame {
 /// Gives the ring's `slot` back to the session, with the host's `consumer`
 /// sync, or discarded without one.
 fn give_back(shared: &Arc<SessionShared>, slot: usize, consumer: Option<ConsumerSync>) {
-    with_unlocked_wakes(|| {
-        let mut state = shared.state.lock();
-        state.acquired_frames = state.acquired_frames.saturating_sub(1);
-        let live = matches!(
-            state.lifecycle,
-            RenderSessionState::Attaching | RenderSessionState::Attached | RenderSessionState::Detaching
-        );
-        if !live {
-            if let Some(entry) = state.ring.get_mut(slot) {
-                entry.acquired = false;
-                // The host's GPU may still read a texture whose wait never
-                // ran.
-                entry.quarantined |=
-                    consumer.as_ref().is_none_or(|consumer| consumer.sync.kind != SyncKind::CpuComplete);
-            }
-            // A sync file that no backend waits on closes with `consumer`.
-            return;
-        }
-        if let Some(sync) = consumer {
-            worker::post(&shared.queue, move |worker, outbox| worker.release_slot(slot, sync, outbox));
-        } else {
-            if let Some(entry) = state.ring.get_mut(slot) {
-                entry.acquired = false;
-                entry.quarantined = !entry.retired;
-                entry.retired = false;
-            }
-            worker::post(&shared.queue, move |worker, outbox| worker.discard_slot(slot, outbox));
-        }
-    });
+    let mut state = shared.state.lock();
+    state.acquired_frames = state.acquired_frames.saturating_sub(1);
+    if !state.accepts_views() {
+        state.ring.complete_release(slot, consumer.as_ref().map(|consumer| consumer.sync.kind), false);
+        // A sync file that no backend waits on closes with `consumer`.
+        return;
+    }
+    let post = if let Some(sync) = consumer {
+        let sequence = state.map.as_ref().map_or(0, |map| map.sent_sequence());
+        shared.queue.post_deferred(move |worker, turn| worker.release_slot(slot, sync, sequence, turn))
+    } else {
+        state.ring.mark_discarded(slot);
+        shared.queue.post_deferred(move |worker, turn| worker.discard_slot(slot, turn))
+    };
+    drop(state);
+    post.finish();
 }

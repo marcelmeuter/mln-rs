@@ -1,23 +1,25 @@
+use mln_engine::layer::binders::PaintBinders as _;
 use std::rc::Rc;
 use std::sync::Once;
 
-use mln_engine::draw::projection::{TileTransform, tile_projection};
+use mln_engine::draw::projection::{TileTransform, tile_projection_ubo};
 use mln_engine::draw::rows::{
-    FEATURE_ROWS_DEFINE, FeatureRowVertex, NOT_IN_ROW, bind_rows, reads_row_buffer, row_offset, row_quads,
+    FEATURE_ROWS_DEFINE, FeatureRowVertex, NOT_IN_ROW, RowLayout, bind_rows, reads_row_buffer, row_offset, row_quads,
 };
 use mln_engine::draw::{
     Composite, Draw, Draws, Group, LayerFrame, Mesh, MeshDesc, Pass, Passes, Resources, Texture, Textures, Uniforms,
     VertexBinding,
 };
-use mln_engine::layer::binders::PaintBinders as _;
 use mln_engine::layer::{
     EvaluateCx, EvaluatedLayer, Evaluation, Features, FrameTile, Hit, Layer, LayerValues, OnTerrain, PrepareCx,
-    QueryRegion, TileCx, TileData, UpdateCx, bucket_indexes, bucket_vertices,
+    QueryRegion, ShadersCx, TileCx, TileData, UpdateCx, bucket_indexes, bucket_vertices,
 };
 use mln_engine::tile::{OverscaledTileID, UnwrappedTileID};
-use mln_gfx::gpu::TextureFormat;
+use mln_gfx::gpu::{ShaderKey, TextureFormat};
+use mln_gfx::projection_variant::ProjectionVariant;
 use mln_gfx::shaders::bindings::{TextureSlot, VerticesBinding};
 use mln_gfx::shaders::layer_ubo::ProjectionUBO;
+use mln_gfx::shaders::program::Program;
 use mln_gfx::texture2d::SamplerState;
 use mln_gfx::types::{TextureFilterType, TextureWrapType};
 use mln_gfx::{ColorMode, CullFaceMode, DrawMode};
@@ -44,6 +46,7 @@ use crate::layers::line::ubo::{
 };
 use crate::layers::pattern_layout::{LineLayoutSpec, PatternLayout};
 use crate::layers::segments::SegmentBase;
+use crate::layers::shader_tile_clip;
 use crate::log_target;
 
 /// The slots of the programs' textures that the draws bind, the same in
@@ -228,7 +231,7 @@ fn dash_atlas_texture(res: &mut Resources<'_>, binders: &LineBinders) -> Option<
         wrap_v: TextureWrapType::Clamp,
         ..Default::default()
     };
-    let texture = res.texture(TextureFormat::A8Unorm, sampler);
+    let texture = res.texture(TextureFormat::R8Unorm, sampler);
     if let Err(error) =
         res.write_texture(&texture, &image.data, mln_gfx::Size::new(image.size.width, image.size.height))
     {
@@ -282,8 +285,8 @@ fn offset_line(
     debug_assert!(offset != 0.0);
     debug_assert!(!rings.is_empty());
 
-    let to_f64 = |p: Point<i16>| Point::new(f64::from(p.x), f64::from(p.y));
-    let sub = |a: Point<i16>, b: Point<i16>| Point::new(a.x.wrapping_sub(b.x), a.y.wrapping_sub(b.y));
+    let sub =
+        |a: Point<i16>, b: Point<i16>| Point::new(f64::from(a.x) - f64::from(b.x), f64::from(a.y) - f64::from(b.y));
 
     let zero = Point::new(0.0, 0.0);
     let mut new_rings = Vec::with_capacity(rings.len());
@@ -293,18 +296,18 @@ fn offset_line(
         for i in 0..ring.len() {
             let p = ring[i];
 
-            let a_to_b = if i == 0 { zero } else { perp(unit(to_f64(sub(p, ring[i - 1])))) };
+            let a_to_b = if i == 0 { zero } else { perp(unit(sub(p, ring[i - 1]))) };
             // At the last vertex, use the incoming normal so the endpoint receives the full offset.
-            let b_to_c = if i + 1 == ring.len() { a_to_b } else { perp(unit(to_f64(sub(ring[i + 1], p)))) };
+            let b_to_c = if i + 1 == ring.len() { a_to_b } else { perp(unit(sub(ring[i + 1], p))) };
             let mut extrude = unit(Point::new(a_to_b.x + b_to_c.x, a_to_b.y + b_to_c.y));
 
             let cos_half_angle = extrude.x * b_to_c.x + extrude.y * b_to_c.y;
             let scale = if cos_half_angle == 0.0 { 0.0 } else { 1.0 / cos_half_angle };
             extrude = Point::new(extrude.x * scale, extrude.y * scale);
 
-            // The offset rounds toward zero to tile units, which wrap.
+            // The offset rounds toward zero to tile units, which saturate.
             let shifted = Point::new((extrude.x * offset) as i16, (extrude.y * offset) as i16);
-            new_ring.push(Point::new(shifted.x.wrapping_add(p.x), shifted.y.wrapping_add(p.y)));
+            new_ring.push(Point::new(shifted.x.saturating_add(p.x), shifted.y.saturating_add(p.y)));
         }
         new_rings.push(new_ring);
     }
@@ -315,6 +318,7 @@ fn offset_line(
 impl Layer for RenderLineLayer {
     type Style = Line;
     type Input = Features<PatternLayout<LineLayoutSpec>>;
+    const RETAIN_DRAWS: bool = true;
     fn crossfades(values: &LayerValues<Line>) -> bool {
         !values.transitioning.line_pattern.is_undefined()
             || values.transitioning.line_pattern.has_transition()
@@ -365,6 +369,26 @@ impl Layer for RenderLineLayer {
             && tile.color_ramp_version.is_none_or(|version| version == self.color_ramp_version)
     }
 
+    /// The lines' shader, of the variant that reads the constant paint
+    /// values from uniforms.
+    fn shaders(&self, cx: &mut ShadersCx<'_, '_, Self>) {
+        let paint = &cx.values.evaluated.paint;
+        let transitioning = &cx.values.transitioning;
+        let has_pattern = !transitioning.line_pattern.is_undefined();
+        let has_dasharray =
+            !has_pattern && (!paint.line_dasharray.is_constant() || !paint.line_dasharray.faded().from.is_empty());
+        let has_gradient = !transitioning.line_gradient.value().is_undefined();
+        let (_, program) = line_program(has_dasharray, has_pattern, has_gradient);
+        let key = line_key(&mut cx.res, program, LineBinders::uniforms(paint), cx.projection);
+        cx.add(key);
+        if !shader_tile_clip(cx.res.caps(), cx.projection) {
+            cx.add_clip_masks();
+        }
+        if Composite::of(*paint.line_layer_opacity.uniform(), *paint.line_layer_blend.uniform()).is_some() {
+            cx.add_composite();
+        }
+    }
+
     /// The draw of a tile's lines, if its bucket has any and the layer has
     /// what it draws them with.
     fn tile(
@@ -400,6 +424,7 @@ impl Layer for RenderLineLayer {
             && !cx.frame.is_drape()
             && !cx.frame.view.is_globe()
             && !cx.frame.terrain
+            && !cx.has_clip_occluders()
             && crate::layers::tiles_are_disjoint(render_tiles.iter().map(|tile| tile.draw_id().to_unwrapped()));
         for tile in render_tiles {
             let tile_id = tile.draw_id();
@@ -416,7 +441,7 @@ impl Layer for RenderLineLayer {
                 continue;
             };
             let res = &mut cx.res;
-            cached.mesh.set_shader_define(res, "TILE_CLIP", tile_clip);
+            cached.mesh.set_shader_define(res, programs::TILE_CLIP, tile_clip);
             if changes.paint && cached.rows == LineRows::Table {
                 bind_rows(
                     res,
@@ -449,12 +474,11 @@ impl Layer for RenderLineLayer {
 
     /// Adds the dash patterns of the tiles' buckets to the layer's dash
     /// textures, then the layer's own, which the encode draws a dashed tile
-    /// with when its bucket has no per-feature patterns. A layer with a
-    /// `line-pattern` draws no dashes.
+    /// with when its bucket has no per-feature patterns, and drops the
+    /// textures of the patterns that it added before and not now. A layer
+    /// with a `line-pattern` draws no dashes.
     fn update(&mut self, cx: UpdateCx<'_, '_, Self>, tiles: &[FrameTile<'_, RenderLineLayer>]) {
-        if !cx.values.transitioning.line_pattern.is_undefined() {
-            return;
-        }
+        let tiles = if cx.values.transitioning.line_pattern.is_undefined() { tiles } else { &[] };
         for tile in tiles {
             let Some(bucket) = tile.data() else {
                 continue;
@@ -484,6 +508,7 @@ impl Layer for RenderLineLayer {
                 self.dashes.add(layer_dasharray.from, layer_dasharray.to, cap);
             }
         }
+        self.dashes.drop_unused();
     }
 
     // query
@@ -509,7 +534,7 @@ impl Layer for RenderLineLayer {
             query_geometry,
             translate,
             *evaluated.line_translate_anchor.uniform(),
-            view.angle() as f32,
+            -view.bearing_rad() as f32,
             pixels_to_tile_units,
         );
         let query = translated_query_geometry.as_ref().unwrap_or(query_geometry);
@@ -538,6 +563,34 @@ impl Layer for RenderLineLayer {
     }
 }
 
+/// The line type and program of a layer's lines, dashed with
+/// `has_dasharray`, with `has_pattern` and with `has_gradient`.
+fn line_program(has_dasharray: bool, has_pattern: bool, has_gradient: bool) -> (LineType, &'static Program) {
+    if has_dasharray && has_gradient {
+        (LineType::GradientSdf, &programs::LINE_GRADIENT_SDF)
+    } else if has_dasharray {
+        (LineType::Sdf, &programs::LINE_SDF)
+    } else if has_pattern {
+        (LineType::Pattern, &programs::LINE_PATTERN)
+    } else if has_gradient {
+        (LineType::Gradient, &programs::LINE_GRADIENT)
+    } else {
+        (LineType::Simple, &programs::LINE)
+    }
+}
+
+/// The key of the lines' shader of `program`, which reads `uniforms`, in
+/// `projection`.
+fn line_key(
+    res: &mut Resources<'_>,
+    program: &'static Program,
+    uniforms: Uniforms,
+    projection: ProjectionVariant,
+) -> ShaderKey {
+    let key = res.shader_key(program, uniforms, projection);
+    if shader_tile_clip(res.caps(), projection) { key.with_define(programs::TILE_CLIP) } else { key }
+}
+
 /// The variant defines of a key with `PER_FEATURE`, whose values vary by
 /// feature, read from a table (`FEATURE_ROWS`) or from the draw's own row
 /// (`ROW_INLINE`). The shaders pass a value from stage to stage only where
@@ -562,7 +615,7 @@ fn line_rows(
     line_type: LineType,
     binders: &LineBinders,
     evaluated: &LinePaintProperties<PossiblyEvaluated>,
-) -> (LineRows, Vec<String>) {
+) -> (LineRows, RowLayout) {
     let rows = &binders.interleaved_vertex_buffer;
     if rows.stride == 0 {
         return (LineRows::None, Vec::new());
@@ -579,15 +632,15 @@ fn line_rows(
         ("PATTERN", row_offset(&binders.line_pattern, rows, evaluated.line_pattern.is_constant())),
         ("DASHARRAY", row_offset(&binders.line_dasharray, rows, false)),
     ];
-    let varying: Vec<(&str, u32)> = table.into_iter().filter(|&(_, offset)| offset != NOT_IN_ROW).collect();
+    let varying: RowLayout = table.into_iter().filter(|&(_, offset)| offset != NOT_IN_ROW).collect();
     if varying.is_empty() {
         return (LineRows::None, Vec::new());
     }
     if let Some((row, layout)) = inline_row(line_type, binders, &varying) {
         return (LineRows::Inline(row), layout);
     }
-    let quads = std::iter::once(format!("ROW_QUADS={}u", row_quads(rows)));
-    (LineRows::Table, quads.chain(varying.iter().map(|(name, offset)| format!("ROW_{name}={offset}u"))).collect())
+    let quads = std::iter::once(("QUADS", row_quads(rows)));
+    (LineRows::Table, quads.chain(varying.iter().map(|(name, offset)| (*name, *offset))).collect())
 }
 
 /// The draw's own row of the properties `varying` that a program of
@@ -596,8 +649,8 @@ fn line_rows(
 fn inline_row(
     line_type: LineType,
     binders: &LineBinders,
-    varying: &[(&str, u32)],
-) -> Option<([[f32; 4]; 2], Vec<String>)> {
+    varying: &[(&'static str, u32)],
+) -> Option<([[f32; 4]; 2], RowLayout)> {
     // Dashes and patterns keep their table; a gradient's and a plain line's
     // properties all have tile values.
     let reads: &[&str] = match line_type {
@@ -619,7 +672,7 @@ fn inline_row(
     let mut layout = Vec::new();
     let mut next = 0;
     // Colors and translations take a quad each, before the numbers' pairs.
-    let (quads, numbers): (Vec<&str>, Vec<&str>) = varying
+    let (quads, numbers): (Vec<&'static str>, Vec<&'static str>) = varying
         .iter()
         .map(|&(name, _)| name)
         .filter(|name| reads.contains(name))
@@ -630,7 +683,7 @@ fn inline_row(
             return None;
         }
         words[next..next + size].copy_from_slice(&value[..size]);
-        layout.push(format!("ROW_{name}={next}u"));
+        layout.push((name, next as u32));
         next += size;
     }
     let row = [[words[0], words[1], words[2], words[3]], [words[4], words[5], words[6], words[7]]];
@@ -693,26 +746,32 @@ impl RenderLineLayer {
             (LineType::Simple, [&programs::LINE, &programs::LINE_ROW_BUFFER])
         };
         let (rows, layout) = line_rows(line_type, binders, evaluated);
-        let translate_in_row = layout.iter().any(|define| define.starts_with("ROW_TRANSLATE="));
+        let translate_in_row = layout.iter().any(|&(name, _)| name == "TRANSLATE");
         let program =
             if rows == LineRows::Table && reads_row_buffer(res.caps()) { row_buffer_program } else { program };
         let feature_stream = rows == LineRows::Table && !bucket.feature_rows.is_empty();
         let shader = {
             let mut key = res.shader_key(program, Uniforms::default(), cx.base.projection_variant);
-            if res.caps().shader_tile_clip && !cx.base.projection_variant.is_globe() {
-                key = key.with_define("TILE_CLIP");
+            if shader_tile_clip(res.caps(), cx.base.projection_variant) {
+                key = key.with_define(programs::TILE_CLIP);
             }
             match rows {
                 LineRows::None => {}
-                LineRows::Table => key = key.with_define(PER_FEATURE_DEFINE).with_define(FEATURE_ROWS_DEFINE),
-                LineRows::Inline(_) => key = key.with_define(PER_FEATURE_DEFINE).with_define(ROW_INLINE_DEFINE),
+                LineRows::Table => {
+                    key = key
+                        .with_define(programs::LINE.define(PER_FEATURE_DEFINE))
+                        .with_define(programs::LINE.define(FEATURE_ROWS_DEFINE));
+                }
+                LineRows::Inline(_) => {
+                    key = key
+                        .with_define(programs::LINE.define(PER_FEATURE_DEFINE))
+                        .with_define(programs::LINE.define(ROW_INLINE_DEFINE));
+                }
             }
             if feature_stream {
-                key = key.with_define(FEATURE_STREAM_DEFINE);
+                key = key.with_define(programs::LINE.define(FEATURE_STREAM_DEFINE));
             }
-            for define in layout {
-                key = key.with_define(&define);
-            }
+            key = key.with_row_layout(layout);
             key
         };
         if let Some(atlases) = &atlases {
@@ -841,7 +900,7 @@ impl RenderLineLayer {
         let int_zoom = state.integer_zoom();
         let pixel_scale = frame.pixel_scale() as f32;
 
-        let projection = tile_projection(
+        let projection = tile_projection_ubo(
             &tile_id,
             frame,
             TileTransform {
@@ -854,8 +913,7 @@ impl RenderLineLayer {
                 ..TileTransform::NONE
             },
         );
-        let matrix = projection.fallback_matrix.as_mat4().to_cols_array();
-        let projection = projection.ubo();
+        let matrix = projection.fallback_matrix;
         let ratio = pixel_scale / tile_id.pixels_to_tile_units(1.0, zoom);
         let ramp_height = tile_bucket.bucket.clips.len() as f32;
 
@@ -1012,23 +1070,35 @@ impl RenderLineLayer {
 
 #[cfg(test)]
 mod tests {
+    use mln_style::geometry::Point;
+
     use super::*;
+
+    /// A positive offset is to the line's right, y down, even between points
+    /// farther apart than an `i16` holds, and stops at the edge of its range.
+    #[test]
+    fn a_line_offsets_to_its_right_across_the_tile_coordinate_range() {
+        let cases = [
+            ([(-20, 0), (20, 0)], 10.0, [(-20, 10), (20, 10)]),
+            ([(-20_000, 0), (20_000, 0)], 10.0, [(-20_000, 10), (20_000, 10)]),
+            ([(0, 32_760), (100, 32_760)], 10.0, [(0, i16::MAX), (100, i16::MAX)]),
+        ];
+        for (line, offset, offset_line_points) in cases {
+            let rings: mln_style::feature::GeometryCollection =
+                vec![line.iter().map(|&(x, y)| Point::new(x, y)).collect()].into();
+            let expected: Vec<Point<i16>> = offset_line_points.iter().map(|&(x, y)| Point::new(x, y)).collect();
+            assert_eq!(offset_line(&rings, offset), [expected], "{line:?} by {offset}");
+        }
+    }
 
     #[test]
     fn a_step_ramp_is_as_wide_as_a_device_allows() {
-        // The longest clipped line's length, the overscaling and the most
-        // texels a device's texture has, then the ramp's width.
-        let cases = [
-            (0.0, 1, 16384, BLENDED_RAMP_WIDTH),
-            (f64::from(EXTENT), 1, 16384, 1024),
-            (f64::from(EXTENT), 4, 16384, 4096),
-            (f64::from(EXTENT), 1 << 20, 16384, 16384),
-            (f64::INFINITY, 1, 4096, 4096),
-            (f64::NAN, 1, 4096, BLENDED_RAMP_WIDTH),
-            (f64::from(EXTENT), 1, 100, 100),
-        ];
-        for (length, overscaling, max_texture_size, width) in cases {
-            assert_eq!(step_ramp_width(length, overscaling, max_texture_size), width, "{length} {overscaling}");
-        }
+        assert_eq!(step_ramp_width(0.0, 1, 16384), BLENDED_RAMP_WIDTH);
+        assert_eq!(step_ramp_width(f64::from(EXTENT), 1, 16384), 1024);
+        assert_eq!(step_ramp_width(f64::from(EXTENT), 4, 16384), 4096);
+        assert_eq!(step_ramp_width(f64::from(EXTENT), 1 << 20, 16384), 16384);
+        assert_eq!(step_ramp_width(f64::INFINITY, 1, 4096), 4096);
+        assert_eq!(step_ramp_width(f64::NAN, 1, 4096), BLENDED_RAMP_WIDTH);
+        assert_eq!(step_ramp_width(f64::from(EXTENT), 1, 100), 100);
     }
 }

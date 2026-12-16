@@ -2,15 +2,14 @@
 // finishes (a tile waiting forever for a reply, a request loop) errors with
 // "timed out" instead of blocking the whole run.
 //
-// The map runs on the runtime's threads, and the runner waits for its
+// The map's background work runs on worker pools, and the runner waits for its
 // results. Arming the watchdog sets a deadline for the runner's thread; each
-// wait of the runner (`recv`, or a wait that checks `remaining` and
-// `check_deadline`) waits no longer than it, and panics with `TestTimedOut`
-// once it passes. The runner's `catch_unwind` around the
-// test turns that into an errored test and drops the map.
+// wait of the runner checks `remaining` and `check_deadline`, waits no longer
+// than it, and panics with `TestTimedOut` once it passes. The runner's
+// `catch_unwind` around the test turns that into an errored test and drops the
+// map.
 
 use std::cell::Cell;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 /// The panic payload of a test that ran out of time.
@@ -94,20 +93,5 @@ fn check(deadline: Option<(Instant, Duration)>) {
     {
         // resume_unwind: no panic-hook message; the runner reports it.
         std::panic::resume_unwind(Box::new(TestTimedOut { limit, during: DOING.get() }));
-    }
-}
-
-/// The next value from `receiver`, or `None` once its senders are gone.
-/// Panics with [`TestTimedOut`] when the test's deadline passes first.
-pub(crate) fn recv<T>(receiver: &Receiver<T>) -> Option<T> {
-    let Some((at, _)) = DEADLINE.get() else {
-        return receiver.recv().ok();
-    };
-    loop {
-        match receiver.recv_timeout(at.saturating_duration_since(Instant::now())) {
-            Ok(value) => return Some(value),
-            Err(RecvTimeoutError::Disconnected) => return None,
-            Err(RecvTimeoutError::Timeout) => check(DEADLINE.get()),
-        }
     }
 }

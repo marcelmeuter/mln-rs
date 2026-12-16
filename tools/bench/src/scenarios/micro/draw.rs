@@ -38,6 +38,11 @@ scenarios! {
             "id": "layer", "type": "fill", "source": "openmaptiles", "source-layer": "building",
             "paint": { "fill-pattern": "wetland_bg_11" },
         }));
+    "micro/draw/fill/rounded", "What does drawing a city's buildings as fills with rounded corners cost?",
+        fill_rounded => Case::street(|_| json!({
+            "id": "layer", "type": "fill", "source": "openmaptiles", "source-layer": "building",
+            "paint": { "fill-color": "#d6c8bc", "fill-rounded-corner-distance": 3 },
+        }));
     "micro/draw/line/constant", "What does drawing a city's roads as lines of one width and colour cost?",
         line_constant => Case::street(|_| line(&json!({ "line-color": "#f2934a", "line-width": 3 })));
     "micro/draw/line/data-driven", "What does drawing a city's roads as lines whose width and colour follow their class cost?",
@@ -55,6 +60,17 @@ scenarios! {
         fill_extrusion_constant => Case::tilted(|_| extrusion(&json!(20), &json!("#d6c8bc")));
     "micro/draw/fill-extrusion/data-driven", "What does drawing a city's buildings as extrusions of their own height, coloured by it, cost, seen tilted?",
         fill_extrusion_data_driven => Case::tilted(|_| extrusion(&json!(["get", "render_height"]), &by_height(["#e8ded4", "#a08670"])));
+    "micro/draw/fill-extrusion/roofs", "What does drawing a city's buildings as extrusions under gabled and hipped roofs cost, seen tilted?",
+        fill_extrusion_roofs => Case::tilted(|_| json!({
+            "id": "layer", "type": "fill-extrusion", "source": "openmaptiles", "source-layer": "building",
+            "layout": {
+                "fill-extrusion-roof-shape": ["match", ["%", ["round", ["get", "render_height"]], 2], 0, "gabled", "hipped"],
+            },
+            "paint": {
+                "fill-extrusion-height": ["get", "render_height"],
+                "fill-extrusion-color": "#d6c8bc", "fill-extrusion-roof-color": "#a8563f",
+            },
+        }));
     "micro/draw/circle/constant", "What does drawing a month's earthquakes over the world as circles of one size and colour cost?",
         circle_constant => Case::earthquakes(|_| circle(&json!(4), &json!("#d73027")));
     "micro/draw/circle/data-driven", "What does drawing a month's earthquakes over the world as circles sized by magnitude and coloured by depth cost?",

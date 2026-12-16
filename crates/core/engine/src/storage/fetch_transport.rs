@@ -1,6 +1,6 @@
-//! The browser's `fetch`, which the `HTTPFileSource` starts its transfers
-//! with. The browser's HTTP cache does the caching. A host can hand it
-//! responses it fetched ahead (`OnlineCore::set_fetch_preloads`).
+//! The browser's `fetch`, which `OnlineCore` starts its transfers with.
+//! The browser's HTTP cache does the caching. A host can hand it responses it
+//! fetched ahead (`OnlineCore::set_fetch_preloads`).
 //!
 //! A request for a resource the requester already has a copy of (one with
 //! prior validators or an expiry) revalidates it: it asks the server, in
@@ -34,8 +34,8 @@ use parking_lot::Mutex;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
-use crate::storage::http_file_source::{self, Transfer, TransferRequest};
 use crate::storage::http_header::CacheControl;
+use crate::storage::http_transport::{self, RawResponse, TransferRequest};
 use crate::storage::response::{Reason, ResourceError};
 
 #[wasm_bindgen]
@@ -79,8 +79,7 @@ impl FetchTransport {
                 return;
             }
             let controller = web_sys::AbortController::new().ok();
-            let signal = controller.as_ref().map(web_sys::AbortController::signal);
-            match until_cancelled(&request, fetch(&request, take, signal.as_ref())).await {
+            match until_cancelled(&request, fetch(&request, take, controller.as_ref())).await {
                 Some(transfer) => request.finish(transfer),
                 None => {
                     if let Some(controller) = controller {
@@ -121,17 +120,17 @@ async fn until_cancelled<T>(request: &TransferRequest, transfer: impl Future<Out
 async fn fetch(
     request: &TransferRequest,
     take: Option<js_sys::Function>,
-    signal: Option<&web_sys::AbortSignal>,
-) -> Result<Transfer, Box<ResourceError>> {
+    controller: Option<&web_sys::AbortController>,
+) -> Result<RawResponse, Box<ResourceError>> {
+    let signal = controller.map(web_sys::AbortController::signal);
     let connection_error = |error: JsValue| {
         let message = error.as_string().unwrap_or_else(|| format!("{error:?}"));
         Box::new(ResourceError::new(Reason::Connection, message))
     };
     let resource = request.resource();
     let url = &resource.url;
-    let range = http_file_source::range_header(resource);
-    let revalidate =
-        resource.prior_caching.expires.is_some() || resource.prior_etag.is_some() || resource.prior_modified.is_some();
+    let range = http_transport::range_header(resource);
+    let revalidate = resource.prior.is_some();
     let early = match range {
         None if !revalidate => preloaded(take, url).await,
         _ => None,
@@ -139,11 +138,11 @@ async fn fetch(
     let cache = if revalidate { web_sys::RequestCache::NoCache } else { web_sys::RequestCache::Default };
     let (response, stale) = match early {
         Some(response) => (response, false),
-        None => match send(request, range.as_deref(), signal, cache).await {
+        None => match send(request, range.as_deref(), signal.as_ref(), cache).await {
             Ok(response) => (response, false),
             // A requester with a copy keeps showing it.
             Err(error) if revalidate => return Err(connection_error(error)),
-            Err(error) => match stored_copy(request, range.as_deref(), signal).await {
+            Err(error) => match stored_copy(request, range.as_deref(), signal.as_ref()).await {
                 Some(response) => (response, true),
                 None => return Err(connection_error(error)),
             },
@@ -154,6 +153,12 @@ async fn fetch(
             Reason::Other,
             "A request with the host's HTTP headers can't follow a redirect in the browser",
         )));
+    }
+    if http_transport::range_ignored(resource, i64::from(response.status())) {
+        if let Some(controller) = controller {
+            controller.abort();
+        }
+        return Err(Box::new(http_transport::range_not_supported_error()));
     }
     transfer(&response, stale).await.map_err(connection_error)
 }
@@ -179,7 +184,7 @@ async fn stored_copy(
     (!cache_control.must_revalidate && !cache_control.no_cache).then_some(response)
 }
 
-async fn transfer(response: &web_sys::Response, stale: bool) -> Result<Transfer, JsValue> {
+async fn transfer(response: &web_sys::Response, stale: bool) -> Result<RawResponse, JsValue> {
     let mut headers = Vec::new();
     if let Some(entries) = js_sys::try_iter(&response.headers())? {
         for entry in entries {
@@ -195,7 +200,7 @@ async fn transfer(response: &web_sys::Response, stale: bool) -> Result<Transfer,
         },
         Err(error) => Err(Box::new(ResourceError::new(Reason::Connection, format!("{error:?}")))),
     };
-    Ok(Transfer { status, headers, body, stale })
+    Ok(RawResponse { status, headers, body, stale })
 }
 
 /// Fetches `request`'s resource, its `range` of it if any.
@@ -206,7 +211,7 @@ async fn send(
     cache: web_sys::RequestCache,
 ) -> Result<web_sys::Response, JsValue> {
     let (resource, extra) = (request.resource(), request.headers());
-    let accept = http_file_source::accept_header(resource, extra);
+    let accept = http_transport::accept_header(resource, extra);
     let init = web_sys::RequestInit::new();
     init.set_signal(signal);
     init.set_cache(cache);

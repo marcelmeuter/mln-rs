@@ -3,12 +3,9 @@
 
 use std::time::Duration;
 
-use mln_engine::RegistryBuilder;
 use mln_engine::map::MapMode;
-use mln_runtime::{
-    AttachOptions, DemandMode, DemandOrigin, FrameDemand, FrameDisposition, MapOptions, RenderTarget, Runtime,
-    RuntimeOptions,
-};
+use mln_engine::target::{DemandMode, FrameDisposition};
+use mln_engine::{Context, ContextOptions, MapOptions, MapTarget, RegistryBuilder};
 use mln_style::bitmap::PremultipliedImage;
 use mln_style::size::Size;
 use mln_style::time::Instant;
@@ -20,39 +17,20 @@ fn render_frames(style: &str, start: Instant, steps: &[Duration]) -> Vec<Premult
     mln_image_process::register(&mut builder).unwrap();
     let registry = builder.build();
 
-    let runtime = Runtime::with_registry(&RuntimeOptions::default(), registry).unwrap();
-    let options = MapOptions {
-        map: mln_engine::map::MapOptions {
-            map_mode: MapMode::Continuous,
-            size,
-            pixel_ratio: 1.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let (map, created) = runtime.create_map(options).unwrap();
-    created.wait().unwrap();
-    mln_runtime::testing::hold_frame_clock(&map, start);
-    let target = RenderTarget::Offscreen { size, device: Some(render_test::harness_device().unwrap()) };
-    let (session, attached) = map.attach(target, AttachOptions::default()).unwrap();
-    attached.wait().unwrap();
-    map.set_style_json(style).unwrap().wait().unwrap();
+    let context = Context::with_registry(&ContextOptions::default(), registry).unwrap();
+    let options = MapOptions { map_mode: MapMode::Continuous, size, scale_factor: 1.0, ..Default::default() };
+    let mut map = context.create_map(options).unwrap();
+    map.hold_frame_clock(start);
+    map.set_target(MapTarget::Offscreen { size, device: Some(render_test::harness_device().unwrap()) }).unwrap();
+    map.set_style_json(style).unwrap();
 
     let mut out = Vec::with_capacity(steps.len());
-    for (i, &offset) in steps.iter().enumerate() {
-        let token = i as u64 + 1;
-        mln_runtime::testing::hold_frame_clock(&map, start + offset);
-        map.request_repaint().unwrap().wait().unwrap();
-        session.demand_frame(FrameDemand::new(DemandMode::Force, token)).unwrap();
-        loop {
-            let results = session.drain_frame_results().unwrap();
-            if let Some(frame) = results.into_iter().find(|r| r.origin == DemandOrigin::Host(token)) {
-                assert_eq!(frame.disposition, FrameDisposition::Rendered);
-                break;
-            }
-            std::thread::yield_now();
-        }
-        out.push(session.read_texture().unwrap().wait().unwrap());
+    for &offset in steps {
+        map.hold_frame_clock(start + offset);
+        map.request_repaint().unwrap();
+        let frame = map.render(DemandMode::Force).unwrap();
+        assert_eq!(frame.disposition, FrameDisposition::Rendered);
+        out.push(map.read_pixels().unwrap());
     }
     out
 }

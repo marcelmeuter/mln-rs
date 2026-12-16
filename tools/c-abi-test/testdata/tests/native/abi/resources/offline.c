@@ -23,18 +23,15 @@ static const char line_geometry[] =
 static mln_offline_region_definition tile_definition(void) {
   return (mln_offline_region_definition){
     .size = sizeof(mln_offline_region_definition),
+    .style_url = mln_buffer_view_from_cstr(offline_style_url),
+    .min_zoom = 0.0,
+    .max_zoom = 0.0,
+    .pixel_ratio = 2.0F,
+    .include_ideographs = true,
     .type = MLN_OFFLINE_REGION_DEFINITION_TILE_PYRAMID,
-    .data.tile_pyramid = {
-      .style_url = mln_buffer_view_from_cstr(offline_style_url),
-      .bounds =
-        {
-          .southwest = {.latitude = 1.0, .longitude = 2.0},
-          .northeast = {.latitude = 3.0, .longitude = 4.0},
-        },
-      .min_zoom = 0.0,
-      .max_zoom = 0.0,
-      .pixel_ratio = 2.0F,
-      .include_ideographs = true,
+    .shape.bounds = {
+      .southwest = {.latitude = 1.0, .longitude = 2.0},
+      .northeast = {.latitude = 3.0, .longitude = 4.0},
     },
   };
 }
@@ -42,15 +39,13 @@ static mln_offline_region_definition tile_definition(void) {
 static mln_offline_region_definition geometry_definition(void) {
   return (mln_offline_region_definition){
     .size = sizeof(mln_offline_region_definition),
+    .style_url = mln_buffer_view_from_cstr(offline_style_url),
+    .min_zoom = 5.0,
+    .max_zoom = 6.0,
+    .pixel_ratio = 1.0F,
+    .include_ideographs = false,
     .type = MLN_OFFLINE_REGION_DEFINITION_GEOMETRY,
-    .data.geometry = {
-      .style_url = mln_buffer_view_from_cstr(offline_style_url),
-      .geometry = MLN_BUFFER_LITERAL(line_geometry),
-      .min_zoom = 5.0,
-      .max_zoom = 6.0,
-      .pixel_ratio = 1.0F,
-      .include_ideographs = false,
-    },
+    .shape.geometry = MLN_BUFFER_LITERAL(line_geometry),
   };
 }
 
@@ -81,32 +76,31 @@ static void with_zero_size(void* descriptor) {
 }
 
 static void pyramid_without_style(void* descriptor) {
-  ((mln_offline_region_definition*)descriptor)->data.tile_pyramid.style_url =
+  ((mln_offline_region_definition*)descriptor)->style_url =
     (mln_buffer_view){.data = NULL, .size = 1};
 }
 
 static void pyramid_with_inverted_bounds(void* descriptor) {
   mln_offline_region_definition* definition = descriptor;
-  definition->data.tile_pyramid.bounds.southwest.longitude = 5.0;
+  definition->shape.bounds.southwest.longitude = 5.0;
 }
 
 static void pyramid_with_inverted_zoom_range(void* descriptor) {
   mln_offline_region_definition* definition = descriptor;
-  definition->data.tile_pyramid.min_zoom = 4.0;
-  definition->data.tile_pyramid.max_zoom = 2.0;
+  definition->min_zoom = 4.0;
+  definition->max_zoom = 2.0;
 }
 
 static void as_geometry_without_style(void* descriptor) {
   mln_offline_region_definition* definition = descriptor;
   *definition = geometry_definition();
-  definition->data.geometry.style_url =
-    (mln_buffer_view){.data = NULL, .size = 1};
+  definition->style_url = (mln_buffer_view){.data = NULL, .size = 1};
 }
 
 static void as_geometry_that_is_not_json(void* descriptor) {
   mln_offline_region_definition* definition = descriptor;
   *definition = geometry_definition();
-  definition->data.geometry.geometry = MLN_BUFFER_LITERAL("not json");
+  definition->shape.geometry = MLN_BUFFER_LITERAL("not json");
 }
 
 static const mln_test_validation_case definition_cases[] = {
@@ -180,32 +174,22 @@ static void copy_regions(void* user_data, const mln_completion_result* result) {
     const mln_offline_region_info* info = &infos[index];
     region_copy* copy = &probe->regions[index];
     copy->id = info->id;
-    copy->type = info->definition.type;
-    mln_buffer_view style_url = {0};
-    if (info->definition.type == MLN_OFFLINE_REGION_DEFINITION_TILE_PYRAMID) {
-      const mln_offline_tile_pyramid_region_definition* pyramid =
-        &info->definition.data.tile_pyramid;
-      style_url = pyramid->style_url;
-      copy->bounds = pyramid->bounds;
-      copy->min_zoom = pyramid->min_zoom;
-      copy->max_zoom = pyramid->max_zoom;
-      copy->pixel_ratio = pyramid->pixel_ratio;
-      copy->include_ideographs = pyramid->include_ideographs;
+    const mln_offline_region_definition* definition = &info->definition;
+    copy->type = definition->type;
+    const mln_buffer_view style_url = definition->style_url;
+    copy->min_zoom = definition->min_zoom;
+    copy->max_zoom = definition->max_zoom;
+    copy->pixel_ratio = definition->pixel_ratio;
+    copy->include_ideographs = definition->include_ideographs;
+    if (definition->type == MLN_OFFLINE_REGION_DEFINITION_TILE_PYRAMID) {
+      copy->bounds = definition->shape.bounds;
+    } else if (definition->shape.geometry.size < sizeof(copy->geometry)) {
+      memcpy(
+        copy->geometry, definition->shape.geometry.data,
+        definition->shape.geometry.size
+      );
     } else {
-      const mln_offline_geometry_region_definition* geometry =
-        &info->definition.data.geometry;
-      style_url = geometry->style_url;
-      copy->min_zoom = geometry->min_zoom;
-      copy->max_zoom = geometry->max_zoom;
-      copy->pixel_ratio = geometry->pixel_ratio;
-      copy->include_ideographs = geometry->include_ideographs;
-      if (geometry->geometry.size < sizeof(copy->geometry)) {
-        memcpy(
-          copy->geometry, geometry->geometry.data, geometry->geometry.size
-        );
-      } else {
-        probe->overflowed = true;
-      }
+      probe->overflowed = true;
     }
     (void)snprintf(
       copy->style_url, sizeof(copy->style_url), "%.*s", (int)style_url.size,
@@ -274,12 +258,15 @@ static region_probe* list_regions(mln_runtime runtime) {
   );
 }
 
-static region_probe* get_region(mln_runtime runtime, mln_offline_region_id id) {
+static region_probe* update_region(
+  mln_runtime runtime, mln_offline_region_id id,
+  const mln_offline_region_update* update
+) {
   mln_completion completion;
   region_probe* probe = new_region_probe(&completion);
   return finish_region_probe(
-    mln_runtime_get_offline_region(
-      runtime, id, &completion, MLN_TEST_DIAGNOSTIC
+    mln_runtime_update_offline_region(
+      runtime, id, update, &completion, MLN_TEST_DIAGNOSTIC
     ),
     probe
   );
@@ -403,27 +390,29 @@ static void an_offline_region_lives_from_creation_to_deletion(void) {
   TEST_ASSERT_NOT_NULL(find_region(listed, shaped_region.id));
   free(listed);
 
-  region_probe* fetched = get_region(runtime, id);
+  // An update without changes reads the region back.
+  const mln_offline_region_update unchanged = {
+    .size = sizeof(mln_offline_region_update)
+  };
+  region_probe* fetched = update_region(runtime, id, &unchanged);
   MLN_TEST_OK(fetched->status);
-  TEST_ASSERT_GREATER_THAN_size_t(0, fetched->count);
+  TEST_ASSERT_EQUAL_size_t(1, fetched->count);
   expect_tile_region(&fetched->regions[0], metadata, 3);
   free(fetched);
 
-  mln_completion update_completion;
-  region_probe* updated = new_region_probe(&update_completion);
-  updated = finish_region_probe(
-    mln_runtime_update_offline_region_metadata(
-      runtime, id, updated_metadata, sizeof(updated_metadata),
-      &update_completion, MLN_TEST_DIAGNOSTIC
-    ),
-    updated
-  );
+  const mln_offline_region_update renamed = {
+    .size = sizeof(mln_offline_region_update),
+    .fields = MLN_OFFLINE_REGION_UPDATE_METADATA,
+    .metadata = updated_metadata,
+    .metadata_size = sizeof(updated_metadata),
+  };
+  region_probe* updated = update_region(runtime, id, &renamed);
   MLN_TEST_OK(updated->status);
   expect_tile_region(&updated->regions[0], updated_metadata, 2);
   free(updated);
-  fetched = get_region(runtime, id);
-  expect_tile_region(&fetched->regions[0], updated_metadata, 2);
-  free(fetched);
+  listed = list_regions(runtime);
+  expect_tile_region(find_region(listed, id), updated_metadata, 2);
+  free(listed);
 
   mln_offline_region_status status = {0};
   MLN_TEST_OK(get_region_status(runtime, id, &status));
@@ -436,11 +425,8 @@ static void an_offline_region_lives_from_creation_to_deletion(void) {
     mln_runtime_delete_offline_region(runtime, id, &completion.descriptor, NULL)
   );
 
-  fetched = get_region(runtime, id);
-  MLN_TEST_OK(fetched->status);
-  TEST_ASSERT_EQUAL_size_t(0, fetched->count);
-  free(fetched);
   listed = list_regions(runtime);
+  TEST_ASSERT_NULL(find_region(listed, id));
   TEST_ASSERT_GREATER_THAN_size_t(0, listed->count);
   TEST_ASSERT_EQUAL_INT64(shaped_region.id, listed->regions[0].id);
   free(listed);
@@ -461,8 +447,15 @@ static mln_status update_missing(
   const mln_completion* completion
 ) {
   static const uint8_t metadata[] = {4, 5, 6};
-  return mln_runtime_update_offline_region_metadata(
-    runtime, region, metadata, sizeof(metadata), completion, NULL
+  return mln_runtime_update_offline_region(
+    runtime, region,
+    &(mln_offline_region_update){
+      .size = sizeof(mln_offline_region_update),
+      .fields = MLN_OFFLINE_REGION_UPDATE_METADATA,
+      .metadata = metadata,
+      .metadata_size = sizeof(metadata)
+    },
+    completion, NULL
   );
 }
 
@@ -479,8 +472,26 @@ static mln_status observe_missing(
   mln_runtime runtime, mln_offline_region_id region,
   const mln_completion* completion
 ) {
-  return mln_runtime_set_offline_region_observed(
-    runtime, region, MLN_RUNTIME_EVENT_FLAG_ALL_RUNTIME_EVENTS, completion, NULL
+  return mln_runtime_update_offline_region(
+    runtime, region,
+    &(mln_offline_region_update){
+      .size = sizeof(mln_offline_region_update),
+      .fields = MLN_OFFLINE_REGION_UPDATE_OBSERVED_EVENTS,
+      .observed_events = MLN_RUNTIME_EVENT_FLAG_ALL_RUNTIME_EVENTS
+    },
+    completion, NULL
+  );
+}
+
+static mln_status read_back_missing(
+  mln_runtime runtime, mln_offline_region_id region,
+  const mln_completion* completion
+) {
+  const mln_offline_region_update unchanged = {
+    .size = sizeof(mln_offline_region_update)
+  };
+  return mln_runtime_update_offline_region(
+    runtime, region, &unchanged, completion, NULL
   );
 }
 
@@ -488,8 +499,14 @@ static mln_status download_missing(
   mln_runtime runtime, mln_offline_region_id region,
   const mln_completion* completion
 ) {
-  return mln_runtime_set_offline_region_download_state(
-    runtime, region, MLN_OFFLINE_REGION_DOWNLOAD_ACTIVE, completion, NULL
+  return mln_runtime_update_offline_region(
+    runtime, region,
+    &(mln_offline_region_update){
+      .size = sizeof(mln_offline_region_update),
+      .fields = MLN_OFFLINE_REGION_UPDATE_DOWNLOAD_STATE,
+      .download_state = MLN_OFFLINE_REGION_DOWNLOAD_ACTIVE
+    },
+    completion, NULL
   );
 }
 
@@ -516,16 +533,12 @@ static const struct {
   {"update metadata", update_missing}, {"get status", status_of_missing},
   {"set observed", observe_missing},   {"set download state", download_missing},
   {"invalidate", invalidate_missing},  {"delete", delete_missing},
+  {"read back", read_back_missing},
 };
 
 static void offline_operations_report_a_missing_region(void) {
   static const mln_offline_region_id missing = 987654321;
   mln_runtime runtime = mln_test_create_runtime();
-
-  region_probe* fetched = get_region(runtime, missing);
-  MLN_TEST_OK(fetched->status);
-  TEST_ASSERT_EQUAL_size_t(0, fetched->count);
-  free(fetched);
 
   for (size_t index = 0; index < sizeof(missing_region_operations) /
                                    sizeof(missing_region_operations[0]);
@@ -543,11 +556,24 @@ static void offline_operations_report_a_missing_region(void) {
   }
 
   mln_completion completion = mln_test_discard_completion();
-  MLN_TEST_INVALID(mln_runtime_set_offline_region_download_state(
-    runtime, missing, 999, &completion, NULL
+  MLN_TEST_INVALID(mln_runtime_update_offline_region(
+    runtime, missing,
+    &(mln_offline_region_update){
+      .size = sizeof(mln_offline_region_update),
+      .fields = MLN_OFFLINE_REGION_UPDATE_DOWNLOAD_STATE,
+      .download_state = 999
+    },
+    &completion, NULL
   ));
-  MLN_TEST_INVALID(mln_runtime_update_offline_region_metadata(
-    runtime, missing, NULL, 3, &completion, NULL
+  MLN_TEST_INVALID(mln_runtime_update_offline_region(
+    runtime, missing,
+    &(mln_offline_region_update){
+      .size = sizeof(mln_offline_region_update),
+      .fields = MLN_OFFLINE_REGION_UPDATE_METADATA,
+      .metadata = NULL,
+      .metadata_size = 3
+    },
+    &completion, NULL
   ));
   mln_test_destroy_runtime(runtime);
 }
@@ -738,9 +764,14 @@ static bool download_completed(const mln_runtime_event* event, void* context) {
 static void download_until_complete(
   mln_runtime runtime, mln_offline_region_id id, download_watch* watch
 ) {
-  MLN_TEST_AWAIT_OK(mln_runtime_set_offline_region_download_state(
-    runtime, id, MLN_OFFLINE_REGION_DOWNLOAD_ACTIVE, &completion.descriptor,
-    NULL
+  MLN_TEST_AWAIT_OK(mln_runtime_update_offline_region(
+    runtime, id,
+    &(mln_offline_region_update){
+      .size = sizeof(mln_offline_region_update),
+      .fields = MLN_OFFLINE_REGION_UPDATE_DOWNLOAD_STATE,
+      .download_state = MLN_OFFLINE_REGION_DOWNLOAD_ACTIVE
+    },
+    &completion.descriptor, NULL
   ));
   *watch = (download_watch){.region = id};
   TEST_ASSERT_TRUE_MESSAGE(
@@ -778,8 +809,13 @@ static void a_download_completes_from_provider_served_resources(void) {
   region_probe* created = create_region(runtime, &definition, NULL, 0);
   const mln_offline_region_id id = created->regions[0].id;
   free(created);
-  MLN_TEST_AWAIT_OK(mln_runtime_set_offline_region_observed(
-    runtime, id, MLN_RUNTIME_EVENT_FLAG_OFFLINE_REGION_STATUS_CHANGED,
+  MLN_TEST_AWAIT_OK(mln_runtime_update_offline_region(
+    runtime, id,
+    &(mln_offline_region_update){
+      .size = sizeof(mln_offline_region_update),
+      .fields = MLN_OFFLINE_REGION_UPDATE_OBSERVED_EVENTS,
+      .observed_events = MLN_RUNTIME_EVENT_FLAG_OFFLINE_REGION_STATUS_CHANGED
+    },
     &completion.descriptor, NULL
   ));
   download_watch watch = {0};
@@ -803,9 +839,14 @@ static void a_download_completes_from_provider_served_resources(void) {
   TEST_ASSERT_TRUE(status.complete);
   TEST_ASSERT_EQUAL_UINT64(1, status.completed_tile_count);
 
-  MLN_TEST_AWAIT_OK(mln_runtime_set_offline_region_download_state(
-    runtime, id, MLN_OFFLINE_REGION_DOWNLOAD_INACTIVE, &completion.descriptor,
-    NULL
+  MLN_TEST_AWAIT_OK(mln_runtime_update_offline_region(
+    runtime, id,
+    &(mln_offline_region_update){
+      .size = sizeof(mln_offline_region_update),
+      .fields = MLN_OFFLINE_REGION_UPDATE_DOWNLOAD_STATE,
+      .download_state = MLN_OFFLINE_REGION_DOWNLOAD_INACTIVE
+    },
+    &completion.descriptor, NULL
   ));
 
   // A map reads the downloaded style as a usable cached copy, and only asks
@@ -829,7 +870,7 @@ static void a_download_completes_from_provider_served_resources(void) {
   // An answer would refresh the cached copy, and could land after the
   // invalidation, so the revalidation ends unanswered with its map.
   mln_test_destroy_map(before);
-  mln_resource_request_release(revalidation->handle);
+  mln_handle_dispose(revalidation->handle, NULL);
 
   MLN_TEST_AWAIT_OK(mln_runtime_invalidate_offline_region(
     runtime, id, &completion.descriptor, NULL
@@ -897,8 +938,13 @@ static void a_download_refreshes_an_invalidated_region(void) {
   region_probe* created = create_region(runtime, &definition, NULL, 0);
   const mln_offline_region_id id = created->regions[0].id;
   free(created);
-  MLN_TEST_AWAIT_OK(mln_runtime_set_offline_region_observed(
-    runtime, id, MLN_RUNTIME_EVENT_FLAG_OFFLINE_REGION_STATUS_CHANGED,
+  MLN_TEST_AWAIT_OK(mln_runtime_update_offline_region(
+    runtime, id,
+    &(mln_offline_region_update){
+      .size = sizeof(mln_offline_region_update),
+      .fields = MLN_OFFLINE_REGION_UPDATE_OBSERVED_EVENTS,
+      .observed_events = MLN_RUNTIME_EVENT_FLAG_OFFLINE_REGION_STATUS_CHANGED
+    },
     &completion.descriptor, NULL
   ));
   download_watch watch = {0};
@@ -1019,8 +1065,13 @@ static void observe_downloads(
 ) {
   const mln_runtime_event_flags events[2] = {first, second};
   for (size_t index = 0; index < 2; index += 1) {
-    MLN_TEST_AWAIT_OK(mln_runtime_set_offline_region_observed(
-      downloads->runtime, downloads->regions[index].region, events[index],
+    MLN_TEST_AWAIT_OK(mln_runtime_update_offline_region(
+      downloads->runtime, downloads->regions[index].region,
+      &(mln_offline_region_update){
+        .size = sizeof(mln_offline_region_update),
+        .fields = MLN_OFFLINE_REGION_UPDATE_OBSERVED_EVENTS,
+        .observed_events = events[index]
+      },
       &completion.descriptor, NULL
     ));
   }
@@ -1032,9 +1083,14 @@ static void run_downloads(observed_downloads* downloads) {
   for (size_t index = 0; index < 2; index += 1) {
     downloads->regions[index].status_changes = 0;
     downloads->regions[index].response_errors = 0;
-    MLN_TEST_AWAIT_OK(mln_runtime_set_offline_region_download_state(
+    MLN_TEST_AWAIT_OK(mln_runtime_update_offline_region(
       downloads->runtime, downloads->regions[index].region,
-      MLN_OFFLINE_REGION_DOWNLOAD_ACTIVE, &completion.descriptor, NULL
+      &(mln_offline_region_update){
+        .size = sizeof(mln_offline_region_update),
+        .fields = MLN_OFFLINE_REGION_UPDATE_DOWNLOAD_STATE,
+        .download_state = MLN_OFFLINE_REGION_DOWNLOAD_ACTIVE
+      },
+      &completion.descriptor, NULL
     ));
   }
   downloads->settled = 0;
@@ -1078,14 +1134,24 @@ static void each_region_reports_the_offline_events_it_selects(void) {
     MLN_RUNTIME_EVENT_FLAG_OFFLINE_REGION_STATUS_CHANGED
   );
   const mln_completion discard = mln_test_discard_completion();
-  MLN_TEST_INVALID(mln_runtime_set_offline_region_observed(
+  MLN_TEST_INVALID(mln_runtime_update_offline_region(
     runtime, first->region,
-    MLN_RUNTIME_EVENT_FLAG_OFFLINE_REGION_STATUS_CHANGED |
-      MLN_RUNTIME_EVENT_FLAG_MAP_STYLE_LOADED,
+    &(mln_offline_region_update){
+      .size = sizeof(mln_offline_region_update),
+      .fields = MLN_OFFLINE_REGION_UPDATE_OBSERVED_EVENTS,
+      .observed_events = MLN_RUNTIME_EVENT_FLAG_OFFLINE_REGION_STATUS_CHANGED |
+                         MLN_RUNTIME_EVENT_FLAG_MAP_STYLE_LOADED
+    },
     &discard, NULL
   ));
-  MLN_TEST_INVALID(mln_runtime_set_offline_region_observed(
-    runtime, second->region, UINT64_C(1) << 63U, &discard, NULL
+  MLN_TEST_INVALID(mln_runtime_update_offline_region(
+    runtime, second->region,
+    &(mln_offline_region_update){
+      .size = sizeof(mln_offline_region_update),
+      .fields = MLN_OFFLINE_REGION_UPDATE_OBSERVED_EVENTS,
+      .observed_events = UINT64_C(1) << 63U
+    },
+    &discard, NULL
   ));
   run_downloads(&downloads);
   TEST_ASSERT_EQUAL_size_t(0, first->status_changes);
@@ -1156,7 +1222,7 @@ static void occupy_until_offline_accepted(
   const mln_completion discard = mln_test_discard_completion();
   atomic_store(
     &probe->reentrant_status,
-    mln_runtime_clear_resource_transform(probe->runtime, &discard, NULL)
+    mln_runtime_set_resource_transform(probe->runtime, NULL, &discard, NULL)
   );
   mln_test_flag_set(&probe->finished);
 }
@@ -1181,7 +1247,7 @@ static void offline_submission_never_waits_for_the_runtime_worker(void) {
     .release_user_data = NULL,
   };
   const mln_status accepted =
-    mln_runtime_clear_resource_provider(runtime, &occupied, NULL);
+    mln_runtime_set_resource_provider(runtime, NULL, &occupied, NULL);
   if (accepted != MLN_STATUS_OK) {
     // The completion will never run, so release the waiting thread by hand.
     mln_test_flag_set(&probe.entered);
@@ -1200,8 +1266,8 @@ static void offline_submission_never_waits_for_the_runtime_worker(void) {
 static mln_status clear_resource_provider(
   void* context, const mln_completion* completion
 ) {
-  return mln_runtime_clear_resource_provider(
-    *(const mln_runtime*)context, completion, NULL
+  return mln_runtime_set_resource_provider(
+    *(const mln_runtime*)context, NULL, completion, NULL
   );
 }
 

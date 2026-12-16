@@ -1,0 +1,212 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 256,
+      "height": 256,
+      "description": "Over terrain, the walls darken toward the ground their extrusions stand on, over 48 m, and the ground darkens around their outlines over 48 m, in the terrain's drapes, but not under the raised one."
+    }
+  },
+  "sources": {
+    "geojson": {
+      "type": "geojson",
+      "data": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {
+              "base": 0,
+              "height": 352
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    11.5026562,
+                    47.3310076
+                  ],
+                  [
+                    11.505201,
+                    47.3310076
+                  ],
+                  [
+                    11.505201,
+                    47.3324449
+                  ],
+                  [
+                    11.5077459,
+                    47.3324449
+                  ],
+                  [
+                    11.5077459,
+                    47.3347446
+                  ],
+                  [
+                    11.5026562,
+                    47.3347446
+                  ],
+                  [
+                    11.5026562,
+                    47.3310076
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "base": 0,
+              "height": 112
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    11.5085941,
+                    47.33187
+                  ],
+                  [
+                    11.5128355,
+                    47.33187
+                  ],
+                  [
+                    11.5128355,
+                    47.3341697
+                  ],
+                  [
+                    11.5085941,
+                    47.3341697
+                  ],
+                  [
+                    11.5085941,
+                    47.33187
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "base": 192,
+              "height": 288
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    11.5026562,
+                    47.328133
+                  ],
+                  [
+                    11.5056252,
+                    47.328133
+                  ],
+                  [
+                    11.5056252,
+                    47.3298578
+                  ],
+                  [
+                    11.5026562,
+                    47.3298578
+                  ],
+                  [
+                    11.5026562,
+                    47.328133
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "base": 0,
+              "height": 16
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    11.5090183,
+                    47.3284205
+                  ],
+                  [
+                    11.5132597,
+                    47.3284205
+                  ],
+                  [
+                    11.5132597,
+                    47.3301452
+                  ],
+                  [
+                    11.5090183,
+                    47.3301452
+                  ],
+                  [
+                    11.5090183,
+                    47.3284205
+                  ]
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "terrain": {
+      "type": "raster-dem",
+      "tiles": [
+        "local://tiles/terrain-shading/{z}-{x}-{y}.terrain.png"
+      ],
+      "maxzoom": 12,
+      "tileSize": 256
+    }
+  },
+  "center": [
+    11.50817,
+    47.33187
+  ],
+  "pitch": 50,
+  "bearing": -20,
+  "zoom": 13.5,
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "#e6e9ec"
+      }
+    },
+    {
+      "id": "extrusion",
+      "type": "fill-extrusion",
+      "source": "geojson",
+      "paint": {
+        "fill-extrusion-base": [
+          "get",
+          "base"
+        ],
+        "fill-extrusion-height": [
+          "get",
+          "height"
+        ],
+        "fill-extrusion-color": "#f4f1ea",
+        "fill-extrusion-ambient-occlusion-wall-intensity": 0.8,
+        "fill-extrusion-ambient-occlusion-wall-radius": 48,
+        "fill-extrusion-ambient-occlusion-ground-intensity": 0.8,
+        "fill-extrusion-ambient-occlusion-ground-radius": 48
+      }
+    }
+  ],
+  "terrain": {
+    "source": "terrain",
+    "exaggeration": 0.45
+  }
+}

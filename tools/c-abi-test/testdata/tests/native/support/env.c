@@ -125,7 +125,7 @@ static void release_event_queue(mln_runtime runtime) {
     }
   }
   atomic_flag_clear_explicit(&event_queues_lock, memory_order_release);
-  mln_delivery_queue_release(queue);
+  mln_handle_dispose(queue, NULL);
 }
 static MLN_TEST_THREAD_LOCAL mln_map* tracked_maps;
 static MLN_TEST_THREAD_LOCAL size_t tracked_map_count;
@@ -207,7 +207,7 @@ mln_runtime mln_test_create_runtime_with_options(mln_runtime_options options) {
 }
 
 mln_status mln_test_map_create_status(
-  mln_runtime runtime, const mln_map_options* options, mln_map* out_map
+  mln_runtime runtime, const mln_map_create_options* options, mln_map* out_map
 ) {
   mln_test_completion completion = mln_test_completion_default(0);
   mln_map map = MLN_HANDLE_NULL;
@@ -224,7 +224,7 @@ mln_status mln_test_map_create_status(
              : MLN_STATUS_NATIVE_ERROR;
   mln_test_completion_destroy(&completion);
   if (status != MLN_STATUS_OK) {
-    (void)mln_map_dispose(map, MLN_TEST_DIAGNOSTIC);
+    (void)mln_handle_dispose(map, MLN_TEST_DIAGNOSTIC);
     return status;
   }
   *out_map = map;
@@ -291,12 +291,10 @@ mln_diagnostic* mln_test_diagnostic(void) {
 
 const char* mln_test_last_error(void) { return test_diagnostic.message; }
 
-mln_map_projection mln_test_map_create_projection(mln_map map) {
-  mln_map_projection projection = MLN_HANDLE_NULL;
-  MLN_TEST_OK(
-    mln_map_projection_create(map, NULL, &projection, MLN_TEST_DIAGNOSTIC)
-  );
-  return projection;
+mln_library_capabilities mln_test_library_capabilities(void) {
+  mln_library_capabilities capabilities = {.size = sizeof(capabilities)};
+  MLN_TEST_OK(mln_library_get_capabilities(&capabilities, MLN_TEST_DIAGNOSTIC));
+  return capabilities;
 }
 
 mln_status mln_test_map_request_repaint(mln_map map) {
@@ -306,24 +304,37 @@ mln_status mln_test_map_request_repaint(mln_map map) {
 
 mln_status mln_test_map_set_event_mask(mln_map map, uint64_t mask) {
   const mln_completion completion = mln_test_discard_completion();
-  return mln_map_set_event_mask(map, mask, &completion, MLN_TEST_DIAGNOSTIC);
+  return mln_map_set_options(
+    map,
+    &(mln_map_options){
+      .size = sizeof(mln_map_options),
+      .fields = MLN_MAP_OPTION_EVENT_MASK,
+      .event_mask = mask
+    },
+    &completion, MLN_TEST_DIAGNOSTIC
+  );
 }
 
 mln_status mln_test_map_set_style_json(mln_map map, mln_buffer_view json) {
   const mln_completion completion = mln_test_discard_completion();
-  return mln_map_set_style_json(map, json, &completion, MLN_TEST_DIAGNOSTIC);
+  return mln_map_set_style(
+    map, MLN_TEST_JSON_TEXT(json), &completion, MLN_TEST_DIAGNOSTIC
+  );
 }
 
 mln_status mln_test_map_set_style_url(mln_map map, const char* url) {
   const mln_completion completion = mln_test_discard_completion();
-  return mln_map_set_style_url(
-    map, (mln_buffer_view){.data = url, .size = url == NULL ? 1 : strlen(url)},
+  return mln_map_set_style(
+    map,
+    MLN_TEST_JSON_URL(
+      (mln_buffer_view){.data = url, .size = url == NULL ? 1 : strlen(url)}
+    ),
     &completion, MLN_TEST_DIAGNOSTIC
   );
 }
 
 mln_map mln_test_create_map_with_options(
-  mln_runtime runtime, const mln_map_options* options
+  mln_runtime runtime, const mln_map_create_options* options
 ) {
   mln_map map = MLN_HANDLE_NULL;
   mln_test_completion completion = mln_test_completion_default(0);
@@ -339,15 +350,15 @@ mln_map mln_test_create_map_with_options(
   return map;
 }
 
-mln_map_options mln_test_map_options(void) {
-  mln_map_options options = {.size = sizeof(mln_map_options)};
+mln_map_create_options mln_test_map_options(void) {
+  mln_map_create_options options = {.size = sizeof(mln_map_create_options)};
   options.initial_extent =
     (mln_logical_extent){.width = 256, .height = 256, .scale_factor = 1.0};
   return options;
 }
 
 mln_map mln_test_create_map(mln_runtime runtime) {
-  mln_map_options options = mln_test_map_options();
+  mln_map_create_options options = mln_test_map_options();
   options.initial_extent.width = 64;
   options.initial_extent.height = 64;
   return mln_test_create_map_with_options(runtime, &options);
@@ -383,7 +394,7 @@ static mln_status cancel_camera_transitions(
   void* context, const mln_completion* completion
 ) {
   return mln_map_cancel_camera_transitions(
-    *(const mln_map*)context, completion, MLN_TEST_DIAGNOSTIC
+    *(const mln_map*)context, NULL, completion, MLN_TEST_DIAGNOSTIC
   );
 }
 
@@ -734,9 +745,9 @@ bool mln_test_wait_until(mln_runtime runtime, const atomic_bool* flag) {
 
 void mln_test_load_style_and_wait(mln_map map, mln_buffer_view json) {
   mln_test_completion applied = mln_test_completion_default(0);
-  MLN_TEST_OK(
-    mln_map_set_style_json(map, json, &applied.descriptor, MLN_TEST_DIAGNOSTIC)
-  );
+  MLN_TEST_OK(mln_map_set_style(
+    map, MLN_TEST_JSON_TEXT(json), &applied.descriptor, MLN_TEST_DIAGNOSTIC
+  ));
   // MapLibre parses an inline document and notifies its observer inside the
   // command, so the events the load produces are queued once it commits.
   MLN_TEST_OK(mln_test_completion_settle(&applied));

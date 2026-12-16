@@ -58,7 +58,9 @@ void main() {
     if (color.a > 0.0) {
         color.rgb = color.rgb / color.a;
     }
-    color.a *= props.opacity * v_fade.y;
+    // Not `color.a *= ...`: Adreno 3xx's GLSL compiler zeroes a vector
+    // component that a compound assignment writes.
+    float alpha = color.a * props.opacity * v_fade.y;
     vec3 rgb = color.rgb;
 
     // spin
@@ -78,7 +80,7 @@ void main() {
     vec3 high_vec = vec3(props.brightness_low, props.brightness_low, props.brightness_low);
     vec3 low_vec = vec3(props.brightness_high, props.brightness_high, props.brightness_high);
 
-    fragColor = vec4(mix(high_vec, low_vec, rgb) * color.a, color.a);
+    fragColor = vec4(mix(high_vec, low_vec, rgb) * alpha, alpha);
 }
 ",
 };

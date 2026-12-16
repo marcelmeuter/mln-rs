@@ -75,8 +75,9 @@ mod tests {
 
     #[test]
     fn text_size_spans_the_glyphs_the_font_has() {
-        for (text, dot, width) in [("", 1.0, 0.0), ("1", 1.0, 5.0), ("12", 2.0, 22.0), ("1?2", 1.0, 11.0)] {
-            assert_eq!(text_size(text, dot), Vec2::new(width, 7.0 * dot), "{text:?}");
-        }
+        assert_eq!(text_size("", 1.0), Vec2::new(0.0, 7.0));
+        assert_eq!(text_size("1", 1.0), Vec2::new(5.0, 7.0));
+        assert_eq!(text_size("12", 2.0), Vec2::new(22.0, 14.0));
+        assert_eq!(text_size("1?2", 1.0), Vec2::new(11.0, 7.0));
     }
 }

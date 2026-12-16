@@ -17,4 +17,4 @@ dev_shell cargo test -p mln-rs-engine --no-default-features --features memory-ca
 # The runtime's tests build with every backend, so only `sqlite-cache` is off.
 # nextest fails a run that matches no test.
 dev_shell cargo nextest run -p mln-rs-runtime --no-default-features --features metal,vulkan,d3d12,gl,memory-cache \
-    --test integration -E 'test(=resources::cache_operations_change_what_the_memory_cache_serves)'
+    --test integration -E 'test(=actor::resources::cache_operations_reach_the_cache_that_maps_load_through)'

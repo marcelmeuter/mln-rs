@@ -27,7 +27,14 @@ mod windows;
 ///
 /// Dropping it stops monitoring and waits for any in-flight OS callback to
 /// return, so no callback executes after drop.
-pub(crate) trait PlatformMonitor: Send + Sync {}
+pub(crate) trait PlatformMonitor: Send + Sync {
+    /// Whether it still watches the OS. A monitor that starts on a worker
+    /// thread dies when that thread ends early, such as when it fails to
+    /// register for notifications.
+    fn is_alive(&self) -> bool {
+        true
+    }
+}
 
 /// Called by a platform monitor whenever reachability is observed or changes.
 ///

@@ -17,9 +17,9 @@ use super::ground::{Plateau, STYLE, Slope, flat, ground_event, pitchable, report
 use super::terrain_camera::{Hill, frames, map_over, meters, start};
 use crate::camera::transform::{TerrainGround, Transform, TransformEvent};
 use crate::camera::{
-    AnchoredMomentum, AnimationOptions, CameraDelta, CameraMomentum, CameraOptions, CameraUpdate, CameraUpdateMode,
-    ConstrainMode, Elevation, GesturePhase, GroundHit, MomentumDecay, MomentumDecayModel, MomentumEasing,
-    MomentumGlide, View,
+    AnimationOptions, CameraDelta, CameraMomentum, CameraOptions, CameraRelease, CameraSettingsOptions, CameraUpdate,
+    CameraUpdateMode, ConstrainMode, Elevation, GesturePhase, GroundHit, MomentumDecay, MomentumDecayModel,
+    MomentumEasing, View,
 };
 use crate::exec::queue::Queue;
 use crate::geo::ScreenCoordinate;
@@ -112,26 +112,25 @@ fn slope() -> Arc<dyn Elevation> {
     Arc::new(Slope { x: world(&start()).x, height: 0.0, rise: 2e7 })
 }
 
-/// A screen point (y down) as the view takes it, from the bottom edge.
-fn view_point(view: &View, point: DVec2) -> ScreenCoordinate {
-    ScreenCoordinate::new(point.x, f64::from(view.size().height) - point.y)
+fn view_point(point: DVec2) -> ScreenCoordinate {
+    ScreenCoordinate::new(point.x, point.y)
 }
 
 /// The ground drawn under the screen point (y down) `point` of `view`.
 fn grab(view: &View, ground: &dyn Elevation, point: DVec2) -> GroundHit {
-    view.ground_under(&view_point(view, point), ground).expect("ground under the point")
+    view.ground_at_pixel(&view_point(point), ground).expect("ground under the point")
 }
 
 /// Where the ground `hit` draws on `view`, as a screen point (y down).
 fn drawn(view: &View, hit: &GroundHit) -> DVec2 {
     let point = view.lat_lng_to_screen_coordinate_at(&hit.location(view.world(), WrapMode::Unwrapped), hit.height);
-    DVec2::new(point.x, f64::from(view.size().height) - point.y)
+    DVec2::new(point.x, point.y)
 }
 
 /// The ground `height` meters up under the screen point (y down) `point`
 /// of `view`, on the plane at that height.
 fn on_plane(view: &View, point: DVec2, height: f64) -> GroundHit {
-    let location = view.screen_coordinate_to_lat_lng_at(&view_point(view, point), height, WrapMode::Unwrapped);
+    let location = view.screen_coordinate_to_lat_lng_at(&view_point(point), height, WrapMode::Unwrapped);
     GroundHit { world: world(&location.unwrap()), height }
 }
 
@@ -238,11 +237,17 @@ fn a_pinch_turn_tilt_and_glide_around_a_point_on_a_slope_hold_it() {
         assert!(error < 0.01, "step {step}: the ground moved {error} px from the anchor");
     }
 
-    let mut momentum = CameraMomentum::default();
-    momentum.zoom.glide = Some(MomentumGlide { velocity: 1.0, decay: decay(1, 1.0) });
-    momentum.zoom.anchor = around;
-    map.apply_camera_delta(&CameraDelta { momentum: Some(momentum), phase: GesturePhase::End, ..Default::default() })
-        .unwrap();
+    map.set_camera_settings(&CameraSettingsOptions {
+        momentum: Some(CameraMomentum { zoom: Some(decay(1, 1.0)), ..CameraMomentum::NONE }),
+        ..Default::default()
+    })
+    .unwrap();
+    map.apply_camera_delta(&CameraDelta {
+        release: Some(CameraRelease { zoom: 1.0, zoom_anchor: around, ..CameraRelease::default() }),
+        phase: GesturePhase::End,
+        ..Default::default()
+    })
+    .unwrap();
     let zoom = map.transform_state().view().zoom();
     frames(&mut map, clock, Duration::from_millis(992), |map, elapsed| {
         let error = drawn(map.transform_state().view(), &grabbed).distance(anchor);
@@ -265,7 +270,7 @@ fn a_grab_in_the_sky_pans_on_the_center_plane() {
         let offset = DVec2::new(10.0, 20.0);
         if let Some(anchor) = anchor {
             let view = map.transform_state().view();
-            assert!(view.ground_under(&view_point(view, anchor - offset), &*patch).is_none(), "grabs nothing");
+            assert!(view.ground_at_pixel(&view_point(anchor - offset), &*patch).is_none(), "grabs nothing");
         }
         for step in 0..3 {
             let moving = on_plane(map.transform_state().view(), MIDDLE - offset, Patch::HEIGHT);
@@ -273,7 +278,7 @@ fn a_grab_in_the_sky_pans_on_the_center_plane() {
             let error = drawn(map.transform_state().view(), &moving).distance(MIDDLE);
             assert!(error < 0.01, "anchor {anchor:?}, step {step}: the center's plane is {error} px off");
         }
-        map.transform_state().camera_options(None)
+        map.transform_state().camera_options()
     };
     assert_eq!(pan(None), pan(Some(DVec2::new(266.0, 40.0))));
 }
@@ -287,7 +292,11 @@ fn a_drag_over_terrain_across_the_horizon_stays_smooth_and_bounded() {
         let run_loop = Queue::<()>::new();
         let ridge = Ridge::drawn();
         let (mut map, _) = map_over(Some(&ridge), &run_loop);
-        map.set_bounds(&crate::camera::BoundOptions { max_pitch: Some(85.0), ..Default::default() }).unwrap();
+        map.set_camera_settings(&CameraSettingsOptions {
+            max_pitch: Some(crate::camera::PitchLimit::Fixed(85.0)),
+            ..Default::default()
+        })
+        .unwrap();
         map.jump_to(&CameraOptions {
             center: Some(start()),
             zoom: Some(12.0),
@@ -337,7 +346,11 @@ fn a_drag_on_the_globe_holds_the_grabbed_plateau() {
         });
         let plateau: Arc<dyn Elevation> = Arc::new(Plateau { y: world(&start()).y + 300.0 / meters(), height: 2000.0 });
         report(&mut map, ground_event(&plateau));
-        map.set_globe_free_bearing(free_bearing);
+        map.set_globe_pan_mode(if free_bearing {
+            crate::camera::GlobePanMode::Trackball
+        } else {
+            crate::camera::GlobePanMode::Turntable
+        });
         assert!(map.transform_state().view().is_globe());
 
         let mut pointer = DVec2::new(200.0, 460.0);
@@ -429,13 +442,13 @@ fn ground_that_loads_under_a_held_gesture_lifts_the_eye_over_it() {
         map.set_center_clamped_to_ground(clamped);
         map.jump_to(&CameraOptions { zoom: Some(16.0), pitch: Some(60.0), ..Default::default() });
         map.apply_camera_delta(&drag(GesturePhase::Begin, DVec2::new(0.0, 1.0), None)).unwrap();
-        let held = map.transform_state().camera_options(None);
+        let held = map.transform_state().camera_options();
         let high = flat(Some(3000.0), 3000.0);
         report(&mut map, ground_event(&high));
         let view = map.transform_state().view();
         let under = under_ground(view, &*high);
         assert!((-1e-6..=1e-6).contains(&under), "clamped {clamped}: {under} m under the ground");
-        let lifted = map.transform_state().camera_options(None);
+        let lifted = map.transform_state().camera_options();
         assert_eq!((held.center, held.zoom, held.pitch), (lifted.center, lifted.zoom, lifted.pitch));
     }
 }
@@ -507,7 +520,7 @@ fn a_gesture_end_comes_to_rest_without_moving_the_picture() {
     map.apply_camera_delta(&step(GesturePhase::Begin, Some((-60.0, 40.0)), None)).unwrap();
     map.apply_camera_delta(&step(GesturePhase::Update, None, Some(1.5))).unwrap();
     map.apply_camera_delta(&step(GesturePhase::Update, Some((-40.0, 10.0)), None)).unwrap();
-    let held = map.transform_state().camera_options(None);
+    let held = map.transform_state().camera_options();
     assert_eq!(Some(0.0), held.center_altitude, "the gesture holds the altitude");
     let view = map.transform_state().view();
     let eye = view.eye_position();
@@ -516,7 +529,7 @@ fn a_gesture_end_comes_to_rest_without_moving_the_picture() {
     camera_events(&mut map);
 
     map.apply_camera_delta(&step(GesturePhase::End, None, None)).unwrap();
-    let ended = map.transform_state().camera_options(None);
+    let ended = map.transform_state().camera_options();
     let altitude = ended.center_altitude.unwrap();
     assert!(altitude > 200.0, "the center moved onto the slope, to {altitude} m");
     assert!(ended.zoom.unwrap() > held.zoom.unwrap() + 0.01, "the zoom follows the nearer center");
@@ -535,9 +548,16 @@ fn a_glide_end_comes_to_rest_without_moving_the_picture() {
     let ground = slope();
     let (mut map, clock) = map_over(Some(&ground), &run_loop);
     map.apply_camera_delta(&step(GesturePhase::Begin, Some((-60.0, 40.0)), None)).unwrap();
-    let glide = MomentumGlide { velocity: ScreenCoordinate::new(-600.0, 800.0), decay: decay(1, 1000.0) };
-    let momentum = CameraMomentum { pan: Some(glide), ..Default::default() };
-    map.apply_camera_delta(&CameraDelta { momentum: Some(momentum), ..step(GesturePhase::End, None, None) }).unwrap();
+    map.set_camera_settings(&CameraSettingsOptions {
+        momentum: Some(CameraMomentum { pan: Some(decay(1, 1000.0)), ..CameraMomentum::NONE }),
+        ..Default::default()
+    })
+    .unwrap();
+    map.apply_camera_delta(&CameraDelta {
+        release: Some(CameraRelease { pan: ScreenCoordinate::new(-600.0, 800.0), ..CameraRelease::default() }),
+        ..step(GesturePhase::End, None, None)
+    })
+    .unwrap();
     assert!(map.snapshot().gesture_in_progress);
 
     // A tenth of a millisecond before the end, the glide has all but stopped.
@@ -575,9 +595,11 @@ fn an_empty_momentum_reports_its_rest_in_order() {
     transform.apply_camera_delta(&step(GesturePhase::Begin, Some((-60.0, 40.0)), None)).unwrap();
     let held = transform.view().center_altitude();
     transform.drain_events().for_each(drop);
-    let momentum = CameraMomentum::default();
     transform
-        .apply_camera_delta(&CameraDelta { momentum: Some(momentum), ..step(GesturePhase::End, None, None) })
+        .apply_camera_delta(&CameraDelta {
+            release: Some(CameraRelease::default()),
+            ..step(GesturePhase::End, None, None)
+        })
         .unwrap();
     assert!(!transform.is_gesture_in_progress());
     assert_ne!(held, transform.view().center_altitude(), "the end came to rest on the ground");
@@ -585,12 +607,14 @@ fn an_empty_momentum_reports_its_rest_in_order() {
         .drain_events()
         .map(|event| match event {
             TransformEvent::CameraWillChange(change) => format!("will {:?}", change.source),
-            TransformEvent::CameraIsChanging => "changing".to_owned(),
+            TransformEvent::CameraIsChanging(_) => "changing".to_owned(),
             TransformEvent::CameraDidChange(change) => format!("did {:?}", change.source),
             TransformEvent::CommandEnded(_) => "ended".to_owned(),
+            TransformEvent::CameraNotch(_) => "notch".to_owned(),
+            TransformEvent::CameraMotionChanged(_) => "motion".to_owned(),
         })
         .collect();
-    assert_eq!(vec!["will Momentum", "ended", "did Momentum"], events);
+    assert_eq!(vec!["will Momentum", "ended", "did Momentum", "motion"], events);
 }
 
 /// A command that takes the center from a gesture's glide, once the fingers
@@ -606,16 +630,24 @@ fn a_command_that_takes_the_center_from_a_glide_ends_on_the_ground() {
         let ground = slope();
         let (mut map, clock) = map_over(Some(&ground), &run_loop);
         map.apply_camera_delta(&step(GesturePhase::Begin, Some((-60.0, 40.0)), None)).unwrap();
-        let momentum = CameraMomentum {
-            pan: Some(MomentumGlide { velocity: ScreenCoordinate::new(-600.0, 800.0), decay: decay(1, 1000.0) }),
-            bearing: AnchoredMomentum {
-                glide: turns.then_some(MomentumGlide { velocity: 30.0, decay: decay(3, 30.0) }),
-                ..Default::default()
-            },
+        map.set_camera_settings(&CameraSettingsOptions {
+            momentum: Some(CameraMomentum {
+                pan: Some(decay(1, 1000.0)),
+                bearing: turns.then(|| decay(3, 30.0)),
+                ..CameraMomentum::NONE
+            }),
             ..Default::default()
-        };
-        map.apply_camera_delta(&CameraDelta { momentum: Some(momentum), ..step(GesturePhase::End, None, None) })
-            .unwrap();
+        })
+        .unwrap();
+        map.apply_camera_delta(&CameraDelta {
+            release: Some(CameraRelease {
+                pan: ScreenCoordinate::new(-600.0, 800.0),
+                bearing: if turns { 30.0 } else { 0.0 },
+                ..CameraRelease::default()
+            }),
+            ..step(GesturePhase::End, None, None)
+        })
+        .unwrap();
         super::set_time(&mut map, clock + Duration::from_millis(96));
         let from = map.transform_state().view().center_altitude();
         map.update_camera(&CameraUpdate {
@@ -637,17 +669,67 @@ fn a_command_that_takes_the_center_from_a_glide_ends_on_the_ground() {
             let altitude = map.transform_state().view().center_altitude();
             assert_abs_diff_eq!(from + (end - from) * k, altitude, epsilon = 1e-6);
         });
-        let ended = map.transform_state().camera_options(None);
+        let ended = map.transform_state().camera_options();
         assert_eq!(Some(end), ended.center_altitude, "turns {turns}: the command ends on the ground");
         assert_eq!(turns, map.snapshot().gesture_in_progress, "turns {turns}");
         super::set_time(&mut map, clock + Duration::from_secs(5));
         map.trigger_repaint();
         assert!(!map.snapshot().gesture_in_progress);
-        let rest = map.transform_state().camera_options(None);
+        let rest = map.transform_state().camera_options();
         assert_eq!(
             (ended.center, ended.zoom, ended.center_altitude),
             (rest.center, rest.zoom, rest.center_altitude),
             "turns {turns}: at rest"
         );
     }
+}
+
+/// Over 3D terrain at 85° pitch, zooming around an anchor near the horizon
+/// stays bounded and continuous across the horizon into open sky, while a
+/// foreground anchor stays locked 1:1 on the drawn terrain.
+#[test]
+fn anchored_zoom_over_terrain_at_extreme_pitch_is_bounded_near_horizon() {
+    let run_loop = Queue::<()>::new();
+    let ground = slope();
+    let (mut map, _) = map_over(Some(&ground), &run_loop);
+    map.set_camera_settings(&CameraSettingsOptions {
+        max_pitch: Some(crate::camera::PitchLimit::Fixed(85.0)),
+        ..Default::default()
+    })
+    .unwrap();
+    map.jump_to(&CameraOptions { center: Some(start()), zoom: Some(12.0), pitch: Some(85.0), ..Default::default() });
+    map.trigger_repaint();
+
+    // Foreground terrain anchor stays locked 1:1.
+    let fg = DVec2::new(260.0, 440.0);
+    let grabbed = grab(map.transform_state().view(), &*ground, fg);
+    map.apply_camera_delta(&CameraDelta {
+        scale: Some(1.5),
+        anchor: Some(ScreenCoordinate::new(fg.x, fg.y)),
+        phase: GesturePhase::Begin,
+        ..Default::default()
+    })
+    .unwrap();
+    let err = drawn(map.transform_state().view(), &grabbed).distance(fg);
+    assert!(err < 0.05, "foreground terrain zoom moved {err} px off");
+    map.apply_camera_delta(&CameraDelta { phase: GesturePhase::End, ..Default::default() }).unwrap();
+
+    // Reset and zoom +1 near the horizon (y just below the geometric horizon
+    // on the 512x512 view, where `d = 768` and `v_horizon = 67.2 px`, so
+    // `y_horizon = 188.8 px`).
+    map.jump_to(&CameraOptions { center: Some(start()), zoom: Some(12.0), pitch: Some(85.0), ..Default::default() });
+    let scale0 = map.transform_state().view().scale();
+    let before = map.transform_state().view().world().project(&start(), scale0);
+    map.apply_camera_delta(&CameraDelta {
+        scale: Some(2.0),
+        anchor: Some(ScreenCoordinate::new(256.0, 195.0)),
+        phase: GesturePhase::Begin,
+        ..Default::default()
+    })
+    .unwrap();
+    let after_center = map.transform_state().view().center(WrapMode::Unwrapped);
+    let after = map.transform_state().view().world().project(&after_center, scale0);
+    let moved = (after.x - before.x).hypot(after.y - before.y);
+    // Bounded by `0.5 * 1.5 * d = 576 px` instead of blowing up to thousands.
+    assert!(moved > 100.0 && moved < 580.0, "terrain horizon zoom moved {moved} px");
 }

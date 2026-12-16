@@ -1,65 +1,62 @@
-// The render thread: the map's runtime, the render session that presents the
-// map to the window, and the controls over the map (ui.rs).
+// The render thread: the engine context, the map that presents to the window,
+// and the controls over the map (ui.rs).
 //
-// The map lives on its runtime's thread (mln_runtime), which loads its
-// resources and reports its events; this thread sends it commands and reads
-// its snapshot. The map's render session renders on this thread, in the
-// session's driver work (backend.rs), so that the controls draw over its
-// frames here.
+// The map and its GPU render target live directly on this thread (mln_engine),
+// while background threads load resources and lay out tiles, waking this
+// thread's inbox when work completes. The controls draw over each frame here
+// via the target's overlay (overlay.rs).
 //
-// The thread sleeps until it has work: a message from the window (host.rs)
-// or the runtime, a wake from the render session, or a deadline. Each frame
-// takes the messages that came since the last, and the session's frame waits
-// for the surface's next texture. Frames start at the display's refreshes,
-// or at its refresh interval where the platform reports no refreshes
-// (pacing.rs). In benchmark mode (benchmark.rs) they come as fast as the
-// surface takes them, each at the next point of the benchmark's camera path,
-// without the controls, and input doesn't move the map. While the surface
-// takes none, as for a hidden window, they come at the refresh interval.
+// The thread sleeps until it has work: a message from the window (host.rs),
+// a wake from the map's background work, or a deadline. Each frame takes the
+// messages that came since the last, and rendering waits for the surface's
+// next texture. Frames start at the display's refreshes, or at its refresh
+// interval where the platform reports no refreshes (pacing.rs). In benchmark
+// mode (benchmark.rs) they come as fast as the surface takes them, each at
+// the next point of the benchmark's camera path, without the controls, and
+// input doesn't move the map. While the surface takes none, as for a hidden
+// window, they come at the refresh interval.
 //
 // Mouse, touch, wheel, trackpad and the arrow, `+` and `-` keys go to a
-// `GestureRecognizer` (mln_engine::gestures), which moves the map's camera and
-// continues releases with the map's momentum.
+// `GestureRecognizer<mln_engine::Map>` (mln_engine::gestures), which moves
+// the map's camera and continues releases with the map's momentum.
 //
 // The controls lay out in egui on this thread, in the frames that have their
 // input, a repaint they asked for, or a new frame of the map. egui paints
 // them over the map's frame before it is presented (overlay.rs); when only
-// the controls change, the session draws the map's last update again under
-// them.
+// the controls change, the map draws its last update again under them.
 //
 // For checking frames without screenshots: `--readback <file.png>` writes
-// the map once it is idle (or at exit), as an offscreen session on the
-// window's device renders it, without the controls; `--quit-after <seconds>`
-// closes the window.
+// the map once it is idle (or at exit), rendered into an offscreen target on
+// the window's device without the controls; `--quit-after <seconds>` closes
+// the window.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mln_engine::RenderMode;
 use mln_engine::camera::{
-    AnimationOptions, BoundOptions, CameraFitOptions, CameraOptions, CameraUpdate, CameraUpdateMode, GesturePhase,
+    AnimationOptions, BearingLimit, CameraFitArea, CameraOptions, CameraSettingsOptions, CameraUpdate,
+    CameraUpdateMode, GesturePhase, GlobePanMode, LogicalExtent, PitchLimit,
 };
+use mln_engine::frame_pacer::{FrameGate, FramePacer, GateReady, RefreshSource, RefreshWaiter};
 use mln_engine::geo::ScreenCoordinate;
-use mln_engine::gestures::{DragAction, GestureEvent, GestureRecognizer, Input, NextTick, PointerFlags, PointerKind};
+use mln_engine::gestures::{
+    DragAction, GestureCamera, GestureEvent, GestureRecognizer, Input, NextTick, PointerFlags, PointerKind,
+};
 use mln_engine::map::MapEvent;
-use mln_engine::query::RenderedQueryOptions;
+use mln_engine::query::{RenderedQueryGeometry, RenderedQueryOptions};
+use mln_engine::resources::CacheDatabaseOperation;
 use mln_engine::storage::constants::DEFAULT_MAX_CACHE_SIZE;
 use mln_engine::storage::network_status::{NetworkController, NetworkGuard};
 use mln_engine::storage::{FileSourceExt, OnlineFileSource, Request, Resource};
+use mln_engine::target::{DemandMode, Device, FrameDisposition};
+use mln_engine::{Context, ContextOptions, Map, MapOptions, RenderMode};
 use mln_example_common::catalog::{self, ProjectionOverride, StyleEntry, StyleSource};
-use mln_example_common::lab::{
-    Lab, LabEffect, LabSnapshot, LiveCamera, QueryHit, TapEvent, gesture_options_for_follow,
-};
-use mln_example_common::style::add_terrain;
+use mln_example_common::lab::{Lab, LabEffect, LabSnapshot, LiveCamera, QueryHit, TapEvent, apply_follow_anchors};
+use mln_example_common::style::{add_terrain, style_projection_is_geographic};
 use mln_example_common::{IS_OPEN_NOW_EXPRESSION, PluginHandles};
-use mln_runtime::frame_pacer::{FramePacer, RefreshWaiter};
-use mln_runtime::{
-    CacheDatabaseOperation, CameraFitArea, CameraFitUpdate, Completion, DemandMode, DemandOrigin, Device, ErrorKind,
-    EventMask, EventType, FrameDemand, FrameDisposition, LogicalExtent, Map, MapOptions, RenderedQueryGeometry,
-    Runtime, RuntimeEventKind, RuntimeOptions, ViewportOptions,
-};
 use mln_style::error::Error;
 use mln_style::geo::{LatLng, WrapMode};
 use mln_style::hash::HashMap;
@@ -69,12 +66,11 @@ use winit::event_loop::EventLoopProxy;
 use winit::keyboard::{KeyCode, ModifiersState};
 
 use crate::Args;
-use crate::backend::{self, Kind, WindowSession, WindowSurfaces};
+use crate::backend::{self, Kind, WindowSurfaces};
 use crate::benchmark::Benchmark;
 use crate::host::{Inbox, Message, UserEvent};
 use crate::network::Network;
 use crate::overlay::SharedPaint;
-use crate::pacing::{Pacing, Ready, Refreshes};
 use crate::settings::Settings;
 use crate::ui::{Action, Controls, Shown};
 
@@ -107,7 +103,7 @@ const READBACK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What the controls show of the map's style.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct StyleInfo {
+struct StyleInfo {
     /// The style's own name.
     name: String,
     /// The sources' attributions, as HTML.
@@ -119,8 +115,8 @@ pub(crate) struct StyleInfo {
 }
 
 impl StyleInfo {
-    /// Reads the style of `map`, on the runtime's thread.
-    fn read(map: &mut mln_engine::map::Map) -> StyleInfo {
+    /// Reads the style of `map`.
+    fn read(map: &Map) -> StyleInfo {
         let style = map.style();
         let attributions = style
             .sources()
@@ -139,7 +135,7 @@ impl StyleInfo {
 }
 
 /// Opens the map in the window and runs it until the window closes. Fails
-/// if the runtime, the map or the window's session can't be made.
+/// if the context, the map, or the window's render target can't be made.
 pub(crate) fn run(launch: Launch) -> Result<(), String> {
     let Launch { frame_pacer, args, settings, ui, pixel_ratio, size, frame_interval, start, inbox, proxy, .. } = launch;
     #[cfg(not(target_os = "macos"))]
@@ -150,47 +146,39 @@ pub(crate) fn run(launch: Launch) -> Result<(), String> {
     let benchmark = args.benchmark.map(|path| Benchmark::new(path, args.laps.unwrap_or(10))).transpose()?;
     // A benchmark reads its fixtures through `asset://` URLs, and nothing
     // else: no cache database, and no network.
-    let runtime_options = if let Some(benchmark) = &benchmark {
-        RuntimeOptions { asset_path: Some(benchmark.asset_path()), ..RuntimeOptions::default() }
+    let context_options = if let Some(benchmark) = &benchmark {
+        ContextOptions { asset_path: Some(benchmark.asset_path()), ..ContextOptions::default() }
     } else {
         let cache_db = args.cache.clone().map_or_else(|| std::env::temp_dir().join("mln-rs-cache.db"), PathBuf::from);
-        RuntimeOptions { cache_path: Some(cache_db), ..RuntimeOptions::default() }
+        ContextOptions { cache_path: Some(cache_db), ..ContextOptions::default() }
     };
     let (registry, plugin_handles) = mln_example_common::registry_with_handles();
-    let runtime = Runtime::with_registry(&runtime_options, registry).map_err(|e| e.message)?;
+    let context = Context::with_registry(&context_options, registry).map_err(|e| e.message)?;
     let network = if benchmark.is_some() { Network::Offline } else { settings.network };
     if network != Network::Online {
-        log_failure(network.apply(&runtime));
+        log_failure(network.apply(&context));
         if benchmark.is_none() {
             tracing::warn!(network = network.label(), "Network throttling is on");
         }
     }
     if settings.cache_disabled {
-        log_failure(runtime.set_maximum_ambient_cache_size(0));
+        log_failure(context.set_maximum_ambient_cache_size(0));
     }
-    let events = Arc::clone(&inbox);
-    log_failure(runtime.set_event_handler(move |batch| {
-        for event in batch {
-            if let RuntimeEventKind::Map(event) = &event.kind {
-                events.send(Message::Map(event.clone()));
-            }
-        }
-    }));
 
     let map_size = logical_size(size, pixel_ratio);
     let options = MapOptions {
-        map: mln_engine::map::MapOptions { size: map_size, pixel_ratio: pixel_ratio as f32, ..Default::default() },
-        event_mask: EventMask::NONE
-            | EventType::MapStyleLoaded
-            | EventType::MapIdle
-            | EventType::MapSourceChanged
-            | EventType::MapCameraWillChange,
+        size: map_size,
+        scale_factor: pixel_ratio,
         system_fonts: !args.no_system_fonts && benchmark.is_none(),
         ..MapOptions::default()
     };
-    let map =
-        runtime.create_map(options).and_then(|(map, created)| created.wait().map(|_| map)).map_err(|e| e.message)?;
-    log_failure(map.set_bounds(BoundOptions { max_pitch: Some(settings.max_pitch), ..Default::default() }));
+    let mut map = context.create_map(options).map_err(|e| e.message)?;
+    let wake_inbox = Arc::clone(&inbox);
+    map.set_waker(Some(Arc::new(move || wake_inbox.wake())));
+    log_failure(map.set_camera_settings(&CameraSettingsOptions {
+        max_pitch: Some(PitchLimit::default_with_max(settings.max_pitch)),
+        ..Default::default()
+    }));
     let style = match args.style.clone().or_else(|| std::env::var("MLN_STYLE_URL").ok()) {
         Some(spec) => catalog::style_for(&spec),
         None => catalog::default_style(),
@@ -216,16 +204,15 @@ pub(crate) fn run(launch: Launch) -> Result<(), String> {
             _ => camera,
         }
     };
-    log_failure(map.update_camera(CameraUpdate { camera, ..Default::default() }));
-    log_failure(map.set_viewport_options(free_bearing_options(settings.free_bearing)));
+    log_failure(map.set_camera_settings(&free_bearing_options(settings.free_bearing)));
+    map.update_camera(&CameraUpdate { camera, ..Default::default() });
 
     let paint = SharedPaint::default();
     let (kind, device) = match args.backend {
         Some(kind) => (kind, None),
         None => backend::default_device().map(|(kind, device)| (kind, Some(device))).map_err(|e| e.message)?,
     };
-    let window = WindowSession::attach(kind, device, &map, &surfaces, map_size, Rc::clone(&paint), &inbox)
-        .map_err(|e| e.message)?;
+    backend::attach_surface(&mut map, kind, device, &surfaces, map_size, Rc::clone(&paint)).map_err(|e| e.message)?;
 
     let refreshes = match frame_pacer {
         Some(Ok(pacer)) => {
@@ -242,7 +229,7 @@ pub(crate) fn run(launch: Launch) -> Result<(), String> {
 
     let initial_probe = args.probe.clone();
     let mut lab = Lab::new();
-    lab.set_free_bearing(settings.free_bearing);
+    lab.sync_camera_settings(&map.snapshot().camera_settings);
     let mut controls = Controls::default();
     if initial_probe.is_some() {
         controls.open_lab();
@@ -254,18 +241,14 @@ pub(crate) fn run(launch: Launch) -> Result<(), String> {
         inbox,
         proxy,
         start,
-        pacing: Pacing::new(refreshes, frame_interval, Instant::now()),
-        runtime,
+        pacing: FrameGate::new(refreshes, frame_interval, Instant::now()),
+        context,
         plugin_handles,
         network,
         cache_disabled: settings.cache_disabled,
-        map: map.clone(),
         surfaces,
-        kind: window.kind(),
-        window: Some(window),
-        demanded: None,
+        kind,
         next_token: 0,
-        redraw: false,
         dirty: true,
         target_not_ready: false,
         style_loaded: false,
@@ -309,14 +292,17 @@ pub(crate) fn run(launch: Launch) -> Result<(), String> {
         quit_at: args.quit_after.map(|s| Instant::now() + Duration::from_secs_f64(s)),
     };
     if let Some(benchmark) = &view.benchmark {
-        log_failure(view.map.set_style_json(benchmark.style()));
+        let style_json = benchmark.style();
         let title = format!("mln-rs: benchmark, {} path", benchmark.name());
+        if let Err(e) = view.map_mut().set_style_json(&style_json) {
+            tracing::error!(error = %e, "Failed to load the benchmark style");
+        }
         let _ = view.proxy.send_event(UserEvent::SetTitle(title));
     } else {
         let style = view.style.clone();
         view.load_style(style);
         if let Some(probe_id) = initial_probe {
-            let mut effects = view.lab.select_probe(Some(&probe_id), &view.map);
+            let mut effects = view.lab.select_probe(Some(&probe_id), view.gestures.camera_mut());
             // A camera given on the command line outranks the showcase's opening view.
             if args.places_camera() {
                 effects.retain(|effect| !matches!(effect, LabEffect::Camera(_) | LabEffect::FitBounds { .. }));
@@ -333,28 +319,22 @@ pub(crate) fn run(launch: Launch) -> Result<(), String> {
             view.size.width,
             view.size.height,
             view.pixel_ratio,
-            view.window.as_ref().map(|window| window.adapter(&view.paint.borrow())).unwrap_or_default()
+            view.adapter_name()
         );
         println!("{}", benchmark.summary(&window));
     }
 
-    match view.map.camera().and_then(Completion::wait) {
-        Ok(query) => {
-            let camera = query.camera;
-            tracing::info!(
-                lat = %format_args!("{:.6}", camera.center.latitude()),
-                lon = %format_args!("{:.6}", camera.center.longitude()),
-                zoom = %format_args!("{:.6}", camera.zoom),
-                bearing = %format_args!("{:.6}", camera.bearing),
-                pitch = %format_args!("{:.6}", camera.pitch),
-                "Exit location, as command-line options"
-            );
-        }
-        Err(e) => tracing::warn!(error = %e.message, "Querying the camera failed"),
-    }
-    // The session lets go of the window's surface while the window is still
-    // open; the map and the runtime go after it.
-    view.close_window();
+    let camera = view.map().camera();
+    tracing::info!(
+        lat = %format_args!("{:.6}", camera.center.latitude()),
+        lon = %format_args!("{:.6}", camera.center.longitude()),
+        zoom = %format_args!("{:.6}", camera.zoom),
+        bearing = %format_args!("{:.6}", camera.bearing),
+        pitch = %format_args!("{:.6}", camera.pitch),
+        "Exit location, as command-line options"
+    );
+    // Release the window's surface while the window is still open.
+    view.map_mut().clear_target();
     Ok(())
 }
 
@@ -364,28 +344,17 @@ fn logical_size(size: PhysicalSize<u32>, pixel_ratio: f64) -> Size {
     Size::new(size.width, size.height)
 }
 
-/// Logs a command's failure: one that couldn't be sent, or that completed
-/// with an error.
-fn log_failure<T: Send + 'static>(sent: Result<Completion<T>, Error>) {
-    match sent {
-        Ok(completion) => completion.on_complete(|result| {
-            if let Err(e) = result {
-                tracing::warn!(error = %e.message, "A map command failed");
-            }
-        }),
-        Err(e) => tracing::warn!(error = %e.message, "Sending a map command failed"),
+/// Logs a map or context operation's failure.
+fn log_failure<T>(result: Result<T, Error>) {
+    if let Err(e) = result {
+        tracing::warn!(error = %e.message, "A map command failed");
     }
 }
 
-/// Logs the failure of an edit of the map's style that `with_core` ran.
-fn log_edit_failure(sent: Result<Completion<Result<(), Error>>, Error>) {
-    match sent {
-        Ok(completion) => completion.on_complete(|result| {
-            if let Err(e) = result.and_then(|edited| edited) {
-                tracing::warn!(error = %e.message, "A style edit failed");
-            }
-        }),
-        Err(e) => tracing::warn!(error = %e.message, "Sending a style edit failed"),
+/// Logs the failure of an edit of the map's style.
+fn log_edit_failure(result: Result<(), Error>) {
+    if let Err(e) = result {
+        tracing::warn!(error = %e.message, "A style edit failed");
     }
 }
 
@@ -398,7 +367,7 @@ struct DisplayRefreshes {
     inbox: Arc<Inbox>,
 }
 
-impl Refreshes for DisplayRefreshes {
+impl RefreshSource for DisplayRefreshes {
     fn request(&self) {
         self.pacer.request(&self.waiter);
     }
@@ -412,25 +381,17 @@ struct View {
     inbox: Arc<Inbox>,
     proxy: EventLoopProxy<UserEvent>,
     start: Instant,
-    pacing: Pacing<DisplayRefreshes>,
+    pacing: FrameGate<DisplayRefreshes>,
 
-    runtime: Runtime,
+    context: Context,
     plugin_handles: PluginHandles,
     network: Network,
     /// Whether the cache database keeps nothing the map loads.
     cache_disabled: bool,
-    map: Map,
     surfaces: WindowSurfaces,
     /// The backend the map renders with.
     kind: Kind,
-    /// The map's session on the window. `None` only while the backend
-    /// switches or a readback renders.
-    window: Option<WindowSession>,
-    /// The token of the frame demand whose result hasn't come yet.
-    demanded: Option<u64>,
     next_token: u64,
-    /// The map has something new to draw.
-    redraw: bool,
     /// The view has something new to draw besides the map's updates.
     dirty: bool,
     /// The last frame found no surface texture to draw into, so the next
@@ -445,7 +406,7 @@ struct View {
     gestures_animating: bool,
     /// When the recognizer next needs a tick, outside the frames it asks for.
     gestures_deadline: Option<Instant>,
-    /// Keep wheel/pinch/tap zoom anchored at the padded camera center (Follow mode).
+    /// Keep wheel/pinch/tap zoom anchored at the camera's center (Follow mode).
     center_anchored_zoom: bool,
     /// Whether the most recent `PointerDown` was a primary click/touch (vs right-click).
     last_pointer_primary: bool,
@@ -504,6 +465,21 @@ struct View {
 }
 
 impl View {
+    fn map(&self) -> &Map {
+        self.gestures.camera()
+    }
+
+    fn map_mut(&mut self) -> &mut Map {
+        self.gestures.camera_mut()
+    }
+
+    fn adapter_name(&self) -> String {
+        self.map()
+            .device()
+            .map(|device| backend::adapter_name(self.kind, device, &self.paint.borrow()))
+            .unwrap_or_default()
+    }
+
     /// Milliseconds on the gesture recognizer's clock.
     fn ms(&self, at: Instant) -> f64 {
         at.saturating_duration_since(self.start).as_secs_f64() * 1000.0
@@ -511,18 +487,13 @@ impl View {
 
     /// Loads `style` and names the window after it.
     fn load_style(&mut self, style: StyleEntry) {
-        let loaded = match &style.source {
-            StyleSource::Url(url) => self.map.set_style_url(url),
-            StyleSource::Json(json) => self.map.set_style_json(json),
-        };
-        match loaded {
-            Ok(loaded) => loaded.on_complete(|result| match result {
-                // Another style's load replaced it.
-                Err(e) if e.kind == ErrorKind::Cancelled => {}
-                Err(e) => tracing::error!(error = %e.message, "Failed to load the style"),
-                Ok(_) => {}
-            }),
-            Err(e) => tracing::error!(error = %e.message, "Sending the style to the map failed"),
+        match &style.source {
+            StyleSource::Url(url) => self.map_mut().set_style_url(url),
+            StyleSource::Json(json) => {
+                if let Err(e) = self.map_mut().set_style_json(json) {
+                    tracing::error!(error = %e, "Failed to load the style");
+                }
+            }
         }
         let name = if !style.name.is_empty() {
             style.name.clone()
@@ -538,46 +509,40 @@ impl View {
     }
 
     /// Adds the style's terrain to the style that loaded, and draws it with
-    /// the projection the Lab picked. A command that runs once another style
-    /// has started loading changes nothing.
-    fn customize_style(&self) {
+    /// the projection the Lab picked.
+    fn customize_style(&mut self) {
         let terrain = if self.lab.active_owns_style() { None } else { self.style.terrain.clone() };
         let projection = self.projection;
         if terrain.is_none() && projection == ProjectionOverride::Style {
             return;
         }
-        log_edit_failure(self.map.with_core(move |map| {
+        let core = self.map_mut();
+        let result = (|| {
             if let Some(terrain) = &terrain {
-                add_terrain(map, terrain)?;
+                add_terrain(core, terrain)?;
             }
             if projection != ProjectionOverride::Style {
-                projection.apply(map)?;
+                projection.apply(core)?;
             }
             Ok(())
-        }));
+        })();
+        log_edit_failure(result);
     }
 
     fn live_camera(&self) -> LiveCamera {
-        let camera = self.map.snapshot().ok().map(|s| CameraOptions::from(s.view.camera)).unwrap_or_default();
-        let center = camera.center.unwrap_or_default();
-        LiveCamera {
-            latitude: center.latitude(),
-            longitude: center.longitude(),
-            zoom: camera.zoom.unwrap_or_default(),
-            pitch: camera.pitch.unwrap_or_default(),
-            bearing: camera.bearing.unwrap_or_default(),
-            roll: camera.roll.unwrap_or_default(),
-            fov: camera.fov.unwrap_or(36.87),
-        }
+        LiveCamera::from_camera(&CameraOptions::from(self.map().camera()))
     }
 
     fn run_lab_effects(&mut self, effects: Vec<LabEffect>) {
-        for effect in effects {
+        let mut queue = VecDeque::from(effects);
+        while let Some(effect) = queue.pop_front() {
             match effect {
                 LabEffect::LoadStyleJson { json, dark } => {
                     self.active_dark = dark;
                     self.style_loaded = false;
-                    log_failure(self.map.set_style_json(json));
+                    if let Err(e) = self.map_mut().set_style_json(&json) {
+                        tracing::warn!(error = %e, "Loading showcase style JSON failed");
+                    }
                 }
                 LabEffect::LoadCatalogStyle(key) => {
                     if self.style.key.as_deref() != Some(key) {
@@ -590,48 +555,40 @@ impl View {
                     self.load_style(style);
                 }
                 LabEffect::Camera(update) => {
-                    log_failure(self.map.update_camera(*update));
+                    self.map_mut().update_camera(&update);
                 }
-                LabEffect::FitBounds { bounds, padding, mode, duration_ms } => {
-                    let animation = duration_ms
-                        .map_or_else(AnimationOptions::default, |ms| AnimationOptions::new(Duration::from_millis(ms)));
-                    let update = CameraFitUpdate {
-                        mode,
-                        fit: CameraFitOptions { margin: padding, ..CameraFitOptions::default() },
-                        animation,
-                    };
-                    log_failure(self.map.fit_camera(CameraFitArea::Bounds(bounds), &update));
+                LabEffect::FitBounds { bounds, margin, mode, duration_ms } => {
+                    let update = mln_example_common::lab::fit_bounds_update(margin, mode, duration_ms);
+                    log_failure(self.map_mut().fit_camera(&CameraFitArea::Bounds(bounds), &update));
                 }
                 LabEffect::SetProjection(spec) => {
                     self.projection = spec.as_deref().map_or(ProjectionOverride::Style, ProjectionOverride::from_key);
                     let projection = self.projection;
-                    log_edit_failure(self.map.with_core(move |map| projection.apply(map)));
+                    log_edit_failure(projection.apply(self.map_mut()));
                 }
-                LabEffect::SetFreeBearing(on) => {
-                    log_failure(self.map.set_viewport_options(free_bearing_options(on)));
-                    self.lab.set_free_bearing(on);
-                }
+                LabEffect::SetGlobeTrackball(_) => {}
                 LabEffect::SetCenterAnchoredZoom(on) => {
                     self.center_anchored_zoom = on;
-                    let _ = self.gestures.set_options(gesture_options_for_follow(on));
+                    let mut options = self.gestures.options().clone();
+                    apply_follow_anchors(&mut options, on);
+                    let _ = self.gestures.set_options(options);
                 }
                 LabEffect::SyncOpeningHoursClock(unix_seconds) => {
                     self.plugin_handles.set_opening_hours_unix_seconds(unix_seconds);
-                    log_failure(self.map.invalidate_expression_functions(vec![IS_OPEN_NOW_EXPRESSION.to_owned()]));
+                    self.map_mut().invalidate_expression_functions(Some(&[IS_OPEN_NOW_EXPRESSION]));
                 }
                 LabEffect::QueryRenderedFeatures { screen, layers } => {
-                    if let Some(window) = &self.window {
-                        let inbox = Arc::clone(&self.inbox);
-                        let options = RenderedQueryOptions::new(layers, None);
-                        match window.session().query_rendered_features(RenderedQueryGeometry::Point(screen), options) {
-                            Ok(done) => done.on_complete(move |result| {
-                                if let Ok(features) = result {
-                                    let hits = features.iter().map(QueryHit::from_feature).collect();
-                                    inbox.send(Message::QueryResult { screen, hits });
-                                }
-                            }),
-                            Err(e) => tracing::debug!(error = %e.message, "rendered query failed"),
+                    let options = RenderedQueryOptions::new(layers, None);
+                    match self
+                        .gestures
+                        .camera_mut()
+                        .query_rendered_features(&RenderedQueryGeometry::Point(screen), &options)
+                    {
+                        Ok(features) => {
+                            let hits: Vec<QueryHit> = features.iter().map(QueryHit::from_feature).collect();
+                            queue.extend(self.lab.on_query_result(screen, &hits, self.gestures.camera_mut()));
                         }
+                        Err(e) => tracing::debug!(error = %e.message, "rendered query failed"),
                     }
                 }
                 LabEffect::FetchJson { request_id, url } => {
@@ -644,9 +601,9 @@ impl View {
                     let inbox = Arc::clone(&self.inbox);
                     let resource = Resource::source(&url);
                     let req = online.request(&resource, move |response| {
-                        let result = if let Some(err) = response.error {
-                            Err(err.message)
-                        } else if let Some(data) = response.data {
+                        let result = if let Some(err) = response.error_ref() {
+                            Err(err.message.clone())
+                        } else if let Some(data) = response.data() {
                             String::from_utf8(data.to_vec()).map_err(|e| format!("invalid UTF-8: {e}"))
                         } else {
                             Err("empty response".to_owned())
@@ -661,17 +618,47 @@ impl View {
         self.dirty = true;
     }
 
-    /// Reads what the controls show of the map's style, once the commands
-    /// sent before have run.
-    fn read_style(&self, loaded: bool) {
-        let inbox = Arc::clone(&self.inbox);
-        match self.map.with_core(StyleInfo::read) {
-            Ok(read) => read.on_complete(move |info| {
-                if let Ok(info) = info {
-                    inbox.send(Message::Style { info, loaded });
+    /// Reads what the controls show of the map's style.
+    fn refresh_style_info(&mut self, loaded: bool) {
+        let info = StyleInfo::read(self.map());
+        if loaded {
+            self.log_loaded_style(&info);
+        }
+        self.style_info = info;
+        self.ui_repaint_at = Some(Instant::now());
+    }
+
+    /// Drains and handles pending [`MapEvent`]s from the map.
+    fn process_map_events(&mut self) {
+        let events = self.gestures.camera_mut().drain_events();
+        let _ = self.gestures.camera_mut().drain_command_ends();
+        for event in events {
+            match event {
+                MapEvent::CameraNotch(_) => {
+                    let _ = self.proxy.send_event(UserEvent::Notch);
                 }
-            }),
-            Err(e) => tracing::warn!(error = %e.message, "Reading the style failed"),
+                MapEvent::StyleLoaded => {
+                    self.style_loaded = true;
+                    self.customize_style();
+                    let effects = self.lab.on_style_loaded(self.gestures.camera_mut());
+                    self.run_lab_effects(effects);
+                    self.refresh_style_info(true);
+                }
+                MapEvent::SourceChanged { .. } => self.refresh_style_info(false),
+                MapEvent::CameraWillChange(change) => {
+                    let prev_rev = self.lab.revision();
+                    let effects = self.lab.on_camera_change(change, self.gestures.camera_mut());
+                    self.run_lab_effects(effects);
+                    if self.lab.revision() != prev_rev {
+                        self.ui_repaint_at = Some(Instant::now());
+                    }
+                }
+                MapEvent::Idle => self.idle = true,
+                MapEvent::LoadingFailed(error) => {
+                    tracing::error!(error = %error, "Failed to load the style");
+                }
+                _ => {}
+            }
         }
     }
 
@@ -679,7 +666,7 @@ impl View {
     /// happened (the map never became idle) renders at exit.
     fn run(&mut self) {
         while !self.quit {
-            self.service();
+            self.process_map_events();
             if self.quit {
                 break;
             }
@@ -689,7 +676,7 @@ impl View {
                 continue;
             }
             if (self.benchmark.is_none() || self.target_not_ready)
-                && let Ready::Wait(until) = self.pacing.ready(now)
+                && let GateReady::Wait(until) = self.pacing.ready(now)
             {
                 self.inbox.wait(Some(until));
                 continue;
@@ -701,62 +688,10 @@ impl View {
         }
     }
 
-    /// Runs the render session's work that is ready, and takes its frame
-    /// results.
-    fn service(&mut self) {
-        self.redraw |= self.inbox.take_redraw();
-        let Some(window) = &self.window else { return };
-        let started = Instant::now();
-        let results = window.service().and_then(|()| window.session().drain_frame_results());
-        let elapsed = started.elapsed();
-        let results = match results {
-            Ok(results) => results,
-            Err(e) => {
-                tracing::error!(error = %e, "The render session ended");
-                self.quit = true;
-                return;
-            }
-        };
-        let mut rendered = false;
-        let now = Instant::now();
-        for result in results {
-            if self.demanded.is_some_and(|token| result.origin == DemandOrigin::Host(token)) {
-                self.demanded = None;
-            }
-            match result.disposition {
-                FrameDisposition::Rendered => {
-                    rendered = true;
-                    self.target_not_ready = false;
-                    if let Some(benchmark) = &mut self.benchmark
-                        && benchmark.rendered(result.origin, now, result.mode == RenderMode::Full, result.needs_repaint)
-                    {
-                        self.quit = true;
-                    }
-                }
-                // No texture right now (e.g. a timeout while the compositor
-                // is busy, or a hidden window): try again on the next frame.
-                FrameDisposition::TargetNotReady => {
-                    self.dirty = true;
-                    self.target_not_ready = true;
-                }
-                FrameDisposition::Failed => {
-                    let failure = window.session().snapshot().ok().and_then(|snapshot| snapshot.failure);
-                    let failure = failure.map_or_else(|| "unknown".to_owned(), |e| e.message);
-                    tracing::error!(error = %failure, "The render session failed");
-                    self.quit = true;
-                }
-                FrameDisposition::NoUpdate | FrameDisposition::Superseded => {}
-            }
-        }
-        if rendered {
-            self.report((1000.0 * elapsed.as_secs_f64()) as f32);
-        }
-    }
-
     /// Whether the map has a frame to draw: a new update, or what the view
     /// marked.
     fn needs_frame(&self) -> bool {
-        self.redraw || self.dirty || self.benchmark.is_some()
+        self.map().has_pending_update() || self.dirty || self.benchmark.is_some()
     }
 
     /// Whether a frame has something to do.
@@ -770,11 +705,14 @@ impl View {
             || (self.readback_path.is_some() && self.idle)
     }
 
-    /// When a frame is due without input: the controls' repaint, the gesture
-    /// test's next step, or the quit timer.
+    /// When a frame is due without input: the controls' repaint, the map's
+    /// scheduled repaint, the gesture test's next step, or the quit timer.
     fn next_deadline(&self) -> Option<Instant> {
         let test = self.gesture_test.as_ref().and_then(|t| t.next_at.or(self.style_loaded.then_some(self.start)));
-        [self.ui_repaint_at, test, self.quit_at, self.gestures_deadline].into_iter().flatten().min()
+        [self.ui_repaint_at, self.map().repaint_at(), test, self.quit_at, self.gestures_deadline]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// One frame: the messages that came since the last, the recognizer's
@@ -791,65 +729,110 @@ impl View {
         let next = self.gestures.tick(ms);
         self.schedule_tick(next);
         self.answer_events();
+        self.process_map_events();
 
         if self.lab.needs_tick() {
             let dt_ms = now.saturating_duration_since(self.last_lab_tick).as_secs_f64() * 1000.0;
             self.last_lab_tick = now;
             if dt_ms > 0.0 {
-                let effects = self.lab.tick(dt_ms.min(100.0), &self.map);
+                let effects = self.lab.tick(dt_ms.min(100.0), self.gestures.camera_mut());
                 self.run_lab_effects(effects);
             }
         } else {
             self.last_lab_tick = now;
         }
 
-        self.redraw |= self.inbox.take_redraw();
         let controls_due =
             self.ui_input.is_some() || self.needs_frame() || self.ui_repaint_at.is_some_and(|at| at <= now);
         if controls_due && self.benchmark.is_none() {
             self.controls_frame(now);
         }
-        self.demand_frame();
-        self.service();
+        self.render_frame();
+        self.process_map_events();
         self.after_frame();
     }
 
-    /// Asks the session for a frame when the map or the controls have
-    /// something new, unless a frame is on its way: one of the controls'
-    /// changes draws the map's last update again.
-    fn demand_frame(&mut self) {
-        if self.demanded.is_some() || !self.needs_frame() {
+    /// Draws a frame when the map or the controls have something new.
+    fn render_frame(&mut self) {
+        if !self.needs_frame() || !self.map().has_target() {
             return;
         }
-        let Some(window) = &self.window else { return };
         let mode = if self.dirty || self.benchmark.is_some() { DemandMode::Force } else { DemandMode::IfChanged };
+        self.dirty = false;
         self.next_token += 1;
-        // The demand waits for the commands sent before it, so its frame
-        // shows the path's next camera.
-        if let Some(camera) = self.benchmark.as_mut().and_then(|benchmark| benchmark.next_camera(self.next_token)) {
-            log_failure(self.map.update_camera(CameraUpdate { camera, ..Default::default() }));
+        let token = self.next_token;
+        if let Some(camera) = self.benchmark.as_mut().and_then(|benchmark| benchmark.next_camera(token)) {
+            self.map_mut().update_camera(&CameraUpdate { camera, ..Default::default() });
         }
-        match window.session().demand_frame(FrameDemand::new(mode, self.next_token)) {
-            Ok(()) => {
-                self.demanded = Some(self.next_token);
-                self.redraw = false;
-                self.dirty = false;
-            }
+        let started = Instant::now();
+        let result = self.map_mut().render(mode);
+        let elapsed = started.elapsed();
+        let now = Instant::now();
+        match result {
+            Ok(result) => match result.disposition {
+                FrameDisposition::Rendered => {
+                    self.target_not_ready = false;
+                    if let Some(benchmark) = &mut self.benchmark
+                        && benchmark.rendered(
+                            mln_engine::target::DemandOrigin::Host(token),
+                            now,
+                            result.mode == RenderMode::Full,
+                            result.needs_repaint,
+                        )
+                    {
+                        self.quit = true;
+                    }
+                    self.report((1000.0 * elapsed.as_secs_f64()) as f32);
+                }
+                // No texture right now (e.g. a timeout while the compositor
+                // is busy, or a hidden window): try again on the next frame.
+                FrameDisposition::TargetNotReady => {
+                    self.dirty = true;
+                    self.target_not_ready = true;
+                }
+                FrameDisposition::Failed => {
+                    tracing::error!("The render target failed");
+                    self.quit = true;
+                }
+                FrameDisposition::NoUpdate | FrameDisposition::Superseded => {}
+            },
             Err(e) => {
-                tracing::error!(error = %e, "Failed to request a frame");
+                tracing::error!(error = %e, "Rendering a frame failed");
                 self.quit = true;
             }
         }
     }
 
-    /// Applies one message from the window or the runtime.
+    /// Applies one message from the window.
     fn handle(&mut self, message: Message) {
         // A benchmark's camera follows its path, and it has no controls.
-        if self.benchmark.is_some() && matches!(message, Message::Input { .. } | Message::Key { .. } | Message::Ui(_)) {
+        if self.benchmark.is_some()
+            && matches!(message, Message::Input { .. } | Message::Wheel { .. } | Message::Key { .. } | Message::Ui(_))
+        {
             return;
         }
         match message {
             Message::Input { input, at } => self.gesture(input, at),
+            Message::Wheel { anchor, discrete, mut zoom, at } => {
+                if !discrete {
+                    let (min, max) = self.gestures.camera().zoom_headroom();
+                    zoom = zoom.clamp(min.min(0.0), max.max(0.0));
+                    if zoom == 0.0 {
+                        return;
+                    }
+                }
+                self.gesture(
+                    Input::Delta {
+                        anchor: Some(anchor),
+                        discrete,
+                        pan: ScreenCoordinate::default(),
+                        zoom,
+                        bearing: 0.0,
+                        pitch: 0.0,
+                    },
+                    at,
+                );
+            }
             Message::Key { code, pressed, repeat, modifiers, at } => self.on_key(code, pressed, repeat, modifiers, at),
             Message::Ui(input) => match &mut self.ui_input {
                 Some(pending) => pending.append(input),
@@ -858,45 +841,15 @@ impl View {
             Message::Resized(size) => self.on_resize(size),
             Message::ScaleFactorChanged(pixel_ratio) => self.on_scale_factor_changed(pixel_ratio),
             Message::Focused { focused } => {
-                if !focused && let Some(window) = &self.window {
-                    log_failure(window.session().reduce_memory_use());
+                if !focused {
+                    self.map_mut().reduce_memory_use();
                 }
             }
             Message::Close => self.quit = true,
-            Message::Map(MapEvent::StyleLoaded) => {
-                self.style_loaded = true;
-                self.customize_style();
-                let effects = self.lab.on_style_loaded(&self.map);
-                self.run_lab_effects(effects);
-                self.read_style(true);
-            }
-            Message::Map(MapEvent::SourceChanged { .. }) => self.read_style(false),
-            Message::Map(MapEvent::CameraWillChange(change)) => {
-                let prev_rev = self.lab.revision();
-                let effects = self.lab.on_camera_change(change, &self.map);
-                self.run_lab_effects(effects);
-                if self.lab.revision() != prev_rev {
-                    self.ui_repaint_at = Some(Instant::now());
-                }
-            }
-            Message::Map(MapEvent::Idle) => self.idle = true,
-            Message::Map(_) => {}
-            Message::Style { info, loaded } => {
-                if loaded {
-                    self.log_loaded_style(&info);
-                }
-                self.style_info = info;
-                self.ui_repaint_at = Some(Instant::now());
-            }
-            Message::CacheReset => self.clear_renderer(),
-            Message::QueryResult { screen, hits } => {
-                let effects = self.lab.on_query_result(screen, &hits, &self.map);
-                self.run_lab_effects(effects);
-            }
             Message::FetchResult { request_id, result } => {
                 self.lab_fetches.remove(&request_id);
                 self.idle = false;
-                let effects = self.lab.on_fetch_result(request_id, result, &self.map);
+                let effects = self.lab.on_fetch_result(request_id, result, self.gestures.camera_mut());
                 self.run_lab_effects(effects);
             }
         }
@@ -934,15 +887,11 @@ impl View {
         };
     }
 
-    /// Answers the recognizer's events: notches tick the trackpad, and primary
-    /// single taps dismiss transient popovers and forward to the Lab.
+    /// Primary single taps dismiss transient popovers and go to the Lab.
     fn answer_events(&mut self) {
         let mut taps = Vec::new();
         for event in self.gestures.take_events() {
             match event {
-                GestureEvent::Notch { .. } => {
-                    let _ = self.proxy.send_event(UserEvent::Notch);
-                }
                 GestureEvent::SingleTap { position, .. } if self.last_pointer_primary => taps.push(position),
                 _ => {}
             }
@@ -952,12 +901,8 @@ impl View {
             self.ui_repaint_at = Some(Instant::now());
         }
         for screen in taps {
-            let lng_lat = self
-                .map
-                .projection(None)
-                .ok()
-                .and_then(|proj| proj.lat_lng_for_pixel(&screen, WrapMode::Unwrapped).ok());
-            let effects = self.lab.on_tap(TapEvent { screen, lng_lat }, &self.map);
+            let lng_lat = self.map().view_converter().lat_lng_for_pixel(&screen, WrapMode::Unwrapped).ok();
+            let effects = self.lab.on_tap(TapEvent { screen, lng_lat }, self.gestures.camera_mut());
             self.run_lab_effects(effects);
         }
     }
@@ -965,10 +910,9 @@ impl View {
     fn on_resize(&mut self, size: PhysicalSize<u32>) {
         self.physical_size = size;
         self.size = logical_size(size, self.pixel_ratio);
-        if let Some(window) = &self.window {
-            // An empty size (a minimized window) fails.
-            log_failure(window.session().resize(LogicalExtent { size: self.size, scale_factor: self.pixel_ratio }));
-        }
+        let extent = LogicalExtent { size: self.size, scale_factor: self.pixel_ratio };
+        // An empty size (a minimized window) fails.
+        log_failure(self.map_mut().resize(extent));
         self.dirty = true;
     }
 
@@ -1053,18 +997,22 @@ impl View {
 
         let live_camera = self.live_camera();
         self.lab.set_live_camera(live_camera);
+        self.lab.sync_lod(self.gestures.camera_mut());
         if self.lab_snapshot_rev != self.lab.revision() {
             self.lab_snapshot = self.lab.snapshot();
             self.lab_snapshot_rev = self.lab.revision();
         }
-        let adapter = self.window.as_ref().map(|window| window.adapter(&self.paint.borrow())).unwrap_or_default();
+        let adapter = self.adapter_name();
+        let north_direction = self.map().snapshot().north_direction;
         let shown = Shown {
             styles: &self.styles,
             style: &self.style,
             dark: self.active_dark,
             style_name: &self.style_info.name,
             projection: self.projection,
+            projection_overridable: style_projection_is_geographic(self.map()),
             camera: live_camera,
+            north_direction,
             attributions: &self.style_info.attributions,
             backend: self.kind,
             network: self.network,
@@ -1105,9 +1053,16 @@ impl View {
             Action::ZoomIn => self.gesture(zoom_step(1.0), now),
             Action::ZoomOut => self.gesture(zoom_step(-1.0), now),
             Action::ResetNorth => {
+                let converter = self.map().view_converter();
+                let target_bearing = converter.bearing_for_heading_at(&converter.camera().center, 0.0).unwrap_or(0.0);
                 let north = CameraUpdate {
                     mode: CameraUpdateMode::Ease,
-                    camera: CameraOptions { bearing: Some(0.0), pitch: Some(0.0), ..Default::default() },
+                    camera: CameraOptions {
+                        bearing: Some(target_bearing),
+                        pitch: Some(0.0),
+                        roll: Some(0.0),
+                        ..Default::default()
+                    },
                     animation: AnimationOptions::new(Duration::from_millis(500)),
                     phase: GesturePhase::None,
                 };
@@ -1118,7 +1073,7 @@ impl View {
                     let camera = style.camera;
                     if self.lab.active_owns_style() {
                         let deferred = camera.map(|c| CameraUpdate { camera: c.options(), ..Default::default() });
-                        let effects = self.lab.dismiss_style_probe(&self.map, deferred);
+                        let effects = self.lab.dismiss_style_probe(self.gestures.camera_mut(), deferred);
                         self.run_lab_effects(effects);
                         self.load_style(style);
                     } else {
@@ -1131,20 +1086,30 @@ impl View {
             }
             Action::SetProjection(projection) => {
                 self.projection = projection;
-                log_edit_failure(self.map.with_core(move |map| projection.apply(map)));
+                log_edit_failure(projection.apply(self.map_mut()));
             }
             Action::SelectProbe(id) => {
-                let effects = self.lab.select_probe(id.as_deref(), &self.map);
+                let effects = self.lab.select_probe(id.as_deref(), self.gestures.camera_mut());
                 self.run_lab_effects(effects);
                 self.ui_repaint_at = Some(Instant::now());
             }
             Action::SetProbeControl { id, value } => {
-                let effects = self.lab.set_control(&id, value, &self.map);
+                let effects = self.lab.set_control(&id, value, self.gestures.camera_mut());
+                self.run_lab_effects(effects);
+                self.ui_repaint_at = Some(Instant::now());
+            }
+            Action::SetCameraControl { id, value } => {
+                let effects = self.lab.set_camera_control(&id, value, self.gestures.camera_mut());
+                self.run_lab_effects(effects);
+                self.ui_repaint_at = Some(Instant::now());
+            }
+            Action::SetLodControl { id, value } => {
+                let effects = self.lab.set_lod_control(&id, &value, self.gestures.camera_mut());
                 self.run_lab_effects(effects);
                 self.ui_repaint_at = Some(Instant::now());
             }
             Action::SetTool { id, on } => {
-                let effects = self.lab.set_tool(id, on, &self.map);
+                let effects = self.lab.set_tool(id, on, self.gestures.camera_mut());
                 self.run_lab_effects(effects);
                 self.ui_repaint_at = Some(Instant::now());
             }
@@ -1154,12 +1119,12 @@ impl View {
             }
             Action::SetNetwork(network) => {
                 self.network = network;
-                log_failure(network.apply(&self.runtime));
+                log_failure(network.apply(&self.context));
             }
             Action::SetCacheDisabled(disabled) => {
                 self.cache_disabled = disabled;
                 let size = if disabled { 0 } else { DEFAULT_MAX_CACHE_SIZE };
-                log_failure(self.runtime.set_maximum_ambient_cache_size(size));
+                log_failure(self.context.set_maximum_ambient_cache_size(size));
             }
             Action::ResetCache => self.reset_cache(),
             Action::SetBackend(kind) => {
@@ -1169,40 +1134,37 @@ impl View {
         }
     }
 
-    /// Renders with `kind` from now on: a new session on a device of its
-    /// own, which loads the tiles again (from the cache).
+    /// Renders with `kind` from now on: a new target on a device of its own,
+    /// which loads the tiles again (from the cache).
     fn switch_backend(&mut self, kind: Kind) {
         let old = self.kind;
         if old == kind {
             return;
         }
-        // The old session goes first: the window takes one session's frames
-        // at a time. When the new one fails, the old kind takes the window
-        // back.
-        self.close_window();
+        // The old target goes first: the window takes one surface at a time.
+        // When the new one fails, the old kind takes the window back.
+        self.map_mut().clear_target();
         let attached = self.reattach(kind, None).or_else(|e| {
             tracing::error!(kind = kind.name(), error = %e, "Can't switch the render backend");
             self.reattach(old, None)
         });
         if let Err(e) = attached {
-            tracing::error!(error = %e.message, "Attaching a render session failed");
+            tracing::error!(error = %e.message, "Attaching a render target failed");
             self.quit = true;
         }
     }
 
-    /// Releases the window's session.
-    fn close_window(&mut self) {
-        if let Some(window) = self.window.take() {
-            window.close();
-        }
-        self.demanded = None;
-    }
-
-    /// Attaches a session of `kind` to the window again, on `device` or a
-    /// new one, after another session let go of it.
+    /// Attaches a surface target of `kind` to the window again, on `device` or
+    /// a new one, after another target let go of it.
     fn reattach(&mut self, kind: Kind, device: Option<Device>) -> Result<(), Error> {
-        let (map, surfaces, size, paint) = (&self.map, &self.surfaces, self.size, Rc::clone(&self.paint));
-        let window = WindowSession::attach(kind, device, map, surfaces, size, paint, &self.inbox)?;
+        backend::attach_surface(
+            self.gestures.camera_mut(),
+            kind,
+            device,
+            &self.surfaces,
+            self.size,
+            Rc::clone(&self.paint),
+        )?;
         {
             // The new overlay has none of egui's textures, and names its GPU
             // again.
@@ -1211,7 +1173,6 @@ impl View {
             paint.renderer = None;
         }
         self.kind = kind;
-        self.window = Some(window);
         // The controls take egui's textures before the map's next frame.
         self.ui_repaint_at = Some(Instant::now());
         self.dirty = true;
@@ -1221,29 +1182,18 @@ impl View {
     /// Empties the cache database, then the renderer's tiles, glyphs and
     /// images, so that the map loads them again from the network.
     fn reset_cache(&mut self) {
-        let inbox = Arc::clone(&self.inbox);
-        match self.runtime.run_cache_database_operation(CacheDatabaseOperation::Reset) {
-            Ok(reset) => reset.on_complete(move |result| {
-                match result {
-                    Ok(()) => tracing::info!("Reset the cache"),
-                    Err(e) => tracing::error!(error = %e, "Failed to reset the cache"),
-                }
-                inbox.send(Message::CacheReset);
-            }),
-            Err(e) => {
-                tracing::warn!(error = %e, "There is no cache database to reset");
-                self.clear_renderer();
-            }
+        match self.context.run_cache_database_operation(CacheDatabaseOperation::Reset) {
+            Ok(()) => tracing::info!("Reset the cache"),
+            Err(e) => tracing::error!(error = %e, "Failed to reset the cache"),
         }
+        self.clear_renderer();
     }
 
     /// Drops what the renderer has loaded, so that the next frame loads it
     /// again.
     fn clear_renderer(&mut self) {
-        if let Some(window) = &self.window {
-            log_failure(window.session().clear_data());
-            self.dirty = true;
-        }
+        self.map_mut().clear_data();
+        self.dirty = true;
     }
 
     /// `report(float duration)`: the time the session took for a frame,
@@ -1305,17 +1255,17 @@ impl View {
         }
     }
 
-    /// Writes the map to the readback's file, as an offscreen session on the
-    /// window's device renders it once everything has loaded. The window's
-    /// session gives the map up meanwhile, and a new one takes it back unless
+    /// Writes the map to the readback's file, rendered into an offscreen target
+    /// on the window's device once everything has loaded. The window's surface
+    /// target is detached meanwhile, and reattached on the same device unless
     /// the window is closing.
     fn read_back(&mut self) {
-        let (Some(path), Some(window)) = (self.readback_path.take(), self.window.as_ref()) else {
+        let (Some(path), Some(device)) = (self.readback_path.take(), self.map().device().cloned()) else {
             return;
         };
-        let device = window.device().clone();
-        self.close_window();
-        match backend::read_offscreen(&self.map, device.clone(), self.size, &self.inbox, READBACK_TIMEOUT) {
+        self.map_mut().clear_target();
+        let size = self.size;
+        match backend::read_offscreen(self.gestures.camera_mut(), device.clone(), size, READBACK_TIMEOUT) {
             Ok(image) => {
                 let png = mln_engine::image::encode_png(&image);
                 match std::fs::write(&path, png) {
@@ -1333,7 +1283,7 @@ impl View {
         if !self.quit
             && let Err(e) = self.reattach(self.kind, Some(device))
         {
-            tracing::error!(error = %e.message, "Attaching a render session failed");
+            tracing::error!(error = %e.message, "Attaching a render target failed");
             self.quit = true;
         }
     }
@@ -1467,13 +1417,7 @@ impl View {
             self.apply(action, time);
         }
         // The camera once the step's commands ran.
-        let camera = match self.map.camera().and_then(Completion::wait) {
-            Ok(query) => query.camera,
-            Err(e) => {
-                tracing::warn!(error = %e.message, "Querying the camera failed");
-                return;
-            }
-        };
+        let camera = self.map().camera();
         tracing::info!(
             step,
             name,
@@ -1487,7 +1431,7 @@ impl View {
     }
 }
 
-/// A discrete delta that zooms `levels` around the padded camera center, as a
+/// A discrete delta that zooms `levels` around the camera's center, as a
 /// button or a key does.
 fn zoom_step(levels: f64) -> Input {
     Input::Delta {
@@ -1500,8 +1444,11 @@ fn zoom_step(levels: f64) -> Input {
     }
 }
 
-/// The viewport options that set whether drags and zooms on the globe turn
-/// the bearing, and nothing else.
-fn free_bearing_options(free_bearing: bool) -> ViewportOptions {
-    ViewportOptions { globe_free_bearing: Some(free_bearing), ..Default::default() }
+/// The bound options that toggle trackball globe panning and free bearing.
+fn free_bearing_options(free_bearing: bool) -> CameraSettingsOptions {
+    CameraSettingsOptions {
+        globe_pan_mode: Some(if free_bearing { GlobePanMode::Trackball } else { GlobePanMode::Turntable }),
+        bearing: Some(if free_bearing { BearingLimit::Free } else { BearingLimit::DEFAULT }),
+        ..Default::default()
+    }
 }

@@ -9,7 +9,7 @@
 //! expression functions it parses against, such as
 //! `filter::convert_filter(value, functions, error)` and
 //! `property::convert::convert_property_value::<T>(value, error,
-//! allow_data_expressions, convert_tokens, functions)`.
+//! options, functions)`.
 
 pub(crate) mod borrowed;
 pub(crate) mod constant;

@@ -6,22 +6,9 @@ use std::borrow::Cow;
 use mln_style::feature::{GeometryCollection, GeometryCoordinates, GeometryTileFeature, PropertyMap, ValueRef};
 use mln_style::geometry::{FeatureType, Point};
 
-/// Runs `f` with resources over the `Gpu` of a headless WebGPU backend,
-/// which it then tears down. Skipped where no WebGPU adapter is available
-/// unless `MLN_RENDER_BACKEND` asks for `webgpu`.
+/// Runs `f` with resources over a fake GPU, which it then tears down.
 pub(crate) fn with_resources(f: impl FnOnce(&mut mln_engine::draw::Resources<'_>)) {
-    use mln_gfx::RendererBackend as _;
-    let requested = std::env::var("MLN_RENDER_BACKEND").is_ok_and(|backend| backend.eq_ignore_ascii_case("webgpu"));
-    let device = match mln_webgpu::Device::new(None) {
-        Ok(device) => device,
-        Err(error) if error.kind == mln_gfx::ErrorKind::Unsupported && !requested => {
-            eprintln!("skipped: {error}");
-            return;
-        }
-        Err(error) => panic!("WebGPU device: {error}"),
-    };
-    let mut backend = mln_webgpu::RendererBackend::new(&device);
-    mln_engine::draw::Resources::with_test_resources(backend.gpu(), f);
+    mln_engine::draw::Resources::with_test_resources(f);
 }
 
 /// The geometry of these rings or lines.

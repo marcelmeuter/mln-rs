@@ -16,11 +16,11 @@ use super::{
 };
 use crate::layer::tile_layout::{Dependencies, LayoutInput, LayoutParams, Resolved, discover};
 use crate::map::MapMode;
-use crate::tile::{OverscaledTileID, TileData};
+use crate::tile::{DataTileID, OverscaledTileID, TileData};
 
 /// Job `generation` of tile 2/`x`/0.
 fn id(x: u32, generation: u64) -> JobId {
-    JobId::Tile { tile: TileKey { source: SourceKey(1), id: OverscaledTileID::from_zxy(2, x, 0) }, generation }
+    JobId::Tile { tile: TileKey { source: SourceKey(1), id: DataTileID::from_zxy(2, x, 0) }, generation }
 }
 
 fn params() -> LayoutParams {
@@ -40,8 +40,11 @@ fn images() -> Arc<VecSet<String>> {
 fn memoized(style: &Arc<SourceStyle>, images: &Arc<VecSet<String>>) -> Memoized {
     let input = LayoutInput {
         id: OverscaledTileID::from_zxy(0, 0, 0),
+        primary_source: SourceKey(1),
         layers: None,
         groups: style.layer_groups(),
+        transforms: &style.transforms,
+        aux_tiles: &[],
         global_state: None,
         font_faces: None,
         glyph_pbfs: true,
@@ -82,6 +85,7 @@ fn run(
         style: Arc::clone(style),
         available_images: Arc::clone(images),
         data: DataInput::Full { key, data: Some(point()) },
+        aux_tiles: Vec::new(),
         params: params(),
         resolved: Arc::new(resolved),
     };

@@ -8,10 +8,10 @@
 use approx::assert_abs_diff_eq;
 use glam::{DMat4, DVec4};
 use mln_engine::camera::{CameraOptions, CameraUpdate};
-use mln_engine::geo::EdgeInsets;
+use mln_engine::geo::Focus;
 use mln_engine::map::MapMode;
 use mln_runtime::{
-    AcquiredFrame, AttachOptions, ClipDepthRange, Device, FrameDisposition, FrameProjection, FrameResult, Map,
+    AcquiredFrame, AttachOptions, ClipDepthRange, Device, FrameDisposition, FrameResult, FrameTransform, Map,
     MapOptions, RenderTarget, Runtime, SyncKind, SyncKinds,
 };
 use mln_style::geo::LatLng;
@@ -19,7 +19,7 @@ use mln_style::size::Size;
 
 #[cfg(any(has_vulkan, has_native_webgpu))]
 use crate::support::device_of;
-use crate::support::{Session, runtime, serve_level_dem, wait};
+use crate::support::{Session, map_with, runtime, serve_level_dem, wait};
 
 const SIZE: Size = Size { width: 64, height: 48 };
 /// The size of the host\'s textures, which the backends take as gfx\'s.
@@ -59,8 +59,8 @@ fn style(terrain: bool) -> String {
     )
 }
 
-/// A map that looks at the wall from its east, with padding, roll, pitch
-/// and bearing, over [`serve_level_dem`]'s terrain if `terrain`.
+/// A map that looks at the wall from its east, with an off-center focus,
+/// roll, pitch and bearing, over [`serve_level_dem`]'s terrain if `terrain`.
 fn map_of(runtime: &Runtime, terrain: bool) -> Map {
     if terrain {
         serve_level_dem(runtime);
@@ -69,24 +69,23 @@ fn map_of(runtime: &Runtime, terrain: bool) -> Map {
         map: mln_engine::map::MapOptions { size: SIZE, map_mode: MapMode::Continuous, ..Default::default() },
         ..Default::default()
     };
-    let (map, created) = runtime.create_map(options).unwrap();
-    created.wait().unwrap();
-    wait(map.set_style_json(style(terrain)));
+    let map = map_with(runtime, options);
+    wait(|r| map.set_style_json(style(terrain), r));
     let camera = CameraOptions {
         center: Some(LatLng::new(40.7, WALL + 0.0001).unwrap()),
         zoom: Some(17.0),
         bearing: Some(-70.0),
         pitch: Some(50.0),
         roll: Some(6.0),
-        padding: Some(EdgeInsets::new(6.0, 10.0, 0.0, 0.0)),
+        focus: Some(Focus::new(0.578_125, 0.5625)),
         ..Default::default()
     };
-    wait(map.update_camera(CameraUpdate { camera, ..CameraUpdate::default() }));
+    wait(|r| map.update_camera(CameraUpdate { camera, ..CameraUpdate::default() }, r));
     map
 }
 
 fn attach(map: &Map, target: RenderTarget) -> Session {
-    let options = AttachOptions { producer_sync_kinds: SyncKinds::of(&[SyncKind::CpuComplete]), ..Default::default() };
+    let options = AttachOptions::default();
     let (session, attached) = Session::attach(map, target, options).unwrap();
     attached.wait().unwrap();
     session
@@ -111,7 +110,7 @@ fn transform(matrix: &DMat4, point: [f64; 4]) -> [f64; 4] {
 }
 
 /// The depth that `projection` gives `point`, under the default depth range.
-fn depth_of(projection: &FrameProjection, point: Point) -> f64 {
+fn depth_of(projection: &FrameTransform, point: Point) -> f64 {
     let clip = transform(&projection.matrix, [point[0], point[1], point[2], 1.0]);
     let z = clip[2] / clip[3];
     match projection.clip_depth_range {
@@ -122,7 +121,7 @@ fn depth_of(projection: &FrameProjection, point: Point) -> f64 {
 
 /// Where the view ray through the center of pixel `(x, y)`, from the top
 /// left, meets the plane of altitude `z`.
-fn ray_at(projection: &FrameProjection, x: u32, y: u32, z: f64) -> Point {
+fn ray_at(projection: &FrameTransform, x: u32, y: u32, z: f64) -> Point {
     let inverse = projection.matrix.try_inverse().unwrap();
     let ndc_x = (f64::from(x) + 0.5) / f64::from(SIZE.width) * 2.0 - 1.0;
     let ndc_y = 1.0 - (f64::from(y) + 0.5) / f64::from(SIZE.height) * 2.0;
@@ -144,7 +143,7 @@ fn ray_at(projection: &FrameProjection, x: u32, y: u32, z: f64) -> Point {
 /// and a 2D layer's where it meets the ground east of the wall. Over terrain
 /// level at `terrain` meters, the extrusion stands on it, and the ground
 /// east of the wall has the depth that `projection` gives it.
-fn check_depth(backend: &str, projection: &FrameProjection, terrain: Option<f64>, depth_at: impl Fn(u32, u32) -> f64) {
+fn check_depth(backend: &str, projection: &FrameTransform, terrain: Option<f64>, depth_at: impl Fn(u32, u32) -> f64) {
     assert!(!projection.globe);
     assert!(projection.far_depth > 0.99 && projection.far_depth < 1.0, "{backend}: {projection:?}");
     let wall = (WALL + 180.0) / 360.0;
@@ -193,12 +192,12 @@ fn check_frame_depth(
     let map = map_of(&runtime, terrain.is_some());
     let session = attach(&map, target);
     let (frame, result) = loaded_frame(&session);
-    let projection = result.projection.expect("a rendered frame has its projection");
+    let projection = result.transform.expect("a rendered frame has its transform");
     assert_eq!(clip, projection.clip_depth_range, "{target_name}");
     let depth = read(&frame);
     check_depth(target_name, &projection, terrain, |x, y| depth[(y * SIZE.width + x) as usize]);
     drop(frame);
-    wait(session.detach());
+    wait(|r| session.detach_target(r));
 }
 
 #[cfg(has_vulkan)]
@@ -444,7 +443,12 @@ mod vulkan {
                 final_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
             }),
         });
-        let target = RenderTarget::Borrowed { size: SIZE, ring, device };
+        let target = RenderTarget::Borrowed {
+            size: SIZE,
+            ring,
+            device,
+            producer_sync_kinds: SyncKinds::of(&[SyncKind::CpuComplete]),
+        };
         check_frame_depth("a Vulkan ring", target, ClipDepthRange::ZeroToOne, None, |frame| {
             let texture = frame.texture().unwrap();
             let Some(NativeTexture::Vulkan { image, .. }) = texture.depth.as_ref().map(|depth| depth.texture) else {
@@ -472,7 +476,12 @@ mod vulkan {
             android_hardware_buffer_usage: 0,
             keep_depth: true,
         };
-        let target = RenderTarget::Exported { size: SIZE, ring, device: Some(device) };
+        let target = RenderTarget::Exported {
+            size: SIZE,
+            ring,
+            device: Some(device),
+            producer_sync_kinds: SyncKinds::of(&[SyncKind::CpuComplete]),
+        };
         check_frame_depth("a Vulkan exported ring", target, ClipDepthRange::ZeroToOne, None, |frame| {
             let depth = frame.texture().unwrap().depth.clone().expect("the frame keeps its depth");
             let Some(ExportedImage::OpaqueFd { fd, allocation_size, dedicated: true, .. }) = depth.export else {
@@ -504,14 +513,19 @@ mod vulkan {
         };
         let runtime = runtime();
         let map = map_of(&runtime, false);
-        let target = RenderTarget::Exported { size: SIZE, ring, device: Some(device) };
+        let target = RenderTarget::Exported {
+            size: SIZE,
+            ring,
+            device: Some(device),
+            producer_sync_kinds: SyncKinds::of(&[SyncKind::CpuComplete]),
+        };
         let session = attach(&map, target);
         let (frame, _) = loaded_frame(&session);
         let texture = frame.texture().unwrap();
         assert_eq!(None, texture.depth);
         assert!(matches!(texture.native_kind(), Some(mln_runtime::FrameTextureKind::Vulkan { .. })));
         drop(frame);
-        wait(session.detach());
+        wait(|r| session.detach_target(r));
     }
 }
 
@@ -561,7 +575,12 @@ fn webgpu_ring_depth(terrain: bool) {
         size: TEXTURE_SIZE,
         depth_textures: depths.clone(),
     });
-    let target = RenderTarget::Borrowed { size: SIZE, ring, device: device.clone() };
+    let target = RenderTarget::Borrowed {
+        size: SIZE,
+        ring,
+        device: device.clone(),
+        producer_sync_kinds: SyncKinds::of(&[SyncKind::CpuComplete]),
+    };
     let ground = terrain.then_some(LEVEL_GROUND);
     check_frame_depth("a WebGPU ring", target, ClipDepthRange::ZeroToOne, ground, |frame| {
         assert!(frame.texture().unwrap().depth.is_some());
@@ -808,7 +827,12 @@ mod gl {
             size: TEXTURE_SIZE,
             depth_textures: depths.iter().map(|texture| texture.0.get()).collect(),
         });
-        let target = RenderTarget::Borrowed { size: SIZE, ring, device: host.device() };
+        let target = RenderTarget::Borrowed {
+            size: SIZE,
+            ring,
+            device: host.device(),
+            producer_sync_kinds: SyncKinds::of(&[SyncKind::CpuComplete]),
+        };
         check_frame_depth("an OpenGL ring", target, ClipDepthRange::NegativeOneToOne, None, |frame| {
             // The host samples the texture in its own context, as a host that
             // reads the frame's depth does. OpenGL's rows start at the
@@ -841,7 +865,12 @@ mod gl {
             android_hardware_buffer_usage: 0,
             keep_depth: true,
         };
-        let target = RenderTarget::Exported { size: SIZE, ring, device: Some(device) };
+        let target = RenderTarget::Exported {
+            size: SIZE,
+            ring,
+            device: Some(device),
+            producer_sync_kinds: SyncKinds::of(&[SyncKind::CpuComplete]),
+        };
         check_frame_depth("an OpenGL exported ring", target, ClipDepthRange::NegativeOneToOne, None, |frame| {
             let texture = frame.texture().unwrap();
             assert!(matches!(texture.native_kind(), Some(mln_runtime::FrameTextureKind::OpenGl { .. })));

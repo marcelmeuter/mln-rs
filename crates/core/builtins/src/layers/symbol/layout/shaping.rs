@@ -5,7 +5,7 @@ use mln_engine::text::atlas::ImagePositions;
 use mln_engine::text::constants::ONE_EM;
 use mln_engine::text::glyph::{GlyphFont, GlyphPositions, Shaping};
 use mln_engine::text::shaping::{PositionedIcon, ShapingOptions, anchor_justification, shape_text};
-use mln_engine::text::tagged_string::SectionIndex;
+use mln_engine::text::tagged_string::{Section, SectionIndex};
 use mln_engine::text::{ShapeResults, ShapedText, TaggedString, TextOrientation, starts_right_to_left};
 use mln_style::layers::symbol_layer_properties::SymbolLayoutProperties;
 use mln_style::types::{
@@ -438,7 +438,8 @@ pub(super) fn vertical_runs(
     let mut runs: Vec<(Range<usize>, SectionIndex, TextOrientation)> = Vec::new();
     for (range, section_index) in section_runs(text) {
         let section = &text.sections()[usize::from(section_index)];
-        let splits = section.image_id.is_none() && !matches!(section.font, GlyphFont::FontPBF | GlyphFont::SYSTEM);
+        let splits =
+            section.options().is_some_and(|options| !matches!(options.font, GlyphFont::FontPBF | GlyphFont::SYSTEM));
         for i in range {
             let orientation = if splits && upright.get(i).copied().unwrap_or(false) {
                 TextOrientation::Upright
@@ -470,10 +471,14 @@ fn with_shaping(
     let mut shaped_string = TaggedString::default();
     for (range, section_index, orientation) in runs {
         let sub_string = &text.text()[range];
-        let section = &text.sections()[usize::from(section_index)];
-        if let Some(image_id) = &section.image_id {
-            shaped_string.add_image_section(image_id, section.vertical_align);
-        } else if section.font == GlyphFont::FontPBF {
+        let section = match &text.sections()[usize::from(section_index)] {
+            Section::Image { id, vertical_align } => {
+                shaped_string.add_image_section(id, *vertical_align);
+                continue;
+            }
+            Section::Text(section) | Section::Shaped { options: section, .. } => section,
+        };
+        if section.font == GlyphFont::FontPBF {
             shaped_string.add_text_section(sub_string, section.clone());
         } else {
             let shaped = results

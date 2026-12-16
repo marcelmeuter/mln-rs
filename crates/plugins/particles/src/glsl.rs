@@ -59,7 +59,17 @@ highp vec3 particle_dir(highp vec2 u) {
     return vec3(r * cos(a), r * sin(a), z);
 }
 
-// 3-octave sinusoidal turbulence at time `t` (seconds).
+// `x` rounded to a multiple of 1/256.
+highp float particle_quantize(highp float x) {
+    return floor(x * 256.0 + 0.5) * (1.0 / 256.0);
+}
+
+highp vec3 particle_quantize3(highp vec3 x) {
+    return floor(x * 256.0 + 0.5) * (1.0 / 256.0);
+}
+
+// 3-octave sinusoidal turbulence at time `t` (seconds). Its frequencies are
+// multiples of 1/256 Hz, so the clock can wrap at 256 seconds.
 highp vec3 particle_wander(
     highp vec3 e0,
     highp vec3 e1,
@@ -71,9 +81,9 @@ highp vec3 particle_wander(
     if (amp <= 0.0) {
         return vec3(0.0);
     }
-    highp float w0 = sin(TAU * (0.35 * t + rho.x));
-    highp float w1 = sin(TAU * (0.76 * t + rho.y)) * 0.5;
-    highp float w2 = sin(TAU * (1.51 * t + rho.z)) * 0.25;
+    highp float w0 = sin(TAU * (0.3515625 * t + rho.x));
+    highp float w1 = sin(TAU * (0.76171875 * t + rho.y)) * 0.5;
+    highp float w2 = sin(TAU * (1.51171875 * t + rho.z)) * 0.25;
     return (amp / 1.75) * (e0 * w0 + e1 * w1 + e2 * w2);
 }
 
@@ -102,27 +112,21 @@ void main() {
     highp vec3 e2 = particle_dir(h5.xy);
     highp vec3 rho = vec3(h3.z, h4.z, h5.z);
 
-    // Mean velocity axis in local ENU and spherical-cap cone sampling around it.
-    highp float dir_rad = props.motion.x;
-    highp float el_rad = props.motion.y;
-    highp float cos_el = cos(el_rad);
-    highp vec3 axis = vec3(sin(dir_rad) * cos_el, cos(dir_rad) * cos_el, sin(el_rad));
-    highp float half_spread = sin(0.5 * props.motion.z);
-    highp float off_axis = 2.0 * r_motion.x * half_spread * half_spread;
-    highp float cos_cone = 1.0 - off_axis;
-    highp float sin_cone = sqrt(max(0.0, off_axis * (2.0 - off_axis)));
-    highp vec3 ref_up = abs(axis.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
-    highp vec3 t1 = normalize(cross(ref_up, axis));
-    highp vec3 t2 = cross(axis, t1);
-    highp float phi = TAU * r_motion.y;
-    highp vec3 launch_dir = cos_cone * axis + sin_cone * (cos(phi) * t1 + sin(phi) * t2);
-    highp vec3 v0 = props.motion.w * mix(0.75, 1.25, r_motion.z) * launch_dir;
+    // Each particle travels along the layer's mean axis and its own random
+    // direction, by the distances the CPU totals in `travel`. Its coefficients
+    // on those totals are rounded to multiples of 1/256, so the totals can wrap
+    // at 256 boxes without moving it.
+    highp float jitter = mix(0.75, 1.25, r_motion.z);
+    highp float axis_coef = particle_quantize(jitter);
+    highp vec3 scatter_coef = particle_quantize3(jitter * particle_dir(r_motion.xy));
+    highp vec3 travel = axis_coef * props.travel.xyz + scatter_coef * props.travel.w;
+    highp vec3 v0 = axis_coef * props.motion.xyz + scatter_coef * props.motion.w;
 
     highp float amp = props.dynamics.x;
     highp float stretch = props.dynamics.z;
     bool stretched = stretch > 0.0;
-    highp float time_s = props.dynamics.w;
-    highp vec3 wander_now = particle_wander(e0, e1, e2, rho, amp, time_s);
+    highp float wander_s = props.dynamics.w;
+    highp vec3 wander_now = particle_wander(e0, e1, e2, rho, amp, wander_s);
 
     // Wrap head in each octave's anchor lattice so zooming keeps frozen moving
     // particles world-locked, then derive tail directly from velocity and
@@ -131,10 +135,10 @@ void main() {
     highp float box_px = max(props.volume_eye.w, 1e-6);
     highp float box_u = max(octave_scale * box_px, 1e-6);
     highp vec3 window = props.volume_eye.xyz * (0.4 * box_u);
-    highp vec3 rel = box_u * (fract(r_spawn - pool.xyz + 0.5 + (v0 * time_s + wander_now) / box_px - props.volume_eye.xyz * 0.4) - 0.5) + window;
+    highp vec3 rel = box_u * (fract(r_spawn - pool.xyz + 0.5 + travel + wander_now / box_px - props.volume_eye.xyz * 0.4) - 0.5) + window;
     highp vec3 tail_rel = rel;
     if (stretched) {
-        highp vec3 wander_tail = particle_wander(e0, e1, e2, rho, amp, time_s - stretch);
+        highp vec3 wander_tail = particle_wander(e0, e1, e2, rho, amp, wander_s - stretch);
         tail_rel = rel - (v0 * stretch + (wander_now - wander_tail)) * octave_scale;
     }
 
@@ -262,8 +266,8 @@ void main() {
         px = px_tail + streak_dir * along + vec2(-streak_dir.y, streak_dir.x) * (sy * half_px);
         uv = vec4(along / half_px, sy, span / half_px, aa);
     } else {
-        highp float spin_rate = (2.0 * r_look.z - 1.0) * props.dynamics.y;
-        highp float spin_angle = props.dynamics.y > 0.0 ? TAU * r_look.y + spin_rate * time_s : 0.0;
+        highp float spin_rate = particle_quantize(2.0 * r_look.z - 1.0);
+        highp float spin_angle = TAU * fract(r_look.y * props.sprite.z + spin_rate * props.dynamics.y);
         highp float c = cos(spin_angle);
         highp float s = sin(spin_angle);
         highp float aspect = max(props.sprite.y, 1e-4);

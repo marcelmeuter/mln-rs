@@ -1,34 +1,33 @@
-//! A map on the runtime, drawn by a render session on the calling thread,
-//! which the scenario drives one step at a time: frames on a frame clock of
-//! its own, and waits for the map's background work to finish, so the
-//! frames a scenario draws and what each has loaded are the same on every
-//! run and every machine.
+//! A unified engine map drawn on the calling thread, which the scenario
+//! drives one step at a time: frames on a frame clock of its own, and waits
+//! for the map's background work to finish, so the frames a scenario draws
+//! and what each has loaded are the same on every run and every machine.
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub(crate) use mln_bench_workload::paths::{tile_at, tile_center};
 use mln_engine::RenderMode;
-use mln_engine::camera::{CameraOptions, CameraUpdate, CameraUpdateMode};
+use mln_engine::camera::{
+    BearingLimit, CameraOptions, CameraSettingsOptions, CameraUpdate, CameraUpdateMode, PitchLimit,
+};
 use mln_engine::exec::pool::Pool;
 use mln_engine::map::{MapEvent, MapMode};
 use mln_engine::storage::FileSource;
 use mln_engine::tile::feature::Feature;
 use mln_gfx::rendering_stats::RenderingStats;
-use mln_runtime::{
-    AttachOptions, BackendRef, BackendType, Completion, DemandMode, DemandOrigin, Device, DeviceOptions, Driver,
-    DriverWork, EventMask, EventType, FeatureState, FeatureStateSelector, FrameDemand, FrameDisposition,
-    GeoJsonSourceOptions, GlApi, LocalTarget, Map, MapOptions, RenderSession, RenderTarget, RenderedQueryGeometry,
-    RenderedQueryOptions, Runtime, RuntimeEventKind, ServiceOutcome,
+use mln_rs::{
+    BackendRef, BackendType, BuiltinSourcesExt, Context, DemandMode, Device, DeviceOptions, FeatureState,
+    FeatureStateSelector, FrameDisposition, GeoJsonSourceOptions, LocalTarget, Map, MapOptions, MapTarget,
+    RenderedQueryGeometry, RenderedQueryOptions, parse_geojson,
 };
 use mln_style::feature::Identifier;
 use mln_style::geo::LatLngBounds;
 use mln_style::image::StyleImage;
 use mln_style::size::Size;
 use mln_webgpu::bench::PipelineStatistics;
-use parking_lot::{Condvar, Mutex};
 
 use super::fixtures::Fixtures;
 use crate::environment::Gpu;
@@ -37,30 +36,17 @@ use crate::scenario::Bench;
 /// The interval of the frame clock: a 60 Hz display's.
 const FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
 
-/// How many frames [`HeadlessMap::settle`] and [`HeadlessMap::load`] may
-/// draw: a guard against a map that never completes.
+/// How many frames [`HeadlessMap::settle`], [`HeadlessMap::load`], and
+/// [`HeadlessMap::render_still`] may draw: a guard against a map that never
+/// completes.
 const FRAME_LIMIT: u64 = 10_000;
-
-/// How long a wait for the runtime's thread may take before the scenario
-/// fails: far longer than any command takes.
-const WAIT_LIMIT: Duration = Duration::from_secs(120);
 
 /// The device the tests render on: the backend that `MLN_RENDER_BACKEND`
 /// names, or WebGPU. `gl` names OpenGL ES, and `gl-desktop` desktop OpenGL.
 fn harness_device() -> Device {
-    let mut options = DeviceOptions::default();
-    let backend = match std::env::var("MLN_RENDER_BACKEND").map(|backend| backend.to_ascii_lowercase()).as_deref() {
-        Ok("metal") => BackendType::Metal,
-        Ok("vulkan") => BackendType::Vulkan,
-        Ok("d3d12") => BackendType::D3D12,
-        Ok("gl") => BackendType::OpenGL,
-        Ok("gl-desktop") => {
-            options.gl_api = GlApi::Gl;
-            BackendType::OpenGL
-        }
-        Ok("webgpu") | Err(_) => BackendType::WebGPU,
-        Ok(other) => panic!("MLN_RENDER_BACKEND names no backend: {other}"),
-    };
+    let (backend, options) = mln_engine::target::backend_from_env()
+        .expect("valid MLN_RENDER_BACKEND")
+        .unwrap_or((BackendType::WebGPU, DeviceOptions::default()));
     Device::with_backend(backend, options).expect("a device")
 }
 
@@ -81,8 +67,6 @@ pub(crate) struct Frontend {
     /// What the GPU's pipeline has run for the frames so far, where the
     /// device counts it.
     pipeline: std::cell::Cell<Option<PipelineStatistics>>,
-    /// Wakes the scenario's thread when work arrives at the pool.
-    signal: Arc<Signal>,
 }
 
 impl Frontend {
@@ -91,13 +75,11 @@ impl Frontend {
     pub(crate) fn new(size: Size) -> Frontend {
         let pool = Pool::local();
         let arrivals = Arc::new(AtomicU64::new(0));
-        let signal = Arc::new(Signal::default());
-        let (counter, wake) = (Arc::clone(&arrivals), Arc::clone(&signal));
+        let counter = Arc::clone(&arrivals);
         pool.set_waker(Some(Arc::new(move || {
             counter.fetch_add(1, Ordering::Relaxed);
-            wake.wake();
         })));
-        Frontend { size, device: harness_device(), pool, arrivals, pipeline: std::cell::Cell::new(None), signal }
+        Frontend { size, device: harness_device(), pool, arrivals, pipeline: std::cell::Cell::new(None) }
     }
 
     /// The pool a file source for the map should run its reads on, so that
@@ -106,8 +88,7 @@ impl Frontend {
         &self.pool
     }
 
-    /// The device the frontend draws on, which other maps' render sessions
-    /// can share.
+    /// The device the frontend draws on, which other maps' targets can share.
     pub(crate) fn device(&self) -> Device {
         self.device.clone()
     }
@@ -149,40 +130,6 @@ impl Frontend {
     }
 }
 
-/// What wakes the scenario's thread while it waits: the session's driver
-/// work, and the completions it waits for, as their waker.
-#[derive(Default)]
-struct Signal {
-    woken: Mutex<bool>,
-    changed: Condvar,
-}
-
-impl Signal {
-    fn wake(&self) {
-        *self.woken.lock() = true;
-        self.changed.notify_all();
-    }
-
-    /// Waits until a wake since the last wait, or for `limit`.
-    fn wait(&self, limit: Duration) {
-        let mut woken = self.woken.lock();
-        if !*woken {
-            self.changed.wait_for(&mut woken, limit);
-        }
-        *woken = false;
-    }
-}
-
-impl std::task::Wake for Signal {
-    fn wake(self: Arc<Self>) {
-        Signal::wake(&self);
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        Signal::wake(self);
-    }
-}
-
 /// How a frame went.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FrameStatus {
@@ -193,42 +140,30 @@ pub(crate) struct FrameStatus {
     pub(crate) needs_repaint: bool,
 }
 
-/// A map on the runtime, over the fixtures or another file source, which a
-/// render session draws on the calling thread ([`Driver::CallerThread`]).
+/// A unified [`mln_engine::Map`] over the fixtures or another file source,
+/// driven synchronously on the calling thread.
 ///
-/// Nothing runs on its own: the runtime's thread runs the map's commands
-/// and handles what its renderer and workers report, but the workers'
-/// tasks, the session's frames and its handling of the workers' results
-/// run only on the scenario's thread, when it draws a frame
-/// ([`draw_frame`](Self::draw_frame)) or waits for the map's background
-/// work ([`wait_for_workers`](Self::wait_for_workers)), or does both until
-/// the map is loaded ([`load`](Self::load), [`settle`](Self::settle),
-/// [`render_still`](Self::render_still)). A frame drawn after a wait has
-/// everything the frames before it asked for, so a map loads in the same
-/// steps on every run. Each continuous frame is one tick of a frame clock
-/// that only frames advance, which places and fades symbols and runs
-/// transitions as a 60 Hz display would, however long a frame took.
+/// Nothing runs on its own: the map's commands, its renderer, its workers'
+/// tasks and its handling of the workers' results run only on the scenario's
+/// thread, when it draws a frame ([`draw_frame`](Self::draw_frame)) or waits
+/// for the map's background work ([`wait_for_workers`](Self::wait_for_workers)),
+/// or does both until the map is loaded ([`load`](Self::load),
+/// [`settle`](Self::settle), [`render_still`](Self::render_still)). A frame
+/// drawn after a wait has everything the frames before it asked for, so a map
+/// loads in the same steps on every run. Each continuous frame is one tick of
+/// a frame clock that only frames advance, which places and fades symbols and
+/// runs transitions as a 60 Hz display would, however long a frame took.
 pub(crate) struct HeadlessMap {
-    // The session before the map, and the map before the runtime.
-    session: RenderSession,
-    driver: DriverWork,
+    // Drop the map and its attached renderer/target before the frontend's device and pool.
     map: Map,
-    runtime: Runtime,
     frontend: Frontend,
-    /// Whether the session has driver work for this thread.
-    driver_woken: Arc<AtomicBool>,
-    /// How many times this thread has serviced the session's driver work.
-    serviced: std::cell::Cell<u64>,
-    signal: Arc<Signal>,
     /// The first resource that the map failed to load, which its event
     /// reported.
-    failure: Arc<Mutex<Option<String>>>,
+    failure: Option<String>,
     frames: u64,
     incomplete: u64,
     /// The time of the next frame, which the map's frame clock holds.
     clock: Instant,
-    /// The token of the next frame demand.
-    next_token: u64,
     /// [`background_work`](Self::background_work) when the pool was last
     /// emptied.
     drained: u64,
@@ -236,10 +171,10 @@ pub(crate) struct HeadlessMap {
 
 impl HeadlessMap {
     /// A map in `mode`, the frontend's size, whose resources come from
-    /// `file_source`, with a render session on the frontend's device. Make
+    /// `file_source`, with an offscreen target on the frontend's device. Make
     /// `file_source` run on [`Frontend::pool`].
     pub(crate) fn new(frontend: Frontend, mode: MapMode, file_source: Arc<dyn FileSource>) -> HeadlessMap {
-        Self::with_registry(frontend, mode, file_source, mln_builtins::registry())
+        Self::with_registry(frontend, mode, file_source, mln_rs::registry())
     }
 
     /// Like [`new`](Self::new), but with a custom [`mln_engine::Registry`].
@@ -249,61 +184,30 @@ impl HeadlessMap {
         file_source: Arc<dyn FileSource>,
         registry: Arc<mln_engine::Registry>,
     ) -> HeadlessMap {
-        let runtime = mln_runtime::bench::runtime(registry, frontend.pool.clone(), file_source).expect("a runtime");
-        let failure = Arc::new(Mutex::new(None));
-        let failed = Arc::clone(&failure);
-        drop(runtime.set_event_handler(move |events| {
-            for event in events {
-                if let RuntimeEventKind::Map(MapEvent::LoadingFailed(error)) = &event.kind {
-                    failed.lock().get_or_insert_with(|| error.to_string());
-                }
-            }
-        }));
+        let context = Context::with_pool_and_file_source(registry, frontend.pool.clone(), file_source);
         let size = frontend.size;
         let options = MapOptions {
-            map: mln_engine::map::MapOptions { map_mode: mode, size, pixel_ratio: 1.0, ..Default::default() },
-            event_mask: EventMask::NONE.with(EventType::MapLoadingFailed),
+            map_mode: mode,
+            size,
+            scale_factor: 1.0,
             // The fonts of the machine would make the work differ between
             // machines: the snapshot's glyphs have every label's.
             system_fonts: false,
             local_ideographs: false,
             ..MapOptions::default()
         };
-        let (map, created) = runtime.create_map(options).expect("a map");
-        created.wait().expect("the map");
-        let signal = Arc::clone(&frontend.signal);
-        let driver_woken = Arc::new(AtomicBool::new(false));
-        let (woken, wake) = (Arc::clone(&driver_woken), Arc::clone(&signal));
-        let attach = AttachOptions {
-            driver: Driver::CallerThread,
-            driver_work_wake: Some(Arc::new(move || {
-                woken.store(true, Ordering::SeqCst);
-                wake.wake();
-            })),
-            ..AttachOptions::default()
-        };
-        let target = RenderTarget::Offscreen { size, device: Some(frontend.device()) };
-        let (session, attached) = map.attach(target, attach).expect("a render session");
-        let driver = session.take_driver_work().expect("the session's driver work");
+        let mut map = context.create_map(options).expect("a map");
+        map.set_camera_settings(&CameraSettingsOptions {
+            max_pitch: Some(PitchLimit::Fixed(60.0)),
+            bearing: Some(BearingLimit::Free),
+            elasticity: Some(mln_rs::CameraElasticity::NONE),
+            ..CameraSettingsOptions::default()
+        })
+        .expect("fixed bench bounds");
+        let target = MapTarget::Offscreen { size, device: Some(frontend.device()) };
+        map.set_target(target).expect("an offscreen target");
         let clock = Instant::now();
-        let map = HeadlessMap {
-            session,
-            driver,
-            map,
-            runtime,
-            frontend,
-            driver_woken,
-            serviced: std::cell::Cell::new(0),
-            signal,
-            failure,
-            frames: 0,
-            incomplete: 0,
-            clock,
-            next_token: 1,
-            drained: 0,
-        };
-        map.wait(attached, false).expect("the session attaches");
-        map
+        HeadlessMap { map, frontend, failure: None, frames: 0, incomplete: 0, clock, drained: 0 }
     }
 
     /// A map as [`new`](Self::new) makes, over the fixtures, on a new
@@ -317,7 +221,7 @@ impl HeadlessMap {
         style: &str,
         camera: &CameraOptions,
     ) -> HeadlessMap {
-        Self::open_with_registry(bench, fixtures, size, mode, style, camera, mln_builtins::registry())
+        Self::open_with_registry(bench, fixtures, size, mode, style, camera, mln_rs::registry())
     }
 
     /// Like [`open`](Self::open), using a custom [`mln_engine::Registry`].
@@ -339,117 +243,80 @@ impl HeadlessMap {
         map
     }
 
-    /// Services the session's driver work, if it has any. Returns whether
-    /// it had.
-    fn service(&self) -> bool {
-        if !self.driver_woken.swap(false, Ordering::SeqCst) {
-            return false;
-        }
-        let serviced = self.driver.service().expect("the session's driver work");
-        assert_eq!(serviced, ServiceOutcome::Ran, "the session ended");
-        self.serviced.set(self.serviced.get() + 1);
-        true
-    }
-
-    /// `completion`'s result, if it has arrived. Otherwise the result's
-    /// arrival wakes `signal`. A poll, unlike attaching a callback, does the
-    /// same work whether or not the result arrived first, so a race with the
-    /// runtime's thread doesn't change what a scenario counts.
-    fn poll<T: Send + 'static>(&self, completion: &mut Completion<T>) -> Option<Result<T, mln_runtime::Error>> {
-        let waker = std::task::Waker::from(Arc::clone(&self.signal));
-        match std::pin::Pin::new(completion).poll(&mut std::task::Context::from_waker(&waker)) {
-            std::task::Poll::Ready(outcome) => Some(outcome),
-            std::task::Poll::Pending => None,
-        }
-    }
-
-    /// The result of `completion`, running the session's driver work
-    /// meanwhile, which a session's operation waits for, and with
-    /// `run_pool` the map's background work, which some of the map's
-    /// commands wait for.
-    fn wait<T: Send + 'static>(&self, mut completion: Completion<T>, run_pool: bool) -> Result<T, mln_runtime::Error> {
-        let start = Instant::now();
-        loop {
-            if let Some(outcome) = self.poll(&mut completion) {
-                return outcome;
+    /// Drains pending tile replies and map events, recording the first load
+    /// failure. Returns whether any reports or map events were processed.
+    fn drain_events(&mut self) -> bool {
+        let had_reports = self.map.has_reports();
+        let events = self.map.drain_events();
+        let had_events = !events.is_empty();
+        for event in events {
+            if let MapEvent::LoadingFailed(error) = event {
+                self.failure.get_or_insert_with(|| error.to_string());
             }
-            self.service();
-            if run_pool {
-                self.frontend.pool.run_all();
-            }
-            if let Some(outcome) = self.poll(&mut completion) {
-                return outcome;
-            }
-            assert!(start.elapsed() < WAIT_LIMIT, "the runtime didn't answer within {WAIT_LIMIT:?}");
-            self.signal.wait(Duration::from_millis(50));
         }
+        had_reports || had_events
     }
 
-    /// Waits until the runtime's thread has run what was sent to it before:
-    /// the map's commands, and what its renderer and workers reported.
-    fn round_trip(&self) {
-        let completion = self.map.camera().expect("a camera query");
-        self.wait(completion, false).expect("the camera");
-    }
-
-    /// Sends a command to the map and waits for it, as an application that
-    /// waits for each change does. Panics, failing the scenario, when the
-    /// command fails.
-    fn command<T: Send + 'static>(&self, what: &str, completion: Result<Completion<T>, mln_runtime::Error>) -> T {
-        let completion = completion.unwrap_or_else(|error| panic!("{what}: {error}"));
-        self.wait(completion, false).unwrap_or_else(|error| panic!("{what}: {error}"))
+    /// Lets the camera tilt up to `degrees`.
+    pub(crate) fn set_max_pitch(&mut self, degrees: f64) {
+        self.map
+            .set_camera_settings(&CameraSettingsOptions {
+                max_pitch: Some(PitchLimit::Fixed(degrees)),
+                ..CameraSettingsOptions::default()
+            })
+            .expect("a pitch limit");
     }
 
     pub(crate) fn jump(&mut self, camera: &CameraOptions) {
         let update = CameraUpdate { mode: CameraUpdateMode::Jump, camera: *camera, ..CameraUpdate::default() };
-        self.command("a camera", self.map.update_camera(update));
+        self.map.update_camera(&update);
     }
 
     /// Loads the style from JSON text. The style's resources load while the
     /// scenario draws and waits.
-    pub(crate) fn load_style_json(&self, style: &str) {
-        drop(self.map.set_style_json(style).expect("a style"));
+    pub(crate) fn load_style_json(&mut self, style: &str) {
+        self.map.set_style_json(style).expect("a style");
     }
 
     /// Loads the style from `url`, which loads while the scenario draws and
     /// waits.
-    pub(crate) fn load_style_url(&self, url: &str) {
-        drop(self.map.set_style_url(url).expect("a style URL"));
+    pub(crate) fn load_style_url(&mut self, url: &str) {
+        self.map.set_style_url(url);
     }
 
     /// Adds a layer to the style from its JSON.
-    pub(crate) fn add_layer_json(&self, json: &str) {
-        self.command("a layer", self.map.add_style_layer_json(json, None));
+    pub(crate) fn add_layer_json(&mut self, json: &str) {
+        self.map.add_style_layer_json(json, None).expect("a layer");
     }
 
-    pub(crate) fn remove_layer(&self, id: &str) {
-        self.command("a layer", self.map.remove_style_layer(id));
+    pub(crate) fn remove_layer(&mut self, id: &str) {
+        self.map.remove_style_layer(id).expect("a layer");
     }
 
     /// Sets a layer's property to a JSON value.
-    pub(crate) fn set_layer_property(&self, layer: &str, name: &str, json: &str) {
-        self.command("a layer property", self.map.set_style_layer_property(layer, name, json));
+    pub(crate) fn set_layer_property(&mut self, layer: &str, name: &str, json: &str) {
+        self.map.set_style_layer_property(layer, name, json).expect("a layer property");
     }
 
     /// Sets the state of the feature `feature_id` of the source `source_id`.
-    pub(crate) fn set_feature_state(&self, source_id: &str, feature_id: &str, state: FeatureState) {
+    pub(crate) fn set_feature_state(&mut self, source_id: &str, feature_id: &str, state: FeatureState) {
         let selector = FeatureStateSelector::feature(source_id, Identifier::String(feature_id.to_owned()));
-        self.command("a feature state", self.map.set_feature_state(&selector, state));
+        self.map.set_feature_state(&selector, state).expect("a feature state");
     }
 
-    pub(crate) fn add_image(&self, image: StyleImage) {
-        self.command("an image", self.map.set_style_image(image));
+    pub(crate) fn add_image(&mut self, image: StyleImage) {
+        self.map.set_style_image(image).expect("an image");
     }
 
     /// The bounds of the view at `camera`.
     pub(crate) fn lat_lng_bounds_for_camera(&self, camera: &CameraOptions) -> LatLngBounds {
-        self.command("the view's bounds", self.map.lat_lng_bounds_for_camera(*camera))
+        self.map.lat_lng_bounds_for_camera_unwrapped(camera).expect("the view's bounds")
     }
 
     /// The features that the last frame drew in `geometry`, of every layer.
-    pub(crate) fn query_rendered_features(&self, geometry: RenderedQueryGeometry) -> Vec<Feature> {
+    pub(crate) fn query_rendered_features(&mut self, geometry: &RenderedQueryGeometry) -> Vec<Feature> {
         let options = RenderedQueryOptions::default();
-        self.command("a rendered-feature query", self.session.query_rendered_features(geometry, options))
+        self.map.query_rendered_features(geometry, &options).expect("a rendered-feature query")
     }
 
     /// What the GPU's pipeline has run for the map's frames so far, where
@@ -496,18 +363,12 @@ impl HeadlessMap {
             // Read before the pool runs: work that arrives once it's empty,
             // even before `run_all` returns, changes the count.
             let arrived = self.background_work();
-            let serviced = self.serviced.get();
             self.frontend.pool.run_all();
-            // The map handles what the workers sent, which can start more
-            // work, such as the requests of a style that loaded, and the
-            // session handles what came back to the renderer, during the
-            // round trip's wait or after it.
-            self.round_trip();
-            self.service();
-            if self.serviced.get() == serviced && self.background_work() == arrived {
+            let drained = self.drain_events();
+            if self.background_work() == arrived {
                 self.drained = arrived;
                 self.check_failures();
-                return any;
+                return any || drained;
             }
             any = true;
         }
@@ -515,27 +376,14 @@ impl HeadlessMap {
 
     /// Draws a frame of a continuous map at the next tick of its frame
     /// clock, and waits for the GPU to finish it, as a host does before
-    /// presenting a frame. Runs what is ready on the runtime's thread
-    /// first, but doesn't wait for the workers. Returns how the frame went.
+    /// presenting a frame. Processes ready events first, but doesn't wait for
+    /// the workers. Returns how the frame went.
     pub(crate) fn draw_frame(&mut self) -> FrameStatus {
-        mln_runtime::bench::hold_frame_clock(&self.map, self.clock);
+        self.map.hold_frame_clock(self.clock);
         self.clock += FRAME_INTERVAL;
         // An update at this frame's time, whether or not the map had one.
-        self.command("a repaint", self.map.request_repaint());
-        let token = self.next_token;
-        self.next_token += 1;
-        self.session.demand_frame(FrameDemand::new(DemandMode::Force, token)).expect("a frame demand");
-        let start = Instant::now();
-        let result = loop {
-            if !self.service() {
-                assert!(start.elapsed() < WAIT_LIMIT, "the frame didn't render within {WAIT_LIMIT:?}");
-                self.signal.wait(Duration::from_millis(50));
-            }
-            let results = self.session.drain_frame_results().expect("the frame results");
-            if let Some(result) = results.into_iter().find(|result| result.origin == DemandOrigin::Host(token)) {
-                break result;
-            }
-        };
+        self.map.request_repaint().expect("a repaint");
+        let result = self.map.render(DemandMode::Force).expect("a frame render");
         assert_eq!(result.disposition, FrameDisposition::Rendered, "the frame renders");
         self.wait_for_gpu();
         self.frames += 1;
@@ -547,10 +395,9 @@ impl HeadlessMap {
 
     /// Waits for the GPU to finish the frame drawn last: the native backends
     /// submit it without waiting, and WebGPU leaves it to the device.
-    fn wait_for_gpu(&self) {
+    fn wait_for_gpu(&mut self) {
         let Device::WebGpu(device) = &self.frontend.device else {
-            let finished = mln_runtime::bench::finish_gpu_work(&self.session).expect("a GPU wait");
-            self.wait(finished, false).expect("the GPU finishes the frame");
+            self.map.finish_gpu_work();
             return;
         };
         device.device().poll(wgpu::PollType::wait_indefinitely()).expect("the GPU finishes the frame");
@@ -580,7 +427,7 @@ impl HeadlessMap {
     /// When the map changes next on its own, as when a symbol placement is
     /// due.
     fn repaint_at(&self) -> Option<Instant> {
-        self.command("the next repaint", self.map.with_core(|map| map.repaint_at()))
+        self.map.repaint_at()
     }
 
     /// Draws frames, waiting for the workers before each, until one shows
@@ -612,67 +459,67 @@ impl HeadlessMap {
     /// workers between the renderer's updates, and reads it back from the
     /// GPU.
     pub(crate) fn render_still(&mut self) -> mln_style::bitmap::PremultipliedImage {
-        let mut still = self.map.request_still_image().expect("a still image starts");
-        let start = Instant::now();
-        loop {
-            if let Some(outcome) = self.poll(&mut still) {
+        self.map.request_still_image().expect("a still image starts");
+        for _ in 0..FRAME_LIMIT {
+            self.wait_for_workers();
+            if let Some(outcome) = self.map.take_still_image() {
                 outcome.expect("a still image");
                 return self.image();
             }
-            let drew = self.service();
-            let worked = self.wait_for_workers();
-            if !drew && !worked {
-                assert!(start.elapsed() < WAIT_LIMIT, "a still image that waits for nothing");
-                self.signal.wait(Duration::from_millis(50));
+            let _ = self.map.render(DemandMode::IfChanged).expect("a still frame render");
+            self.drain_events();
+            self.check_failures();
+            if let Some(outcome) = self.map.take_still_image() {
+                outcome.expect("a still image");
+                return self.image();
             }
         }
+        panic!("the still image didn't finish after {FRAME_LIMIT} frames");
     }
 
     /// Adds a GeoJSON source `id`, with the default options, holding the
     /// GeoJSON text `json`, as [`set_geojson`](Self::set_geojson) does.
     pub(crate) fn add_geojson_source(&mut self, id: &str, json: &str) {
-        self.command("a new source", self.map.add_geojson_source(id, GeoJsonSourceOptions::default()));
-        self.set_geojson(id, json);
+        let data = parse_geojson(json).expect("GeoJSON");
+        self.map.add_geojson_source(id, data, &GeoJsonSourceOptions::default()).expect("a GeoJSON source");
     }
 
     /// Replaces the data of the GeoJSON source `id` with the GeoJSON text
-    /// `json`, as an application's update through the runtime does: the
-    /// runtime parses it, indexes it for tiling and gives it to the source.
-    /// The source's tiles are cut on the map's pool.
+    /// `json`: parses it, indexes it for tiling in the map's world mapping,
+    /// and installs it on the source. The source's tiles are cut on the map's
+    /// pool.
     pub(crate) fn set_geojson(&mut self, id: &str, json: &str) {
-        let set = self.map.set_geojson_source_data(id, json).expect("GeoJSON");
-        self.wait(set, true).expect("GeoJSON that tiles");
+        let data = parse_geojson(json).expect("GeoJSON");
+        self.map.set_geojson_source_data(id, data).expect("GeoJSON that tiles");
     }
 
-    /// The rendering stats of the session's renderer: what it has made and
+    /// The rendering stats of the map's renderer: what it has made and
     /// drawn so far, and holds.
     fn rendering_stats(&self) -> RenderingStats {
-        let stats = mln_runtime::bench::rendering_stats(&self.session).expect("the rendering stats");
-        self.wait(stats, false).expect("the rendering stats")
+        self.map.rendering_stats()
     }
 
     /// The vertex and index buffers the GPU held after the last frame.
     pub(crate) fn gpu_buffer_bytes(&self) -> u64 {
         let stats = self.rendering_stats();
-        (i64::from(stats.mem_vertex_buffers) + i64::from(stats.mem_index_buffers)) as u64
+        (stats.mem_vertex_buffers + stats.mem_index_buffers) as u64
     }
 
     /// The draw calls the renderer has made so far, those into terrain's
     /// drapes included.
     pub(crate) fn draw_calls(&self) -> u64 {
-        self.rendering_stats().total_draw_calls as u64
+        self.rendering_stats().total_draw_calls
     }
 
     /// The textures and buffers the renderer has made on the GPU so far.
     pub(crate) fn gpu_objects_created(&self) -> u64 {
         let stats = self.rendering_stats();
-        stats.num_created_textures as u64 + stats.total_buffer_objs as u64
+        stats.num_created_textures + stats.total_buffer_objs
     }
 
     /// The last frame, read back from the GPU.
     pub(crate) fn image(&mut self) -> mln_style::bitmap::PremultipliedImage {
-        let read = self.session.read_texture().expect("a readback");
-        self.wait(read, false).expect("the frame's pixels")
+        self.map.read_pixels().expect("the frame's pixels")
     }
 
     /// Writes the last frame as a PNG to `path`.
@@ -682,37 +529,14 @@ impl HeadlessMap {
 
     /// Fails the scenario if the map failed to load something.
     fn check_failures(&self) {
-        if let Some(failure) = &*self.failure.lock() {
+        if let Some(failure) = &self.failure {
             panic!("the map failed to load: {failure}");
         }
     }
 
     /// Whether the map's style has terrain.
     fn has_terrain(&self) -> bool {
-        self.command("the terrain", self.map.style_root_property("terrain")).is_some()
-    }
-}
-
-impl Drop for HeadlessMap {
-    /// Detaches the session, letting go of its graphics objects on this
-    /// thread, and releases the map and the runtime, whose threads end
-    /// before the process does.
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            return;
-        }
-        if let Ok(detached) = self.session.detach() {
-            let _ = self.wait(detached, false);
-        }
-        while !self.driver.is_finished() {
-            if self.driver.service().is_err() {
-                break;
-            }
-        }
-        if let Ok(released) = self.map.release() {
-            let _ = released.wait();
-        }
-        let _ = self.runtime.clear_event_handler();
+        self.map.style_root_property("terrain").expect("the terrain").is_some()
     }
 }
 

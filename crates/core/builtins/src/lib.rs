@@ -19,8 +19,16 @@ pub mod bench;
 #[cfg(feature = "gpu-conformance")]
 pub mod conformance;
 pub mod layers;
+mod map_ext;
 pub mod shaders;
 pub mod sources;
+
+pub use map_ext::{
+    BuiltinSourcesExt, CoalescedGeoJson, GeoJsonBuildJob, GeoJsonBuilt, GeoJsonFinished, GeoJsonSourceOptions,
+    GeoJsonSubmission, ImageSourceContent, SourceOptions, check_clusterable, cluster_children, cluster_expansion_zoom,
+    cluster_leaves, parse_geojson,
+};
+pub use sources::geojson::{Features, Page};
 
 /// The `tracing` targets of the layer types' events, which name the event
 /// that `mln_c` reports them under (`mln_c::logging`).
@@ -31,9 +39,9 @@ mod log_target {
 }
 
 /// Adds the style specification's expression functions, layer types and
-/// source types, and the `identity` projection
-/// ([`register_builtin_projections`]). Fails for a name that an earlier call
-/// took, or a role that an earlier function has.
+/// source types, and built-in projections (`mercator`, `vertical-perspective`,
+/// `identity`) ([`register_builtin_projections`]). Fails for a name that an
+/// earlier call took, or a role that an earlier function has.
 ///
 /// An app that draws only some layer types can register those instead, each
 /// with its module's `register` (`layers::fill::register`, ...), and only the

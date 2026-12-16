@@ -14,7 +14,7 @@ use crate::feature::Value as FeatureValue;
 use crate::layer::LayerStyle;
 use crate::layers::symbol_layer::{SymbolLayerPaintPropertyOverrides, format_section_override, set_overrides};
 use crate::layers::{Symbol, SymbolLayoutProperties, SymbolPaintProperties};
-use crate::property::convert::convert_property_value;
+use crate::property::convert::{ParseOptions, convert_property_value};
 use crate::property::evaluated::Evaluated;
 use crate::property::expression::PropertyExpression;
 use crate::property::set::{TransitionableValue, TransitioningValue};
@@ -101,9 +101,11 @@ fn a_text_field_overrides_text_color_where_a_section_sets_it() {
         convert_property_value::<Formatted>(
             &Convertible::from(&parse_json(json)),
             &mut error,
-            true,
-            false,
-            <Formatted as crate::expression::ValueConverter>::INTERPOLATED,
+            ParseOptions {
+                allow_data_expressions: true,
+                convert_tokens: false,
+                interpolated: <Formatted as crate::expression::ValueConverter>::INTERPOLATED,
+            },
             &Functions::with_builtins(),
         )
         .unwrap_or_else(|| panic!("{json}: {}", error.message))

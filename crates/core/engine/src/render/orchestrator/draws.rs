@@ -1,20 +1,37 @@
 // GPU uploads, draw-list construction, shared targets, and render passes.
 
-use mln_gfx::gpu::{Gpu, Scissor};
-use mln_style::time::Instant;
+use mln_gfx::gpu::{CompileJob, Gpu, Scissor, TargetFormats};
 
-use super::{RenderOrchestrator, SourceContents, layer_source};
+use super::{RenderOrchestrator, SourceContents, layer_source, layer_source_id};
 use crate::draw::context::Context;
 use crate::draw::draws::{ClipLayerDepth, DrawOrder, Group, depth_range_size};
 use crate::draw::resources::Resources;
 use crate::layer::render_layer::RenderLayer;
 use crate::map::MapMode;
+use crate::render::clip_masks::ClipMasks;
+use crate::render::events::Repaint;
 use crate::render::frame::Frame;
+use crate::render::layer_composite::LayerComposite;
 use crate::render::paint_parameters::PaintParameters;
 use crate::render::pass::Pass;
 use crate::render::shared_targets::Run;
 use crate::render::terrain::{DrapeStacks, Draped};
 use crate::render::update_parameters::UpdateParameters;
+
+/// How the map's passes draw a frame's draw groups, as far as their
+/// pipelines tell.
+#[derive(Clone, Copy)]
+pub(crate) struct MapPasses {
+    /// The formats of the passes' attachments.
+    pub(crate) targets: TargetFormats,
+    pub(crate) draw_groups_count: usize,
+    /// The 2D draws of the groups at or above this test depth
+    /// (`PassCutoffs::depth_test`)...
+    pub(crate) depth_test_cutoff: u32,
+    /// ...where 2D layers test depth at all: not on the globe nor over
+    /// terrain.
+    pub(crate) layers_test_depth: bool,
+}
 
 impl RenderOrchestrator {
     /// Makes the GPU textures of the tiles' atlas, and uploads what it
@@ -27,6 +44,52 @@ impl RenderOrchestrator {
     pub(crate) fn visit_draw_groups<'a>(&'a self, mut visit: impl FnMut(&'a Group)) {
         for layer in &self.layers {
             layer.visit_draw_groups(&mut visit);
+        }
+    }
+
+    /// Starts compiling the pipelines that the draws of the frame's groups
+    /// draw with in the map's passes ([`Group::prepare_pipelines`]), of the
+    /// layers that draw there, as `passes` says the passes draw, with those
+    /// of the masks of the tiles they clip to.
+    pub(crate) fn prepare_pipelines(
+        &self,
+        gpu: &mut dyn Gpu,
+        context: &mut Context,
+        layer_composite: &mut LayerComposite,
+        clip_masks: &mut ClipMasks,
+        passes: MapPasses,
+        spawn: &mut dyn FnMut(CompileJob),
+    ) {
+        let mut current_layer = (passes.draw_groups_count as u32).wrapping_sub(1);
+        for layer in &self.layers {
+            let routed = layer.is_routed();
+            layer.visit_draw_groups(&mut |group| {
+                if !routed {
+                    let layer_depth_test = passes.layers_test_depth && current_layer >= passes.depth_test_cutoff;
+                    let targets =
+                        group.prepare_pipelines(gpu, context, layer_composite, passes.targets, layer_depth_test, spawn);
+                    // The masks draw before the draws of each pass: into the
+                    // frame in the opaque one, and where a composited group
+                    // draws in the translucent one.
+                    if group.stencil_tiles().is_some() {
+                        clip_masks.prepare_pipeline(gpu, context, passes.targets, spawn);
+                        if targets != passes.targets {
+                            clip_masks.prepare_pipeline(gpu, context, targets, spawn);
+                        }
+                    }
+                }
+                current_layer = current_layer.wrapping_sub(1);
+            });
+        }
+        if let Some(shadow_targets) = self.shadow_pass.targets() {
+            for layer in &self.layers {
+                layer.visit_shadow_group(&mut |group| {
+                    group.prepare_pipelines(gpu, context, layer_composite, shadow_targets, false, spawn);
+                });
+            }
+        }
+        if self.ground_shadow_pass.is_active() {
+            self.ground_shadow_pass.prepare_pipelines(gpu, context, layer_composite, passes.targets, spawn);
         }
     }
 
@@ -67,12 +130,8 @@ impl RenderOrchestrator {
         }
         for run_index in 0..self.shared.order().len() {
             let Run::Shared(target) = self.shared.order()[run_index] else { continue };
-            let mut groups = 0u32;
-            for index in self.shared.writers(target) {
-                self.layers[index].visit_draw_groups(&mut |_| groups += 1);
-            }
+            let (groups, target_cutoffs) = shared_target_plan(&self.shared, &self.layers, target);
             let target_depth_range_size = depth_range_size(groups as usize);
-            let target_cutoffs = pass_cutoffs_of(self.shared.writers(target).map(|index| (&*self.layers[index], true)));
             let writers: smallvec::SmallVec<[usize; 8]> = self.shared.writers(target).collect();
             let mut target_layer = groups.wrapping_sub(1);
             for index in writers {
@@ -90,6 +149,7 @@ impl RenderOrchestrator {
             }
         }
         self.globe_depth_pass.upload(gpu, context);
+        self.ground_shadow_pass.upload(gpu, context);
         self.terrain.upload(gpu, context);
         if let Some(sky) = self.sky_pass.sky() {
             sky.upload(gpu, context);
@@ -99,11 +159,35 @@ impl RenderOrchestrator {
         }
     }
 
+    /// Accounts for the main map pass's unrouted draw groups in `state`.
+    pub(crate) fn account_main_pass_groups(
+        &self,
+        parameters: &PaintParameters<'_>,
+        has_depth_stencil: bool,
+        state: &mut crate::render::paint_parameters::PassState,
+    ) {
+        let new_pass_clears =
+            has_depth_stencil && parameters.context.caps().stencil_clear == mln_gfx::gpu::StencilClearMethod::NewPass;
+        let mut stencil_budget = 0;
+        for layer in &self.layers {
+            if !layer.is_routed() {
+                layer.visit_draw_groups(&mut |group| {
+                    state.account_group(
+                        group,
+                        parameters.layer_composite.as_deref(),
+                        &mut stencil_budget,
+                        new_pass_clears,
+                    );
+                });
+            }
+        }
+    }
+
     /// Draws the pass's draws of the layers' draw groups into the open pass
     /// of `gpu`, the context's, in `order`, each at the depth of
-    /// `parameters.current_layer`, which `order` steps after each group.
-    /// The translucent pass draws each stack's surface under the stack's
-    /// first layer, where it draws in the frame.
+    /// `parameters.pass_state.current_layer`, which `order` steps after each
+    /// group. The translucent pass draws each stack's surface under the
+    /// stack's first layer, where it draws in the frame.
     pub(crate) fn render_draw_groups(
         &mut self,
         gpu: &mut dyn Gpu,
@@ -111,11 +195,27 @@ impl RenderOrchestrator {
         order: DrawOrder,
     ) {
         match order {
-            DrawOrder::BottomUp if parameters.pass == Pass::Translucent && !self.stacks.is_empty() => {
+            DrawOrder::BottomUp if parameters.pass_state.pass == Pass::Translucent && !self.stacks.is_empty() => {
                 let mut starts = self.stacks.starts().enumerate().peekable();
                 for (index, layer) in self.layers.iter_mut().enumerate() {
                     if let Some((stack, _)) = starts.next_if(|&(_, start)| start as usize == index) {
                         self.terrain.render(stack, gpu, parameters);
+                    }
+                    layer.render(gpu, parameters, order, false);
+                }
+            }
+            DrawOrder::BottomUp
+                if parameters.pass_state.pass == Pass::Translucent && self.ground_shadow_pass.is_active() =>
+            {
+                let mut ground_drawn = false;
+                for layer in &mut self.layers {
+                    if !ground_drawn
+                        && !layer.is_routed()
+                        && layer.is_renderable()
+                        && (layer.volume() || layer.casts_shadow())
+                    {
+                        self.ground_shadow_pass.render(gpu, parameters);
+                        ground_drawn = true;
                     }
                     layer.render(gpu, parameters, order, false);
                 }
@@ -130,6 +230,29 @@ impl RenderOrchestrator {
                     layer.render(gpu, parameters, order, false);
                 }
             }
+        }
+    }
+
+    /// Renders all shadow-casting layers into the frame's depth-only shadow map
+    /// pass, if shadows are active.
+    pub(crate) fn render_shadows(&mut self, gpu: &mut dyn Gpu, parameters: &mut PaintParameters<'_>) {
+        let Some(pass) = self.shadow_pass.pass(gpu, parameters.context) else {
+            return;
+        };
+        // Full [0, 1] depth range and translucent-only selection so both opaque
+        // and translucent casters render in a single depth-only pass.
+        let mut state = crate::render::paint_parameters::PassState::new(
+            Pass::Translucent,
+            crate::render::paint_parameters::LayerDepthLayout::default(),
+            Scissor::whole(pass.size),
+        );
+        state.opaque_pass_cutoff = u32::MAX;
+        if let Err(error) = parameters.with_pass(gpu, pass, state, |gpu, parameters| {
+            for layer in &mut self.layers {
+                layer.render_shadows(gpu, parameters);
+            }
+        }) {
+            parameters.context.fail(format!("Rendering the shadow map pass failed: {error}"));
         }
     }
 
@@ -166,67 +289,47 @@ impl RenderOrchestrator {
             }
         };
         let target_size = pass.size;
-        if let Err(error) = parameters.begin_pass(gpu, pass) {
-            parameters.context.fail(format!("Beginning a shared target's pass failed: {error}"));
-            return;
-        }
         let RenderOrchestrator { shared, layers, .. } = self;
-        let mut groups = 0u32;
-        for index in shared.writers(target) {
-            layers[index].visit_draw_groups(&mut |_| groups += 1);
-        }
-        let frame = (
-            parameters.pass,
-            parameters.depth_range_size,
-            parameters.current_layer,
-            parameters.depth_test_cutoff,
-            parameters.opaque_pass_cutoff,
-            parameters.scissor_rect,
+        let (groups, cutoffs) = shared_target_plan(shared, layers, target);
+        let scissor_rect = parameters.frame_scissor_in(target_size);
+        let mut state = crate::render::paint_parameters::PassState::new(
+            Pass::Opaque,
+            crate::render::paint_parameters::LayerDepthLayout::for_groups(
+                groups as usize,
+                parameters.needs_horizon_depth_span(),
+            ),
+            scissor_rect,
         );
-        if target_size != parameters.renderable_size {
-            let sx = f64::from(target_size.width) / f64::from(parameters.renderable_size.width.max(1));
-            let sy = f64::from(target_size.height) / f64::from(parameters.renderable_size.height.max(1));
-            let base = frame.5;
-            parameters.scissor_rect = Scissor {
-                x: (f64::from(base.x) * sx).round() as u32,
-                y: (f64::from(base.y) * sy).round() as u32,
-                width: (f64::from(base.width) * sx).round() as u32,
-                height: (f64::from(base.height) * sy).round() as u32,
-            };
+        state.depth_test_cutoff = cutoffs.depth_test;
+        state.opaque_pass_cutoff = cutoffs.opaque_pass;
+        let new_pass_clears = pass.targets.depth_stencil.is_some()
+            && parameters.context.caps().stencil_clear == mln_gfx::gpu::StencilClearMethod::NewPass;
+        let mut stencil_budget = 0;
+        for index in shared.writers(target) {
+            layers[index].visit_draw_groups(&mut |group| {
+                state.account_group(group, parameters.layer_composite.as_deref(), &mut stencil_budget, new_pass_clears);
+            });
         }
-        let stencil = parameters.begin_own_stencil();
-        parameters.depth_range_size = depth_range_size(groups as usize);
-        let cutoffs = pass_cutoffs_of(shared.writers(target).map(|index| (&*layers[index], true)));
-        parameters.depth_test_cutoff = cutoffs.depth_test;
-        parameters.opaque_pass_cutoff = cutoffs.opaque_pass;
-        parameters.pass = Pass::Opaque;
-        if parameters.view.is_globe() {
-            parameters.current_layer = groups.wrapping_sub(1);
+        if let Err(error) = parameters.with_pass(gpu, pass, state, |gpu, parameters| {
+            parameters.pass_state.pass = Pass::Opaque;
+            if parameters.view().is_globe() {
+                parameters.pass_state.current_layer = groups.wrapping_sub(1);
+                for index in shared.writers(target) {
+                    layers[index].render(gpu, parameters, DrawOrder::BottomUp, true);
+                }
+            } else {
+                parameters.pass_state.current_layer = 0;
+                for index in shared.writers(target).rev() {
+                    layers[index].render(gpu, parameters, DrawOrder::TopDown, true);
+                }
+            }
+            parameters.pass_state.pass = Pass::Translucent;
+            parameters.pass_state.current_layer = groups.wrapping_sub(1);
             for index in shared.writers(target) {
                 layers[index].render(gpu, parameters, DrawOrder::BottomUp, true);
             }
-        } else {
-            parameters.current_layer = 0;
-            for index in shared.writers(target).rev() {
-                layers[index].render(gpu, parameters, DrawOrder::TopDown, true);
-            }
-        }
-        parameters.pass = Pass::Translucent;
-        parameters.current_layer = groups.wrapping_sub(1);
-        for index in shared.writers(target) {
-            layers[index].render(gpu, parameters, DrawOrder::BottomUp, true);
-        }
-        parameters.end_own_stencil(stencil);
-        (
-            parameters.pass,
-            parameters.depth_range_size,
-            parameters.current_layer,
-            parameters.depth_test_cutoff,
-            parameters.opaque_pass_cutoff,
-            parameters.scissor_rect,
-        ) = frame;
-        if let Err(error) = parameters.end_pass(gpu) {
-            parameters.context.fail(format!("Ending a shared target's pass failed: {error}"));
+        }) {
+            parameters.context.fail(format!("Rendering a shared target's pass failed: {error}"));
         }
     }
 
@@ -239,24 +342,85 @@ impl RenderOrchestrator {
         }
     }
 
+    /// Compares this frame's draw-wide inputs against the previous frame and
+    /// advances the corresponding epochs in `self.draw_epochs`.
+    fn advance_draw_epochs(&mut self, paint_parameters: &PaintParameters<'_>) {
+        let pixel_ratio_bits = paint_parameters.pixel_ratio.to_bits();
+        let current_ground = paint_parameters.ground.as_ref().map(|ground| {
+            (std::sync::Arc::downgrade(ground.elevation()), ground.depth().map(crate::draw::store::Shared::key))
+        });
+        let same_ground = |prev: &Option<(
+            std::sync::Weak<crate::render::terrain::TerrainElevation>,
+            Option<crate::draw::store::TextureKey>,
+        )>| {
+            match (prev, paint_parameters.ground.as_ref()) {
+                (None, None) => true,
+                (Some((prev_elev, prev_depth)), Some(ground)) => {
+                    *prev_depth == ground.depth().map(crate::draw::store::Shared::key)
+                        && prev_elev.upgrade().is_some_and(|elev| std::sync::Arc::ptr_eq(&elev, ground.elevation()))
+                }
+                _ => false,
+            }
+        };
+        let current_shadow_epoch = paint_parameters.shadow.as_ref().map_or(0, |shadow| shadow.epoch());
+        if let Some(prev) = &mut self.draw_frame_state {
+            if prev.view != *paint_parameters.view()
+                || prev.pixel_ratio_bits != pixel_ratio_bits
+                || prev.renderable_size != paint_parameters.renderable_size
+                || prev.camera_moving != paint_parameters.camera_moving
+                || prev.terrain != paint_parameters.terrain
+                || prev.composites_with_frame_depth != paint_parameters.composites_with_frame_depth
+            {
+                self.draw_epochs.base = self.draw_epochs.base.wrapping_add(1);
+                prev.view = paint_parameters.view().clone();
+                prev.pixel_ratio_bits = pixel_ratio_bits;
+                prev.renderable_size = paint_parameters.renderable_size;
+                prev.camera_moving = paint_parameters.camera_moving;
+                prev.terrain = paint_parameters.terrain;
+                prev.composites_with_frame_depth = paint_parameters.composites_with_frame_depth;
+            }
+            if !same_ground(&prev.ground) {
+                self.draw_epochs.ground = self.draw_epochs.ground.wrapping_add(1);
+                prev.ground = current_ground;
+            }
+            if prev.shadow_epoch != current_shadow_epoch {
+                self.draw_epochs.shadow = self.draw_epochs.shadow.wrapping_add(1);
+                prev.shadow_epoch = current_shadow_epoch;
+            }
+        } else {
+            self.draw_epochs.base = self.draw_epochs.base.wrapping_add(1);
+            self.draw_epochs.ground = self.draw_epochs.ground.wrapping_add(1);
+            self.draw_epochs.shadow = self.draw_epochs.shadow.wrapping_add(1);
+            self.draw_frame_state = Some(super::DrawFrameState {
+                view: paint_parameters.view().clone(),
+                pixel_ratio_bits,
+                renderable_size: paint_parameters.renderable_size,
+                camera_moving: paint_parameters.camera_moving,
+                terrain: paint_parameters.terrain,
+                composites_with_frame_depth: paint_parameters.composites_with_frame_depth,
+                ground: current_ground,
+                shadow_epoch: current_shadow_epoch,
+            });
+        }
+    }
+
     /// Makes the draws of the layers the frame draws, of the terrain, and of
     /// the sky and globe depth passes. Over terrain, the layers that drape
     /// over it make theirs in the terrain's drapes rather than in the frame,
     /// and those that stand on it stand on the frame's ground, whose depth
     /// draws first where a layer hides behind it.
     ///
-    /// Returns any repaint request raised by layers during draw preparation
-    /// (`needs_repaint`, earliest `repaint_at`) in continuous mode.
+    /// Returns the repaint request raised by layers during draw preparation
+    /// in continuous mode.
     pub(crate) fn update_layer_draws(
         &mut self,
         gpu: &mut dyn Gpu,
         update_parameters: &UpdateParameters,
         paint_parameters: &mut PaintParameters<'_>,
         frame: &Frame,
-    ) -> (bool, Option<Instant>) {
+    ) -> Repaint {
         let continuous = update_parameters.mode == MapMode::Continuous;
-        let mut prepare_needs_repaint = false;
-        let mut prepare_repaint_at: Option<Instant> = None;
+        let mut prepared = Repaint::Idle;
         let size = paint_parameters.renderable_size;
         let pixel_ratio = paint_parameters.pixel_ratio;
         self.shared.begin_frame(&mut Resources::new(gpu, paint_parameters.context), &self.routing, size, pixel_ratio);
@@ -274,6 +438,42 @@ impl RenderOrchestrator {
         let stands = frame.terrain && layers().any(|layer| layer.terrain().stands());
         let hides = layers().any(|layer| layer.terrain().hides_behind_ground());
         paint_parameters.ground = self.terrain.update_ground(paint_parameters, stands, hides);
+
+        let shadow_wanted = update_parameters.mode != MapMode::Tile
+            && *paint_parameters.light.shadow_intensity.uniform() > 0.0
+            && *paint_parameters.light.intensity.uniform() > 0.0
+            && layers().any(RenderLayer::casts_shadow);
+        let content_elevation_m = if shadow_wanted {
+            let mut min_rel = f64::from(self.min_content_elevation(frame));
+            let mut max_rel = 0.0_f64;
+            for &index in &frame.layers {
+                let layer = &*self.layers[index as usize];
+                let (layer_min, layer_max) = layer.base().elevation_bounds;
+                min_rel = min_rel.min(f64::from(layer_min));
+                max_rel = max_rel.max(f64::from(layer_max)).max(f64::from(layer.base().evaluation.max_elevation));
+                if let Some(source_id) = layer_source_id(layer)
+                    && let Some(tiles) = self.source_tiles(source_id)
+                {
+                    max_rel = max_rel.max(f64::from(tiles.max_content_elevation()));
+                }
+            }
+            (min_rel, max_rel)
+        } else {
+            (0.0, 0.0)
+        };
+        paint_parameters.shadow = self.shadow_pass.update(
+            paint_parameters.context,
+            paint_parameters.view(),
+            paint_parameters.light,
+            &paint_parameters.transform_params.proj_matrix,
+            paint_parameters.renderable_size,
+            self.terrain.ground().map(std::sync::Arc::as_ref),
+            content_elevation_m,
+            shadow_wanted,
+        );
+
+        self.advance_draw_epochs(paint_parameters);
+        paint_parameters.draw_epochs = self.draw_epochs;
         // Whether a 3D layer draws before the terrain's first surface, which
         // writes the depth of the ground and of the planet.
         let mut needs_depth = false;
@@ -303,15 +503,16 @@ impl RenderOrchestrator {
             if routes {
                 self.shared.begin_layer(index as usize, route);
             }
+            let stores = crate::layer::render_layer::FrameStores {
+                images: self.tile_store.images(),
+                atlas: self.tile_store.atlas_ref(),
+                placements: &self.placements,
+            };
             paint_parameters.shared_target_size = scaled_target;
-            render_layer.update_draws(gpu, paint_parameters, layer_source, &mut self.shared, self.tile_store.images());
+            render_layer.update_draws(gpu, paint_parameters, layer_source, &mut self.shared, stores);
             paint_parameters.shared_target_size = None;
             if continuous {
-                if render_layer.needs_repaint() {
-                    prepare_needs_repaint = true;
-                } else if let Some(at) = render_layer.repaint_at() {
-                    prepare_repaint_at = Some(prepare_repaint_at.map_or(at, |prev| prev.min(at)));
-                }
+                prepared = prepared.merge(render_layer.repaint());
             }
             if routes && !self.shared.end_layer(render_layer.id()) {
                 // The layer draws on the map as it would unrouted: over
@@ -323,15 +524,12 @@ impl RenderOrchestrator {
                     continue;
                 }
                 if scaled_target.is_some() {
-                    render_layer.update_draws(
-                        gpu,
-                        paint_parameters,
-                        layer_source,
-                        &mut self.shared,
-                        self.tile_store.images(),
-                    );
+                    render_layer.update_draws(gpu, paint_parameters, layer_source, &mut self.shared, stores);
                 }
             }
+            // The surface that shows what a layer draws onto the ground
+            // draws under it, where no stack started before.
+            surface = surface || (frame.terrain && !render_layer.is_routed() && render_layer.draws_on_ground());
             needs_depth = needs_depth || (render_layer.volume() && !surface);
         }
         if routes {
@@ -346,10 +544,17 @@ impl RenderOrchestrator {
                 if layer.base().route.is_some() {
                     return None;
                 }
-                let draped = layer.terrain().drapes().then(|| match layer.surface_light(paint_parameters) {
-                    Some(light) => Draped::Lit(light),
-                    None if layer.blends() => Draped::Blends,
-                    None => Draped::Plain,
+                if layer.draws_on_ground() {
+                    return Some((index, Some(Draped::OnGround)));
+                }
+                let draped = layer.terrain().drapes().then(|| {
+                    if layer.surface_shading(&paint_parameters.frame()).is_some() {
+                        Draped::Lit
+                    } else if layer.blends() {
+                        Draped::Blends
+                    } else {
+                        Draped::Plain
+                    }
                 });
                 Some((index, draped))
             };
@@ -369,18 +574,17 @@ impl RenderOrchestrator {
                         &self.found_tiles,
                         &mut contents,
                     );
-                    let lit = self.stacks.light(stack).is_some();
+                    let lit = self.stacks.lit_layer(stack).is_some();
                     drapes.key_layer(stack, &*self.layers[*index as usize], layer_source, lit);
                 }
             }
-            let allow_defer = update_parameters.mode == MapMode::Continuous && !update_parameters.still_image_request;
+            let allow_defer = update_parameters.mode == MapMode::Continuous && update_parameters.still_image.is_none();
             drapes.choose(
                 paint_parameters,
                 update_parameters.style.global_state(),
                 update_parameters.time_point,
                 allow_defer,
             );
-            let mut drape_prepare_repaint = false;
             for stack in 0..self.stacks.len() {
                 for index in self.stacks.layers(stack) {
                     let layer_source = layer_source(
@@ -391,31 +595,19 @@ impl RenderOrchestrator {
                         &mut contents,
                     );
                     let render_layer = &mut *self.layers[*index as usize];
-                    let lit = self.stacks.light(stack).is_some();
-                    drapes.update_layer(
-                        stack,
-                        gpu,
-                        paint_parameters,
-                        render_layer,
-                        layer_source,
-                        lit,
-                        self.tile_store.images(),
-                    );
+                    let lit = self.stacks.lit_layer(stack).is_some();
+                    let stores = crate::layer::render_layer::FrameStores {
+                        images: self.tile_store.images(),
+                        atlas: self.tile_store.atlas_ref(),
+                        placements: &self.placements,
+                    };
+                    drapes.update_layer(stack, gpu, paint_parameters, render_layer, layer_source, lit, stores);
                     if continuous {
-                        if render_layer.needs_repaint() {
-                            prepare_needs_repaint = true;
-                            drape_prepare_repaint = true;
-                        } else if let Some(at) = render_layer.repaint_at() {
-                            prepare_repaint_at = Some(prepare_repaint_at.map_or(at, |prev| prev.min(at)));
-                            drape_prepare_repaint = true;
-                        }
+                        prepared = prepared.merge(render_layer.repaint());
                     }
                 }
             }
             drapes.finish_update(paint_parameters.context);
-            if drape_prepare_repaint {
-                drapes.redraw();
-            }
         }
         self.sky_pass.update(gpu, paint_parameters, frame.sky.as_ref());
         // Where the terrain's surface draws, its depth is the planet's: a
@@ -423,18 +615,49 @@ impl RenderOrchestrator {
         // drawn ground's limb. The 3D layers before the first surface stand
         // behind the surface's depth, drawn first.
         let needs_globe_depth = (needs_depth || self.sky_pass.has_atmosphere()) && !surface;
-        self.globe_depth_pass.update(
+        let globe_cover = self.globe_depth_pass.update(
             gpu,
             paint_parameters.context,
-            paint_parameters.view,
+            paint_parameters.view(),
             update_parameters,
             needs_globe_depth,
         );
-        let fog = crate::render::terrain::terrain_fog(frame.sky.as_ref(), paint_parameters.view);
+        self.ground_shadow_pass.update(
+            gpu,
+            paint_parameters.context,
+            paint_parameters.transform_params,
+            update_parameters,
+            paint_parameters.shadow.as_deref(),
+            frame.terrain,
+            &globe_cover,
+        );
+        let fog = crate::render::terrain::terrain_fog(frame.sky.as_ref(), paint_parameters.view());
         let ground = paint_parameters.ground.as_ref().is_some_and(|ground| ground.depth().is_some());
-        self.terrain.update_draws(gpu, paint_parameters, &self.stacks, fog, (needs_depth && surface, ground));
-        (prepare_needs_repaint, prepare_repaint_at)
+        self.terrain.update_draws(
+            gpu,
+            paint_parameters,
+            &self.stacks,
+            &mut self.layers,
+            fog,
+            (needs_depth && surface, ground),
+        );
+        prepared
     }
+}
+
+/// Counts draw groups and computes pass cutoffs for the writers routed into
+/// shared `target`.
+fn shared_target_plan(
+    shared: &crate::render::shared_targets::SharedTargets,
+    layers: &[Box<dyn RenderLayer>],
+    target: usize,
+) -> (u32, PassCutoffs) {
+    let mut groups = 0u32;
+    for index in shared.writers(target) {
+        layers[index].visit_draw_groups(&mut |_| groups += 1);
+    }
+    let cutoffs = pass_cutoffs_of(shared.writers(target).map(|index| (&*layers[index], true)));
+    (groups, cutoffs)
 }
 
 /// Layer-index cutoffs for a pass's draw groups.

@@ -7,7 +7,7 @@ use geo_types::{Coord, Geometry as GeoGeometry};
 use mln_style::feature::{Identifier, PropertyMap};
 use smallvec::smallvec;
 
-use super::geometry::{Feature, Geometry, Line, Ring, Vertex};
+use super::geometry::{Feature, Geometry, Line, Polygon, Ring, Vertex};
 use super::simplify::simplify;
 
 /// The features of `features`, whose positions are in the world square,
@@ -98,8 +98,10 @@ impl Converter<'_> {
         Ring { points, area }
     }
 
-    fn polygon(&self, polygon: &geo_types::Polygon) -> Vec<Ring> {
-        std::iter::once(polygon.exterior()).chain(polygon.interiors()).map(|ring| self.ring(&ring.0)).collect()
+    fn polygon(&self, polygon: &geo_types::Polygon) -> Polygon {
+        Polygon::new(
+            std::iter::once(polygon.exterior()).chain(polygon.interiors()).map(|ring| self.ring(&ring.0)).collect(),
+        )
     }
 }
 

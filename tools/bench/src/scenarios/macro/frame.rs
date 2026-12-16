@@ -1,7 +1,7 @@
 //! Frames of a loaded map as its camera pans, turns and tilts, as during a
 //! gesture or an animation over tiles already there.
 
-use mln_bench_workload::paths::{FRAMES, Path};
+use mln_bench_workload::paths::{FRAMES, MAX_PITCH, Path};
 use mln_engine::camera::CameraOptions;
 use mln_engine::map::MapMode;
 
@@ -64,6 +64,24 @@ pub(crate) const SCENARIOS: &[Scenario] = &[
         kind: Kind::Macro,
         question: "What does a frame of a city's dense labels cost, POI labels choosing among anchors, while the tilted camera turns over loaded tiles?",
         run: labels,
+    },
+    Scenario {
+        name: "macro/frame/buildings",
+        kind: Kind::Macro,
+        question: "What does a frame of a city's extruded buildings cost up close, while the camera turns and tilts toward the horizon over loaded tiles?",
+        run: buildings,
+    },
+    Scenario {
+        name: "macro/frame/buildings-globe",
+        kind: Kind::Macro,
+        question: "What does a frame of a city's extruded buildings cost up close on the globe, while the camera turns and tilts toward the horizon over loaded tiles?",
+        run: buildings_globe,
+    },
+    Scenario {
+        name: "macro/frame/buildings-vertical-perspective",
+        kind: Kind::Macro,
+        question: "What does a frame of a city's extruded buildings cost up close on the sphere, while the camera turns and tilts toward the horizon over loaded tiles?",
+        run: buildings_vertical_perspective,
     },
 ];
 
@@ -145,11 +163,40 @@ fn labels(bench: &mut Bench) {
     path(bench, Path::Labels);
 }
 
+/// The question: what does a frame of downtown San Francisco's extruded
+/// buildings cost at zoom 16, while the camera turns a full circle over
+/// Union Square, tilting from 60 degrees to 77 and back
+/// ([`Path::Buildings`])? Tilted past 60 degrees, the view reaches across
+/// the city to the horizon, over tiles of every zoom from 16 down. The
+/// `buildings-` scenarios draw the same path in other projections, so
+/// their difference from this one is what the projection adds. One
+/// measured unit is one frame.
+fn buildings(bench: &mut Bench) {
+    path(bench, Path::Buildings);
+}
+
+/// The question: what does the frame of `macro/frame/buildings` cost on the
+/// globe ([`Path::BuildingsGlobe`])? At zoom 16 the globe draws the map
+/// flat, so what it adds over the flat map is what the globe costs where it
+/// no longer draws a sphere. One measured unit is one frame.
+fn buildings_globe(bench: &mut Bench) {
+    path(bench, Path::BuildingsGlobe);
+}
+
+/// The question: what does the frame of `macro/frame/buildings` cost in the
+/// vertical perspective projection ([`Path::BuildingsVerticalPerspective`]),
+/// which draws the map on the sphere at every zoom? One measured unit is
+/// one frame.
+fn buildings_vertical_perspective(bench: &mut Bench) {
+    path(bench, Path::BuildingsVerticalPerspective);
+}
+
 fn path(bench: &mut Bench, path: Path) {
     let fixtures = Fixtures::open(bench);
     let camera = path.camera(&fixtures);
     let style = path.style(&fixtures);
-    let map = HeadlessMap::open(bench, &fixtures, VIEW, MapMode::Continuous, &style, &camera(0));
+    let mut map = HeadlessMap::open(bench, &fixtures, VIEW, MapMode::Continuous, &style, &camera(0));
+    map.set_max_pitch(MAX_PITCH);
     frames(bench, map, camera);
 }
 

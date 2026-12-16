@@ -34,7 +34,7 @@ fn bindings_and_geometry_go_before_what_they_were_made_of() {
         context.upload_indexes(gpu, &indexes).expect("indexes");
         let indices_id = DrawIndexes::Shared(indexes.clone()).buffer(context).expect("a buffer");
 
-        let shader = context.shader(gpu, &ShaderKey::new(&programs::CLIPPING_MASK, [])).expect("the shader");
+        let shader = context.shader(gpu, &ShaderKey::new(&programs::CLIPPING_MASK)).expect("the shader");
         let entries = [
             BindGroupEntry::Buffer { id: PROJECTION_ID.into(), buffer: ubo_id, offset: 0, size: projection as u64 },
             BindGroupEntry::Texture { slot: TextureSlot::default(), texture: texture_id, sampler },
@@ -100,7 +100,7 @@ fn a_frames_bindings_of_a_mesh_go_with_the_mesh_and_with_its_buffers() {
             ranges: Vec::new(),
             instances: None,
         };
-        let shader = ShaderKey::new(&programs::CLIPPING_MASK, []);
+        let shader = ShaderKey::new(&programs::CLIPPING_MASK);
         let mesh =
             Mesh::new(context, shader, ColorMode::disabled(), CullFaceMode::disabled(), geometry, Textures::default());
         let (mut frame, mut other) = (DrawBuffers::default(), DrawBuffers::default());
@@ -132,13 +132,12 @@ fn a_frames_bindings_of_a_mesh_go_with_the_mesh_and_with_its_buffers() {
     });
 }
 
-// The shaders and pipelines that the context released, as for a new pixel
-// ratio, go with the next destroy, and the context makes new ones for their
-// keys.
+// The shaders and pipelines that the context released go with the next
+// destroy, and the context makes new ones for their keys.
 #[test]
 fn released_shaders_and_pipelines_go() {
     with_context(|gpu, context| {
-        let key = ShaderKey::new(&programs::CLIPPING_MASK, []);
+        let key = ShaderKey::new(&programs::CLIPPING_MASK);
         let shader = context.shader(gpu, &key).expect("the shader");
         let pipeline_key = clip_mask_pipeline(shader);
         let pipeline = context.pipeline(gpu, &pipeline_key).expect("the pipeline");

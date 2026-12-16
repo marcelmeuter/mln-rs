@@ -65,29 +65,6 @@ unsafe extern "C" fn mln_resource_transform_callback(
         ],
     );
 }
-/// `mln_http_header_transform_callback`, forwarded to the host's dispatcher.
-unsafe extern "C" fn mln_http_header_transform_callback(
-    user_data: *mut ::core::ffi::c_void,
-    kind: mln_resource_kind,
-    url: mln_buffer_view,
-    out_response: *mut mln_http_header_transform_response,
-) -> mln_status {
-    thread_local! {
-        static NAME : JsValue = JsValue::from_str("mln_http_header_transform_callback");
-    }
-    dispatch(
-            "mln_http_header_transform_callback",
-            &NAME,
-            &[
-                JsValue::from(user_data as usize),
-                JsValue::from(kind),
-                JsValue::from(&raw const url as usize),
-                JsValue::from(out_response as usize),
-            ],
-        )
-        .as_f64()
-        .unwrap_or(0.0) as mln_status
-}
 /// `mln_resource_provider_callback`, forwarded to the host's dispatcher.
 unsafe extern "C" fn mln_resource_provider_callback(
     user_data: *mut ::core::ffi::c_void,
@@ -246,9 +223,6 @@ pub(crate) fn pointer(name: &str) -> Option<usize> {
         }
         "mln_resource_transform_callback" => {
             Some(mln_resource_transform_callback as *const () as usize)
-        }
-        "mln_http_header_transform_callback" => {
-            Some(mln_http_header_transform_callback as *const () as usize)
         }
         "mln_resource_provider_callback" => {
             Some(mln_resource_provider_callback as *const () as usize)

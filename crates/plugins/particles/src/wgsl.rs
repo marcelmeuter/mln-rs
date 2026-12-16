@@ -63,14 +63,24 @@ fn particle_dir(u: vec2<f32>) -> vec3<f32> {
     return vec3<f32>(r * cos(a), r * sin(a), z);
 }
 
-// 3-octave sinusoidal turbulence at time `t` (seconds).
+// `x` rounded to a multiple of 1/256.
+fn particle_quantize(x: f32) -> f32 {
+    return floor(x * 256.0 + 0.5) * (1.0 / 256.0);
+}
+
+fn particle_quantize3(x: vec3<f32>) -> vec3<f32> {
+    return floor(x * 256.0 + 0.5) * (1.0 / 256.0);
+}
+
+// 3-octave sinusoidal turbulence at time `t` (seconds). Its frequencies are
+// multiples of 1/256 Hz, so the clock can wrap at 256 seconds.
 fn particle_wander(e0: vec3<f32>, e1: vec3<f32>, e2: vec3<f32>, rho: vec3<f32>, amp: f32, t: f32) -> vec3<f32> {
     if (amp <= 0.0) {
         return vec3<f32>(0.0);
     }
-    let w0 = sin(TAU * (0.35 * t + rho.x));
-    let w1 = sin(TAU * (0.76 * t + rho.y)) * 0.5;
-    let w2 = sin(TAU * (1.51 * t + rho.z)) * 0.25;
+    let w0 = sin(TAU * (0.3515625 * t + rho.x));
+    let w1 = sin(TAU * (0.76171875 * t + rho.y)) * 0.5;
+    let w2 = sin(TAU * (1.51171875 * t + rho.z)) * 0.25;
     return (amp / 1.75) * (e0 * w0 + e1 * w1 + e2 * w2);
 }
 
@@ -102,27 +112,21 @@ fn main(in: VertexInput) -> VertexOutput {
     let e2 = particle_dir(h5.xy);
     let rho = vec3<f32>(h3.z, h4.z, h5.z);
 
-    // Mean velocity axis in local ENU and spherical-cap cone sampling around it.
-    let dir_rad = props.motion.x;
-    let el_rad = props.motion.y;
-    let cos_el = cos(el_rad);
-    let axis = vec3<f32>(sin(dir_rad) * cos_el, cos(dir_rad) * cos_el, sin(el_rad));
-    let half_spread = sin(0.5 * props.motion.z);
-    let off_axis = 2.0 * r_motion.x * half_spread * half_spread;
-    let cos_cone = 1.0 - off_axis;
-    let sin_cone = sqrt(max(0.0, off_axis * (2.0 - off_axis)));
-    let ref_up = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(axis.z) < 0.999);
-    let t1 = normalize(cross(ref_up, axis));
-    let t2 = cross(axis, t1);
-    let phi = TAU * r_motion.y;
-    let launch_dir = cos_cone * axis + sin_cone * (cos(phi) * t1 + sin(phi) * t2);
-    let v0 = props.motion.w * mix(0.75, 1.25, r_motion.z) * launch_dir;
+    // Each particle travels along the layer's mean axis and its own random
+    // direction, by the distances the CPU totals in `travel`. Its coefficients
+    // on those totals are rounded to multiples of 1/256, so the totals can wrap
+    // at 256 boxes without moving it.
+    let jitter = mix(0.75, 1.25, r_motion.z);
+    let axis_coef = particle_quantize(jitter);
+    let scatter_coef = particle_quantize3(jitter * particle_dir(r_motion.xy));
+    let travel = axis_coef * props.travel.xyz + scatter_coef * props.travel.w;
+    let v0 = axis_coef * props.motion.xyz + scatter_coef * props.motion.w;
 
     let amp = props.dynamics.x;
     let stretch = props.dynamics.z;
     let stretched = stretch > 0.0;
-    let time_s = props.dynamics.w;
-    let wander_now = particle_wander(e0, e1, e2, rho, amp, time_s);
+    let wander_s = props.dynamics.w;
+    let wander_now = particle_wander(e0, e1, e2, rho, amp, wander_s);
 
     // Wrap head in each octave's anchor lattice so zooming keeps frozen moving
     // particles world-locked, then derive tail directly from velocity and
@@ -131,10 +135,10 @@ fn main(in: VertexInput) -> VertexOutput {
     let box_px = max(props.volume_eye.w, 1e-6);
     let box_u = max(octave_scale * box_px, 1e-6);
     let window = props.volume_eye.xyz * (0.4 * box_u);
-    let rel = box_u * (fract(r_spawn - pool.xyz + 0.5 + (v0 * time_s + wander_now) / box_px - props.volume_eye.xyz * 0.4) - 0.5) + window;
+    let rel = box_u * (fract(r_spawn - pool.xyz + 0.5 + travel + wander_now / box_px - props.volume_eye.xyz * 0.4) - 0.5) + window;
     var tail_rel = rel;
     if (stretched) {
-        let wander_tail = particle_wander(e0, e1, e2, rho, amp, time_s - stretch);
+        let wander_tail = particle_wander(e0, e1, e2, rho, amp, wander_s - stretch);
         tail_rel = rel - (v0 * stretch + (wander_now - wander_tail)) * octave_scale;
     }
 
@@ -255,8 +259,8 @@ fn main(in: VertexInput) -> VertexOutput {
         px = px_tail + streak_dir * along + vec2<f32>(-streak_dir.y, streak_dir.x) * (sy * half_px);
         uv = vec4<f32>(along / half_px, sy, span / half_px, aa);
     } else {
-        let spin_rate = (2.0 * r_look.z - 1.0) * props.dynamics.y;
-        let spin_angle = select(0.0, TAU * r_look.y + spin_rate * time_s, props.dynamics.y > 0.0);
+        let spin_rate = particle_quantize(2.0 * r_look.z - 1.0);
+        let spin_angle = TAU * fract(r_look.y * props.sprite.z + spin_rate * props.dynamics.y);
         let c = cos(spin_angle);
         let s = sin(spin_angle);
         let aspect = max(props.sprite.y, 1e-4);

@@ -27,11 +27,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use mln_engine::frame_pacer::FramePacer;
 use mln_engine::geo::ScreenCoordinate;
 use mln_engine::gestures::{DragAction, Input, Modes, PointerFlags, PointerKind};
-use mln_engine::map::MapEvent;
-use mln_example_common::lab::QueryHit;
-use mln_runtime::frame_pacer::FramePacer;
 use mln_style::error::Error;
 use parking_lot::{Condvar, Mutex};
 use winit::application::ApplicationHandler;
@@ -72,12 +70,20 @@ fn frame_pacer(window: &Window) -> Result<Arc<FramePacer>, Error> {
 /// The window's size before it opens, in logical pixels.
 const WINDOW_SIZE: LogicalSize<f64> = LogicalSize::new(1024.0, 768.0);
 
-/// What the main thread and the runtime hand the render thread, in the order
-/// it happened.
+/// What the main thread hands the render thread, in the order it happened.
 pub(crate) enum Message {
     /// Input for the gesture recognizer, in the map's logical pixels.
     Input {
         input: Input,
+        at: Instant,
+    },
+    /// Scroll wheel or trackpad two-finger scroll zoom, in logical pixels.
+    /// Separate from `PinchGesture` so OS-synthesized scroll momentum stops at
+    /// resting zoom limits instead of pinning elastic zoom.
+    Wheel {
+        anchor: ScreenCoordinate,
+        discrete: bool,
+        zoom: f64,
         at: Instant,
     },
     /// A key that the controls didn't take went down (or repeats) or up.
@@ -99,21 +105,6 @@ pub(crate) enum Message {
     },
     /// The window was asked to close.
     Close,
-    /// An event of the map, from the runtime's thread.
-    Map(MapEvent),
-    /// What the controls show of the map's style, read on the runtime's
-    /// thread. `loaded` is true when triggered by `MapEvent::StyleLoaded`.
-    Style {
-        info: view::StyleInfo,
-        loaded: bool,
-    },
-    /// The cache database finished resetting, on the runtime's thread.
-    CacheReset,
-    /// Rendered-feature query results for a Lab tap.
-    QueryResult {
-        screen: ScreenCoordinate,
-        hits: Vec<QueryHit>,
-    },
     /// Completed HTTP JSON fetch for a Lab showcase.
     FetchResult {
         request_id: u64,
@@ -142,15 +133,13 @@ pub(crate) enum UserEvent {
     Ended(Option<String>),
 }
 
-/// The messages the render thread hasn't taken yet, and the wakes of the
-/// map's render session. The render thread sleeps in [`wait`](Self::wait)
+/// The messages the render thread hasn't taken yet, and the wakes from the
+/// map and display pacer. The render thread sleeps in [`wait`](Self::wait)
 /// until one comes.
 #[derive(Default)]
 pub(crate) struct Inbox {
     state: Mutex<InboxState>,
     arrived: Condvar,
-    /// The map has something new to draw.
-    redraw: AtomicBool,
     /// The display refreshed since the render thread asked its frame pacer.
     refreshed: AtomicBool,
 }
@@ -171,21 +160,10 @@ impl Inbox {
         self.arrived.notify_one();
     }
 
-    /// Wakes the render thread to service its render session.
+    /// Wakes the render thread for async map or background work.
     pub(crate) fn wake(&self) {
         self.state.lock().woken = true;
         self.arrived.notify_one();
-    }
-
-    /// Wakes the render thread to draw the map's latest update.
-    pub(crate) fn wake_for_redraw(&self) {
-        self.redraw.store(true, Ordering::SeqCst);
-        self.wake();
-    }
-
-    /// Whether the map has had something new to draw since the last call.
-    pub(crate) fn take_redraw(&self) -> bool {
-        self.redraw.swap(false, Ordering::SeqCst)
     }
 
     /// Wakes the render thread at a display refresh, to draw a frame.
@@ -534,15 +512,7 @@ impl ApplicationHandler<UserEvent> for Host {
                     MouseScrollDelta::PixelDelta(pixels) => (false, pixels.y / open.pixel_ratio / 300.0),
                 };
                 if zoom != 0.0 && !egui_over(open.egui.egui_ctx(), open.cursor_points) {
-                    let pan = ScreenCoordinate::default();
-                    open.input(Input::Delta {
-                        anchor: Some(open.cursor),
-                        discrete,
-                        pan,
-                        zoom,
-                        bearing: 0.0,
-                        pitch: 0.0,
-                    });
+                    open.inbox.send(Message::Wheel { anchor: open.cursor, discrete, zoom, at: Instant::now() });
                 }
             }
             WindowEvent::Touch(touch) => {

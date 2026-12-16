@@ -25,7 +25,11 @@ struct FreeBsdMonitor {
     worker: Option<JoinHandle<()>>,
 }
 
-impl PlatformMonitor for FreeBsdMonitor {}
+impl PlatformMonitor for FreeBsdMonitor {
+    fn is_alive(&self) -> bool {
+        self.worker.as_ref().is_some_and(|worker| !worker.is_finished())
+    }
+}
 
 impl Drop for FreeBsdMonitor {
     fn drop(&mut self) {
@@ -42,11 +46,12 @@ pub(super) fn start(callback: MonitorCallback) -> Option<Box<dyn PlatformMonitor
     let route_sock = open_route_socket()?;
     let (wake_read, wake_write) = open_self_pipe()?;
 
-    if let Some(online) = has_default_route() {
-        callback(if online { Status::Online } else { Status::Offline }, false);
-    }
-
+    // The worker probes the initial state, so that starting the monitor
+    // doesn't wait for the routing table.
     let worker = match thread::spawn("NetworkMonitor", move || {
+        if let Some(online) = has_default_route() {
+            callback(if online { Status::Online } else { Status::Offline }, false);
+        }
         run_loop(&route_sock, &wake_read, &callback);
     }) {
         Ok(handle) => handle,

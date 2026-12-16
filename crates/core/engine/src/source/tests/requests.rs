@@ -2,6 +2,7 @@
 // which it keeps requesting.
 
 use std::collections::BTreeSet;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -9,13 +10,14 @@ use mln_style::geo::{LatLng, LatLngBounds};
 use mln_style::size::Size;
 use mln_style::tileset::PartialTileset;
 use parking_lot::Mutex;
+use rstest::rstest;
 
-use super::{PendingTileSource, SourceTest, Tiled, tiles_tileset};
+use super::{SourceTest, Tiled, requested_tiles, tiles_tileset};
 use crate::camera::{CameraOptions, ViewProjection};
 use crate::map::MapMode;
 use crate::storage::stub_file_source::{ResponseType, StubFileSource};
-use crate::storage::{FileSource, Kind, RequestOrder, Resource, Responder, Response};
-use crate::tile::OverscaledTileID;
+use crate::storage::{FileSource, Kind, Response};
+use crate::tile::DataTileID;
 use crate::tile_store::store::{StoreEvent, TileStore};
 
 /// A tile that leaves the view while it loads goes on loading, and is the
@@ -25,14 +27,14 @@ use crate::tile_store::store::{StoreEvent, TileStore};
 #[test]
 fn tile_out_of_view_keeps_loading() {
     let mut test = SourceTest::new();
+    test.transform.set_limits(crate::camera::CameraLimits::fixed()).unwrap();
     test.transform.resize(Size::new(1024, 128)).unwrap();
-    let file_source = Arc::new(PendingTileSource::default());
-    let (requested, cancelled) = (Arc::clone(&file_source.requested), Arc::clone(&file_source.cancelled));
+    let file_source = Arc::new(StubFileSource::new(ResponseType::Manual));
     let layers = Tiled::Vector.layers();
     let source = Tiled::Vector.source(tiles_tileset());
     let mut store = test.store();
     let mut render_source = crate::tests::create_render_source(&source, &mut store);
-    let fs: Arc<dyn FileSource> = file_source;
+    let fs: Arc<dyn FileSource> = Arc::<StubFileSource>::clone(&file_source);
     // Requests made so far, after an update with the camera at `bearing`.
     let mut turn = |test: &mut SourceTest, bearing: f64, needs_relayout: bool| {
         test.transform.jump_to(&CameraOptions {
@@ -43,7 +45,7 @@ fn tile_out_of_view_keeps_loading() {
         });
         let parameters = test.parameters(MapMode::Continuous, Some(Arc::clone(&fs)));
         render_source.update(&mut store, source.clone(), &layers, true, needs_relayout, &parameters);
-        requested.lock().clone()
+        requested_tiles(&file_source.requests())
     };
 
     let unturned = turn(&mut test, 0.0, true);
@@ -51,44 +53,7 @@ fn tile_out_of_view_keeps_loading() {
     assert!(turned.len() > unturned.len(), "turning shows other tiles");
     let back = turn(&mut test, 0.0, false);
     assert_eq!(turned, back, "no tile is requested again");
-    assert!(cancelled.lock().is_empty(), "no request is cancelled");
-}
-
-/// A file source whose tile requests stay open: it answers those it is told
-/// to, and records each cancellation.
-#[derive(Default)]
-struct OpenTileSource {
-    /// Each request's zoom level, and its responder.
-    open: Mutex<Vec<(i8, Responder)>>,
-    cancelled: Arc<Mutex<Vec<(i8, i32, i32)>>>,
-}
-
-impl OpenTileSource {
-    /// Answers the open requests of the tiles at `z` with a 1x1 image.
-    fn answer_zoom(&self, z: i8) {
-        let mut response = Response::new();
-        let image = mln_style::bitmap::PremultipliedImage::new(Size::new(1, 1));
-        response.data = Some(Arc::new(crate::image::encode_png(&image)));
-        let open: Vec<Responder> =
-            self.open.lock().iter().filter(|(zoom, _)| *zoom == z).map(|(_, responder)| responder.clone()).collect();
-        for responder in open {
-            responder.send(response.clone());
-        }
-    }
-}
-
-impl FileSource for OpenTileSource {
-    fn load(&self, resource: &Resource, responder: Responder) {
-        let data = resource.tile_data.as_ref().expect("only tiles are requested");
-        let tile = (data.z, data.x, data.y);
-        let cancelled = Arc::clone(&self.cancelled);
-        responder.on_cancel(move || cancelled.lock().push(tile));
-        self.open.lock().push((data.z, responder));
-    }
-
-    fn can_request(&self, _resource: &Resource) -> bool {
-        true
-    }
+    assert!(file_source.cancelled().is_empty(), "no request is cancelled");
 }
 
 /// A view's tiles that load before the coarse tile prefetched for them keep
@@ -99,13 +64,13 @@ impl FileSource for OpenTileSource {
 fn view_tiles_loaded_before_their_prefetched_parent_keep_their_requests() {
     let mut test = SourceTest::new();
     test.look_at(LatLng::default(), 1.0);
-    let file_source = Arc::new(OpenTileSource::default());
+    let file_source = Arc::new(StubFileSource::new(ResponseType::Manual));
     let layers = Tiled::Raster.layers();
     let source = Tiled::Raster.source(tiles_tileset());
     let mut store = test.store();
     let mut render_source = crate::tests::create_render_source(&source, &mut store);
     let key = render_source.tiles().expect("a tiled source");
-    let fs: Arc<dyn FileSource> = Arc::<OpenTileSource>::clone(&file_source);
+    let fs: Arc<dyn FileSource> = Arc::<StubFileSource>::clone(&file_source);
     let mut update = |test: &SourceTest, store: &mut TileStore, needs_relayout: bool| {
         let mut parameters = test.parameters(MapMode::Continuous, Some(Arc::clone(&fs)));
         parameters.prefetch_zoom_delta = 4;
@@ -119,15 +84,19 @@ fn view_tiles_loaded_before_their_prefetched_parent_keep_their_requests() {
     };
 
     update(&test, &mut store, true);
-    let requested: Vec<i8> = file_source.open.lock().iter().map(|(zoom, _)| *zoom).collect();
+    let requested: Vec<u8> = requested_tiles(&file_source.requests()).into_iter().map(|(z, _, _)| z).collect();
     assert!(requested.contains(&0) && requested.contains(&1), "the view's tiles and their prefetched parent load");
 
     // The view's tiles load; their parent doesn't yet.
-    file_source.answer_zoom(1);
+    let image = mln_style::bitmap::PremultipliedImage::new(Size::new(1, 1));
+    let response = Response::ok(Arc::new(crate::image::encode_png(&image)));
+    file_source.respond_held(|resource| {
+        (resource.tile_data.as_ref().expect("only tiles are requested").z == 1).then(|| response.clone())
+    });
     test.turn_until(&mut store, ideal_renderable);
     update(&test, &mut store, false);
 
-    assert!(file_source.cancelled.lock().is_empty(), "no request is cancelled");
+    assert!(file_source.cancelled().is_empty(), "no request is cancelled");
 }
 
 /// The requests for a view's tiles stand in the order the view needs them:
@@ -141,13 +110,12 @@ fn tile_requests_follow_the_view() {
     // One ideal tile wide and several tall, so that a move of one tile to
     // the side leaves every ideal tile behind, next to the new ones.
     test.transform.resize(Size::new(256, 1024)).unwrap();
-    let file_source = Arc::new(PendingTileSource::default());
-    let (requested, orders) = (Arc::clone(&file_source.requested), Arc::clone(&file_source.orders));
+    let file_source = Arc::new(StubFileSource::new(ResponseType::Manual));
     let layers = Tiled::Vector.layers();
     let source = Tiled::Vector.source(tiles_tileset());
     let mut store = test.store();
     let mut render_source = crate::tests::create_render_source(&source, &mut store);
-    let fs: Arc<dyn FileSource> = file_source;
+    let fs: Arc<dyn FileSource> = Arc::<StubFileSource>::clone(&file_source);
     // The tiles requested so far and where their requests stand now, after
     // an update with the camera at `center`.
     let mut look_at = |test: &mut SourceTest, center: LatLng, needs_relayout: bool| {
@@ -155,8 +123,9 @@ fn tile_requests_follow_the_view() {
         let mut parameters = test.parameters(MapMode::Continuous, Some(Arc::clone(&fs)));
         parameters.prefetch_zoom_delta = 4;
         render_source.update(&mut store, source.clone(), &layers, true, needs_relayout, &parameters);
-        let orders: Vec<u32> = orders.lock().iter().map(RequestOrder::get).collect();
-        (requested.lock().clone(), orders)
+        let resources = file_source.requests();
+        let orders: Vec<u32> = resources.iter().map(|r| r.order.get()).collect();
+        (requested_tiles(&resources), orders)
     };
 
     // The middle of the zoom 6 tile column `x`.
@@ -202,17 +171,16 @@ fn bounds_pick_tiles_in_the_grid_of_the_maps_projection() {
     // and 3 in Mercator.
     let requested_in = |world: mln_style::crs::WorldMapping| {
         let mut test = SourceTest::new();
-        test.transform.set_projection(ViewProjection::Registered(world));
+        test.transform.set_projection(ViewProjection::planar(world));
         test.look_at(LatLng::new(45.0, 22.5).unwrap(), 3.0);
-        let file_source = Arc::new(PendingTileSource::default());
-        let requested = Arc::clone(&file_source.requested);
+        let file_source = Arc::new(StubFileSource::new(ResponseType::Manual));
         let layers = Tiled::Vector.layers();
         let source = Tiled::Vector.source(PartialTileset { bounds: Some(bounds), ..tiles_tileset() });
         let mut store = test.store();
         let mut render_source = crate::tests::create_render_source(&source, &mut store);
-        let parameters = test.parameters(MapMode::Continuous, Some(file_source));
+        let parameters = test.parameters(MapMode::Continuous, Some(Arc::<StubFileSource>::clone(&file_source)));
         render_source.update(&mut store, source.clone(), &layers, true, true, &parameters);
-        requested.lock().clone()
+        requested_tiles(&file_source.requests())
     };
 
     let identity = requested_in(crate::tests::crs::identity());
@@ -226,8 +194,8 @@ fn bounds_pick_tiles_in_the_grid_of_the_maps_projection() {
 /// `answer`, given the tile's x, and records the zoom of each request.
 fn recording_source(
     test: &SourceTest,
-    answer: impl Fn(i32) -> Response + Send + Sync + 'static,
-) -> (Arc<dyn FileSource>, Arc<Mutex<Vec<i8>>>) {
+    answer: impl Fn(u32) -> Response + Send + Sync + 'static,
+) -> (Arc<dyn FileSource>, Arc<Mutex<Vec<u8>>>) {
     let file_source = StubFileSource::on_queue(&test.run_loop, ResponseType::Asynchronous);
     let zooms = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&zooms);
@@ -242,10 +210,7 @@ fn recording_source(
 /// An empty answer, which marks the tile missing from the tileset when
 /// `missing`.
 fn empty_response(missing: bool) -> Response {
-    let mut response = Response::new();
-    response.no_content = true;
-    response.tile_not_found = missing;
-    response
+    if missing { Response::absent_tile() } else { Response::no_content() }
 }
 
 /// A raster-dem source covers a fractional zoom with the tiles of the
@@ -267,18 +232,30 @@ fn raster_dem_sources_request_the_tiles_of_the_rounded_zoom() {
     assert!(zooms.iter().all(|&z| z == 5), "{zooms:?}");
 }
 
-/// A source's maximum overscale factor stops the search for parents to
-/// stand in for missing tiles that many zoom levels up.
-#[test]
-fn the_max_overscale_factor_stops_the_parents_a_source_requests() {
+/// A tile that a sparse tileset doesn't have looks for an ancestor to draw
+/// in its place up to ten zoom levels up, and neither below the tileset's
+/// minimum zoom nor further up than the source's maximum overscale factor.
+/// A tileset that isn't sparse draws such a tile empty, and looks for none.
+#[rstest]
+#[case::ten_levels_up(true, 0, None, 4..=14)]
+#[case::down_to_the_minimum_zoom(true, 8, None, 8..=14)]
+#[case::up_to_a_nearer_max_overscale_factor(true, 0, Some(3), 11..=14)]
+#[case::ten_levels_up_within_a_further_max_overscale_factor(true, 0, Some(12), 4..=14)]
+#[case::none_unless_sparse(false, 0, None, 14..=14)]
+fn the_parents_a_source_requests_for_a_tile_the_tileset_doesnt_have(
+    #[case] sparse: bool,
+    #[case] min_zoom: u8,
+    #[case] max_overscale_factor: Option<u8>,
+    #[case] requested: RangeInclusive<u8>,
+) {
     let mut test = SourceTest::new();
-    test.look_at(LatLng::default(), 8.0);
-    // The tileset has no tiles, so the source requests parents in their place.
+    test.look_at(LatLng::default(), 14.0);
     let (file_source, zooms) = recording_source(&test, |_| empty_response(true));
     let layers = Tiled::Raster.layers();
-    let source = Tiled::Raster.source(tiles_tileset());
+    let source =
+        Tiled::Raster.source(PartialTileset { min_zoom: Some(min_zoom), sparse: Some(sparse), ..tiles_tileset() });
     let mut common = *source.common();
-    common.max_overscale_factor = Some(3);
+    common.max_overscale_factor = max_overscale_factor;
     let source = source.with_common(common);
     let mut store = test.store();
     let mut render_source = crate::tests::create_render_source(&source, &mut store);
@@ -295,7 +272,7 @@ fn the_max_overscale_factor_stops_the_parents_a_source_requests() {
         render_source.is_loaded(store)
     });
 
-    assert_eq!(BTreeSet::from([5, 6, 7, 8]), zooms.lock().iter().copied().collect());
+    assert_eq!(requested.collect::<BTreeSet<_>>(), zooms.lock().iter().copied().collect());
 }
 
 /// A raster-dem source seen past its maxzoom draws its deepest tiles
@@ -309,9 +286,7 @@ fn raster_dem_tiles_past_the_maxzoom_stay_at_their_zoom() {
     let counted = Arc::clone(&requests);
     let (file_source, _) = recording_source(&test, move |x| {
         counted.fetch_add(1, Ordering::SeqCst);
-        let mut response = Response::new();
-        response.data = Some(crate::tests::dem_png(x as u32));
-        response
+        Response::ok(crate::tests::dem_png(x))
     });
     let layers = Tiled::RasterDem.layers();
     let source = Tiled::RasterDem.source(PartialTileset { max_zoom: Some(3), ..tiles_tileset() });
@@ -332,8 +307,8 @@ fn raster_dem_tiles_past_the_maxzoom_stay_at_their_zoom() {
             test.turn(&mut store);
         }
         let tiles = render_source.tiles().and_then(|key| store.source(key)).expect("the source's tiles");
-        let cover: Vec<OverscaledTileID> = tiles.cover().map(|tile| tile.id).collect();
-        assert_eq!(vec![OverscaledTileID::with_zxy(3, 0, 3, 4, 3)], cover, "at zoom {zoom}");
+        let cover: Vec<DataTileID> = tiles.cover().map(|tile| tile.id).collect();
+        assert_eq!(vec![DataTileID::with_zxy(3, 3, 4, 3)], cover, "at zoom {zoom}");
         assert_eq!(1, requests.load(Ordering::SeqCst), "tile requests by zoom {zoom}");
     }
 }

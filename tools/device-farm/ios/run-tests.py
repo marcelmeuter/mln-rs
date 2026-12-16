@@ -53,11 +53,12 @@ ENVIRONMENT = {
 HARNESS = ["-Z", "unstable-options", "--format", "json", "--report-time"]
 
 # The tests that nextest's target profile leaves out on the devices that run a
-# copy of each package (.config/nextest.toml): the render suite through the
+# copy of each package (.config/nextest.toml): the render suites through the
 # worker codec, and the render runner's jobs, whose worker processes an app
 # can't start. As the harness's --skip takes them: substrings of test names.
+SKIP_ALL = ["render_tests_through_the_codec"]
 SKIP = {
-    "mln-rs-render-test": ["render_tests::render_tests_through_the_codec", "jobs::"],
+    "mln-rs-render-test": ["jobs::"],
 }
 
 # A launch that runs longer is stopped, and its unfinished tests fail.
@@ -171,7 +172,8 @@ def listed(app: str, binary: dict, log: pathlib.Path) -> list[str]:
 
 
 def skips(binary: dict) -> list[str]:
-    return [argument for name in SKIP.get(binary["package"], []) for argument in ("--skip", name)]
+    names = [*SKIP_ALL, *SKIP.get(binary["package"], [])]
+    return [argument for name in names for argument in ("--skip", name)]
 
 
 def run(app: str, binary: dict, log: pathlib.Path) -> dict[str, Result]:

@@ -5,8 +5,9 @@ use crate::collections::VecSet;
 use crate::conversion::{Converter, Convertible, Error};
 use crate::expression::{Functions, GlobalStateMap, Image, ValueConverter, dsl};
 use crate::feature::Value;
+use crate::interpolate::NO_NUMBER;
 use crate::light::LightProperties;
-use crate::property::convert::convert_property_value;
+use crate::property::convert::{ParseOptions, convert_property_value};
 use crate::property::evaluation::ZoomHistory;
 use crate::property::expression::PropertyExpression;
 use crate::property::value::PropertyValue;
@@ -62,6 +63,100 @@ fn a_constant_transitions_after_its_delay_easing_in_and_out() {
         let mut property = from_zero_to_one(options);
         assert_eq!(evaluate(&mut property, ms(elapsed)), value, "{options:?} after {elapsed} ms");
     }
+}
+
+/// A value set in place of none, for a property whose default is no value,
+/// shows at once, after its delay, and its transition is over then: there
+/// was nothing to ease. A value set after it eases from it, before and
+/// after the first transition would have ended. Unsetting it shows none at
+/// once.
+#[test]
+fn a_transition_from_or_to_no_value_has_nothing_to_ease() {
+    let options = PropertyTransition { duration: Some(ms(300)), ..PropertyTransition::default() };
+    let at = |property: &mut TransitioningValue<PropertyValue<f32>>, elapsed: u64| {
+        *property.evaluate(Evaluated::plain, &parameters(ms(elapsed), None), NO_NUMBER).uniform()
+    };
+    let unset = TransitioningValue::<PropertyValue<f32>>::default();
+    let ten = TransitioningValue::with_prior(PropertyValue::Constant(10.0), unset, &options, None, Some(start()));
+    let mut shown = ten.clone();
+    assert_eq!(at(&mut shown, 150), 10.0);
+    assert!(!shown.has_transition());
+
+    let delayed = PropertyTransition { delay: Some(ms(100)), ..options };
+    let mut late = TransitioningValue::with_prior(
+        PropertyValue::Constant(10.0),
+        TransitioningValue::default(),
+        &delayed,
+        None,
+        Some(start()),
+    );
+    assert_eq!(at(&mut late, 50), NO_NUMBER);
+    assert_eq!(at(&mut late, 100), 10.0);
+    assert!(!late.has_transition());
+
+    // Set again halfway through the first transition.
+    let mut twenty = TransitioningValue::with_prior(
+        PropertyValue::Constant(20.0),
+        ten.clone(),
+        &options,
+        None,
+        Some(start() + ms(150)),
+    );
+    assert_eq!(at(&mut twenty, 150), 10.0);
+    assert_eq!(at(&mut twenty, 300), 15.0);
+    assert_eq!(at(&mut twenty, 450), 20.0);
+
+    let mut unset_again =
+        TransitioningValue::with_prior(PropertyValue::Undefined, ten, &options, None, Some(start() + ms(300)));
+    assert_eq!(at(&mut unset_again, 450), NO_NUMBER);
+    assert!(!unset_again.has_transition());
+}
+
+/// A value set to what it already is starts no transition, whatever it
+/// reads, and one it is in runs on as it was.
+#[test]
+fn a_value_set_to_what_it_already_is_transitions_no_further() {
+    let again = TransitionParameters::new(
+        Some(start() + ms(500)),
+        PropertyTransition { duration: Some(ms(1000)), ..PropertyTransition::default() },
+    );
+    for value in [PropertyValue::Constant(1.0), parsed::<f32>(r#"["interpolate", ["linear"], ["zoom"], 0, 0, 10, 10]"#)]
+    {
+        let set = TransitionableValue::new(value);
+        let property = set.transition(&untransitioned(), TransitioningValue::default());
+        assert!(!set.transition(&again, property).has_transition(), "{set:?}");
+    }
+
+    let mut property =
+        from_zero_to_one(PropertyTransition { duration: Some(ms(1000)), ..PropertyTransition::default() });
+    assert_eq!(evaluate(&mut property, ms(500)), 0.5);
+    property = TransitionableValue::new(PropertyValue::Constant(1.0)).transition(&again, property);
+    assert_eq!(evaluate(&mut property, ms(500)), 0.5);
+    assert_eq!(evaluate(&mut property, ms(1000)), 1.0);
+    assert!(!property.has_transition());
+}
+
+/// A transition from a value that reads the zoom eases wherever the zoom
+/// goes, though it starts where its two values are equal.
+#[test]
+fn a_transition_between_values_equal_at_one_zoom_eases_at_another() {
+    let at = |property: &mut TransitioningValue<PropertyValue<f32>>, zoom: f64, elapsed: u64| {
+        let now = Some(start() + ms(elapsed));
+        let mut zoom_history = ZoomHistory::default();
+        zoom_history.update(zoom, now);
+        let parameters = PropertyEvaluationParameters::with_zoom_history(zoom_history, now, Duration::ZERO);
+        *property.evaluate(Evaluated::plain, &parameters, 0.0).uniform()
+    };
+    let by_zoom = parsed::<f32>(r#"["interpolate", ["linear"], ["zoom"], 0, 0, 10, 10]"#);
+    let mut property = TransitioningValue::with_prior(
+        PropertyValue::Constant(0.0),
+        TransitioningValue::new(by_zoom),
+        &PropertyTransition { duration: Some(ms(1000)), ..PropertyTransition::default() },
+        None,
+        Some(start()),
+    );
+    assert_eq!(at(&mut property, 0.0, 0), 0.0);
+    assert_eq!(at(&mut property, 10.0, 500), 5.0);
 }
 
 /// Evaluating past its end drops the transition.
@@ -135,14 +230,12 @@ fn a_transition_set_midway_starts_from_the_running_one() {
     assert_eq!(running.from, Evaluated::plain(&get("b"), &parameters(ms(800), None), 0.0));
 }
 
-fn global_state_value<T: Converter + ValueConverter + Clone>(json: &str) -> PropertyValue<T> {
+fn parsed<T: Converter + ValueConverter + Clone>(json: &str) -> PropertyValue<T> {
     let mut error = Error::default();
     let value = convert_property_value::<T>(
         &Convertible::from(&parse_json(json)),
         &mut error,
-        true,
-        false,
-        T::INTERPOLATED,
+        ParseOptions { allow_data_expressions: true, convert_tokens: false, interpolated: T::INTERPOLATED },
         &Functions::with_builtins(),
     );
     value.unwrap_or_else(|| panic!("{json}: {}", error.message))
@@ -190,7 +283,7 @@ fn evaluate_with(
 #[test]
 fn a_global_state_change_transitions_from_the_value_shown() {
     for state_only in [true, false] {
-        let set = TransitionableValue::new(global_state_value::<f32>(r#"["global-state", "width"]"#));
+        let set = TransitionableValue::new(parsed::<f32>(r#"["global-state", "width"]"#));
         let mut property = set.transition(&untransitioned(), TransitioningValue::default());
         assert_eq!(evaluate_with(&mut property, width(0.0), 0), 0.0);
 
@@ -206,14 +299,14 @@ fn a_global_state_change_transitions_from_the_value_shown() {
 
 #[test]
 fn a_global_state_change_leaves_a_property_that_doesnt_read_the_key() {
-    let set = TransitionableValue::new(global_state_value::<f32>(r#"["global-state", "width"]"#));
+    let set = TransitionableValue::new(parsed::<f32>(r#"["global-state", "width"]"#));
     let mut property = set.transition(&untransitioned(), TransitioningValue::default());
     property = set.transition(&state_change(width(0.0), "color", 0, true), property);
     assert!(!property.has_transition());
     assert_eq!(evaluate_with(&mut property, width(1.0), 0), 1.0);
 
     let mut light: LightProperties = LightProperties::default();
-    light.intensity.value = global_state_value::<f32>(r#"["global-state", "width"]"#);
+    light.intensity.value = parsed::<f32>(r#"["global-state", "width"]"#);
     let mut transitioning = light.transitioned(&untransitioned(), light.untransitioned());
     transitioning = light.transitioned(&state_change(width(0.0), "width", 0, true), transitioning);
     assert!(transitioning.intensity.has_transition());
@@ -224,7 +317,7 @@ fn a_global_state_change_leaves_a_property_that_doesnt_read_the_key() {
 /// change applies at once.
 #[test]
 fn a_global_state_change_switches_a_pattern_at_once() {
-    let set = TransitionableValue::new(global_state_value::<Image>(r#"["image", ["global-state", "pattern"]]"#));
+    let set = TransitionableValue::new(parsed::<Image>(r#"["image", ["global-state", "pattern"]]"#));
     let mut property = set.transition(&untransitioned(), TransitioningValue::default());
     let prior_state = Arc::new(GlobalStateMap::from_iter([("pattern".to_owned(), Value::String("a".to_owned()))]));
     property = set.transition(&state_change(prior_state, "pattern", 0, true), property);

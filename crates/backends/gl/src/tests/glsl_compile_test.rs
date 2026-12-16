@@ -15,7 +15,6 @@ use mln_gfx::RendererBackend as _;
 use mln_gfx::gpu::{Gpu as _, ShaderKey};
 use mln_gfx::shaders::bindings::TextureSlot;
 use mln_gfx::shaders::program::Program;
-use mln_gfx::shaders::program_parameters::ProgramParameters;
 use mln_gfx::shaders::source::GlslEsSource;
 use mln_gfx::util_hash::HashSet;
 
@@ -93,7 +92,6 @@ struct Variant {
 /// from its uniform, and with every property per vertex and each of its
 /// variant defines.
 fn variants(program: &'static Program) -> Vec<Variant> {
-    let parameters = ProgramParameters::new(1.0);
     let mut property_sets = vec![&[][..]];
     if !program.properties.is_empty() {
         property_sets.push(program.properties);
@@ -103,7 +101,7 @@ fn variants(program: &'static Program) -> Vec<Variant> {
         for (i, &property_set) in property_sets.iter().enumerate() {
             variants.push(Variant {
                 what: format!("{} ({variant:?}, {})", program.name, ["attributes", "uniforms"][i]),
-                key: program.variant_key(&parameters, property_set, variant),
+                key: program.variant_key(property_set, variant),
                 uniforms: i == 1,
                 flat: !variant.stands() && stands(program),
             });
@@ -111,7 +109,7 @@ fn variants(program: &'static Program) -> Vec<Variant> {
         for define in program.variant_defines() {
             variants.push(Variant {
                 what: format!("{} ({variant:?}, {define})", program.name),
-                key: program.variant_key(&parameters, &[], variant).with_define(define),
+                key: program.variant_key(&[], variant).with_define(program.define(define)),
                 uniforms: false,
                 flat: !variant.stands() && stands(program),
             });
@@ -119,10 +117,10 @@ fn variants(program: &'static Program) -> Vec<Variant> {
         for (name, defines) in row_variants(program) {
             variants.push(Variant {
                 what: format!("{} ({variant:?}, {name})", program.name),
-                key: ShaderKey::new(
-                    program,
-                    program.variant_key(&parameters, &[], variant).defines().iter().cloned().chain(defines),
-                ),
+                key: defines.iter().fold(program.variant_key(&[], variant), |key, define| {
+                    let (name, value) = define.split_once('=').unwrap_or((define, ""));
+                    key.with_named_define(name, value).unwrap()
+                }),
                 uniforms: false,
                 flat: !variant.stands() && stands(program),
             });
@@ -213,7 +211,8 @@ const ALIGNMENT: usize = 256;
 /// The vertex and fragment stages of `source` for `key`'s program, as GL ES
 /// for a context that binds uniform blocks at multiples of `alignment`.
 fn stages(source: &GlslEsSource, key: &ShaderKey, alignment: usize, packed: bool) -> [String; 2] {
-    let defines: String = key.define_values().flat_map(|(name, value)| ["#define ", name, " ", value, "\n"]).collect();
+    let defines: String =
+        key.define_values().iter().flat_map(|(name, value)| ["#define ", name, " ", value, "\n"]).collect();
     let header = ["#version 300 es\n", &defines].concat();
     [Stage::Vertex, Stage::Fragment].map(|stage| {
         compose(source, key.program(), stage, &header, alignment, packed)
@@ -259,6 +258,36 @@ fn every_declared_uniform_block_has_a_buffer() {
                 for (block, info) in uniform_blocks(source, &variant.key, ALIGNMENT, packed) {
                     assert!(info.is_some(), "{}: uniform block {block} has no buffer (packed={packed})", variant.what);
                 }
+            }
+        }
+    }
+}
+
+/// The total bytes of windows a vertex shader can read before the driver of
+/// an Adreno 3xx phone skips its draws, without a GL error (480 `vec4`).
+const ADRENO_3XX_VERTEX_WINDOW_BYTES: usize = 7680;
+
+/// A map is blank on Adreno 3xx phones if any program's vertex shader reads
+/// more window bytes than their driver draws with. The window size is small
+/// to prevent that; this fails if a larger window or another windowed
+/// buffer in a vertex shader brings it back.
+#[test]
+fn vertex_shader_windows_fit_the_adreno_3xx_limit() {
+    for alignment in [1, ALIGNMENT] {
+        for (program, source) in programs() {
+            for variant in variants(program) {
+                let [vertex, _] = stages(source, &variant.key, alignment, true);
+                let windows: usize = declared_blocks(&vertex)
+                    .iter()
+                    .filter_map(|block| uniform_block(variant.key.program(), block, alignment, true))
+                    .filter(|info| info.elements.is_some_and(|(_, elements)| elements.is_window()))
+                    .map(|info| info.size)
+                    .sum();
+                assert!(
+                    windows <= ADRENO_3XX_VERTEX_WINDOW_BYTES,
+                    "{}: vertex stage's windows hold {windows} bytes (alignment={alignment})",
+                    variant.what
+                );
             }
         }
     }
@@ -348,7 +377,7 @@ fn every_program_links_and_matches_its_tables(backend: &mut RendererBackend) {
             // ground's depth, whatever slot its program keeps for it, nor
             // does one read a texture outside the texture's variants, nor
             // one without a row layout (`ROW_QUADS`) its rows.
-            let reads_rows = key.defines().iter().any(|define| define.starts_with("ROW_QUADS="));
+            let reads_rows = key.define_values().iter().any(|(name, _)| name == "ROW_QUADS");
             let textures = TextureSlot::all().zip(program.textures);
             let unread = |name: &str| (flat && name == "ground_depth") || (!reads_rows && name == "feature_rows");
             for (slot, texture) in textures.filter(|(_, texture)| !unread(texture.name)) {

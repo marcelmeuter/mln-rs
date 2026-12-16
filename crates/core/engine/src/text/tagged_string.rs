@@ -8,7 +8,7 @@ use mln_style::types::VerticalAlign;
 use crate::log_target;
 use crate::text::font_stack::FontStack;
 use crate::text::glyph::GlyphFont;
-use crate::text::shaper::ShapedText;
+use crate::text::shaper::{ShapeDirection, ShapedText};
 
 /// The index of a section of a [`TaggedString`]. A label in the device's
 /// fonts takes a section for each word and each space.
@@ -37,8 +37,7 @@ pub fn font_stack_hash(font_stack: &FontStack) -> FontStackHash {
     hasher.finish()
 }
 
-/// The options of a section of a [`TaggedString`]: a run of text in one
-/// font stack and style, or an inline image.
+/// The style of a run of text in one font stack.
 #[derive(Clone, Debug)]
 pub struct SectionOptions {
     /// The section's font size, relative to the label's `text-size`.
@@ -46,20 +45,9 @@ pub struct SectionOptions {
     pub font_stack: FontStack,
     pub(crate) font_stack_hash: FontStackHash,
     pub font: GlyphFont,
-    /// The glyphs of a section that a font face shaped. The section's text
-    /// holds a [`SHAPED_GLYPH`] for each.
-    pub(crate) shaped: Option<Arc<ShapedText>>,
     /// Whether the section is the last of a section of the style's
     /// `format` expression, rather than one of the runs it splits into.
     pub key_section: bool,
-    /// Whether a section of text that a font shaped runs right to left.
-    /// Its glyphs are in visual order, so bidi reorders the section as one
-    /// block.
-    pub(crate) rtl: bool,
-    /// Whether a section of text that a font shaped top to bottom stands
-    /// upright in a vertical line.
-    pub(crate) upright: bool,
-    pub image_id: Option<String>,
     pub text_color: Option<Color>,
     /// Where the section sits in a horizontal line that's taller than it.
     pub vertical_align: VerticalAlign,
@@ -75,25 +63,61 @@ impl SectionOptions {
             font_stack_hash: font_stack_hash(&font_stack),
             font_stack,
             font,
-            shaped: None,
             key_section: true,
-            rtl: false,
-            upright: false,
-            image_id: None,
             text_color,
             vertical_align: VerticalAlign::Bottom,
         }
     }
+}
 
-    /// The options of an image section, which has no font stack.
+/// A section of a [`TaggedString`].
+#[derive(Clone, Debug)]
+pub enum Section {
+    /// Characters, drawn from glyph PBFs or, until a font face shapes them,
+    /// from a font file.
+    Text(SectionOptions),
+    /// Glyphs that a font face shaped, in visual order. The section's text
+    /// holds U+FFFC OBJECT REPLACEMENT CHARACTER for each. Bidi reorders a
+    /// section shaped right to left as one block, and the glyphs of one
+    /// shaped top to bottom stand upright in a vertical line.
+    Shaped { options: SectionOptions, shaped: Arc<ShapedText>, direction: ShapeDirection },
+    /// An inline image.
+    Image { id: String, vertical_align: VerticalAlign },
+}
+
+impl Section {
+    /// The style of a section of text.
     #[must_use]
-    fn image(image_id: String, vertical_align: VerticalAlign) -> Self {
-        SectionOptions {
-            image_id: Some(image_id),
-            vertical_align,
-            font_stack_hash: 0,
-            ..SectionOptions::new(1.0, FontStack::new(), GlyphFont::FontPBF, None)
+    pub fn options(&self) -> Option<&SectionOptions> {
+        match self {
+            Section::Text(options) | Section::Shaped { options, .. } => Some(options),
+            Section::Image { .. } => None,
         }
+    }
+
+    /// The section's font size, relative to the label's `text-size`: 1 for
+    /// an image.
+    #[must_use]
+    pub(crate) fn scale(&self) -> f32 {
+        self.options().map_or(1.0, |options| options.scale)
+    }
+
+    /// Whether the section is text drawn from glyph PBFs.
+    #[must_use]
+    pub(crate) fn is_pbf_text(&self) -> bool {
+        self.options().is_some_and(|options| options.font == GlyphFont::FontPBF)
+    }
+
+    /// Whether the section is text drawn from a font file.
+    #[must_use]
+    pub(crate) fn is_font_text(&self) -> bool {
+        self.options().is_some_and(|options| options.font != GlyphFont::FontPBF)
+    }
+
+    /// Whether the section's glyphs were shaped top to bottom.
+    #[must_use]
+    pub(crate) fn is_upright(&self) -> bool {
+        matches!(self, Section::Shaped { direction: ShapeDirection::TopToBottom, .. })
     }
 }
 
@@ -108,7 +132,7 @@ const PUA_END: char = '\u{F8FF}';
 #[derive(Clone, Debug, Default)]
 pub struct TaggedString {
     styled_text: StyledText,
-    sections: Vec<SectionOptions>,
+    sections: Vec<Section>,
     /// The character of the last image section, if any.
     image_section_id: Option<char>,
     /// The text that font faces shaped this text from, once they have.
@@ -120,7 +144,11 @@ impl TaggedString {
     #[must_use]
     pub fn new(text: Vec<char>, options: SectionOptions) -> Self {
         let styles = vec![0; text.len()];
-        TaggedString { styled_text: StyledText { text, styles }, sections: vec![options], ..Default::default() }
+        TaggedString {
+            styled_text: StyledText { text, styles },
+            sections: vec![Section::Text(options)],
+            ..Default::default()
+        }
     }
 
     #[must_use]
@@ -144,7 +172,7 @@ impl TaggedString {
     }
 
     #[must_use]
-    pub fn sections(&self) -> &[SectionOptions] {
+    pub fn sections(&self) -> &[Section] {
         &self.sections
     }
 
@@ -157,33 +185,32 @@ impl TaggedString {
 
     /// The section of the character at `index`. Panics when out of range.
     #[must_use]
-    pub(crate) fn section_of(&self, index: usize) -> &SectionOptions {
+    pub(crate) fn section_of(&self, index: usize) -> &Section {
         &self.sections[usize::from(self.section_index(index))]
     }
 
     /// Appends `text` as a section with `options`.
     pub fn add_text_section(&mut self, text: &[char], options: SectionOptions) {
-        debug_assert!(options.shaped.is_none() && options.image_id.is_none());
         self.styled_text.text.extend_from_slice(text);
-        self.push_section(options);
+        self.push_section(Section::Text(options));
     }
 
     /// Appends a section of glyphs that a font face shaped, in visual order,
     /// from text that runs right to left if `rtl`.
     pub fn add_shaped_section(&mut self, shaped: &Arc<ShapedText>, rtl: bool, options: SectionOptions) {
-        debug_assert!(options.image_id.is_none());
-        let len = self.styled_text.text.len() + shaped.glyphs.len();
-        self.styled_text.text.resize(len, SHAPED_GLYPH);
-        self.push_section(SectionOptions { shaped: Some(Arc::clone(shaped)), rtl, ..options });
+        self.push_shaped_section(shaped, ShapeDirection::horizontal(rtl), options);
     }
 
     /// Appends a section of glyphs that a font face shaped top to bottom,
     /// which stand upright in a vertical line.
     pub fn add_upright_section(&mut self, shaped: &Arc<ShapedText>, options: SectionOptions) {
-        debug_assert!(options.image_id.is_none());
+        self.push_shaped_section(shaped, ShapeDirection::TopToBottom, options);
+    }
+
+    fn push_shaped_section(&mut self, shaped: &Arc<ShapedText>, direction: ShapeDirection, options: SectionOptions) {
         let len = self.styled_text.text.len() + shaped.glyphs.len();
         self.styled_text.text.resize(len, SHAPED_GLYPH);
-        self.push_section(SectionOptions { shaped: Some(Arc::clone(shaped)), upright: true, ..options });
+        self.push_section(Section::Shaped { options, shaped: Arc::clone(shaped), direction });
     }
 
     /// Appends an inline image. A label holds at most 6400; it logs a
@@ -194,13 +221,13 @@ impl TaggedString {
             return;
         };
         self.styled_text.text.push(next);
-        self.push_section(SectionOptions::image(image_id.to_owned(), vertical_align));
+        self.push_section(Section::Image { id: image_id.to_owned(), vertical_align });
     }
 
-    /// Adds `options` as the section of the characters that have none yet.
-    fn push_section(&mut self, options: SectionOptions) {
+    /// Adds `section` as the section of the characters that have none yet.
+    fn push_section(&mut self, section: Section) {
         let index = self.sections.len() as SectionIndex;
-        self.sections.push(options);
+        self.sections.push(section);
         self.styled_text.styles.resize(self.styled_text.text.len(), index);
     }
 
@@ -210,7 +237,7 @@ impl TaggedString {
         let vertical = i18n::verticalize_punctuation_str(&self.styled_text.text);
         let StyledText { text, styles } = &mut self.styled_text;
         for ((c, vertical), &style) in text.iter_mut().zip(vertical).zip(styles.iter()) {
-            if self.sections[usize::from(style)].font == GlyphFont::FontPBF {
+            if self.sections[usize::from(style)].is_pbf_text() {
                 *c = vertical;
             }
         }
@@ -246,7 +273,7 @@ impl TaggedString {
     /// than glyph PBFs.
     #[must_use]
     pub fn has_font_sections(&self) -> bool {
-        self.sections.iter().any(|section| section.font != GlyphFont::FontPBF)
+        self.sections.iter().any(Section::is_font_text)
     }
 
     fn next_image_char(&mut self) -> Option<char> {
@@ -268,7 +295,7 @@ mod tests {
         let mut string = TaggedString::default();
         string.add_image_section("image_name", VerticalAlign::Bottom);
         assert_eq!(string.text(), ['\u{E000}']);
-        assert_eq!(string.section_of(0).image_id.as_deref(), Some("image_name"));
+        assert!(matches!(string.section_of(0), Section::Image { id, .. } if id == "image_name"));
 
         let mut max_sections = TaggedString::default();
         for i in 0..6401 {
@@ -289,7 +316,7 @@ mod tests {
             text.add_text_section(&['a'], SectionOptions::new(1.0, vec![], font, None));
         }
         assert_eq!(text.section_index(299), 299);
-        assert_eq!(text.section_of(299).font, face);
+        assert_eq!(text.section_of(299).options().map(|options| options.font), Some(face));
     }
 
     #[test]

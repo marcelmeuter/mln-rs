@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use mln_gfx::gpu::{FixedState, GpuError, ShaderKey, TargetFormats, VertexBufferLayout};
 use mln_gfx::util_hash::HashMap;
-use mln_gfx::{Error, ExportKinds};
+use mln_gfx::{Error, ExportKinds, PowerPreference};
 use parking_lot::Mutex;
 use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
@@ -21,7 +21,8 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_DEBUG, DXGI_CREATE_FACTORY_FLAGS,
-    IDXGIAdapter1, IDXGIFactory4,
+    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_GPU_PREFERENCE_MINIMUM_POWER, IDXGIAdapter1, IDXGIFactory4,
+    IDXGIFactory6,
 };
 use windows::core::{Interface, PCSTR};
 
@@ -86,9 +87,11 @@ impl std::fmt::Debug for Device {
 /// How [`Device::create`] picks its adapter.
 #[derive(Clone, Copy)]
 enum Selector {
-    /// An index into the hardware adapters in DXGI's order, then WARP; the
-    /// first that makes a device for `None`.
-    Index(Option<usize>),
+    /// An index into the hardware adapters in DXGI's order, then WARP.
+    Index(usize),
+    /// The first adapter that makes a device, in the order [`adapters`]
+    /// gives for the preference.
+    Preferred(PowerPreference),
     Luid([u8; 8]),
 }
 
@@ -108,7 +111,17 @@ impl Device {
     /// at `adapter_index`, and with [`ErrorKind::Failed`](mln_gfx::ErrorKind)
     /// when a D3D12 call fails.
     pub fn new(adapter_index: Option<usize>) -> Result<Device, Error> {
-        Self::create(Selector::Index(adapter_index))
+        Self::create(adapter_index.map_or(Selector::Preferred(PowerPreference::Default), Selector::Index))
+    }
+
+    /// A device on the first adapter that makes one: for
+    /// [`PowerPreference::LowPower`] or
+    /// [`PowerPreference::HighPerformance`], in the order that DXGI gives for
+    /// that preference (`EnumAdapterByGpuPreference`), which follows the
+    /// user's graphics settings; otherwise in DXGI's order. WARP comes last.
+    /// Fails as [`new`](Self::new) does.
+    pub fn with_power_preference(preference: PowerPreference) -> Result<Device, Error> {
+        Self::create(Selector::Preferred(preference))
     }
 
     /// A device on the adapter of `luid`, its 8 bytes as Vulkan's
@@ -162,28 +175,26 @@ impl Device {
                 (adapter, device)
             }
             Selector::Index(index) => {
-                let adapters = adapters(&factory);
-                if let Some(index) = index {
-                    let adapter = adapters
-                        .into_iter()
-                        .nth(index)
-                        .ok_or_else(|| Error::not_found(format!("no D3D12 adapter at index {index}")))?;
-                    let device = create_device(&adapter)?;
-                    (adapter, device)
-                } else {
-                    let mut error = Error::unsupported("there is no DXGI adapter");
-                    let mut found = None;
-                    for adapter in adapters {
-                        match create_device(&adapter) {
-                            Ok(device) => {
-                                found = Some((adapter, device));
-                                break;
-                            }
-                            Err(e) => error = e,
+                let adapter = adapters(&factory, PowerPreference::Default)
+                    .into_iter()
+                    .nth(index)
+                    .ok_or_else(|| Error::not_found(format!("no D3D12 adapter at index {index}")))?;
+                let device = create_device(&adapter)?;
+                (adapter, device)
+            }
+            Selector::Preferred(preference) => {
+                let mut error = Error::unsupported("there is no DXGI adapter");
+                let mut found = None;
+                for adapter in adapters(&factory, preference) {
+                    match create_device(&adapter) {
+                        Ok(device) => {
+                            found = Some((adapter, device));
+                            break;
                         }
+                        Err(e) => error = e,
                     }
-                    found.ok_or(error)?
                 }
+                found.ok_or(error)?
             }
         };
         if validation != Validation::Off {
@@ -290,13 +301,25 @@ impl Device {
     }
 }
 
-/// The hardware adapters in DXGI's order, then WARP.
-fn adapters(factory: &IDXGIFactory4) -> Vec<IDXGIAdapter1> {
+/// The hardware adapters in the order DXGI gives for `preference`, then
+/// WARP. A factory without `EnumAdapterByGpuPreference`, from before
+/// Windows 10 1803, gives its plain order.
+fn adapters(factory: &IDXGIFactory4, preference: PowerPreference) -> Vec<IDXGIAdapter1> {
+    let by_preference = match preference {
+        PowerPreference::Default => None,
+        PowerPreference::LowPower => Some(DXGI_GPU_PREFERENCE_MINIMUM_POWER),
+        PowerPreference::HighPerformance => Some(DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE),
+    }
+    .and_then(|preference| Some((factory.cast::<IDXGIFactory6>().ok()?, preference)));
     let mut adapters = Vec::new();
     // SAFETY: plain calls.
     unsafe {
         for index in 0.. {
-            let Ok(adapter) = factory.EnumAdapters1(index) else { break };
+            let adapter = match &by_preference {
+                Some((factory, preference)) => factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(index, *preference),
+                None => factory.EnumAdapters1(index),
+            };
+            let Ok(adapter) = adapter else { break };
             let software = adapter.GetDesc1().is_ok_and(|desc| desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
             if !software {
                 adapters.push(adapter);
@@ -370,21 +393,23 @@ fn log_messages(device: &ID3D12Device, abort: bool) {
         description: PCSTR,
         abort: *mut c_void,
     ) {
-        // SAFETY: the debug layer passes a string, valid during the call.
-        let text = unsafe { description.to_string() }.unwrap_or_default();
-        let error = matches!(severity, D3D12_MESSAGE_SEVERITY_CORRUPTION | D3D12_MESSAGE_SEVERITY_ERROR);
-        match severity {
-            D3D12_MESSAGE_SEVERITY_CORRUPTION | D3D12_MESSAGE_SEVERITY_ERROR => {
-                tracing::error!(target: log_target::RENDER, detail = %text, "D3D12 debug layer message");
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: the debug layer passes a string, valid during the call.
+            let text = unsafe { description.to_string() }.unwrap_or_default();
+            let error = matches!(severity, D3D12_MESSAGE_SEVERITY_CORRUPTION | D3D12_MESSAGE_SEVERITY_ERROR);
+            match severity {
+                D3D12_MESSAGE_SEVERITY_CORRUPTION | D3D12_MESSAGE_SEVERITY_ERROR => {
+                    tracing::error!(target: log_target::RENDER, detail = %text, "D3D12 debug layer message");
+                }
+                D3D12_MESSAGE_SEVERITY_WARNING => {
+                    tracing::warn!(target: log_target::RENDER, detail = %text, "D3D12 debug layer message");
+                }
+                _ => tracing::info!(target: log_target::RENDER, detail = %text, "D3D12 debug layer message"),
             }
-            D3D12_MESSAGE_SEVERITY_WARNING => {
-                tracing::warn!(target: log_target::RENDER, detail = %text, "D3D12 debug layer message");
+            if error && !abort.is_null() {
+                std::process::abort();
             }
-            _ => tracing::info!(target: log_target::RENDER, detail = %text, "D3D12 debug layer message"),
-        }
-        if error && !abort.is_null() {
-            std::process::abort();
-        }
+        }));
     }
     let context = if abort { std::ptr::NonNull::<c_void>::dangling().as_ptr() } else { std::ptr::null_mut() };
     // SAFETY: the callback takes the arguments the debug layer passes, and
@@ -422,6 +447,11 @@ impl Device {
     /// The root signature of every pipeline on the device.
     pub(crate) fn root_signature(&self) -> &ID3D12RootSignature {
         &self.shared.root_signature
+    }
+
+    /// Whether the device already has a pipeline state for `key`.
+    pub(crate) fn has_pipeline(&self, key: &PipelineKey) -> bool {
+        self.shared.pipelines.lock().contains_key(key)
     }
 
     /// The pipeline state of `key` that a backend on the device made, or

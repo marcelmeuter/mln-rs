@@ -108,19 +108,6 @@ pub(crate) const OVERLAY_PROPERTIES: &[PropertyDesc<'static>] = &[
     PropertyDesc::paint("particle-time", PropertyDefault::Float(-1.0)).with_transitions(false),
 ];
 
-/// Evaluates the simulation time in seconds from `particle-time` and the host
-/// frame clock (`time_point_ns`).
-#[must_use]
-pub(crate) fn simulation_time_secs(particle_time: f32, time_point_ns: Option<i64>) -> f32 {
-    if particle_time.is_finite() && particle_time >= 0.0 {
-        return particle_time;
-    }
-    match time_point_ns {
-        Some(ns) => (ns as f64 * 1e-9) as f32,
-        None => 0.0,
-    }
-}
-
 /// Returns whether the evaluated overlay layer can produce any visible pixels.
 #[must_use]
 pub(crate) fn overlay_is_visible(evaluated: EvaluatedLayer<'_>) -> bool {
@@ -158,13 +145,14 @@ pub(crate) struct OverlayProps {
     pub(crate) turbulence: f32,
     pub(crate) spin_deg_s: f32,
     pub(crate) seed: f32,
-    pub(crate) time_s: f32,
+    /// The `particle-time` override in seconds, if it fixes the time.
+    pub(crate) fixed_time_s: Option<f32>,
 }
 
 impl OverlayProps {
     /// Reads and clamps all paint properties from `evaluated`.
     #[must_use]
-    pub(crate) fn read(evaluated: EvaluatedLayer<'_>, time_point_ns: Option<i64>) -> Self {
+    pub(crate) fn read(evaluated: EvaluatedLayer<'_>) -> Self {
         let density = evaluated.paint_f32(SLOT_DENSITY).unwrap_or(2.0).max(0.0);
         let color = evaluated.paint_color(SLOT_COLOR).unwrap_or(Color::WHITE);
         let opacity = evaluated.paint_f32(SLOT_OPACITY).unwrap_or(1.0).clamp(0.0, 1.0);
@@ -180,7 +168,7 @@ impl OverlayProps {
         let spin_deg_s = evaluated.paint_f32(SLOT_SPIN).unwrap_or(0.0).clamp(0.0, 3_600.0);
         let seed = evaluated.paint_f32(SLOT_SEED).unwrap_or(0.0).clamp(0.0, 65_535.0).floor();
         let particle_time = evaluated.paint_f32(SLOT_TIME).unwrap_or(-1.0);
-        let time_s = simulation_time_secs(particle_time, time_point_ns);
+        let fixed_time_s = (particle_time.is_finite() && particle_time >= 0.0).then_some(particle_time);
 
         Self {
             density,
@@ -197,7 +185,7 @@ impl OverlayProps {
             turbulence,
             spin_deg_s,
             seed,
-            time_s,
+            fixed_time_s,
         }
     }
 }
@@ -242,13 +230,5 @@ mod tests {
         assert_eq!(layer_blend_from_index(2), LayerBlend::Screen);
         assert_eq!(layer_blend_from_index(16), LayerBlend::PlusLighter);
         assert_eq!(layer_blend_from_index(99), LayerBlend::Normal);
-    }
-
-    #[test]
-    fn simulation_time_uses_override_then_host_clock_then_zero() {
-        assert_eq!(simulation_time_secs(-1.0, None), 0.0);
-        assert!((simulation_time_secs(-1.0, Some(2_500_000_000)) - 2.5).abs() < 1e-5);
-        assert!((simulation_time_secs(12.25, Some(999_000_000_000)) - 12.25).abs() < 1e-5);
-        assert_eq!(simulation_time_secs(0.0, Some(999_000_000_000)), 0.0);
     }
 }

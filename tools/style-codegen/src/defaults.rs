@@ -1,6 +1,7 @@
 // The Rust expression for a property's default: the spec's `default`
 // converted to the property's evaluated type. A property without a default
-// gets its type's default value. Defaults that don't fit the type are
+// gets its type's default value, or no value where something else stands in
+// for an unset one (`NO_VALUE`). Defaults that don't fit the type are
 // generator errors.
 
 use serde_json::Value;
@@ -8,11 +9,26 @@ use serde_json::Value;
 use crate::spec::Property;
 use crate::types::{EvaluatedType, camelize, evaluated_type};
 
+/// The properties without a default that have no value until a style gives
+/// them one, and whose layer draws something else where they have none: a
+/// roof's direction is its frame's, its height its shape's pitch's, and its
+/// color its walls'. Their default says so, for an unset property and for
+/// an expression that gives no value alike.
+const NO_VALUE: [&str; 3] =
+    ["fill-extrusion-roof-color", "fill-extrusion-roof-direction", "fill-extrusion-roof-height"];
+
 /// The default of `property`, as a Rust expression of its evaluated type.
 #[must_use]
 pub(crate) fn default_expr(property: &Property) -> String {
     let t = evaluated_type(property);
-    let Some(value) = property.default() else { return value_initialized(&t) };
+    let Some(value) = property.default() else {
+        return match &t {
+            _ if !NO_VALUE.contains(&property.name.as_str()) => value_initialized(&t),
+            EvaluatedType::Float => "crate::interpolate::NO_NUMBER".into(),
+            EvaluatedType::Color => "Color::NONE".into(),
+            other => panic!("{}: no value of a {}", property.name, other.rust()),
+        };
+    };
     let expr = match &t {
         EvaluatedType::NumberArray => {
             value_expr(value, &EvaluatedType::Float).map(|e| format!("NumberArray::new(vec![{e}])"))

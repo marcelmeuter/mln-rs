@@ -183,7 +183,10 @@ impl TileWorkers for RemoteWorkers {
         };
         let instances = start(ReplySink { inbox: inbox.clone(), origin: self.origin.clone() });
         let count = instances.count();
-        assert!(count > 0, "RemoteWorkers need a worker instance");
+        if count == 0 {
+            tracing::error!(target: log_target::GENERAL, "RemoteWorkers started with zero worker instances");
+            return;
+        }
         self.lanes = (0..count).map(|_| RemoteLane::new(&self.registry, 0, true)).collect();
         self.instances = Some(instances);
     }

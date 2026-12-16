@@ -40,6 +40,7 @@ mln_gfx.workspace = true
 # The MapLibre Style Spec built-ins.
 mln_builtins.workspace = true
 # The memory-isolated Plugin ABI protocol shared with plugin crates.
+mln_plugin.workspace = true
 mln_plugin_abi.workspace = true
 mln_wire.workspace = true
 # The plugin layer and source types, and the engine types that the C API names.
@@ -69,7 +70,7 @@ mln_gl = { workspace = true, optional = true }
 [target.'cfg(target_family = "wasm")'.dependencies]
 js-sys.workspace = true
 wasm-bindgen.workspace = true
-web-sys = { workspace = true, features = ["MessagePort", "WebGlTexture"] }
+web-sys = { workspace = true, features = ["WebGlTexture"] }
 
 # The host's Vulkan devices, images and surfaces.
 [target.'cfg(not(any(all(target_vendor = "apple", not(target_os = "macos")), target_family = "wasm")))'.dependencies]

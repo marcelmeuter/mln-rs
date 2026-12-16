@@ -41,6 +41,9 @@ use crate::layer::binders::{InterleavedVertexBuffer, LayerBinders, PaintBinders,
 use crate::layer::bucket::Upload;
 use crate::layer::bucket_geometry::{BucketGeometry, paint_vertices, row_texture};
 
+/// Property names and word offsets for a draw's shader, including the row size in quads.
+pub type RowLayout = Vec<(&'static str, u32)>;
+
 /// The define of the variants whose draws read some of their values from
 /// their features' rows.
 pub const FEATURE_ROWS_DEFINE: &str = "FEATURE_ROWS";
@@ -153,6 +156,7 @@ pub fn upload_rows<P: PaintBinders>(up: &mut Upload<'_>, binders: &mut LayerBind
 
 /// How a program samples the rows' texture: texel by texel.
 pub(crate) const ROW_SAMPLER: SamplerState = SamplerState {
+    compare: None,
     filter: TextureFilterType::Nearest,
     wrap_u: TextureWrapType::Clamp,
     wrap_v: TextureWrapType::Clamp,

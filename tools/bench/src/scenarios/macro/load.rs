@@ -7,12 +7,11 @@ use std::sync::Arc;
 
 use mln_engine::camera::{CameraOptions, CameraUpdate};
 use mln_engine::map::MapMode;
-use mln_runtime::{AttachOptions, MapOptions, RenderTarget, Runtime, RuntimeOptions};
+use mln_rs::{ContextOptions, MapOptions, MapTarget, context};
 use mln_style::geo::LatLng;
 use mln_style::size::Size;
 
 use super::VIEW;
-use crate::meter;
 use crate::scenario::{Bench, Kind, Scenario};
 use crate::support::cache::DiskCache;
 use crate::support::fixtures::{Fixtures, Tiles};
@@ -291,64 +290,52 @@ fn load_online_from(bench: &mut Bench, zoom: f64, profile: Profile, cached: Cach
 }
 
 /// The question: what does showing central San Francisco at street level
-/// (zoom 14) take through the runtime, as an application or the C API
-/// drives it? One measured unit is one load: the runtime's thread and
-/// workers start, a static map is made on it, its style and camera are
-/// set, an offscreen render session attaches to it on a thread of its own,
-/// and the map renders a still image once it has loaded everything. The GPU
-/// device is made before, and left out.
+/// (zoom 14) take through [`mln_rs::Context`] and its worker pool, as an
+/// application drives it? One measured unit is one load: the context and its
+/// background workers start, a static map is made on it, its style and camera
+/// are set, an offscreen target attaches to it, and the map renders a still
+/// image once it has loaded everything. The GPU device is made before, and
+/// left out.
 ///
-/// The other load scenarios drive the runtime's map and its session from
-/// the scenario's thread, a step at a time, so they do the same work every
-/// run. Here the runtime's workers and render session take their own
-/// turns on threads of their own, so how its
-/// work interleaves, and with it the counts, varies a little from run to
-/// run. A static map renders one frame, once nothing is missing, so the
-/// frames drawn don't vary.
+/// The other load scenarios drive the map and its background work on the
+/// scenario's thread, a step at a time, so they do the same work every run.
+/// Here the context's workers run on threads of their own, so how their work
+/// interleaves, and with it the counts, varies a little from run to run. A
+/// static map renders one frame, once nothing is missing, so the frames drawn
+/// don't vary.
 fn runtime(bench: &mut Bench) {
     let fixtures = Fixtures::open(bench);
     let style = fixtures.style(Tiles::Street);
     let camera = super::street_center(&fixtures, 14.0);
-    // The image is done when the runtime's thread has drawn it, before the
-    // GPU has, and nothing waits for the GPU inside the part.
-    meter::leave_gpu_untimed();
     let device = {
         let frontend = Frontend::new(Size::new(1, 1));
         bench.gpu = Some(frontend.gpu());
         frontend.device()
     };
-    let options = RuntimeOptions { asset_path: Some(fixtures.dir().to_owned()), ..RuntimeOptions::default() };
+    let options = ContextOptions { asset_path: Some(fixtures.dir().to_owned()), ..ContextOptions::default() };
     let map_options = MapOptions {
-        map: mln_engine::map::MapOptions {
-            size: VIEW,
-            pixel_ratio: 1.0,
-            map_mode: MapMode::Static,
-            ..Default::default()
-        },
+        size: VIEW,
+        scale_factor: 1.0,
+        map_mode: MapMode::Static,
         // The fonts of the machine would make the work differ between
         // machines: the snapshot's glyphs have every label's.
         system_fonts: false,
         ..Default::default()
     };
-    let target = RenderTarget::Offscreen { size: VIEW, device: Some(device) };
-    let (runtime, map, session) = bench.measure(move || {
-        let runtime = Runtime::new(&options).expect("a runtime");
-        let (map, created) = runtime.create_map(map_options).expect("a map");
-        created.wait().expect("the map");
-        // Sent without waiting, as an application sends them: the still
-        // image runs after them and fails if they do.
-        drop(map.update_camera(CameraUpdate { camera, ..CameraUpdate::default() }).expect("a camera"));
-        drop(map.set_style_json(style).expect("the style"));
-        let (session, attached) = map.attach(target, AttachOptions::default()).expect("a render session");
-        attached.wait().expect("the session attaches");
-        map.request_still_image().expect("a still image").wait().expect("the still image");
-        (runtime, map, session)
+    let target = MapTarget::Offscreen { size: VIEW, device: Some(device) };
+    let (context, map, image) = bench.measure(move || {
+        let context = context(&options).expect("a context");
+        let mut map = context.create_map(map_options).expect("a map");
+        map.update_camera(&CameraUpdate { camera, ..CameraUpdate::default() });
+        map.set_style_json(&style).expect("the style");
+        map.set_target(target).expect("an offscreen target");
+        let image = map.render_still().expect("the still image");
+        (context, map, image)
     });
     if let Some(path) = &bench.image {
-        save_png(&session.read_texture().expect("the image").wait().expect("the image"), path);
+        save_png(&image, path);
     }
-    // The runtime's threads end before the process does.
-    session.detach().expect("a detach").wait().expect("the session detaches");
-    drop((session, map));
-    runtime.release().expect("a release").wait().expect("the runtime ends");
+    // Drop the map before the context so the renderer shuts down before the pool.
+    drop(map);
+    drop(context);
 }

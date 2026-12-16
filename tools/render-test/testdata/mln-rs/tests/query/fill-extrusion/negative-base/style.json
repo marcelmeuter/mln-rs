@@ -1,0 +1,60 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 256,
+      "height": 256,
+      "description": "A query on the projected roof of an underground extrusion hits it below its ground footprint.",
+      "queryGeometry": [
+        128,
+        165
+      ]
+    }
+  },
+  "center": [
+    0.001,
+    0.001
+  ],
+  "pitch": 60,
+  "zoom": 17,
+  "sources": {
+    "basement": {
+      "type": "geojson",
+      "data": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {
+              "name": "B2"
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [0.0009, 0.0009],
+                  [0.0011, 0.0009],
+                  [0.0011, 0.0011],
+                  [0.0009, 0.0011],
+                  [0.0009, 0.0009]
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "layers": [
+    {
+      "id": "basement",
+      "type": "fill-extrusion",
+      "source": "basement",
+      "paint": {
+        "fill-extrusion-base": -30,
+        "fill-extrusion-height": -20,
+        "fill-extrusion-color": "#b98a63"
+      }
+    }
+  ]
+}

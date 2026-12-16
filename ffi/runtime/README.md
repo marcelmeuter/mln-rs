@@ -1,10 +1,8 @@
 # mln-rs-runtime
 
-> **Warning: this is an internal crate of
-> [mln-rs](https://crates.io/crates/mln-rs).** It is published only because
-> mln-rs depends on it, and its API can change in any release without notice.
-> Depend on [`mln-rs`](https://crates.io/crates/mln-rs) instead: it re-exports
-> this crate's types at its root.
+> **Internal FFI runtime crate (`publish = false`).** Rust callers should depend
+> on [`mln-rs`](https://crates.io/crates/mln-rs) directly; this crate exists to
+> back the C API (`ffi/c`).
 
 Thread-safe handles over mln-rs's maps, which mirror mln-rs's C API (`ffi/c`)
 one to one. A `Runtime` owns a thread, and the file sources, cache and offline

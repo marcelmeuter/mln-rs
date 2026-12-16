@@ -12,7 +12,7 @@
 use mln_engine::draw::rows::{FEATURE, FEATURE_ROWS_TEXTURE, feature_rows_buffer};
 use mln_gfx::gfx_types::AttributeDataType::{Byte2, Float2, Short2, UByte4};
 use mln_gfx::shaders::block::UniformBlock;
-use mln_gfx::shaders::program::{Attribute, Program, ProgramBuffer, ProgramTexture, Projection, Stages};
+use mln_gfx::shaders::program::{Attribute, Define, Program, ProgramBuffer, ProgramTexture, Projection, Stages};
 use mln_gfx::shaders::source::Sources;
 
 use super::ubo::{
@@ -22,6 +22,11 @@ use super::ubo::{
 use super::{glsl, msl, wgsl};
 use crate::shaders::IMAGE;
 
+/// The define of the line programs' variants that clip to their tile.
+pub(crate) const TILE_CLIP: Define = LINE.define("TILE_CLIP");
+
+/// A vertex's position, doubled, with its round and up flags in the low
+/// bits.
 /// A line program's buffer of draws, of `T`s: the draws of a layer's line
 /// programs write one buffer of draws and one of tiles.
 const fn line_drawable<T: UniformBlock>() -> ProgramBuffer {
@@ -67,13 +72,14 @@ const IMAGE_DASH: ProgramTexture = ProgramTexture::new("image_dash", Stages::Fra
 pub static LINE: Program = Program {
     name: "LineShader",
     buffers: &[line_drawable::<LineDrawableUBO>(), LINE_PROPS],
-    paint_params: Some(Stages::Vertex),
+    paint_params: Some(Stages::Both),
     projection: Projection::PerDraw,
     clip_layer_depth: true,
     attributes: ATTRIBUTES,
     instance_attributes: &[],
     textures: &[FEATURE_ROWS_TEXTURE],
     properties: &[],
+    defines: &["FEATURE_ROWS", "ROW_INLINE", "PER_FEATURE", "FEATURE_STREAM", "TILE_CLIP"],
     sources: Sources::NONE.wgsl(&wgsl::LINE).msl(&msl::LINE).glsl(&glsl::LINE).glsl_es(&glsl::LINE_ES),
 };
 
@@ -81,13 +87,14 @@ pub static LINE: Program = Program {
 pub static LINE_ROW_BUFFER: Program = Program {
     name: "LineRowBufferShader",
     buffers: &[line_drawable::<LineDrawableUBO>(), LINE_PROPS, LINE_ROWS],
-    paint_params: Some(Stages::Vertex),
+    paint_params: Some(Stages::Both),
     projection: Projection::PerDraw,
     clip_layer_depth: true,
     attributes: ATTRIBUTES,
     instance_attributes: &[],
     textures: &[],
     properties: &[],
+    defines: &["FEATURE_ROWS", "ROW_INLINE", "PER_FEATURE", "FEATURE_STREAM", "TILE_CLIP"],
     // No GL ES, whose vertex stages read no storage buffers.
     sources: Sources::NONE.wgsl(&wgsl::LINE_ROW_BUFFER).msl(&msl::LINE_ROW_BUFFER).glsl(&glsl::LINE_ROW_BUFFER),
 };
@@ -95,13 +102,14 @@ pub static LINE_ROW_BUFFER: Program = Program {
 pub static LINE_GRADIENT: Program = Program {
     name: "LineGradientShader",
     buffers: &[line_drawable::<LineGradientDrawableUBO>(), LINE_PROPS],
-    paint_params: Some(Stages::Vertex),
+    paint_params: Some(Stages::Both),
     projection: Projection::PerDraw,
     clip_layer_depth: true,
     attributes: GRADIENT_ATTRIBUTES,
     instance_attributes: &[],
     textures: &[FEATURE_ROWS_TEXTURE, IMAGE],
     properties: &[],
+    defines: &["FEATURE_ROWS", "ROW_INLINE", "PER_FEATURE", "FEATURE_STREAM", "TILE_CLIP"],
     sources: Sources::NONE
         .wgsl(&wgsl::LINE_GRADIENT)
         .msl(&msl::LINE_GRADIENT)
@@ -113,13 +121,14 @@ pub static LINE_GRADIENT: Program = Program {
 pub static LINE_GRADIENT_ROW_BUFFER: Program = Program {
     name: "LineGradientRowBufferShader",
     buffers: &[line_drawable::<LineGradientDrawableUBO>(), LINE_PROPS, LINE_ROWS],
-    paint_params: Some(Stages::Vertex),
+    paint_params: Some(Stages::Both),
     projection: Projection::PerDraw,
     clip_layer_depth: true,
     attributes: GRADIENT_ATTRIBUTES,
     instance_attributes: &[],
     textures: &[ProgramTexture::UNUSED, IMAGE],
     properties: &[],
+    defines: &["FEATURE_ROWS", "ROW_INLINE", "PER_FEATURE", "FEATURE_STREAM", "TILE_CLIP"],
     sources: Sources::NONE
         .wgsl(&wgsl::LINE_GRADIENT_ROW_BUFFER)
         .msl(&msl::LINE_GRADIENT_ROW_BUFFER)
@@ -129,13 +138,14 @@ pub static LINE_GRADIENT_ROW_BUFFER: Program = Program {
 pub static LINE_PATTERN: Program = Program {
     name: "LinePatternShader",
     buffers: &[line_drawable::<LinePatternDrawableUBO>(), line_tile_props::<LinePatternTilePropsUBO>(), LINE_PROPS],
-    paint_params: Some(Stages::Vertex),
+    paint_params: Some(Stages::Both),
     projection: Projection::PerDraw,
     clip_layer_depth: true,
     attributes: ATTRIBUTES,
     instance_attributes: &[],
     textures: &[FEATURE_ROWS_TEXTURE, IMAGE],
     properties: &[],
+    defines: &["FEATURE_ROWS", "ROW_INLINE", "PER_FEATURE", "FEATURE_STREAM", "TILE_CLIP"],
     sources: Sources::NONE
         .wgsl(&wgsl::LINE_PATTERN)
         .msl(&msl::LINE_PATTERN)
@@ -152,13 +162,14 @@ pub static LINE_PATTERN_ROW_BUFFER: Program = Program {
         LINE_PROPS,
         LINE_ROWS,
     ],
-    paint_params: Some(Stages::Vertex),
+    paint_params: Some(Stages::Both),
     projection: Projection::PerDraw,
     clip_layer_depth: true,
     attributes: ATTRIBUTES,
     instance_attributes: &[],
     textures: &[ProgramTexture::UNUSED, IMAGE],
     properties: &[],
+    defines: &["FEATURE_ROWS", "ROW_INLINE", "PER_FEATURE", "FEATURE_STREAM", "TILE_CLIP"],
     sources: Sources::NONE
         .wgsl(&wgsl::LINE_PATTERN_ROW_BUFFER)
         .msl(&msl::LINE_PATTERN_ROW_BUFFER)
@@ -168,13 +179,14 @@ pub static LINE_PATTERN_ROW_BUFFER: Program = Program {
 pub static LINE_SDF: Program = Program {
     name: "LineSDFShader",
     buffers: &[line_drawable::<LineSDFDrawableUBO>(), line_tile_props::<LineSDFTilePropsUBO>(), LINE_PROPS],
-    paint_params: Some(Stages::Vertex),
+    paint_params: Some(Stages::Both),
     projection: Projection::PerDraw,
     clip_layer_depth: true,
     attributes: ATTRIBUTES,
     instance_attributes: &[],
     textures: &[FEATURE_ROWS_TEXTURE, IMAGE],
     properties: &[],
+    defines: &["FEATURE_ROWS", "ROW_INLINE", "PER_FEATURE", "FEATURE_STREAM", "TILE_CLIP"],
     sources: Sources::NONE.wgsl(&wgsl::LINE_SDF).msl(&msl::LINE_SDF).glsl(&glsl::LINE_SDF).glsl_es(&glsl::LINE_SDF_ES),
 };
 
@@ -182,13 +194,14 @@ pub static LINE_SDF: Program = Program {
 pub static LINE_SDF_ROW_BUFFER: Program = Program {
     name: "LineSDFRowBufferShader",
     buffers: &[line_drawable::<LineSDFDrawableUBO>(), line_tile_props::<LineSDFTilePropsUBO>(), LINE_PROPS, LINE_ROWS],
-    paint_params: Some(Stages::Vertex),
+    paint_params: Some(Stages::Both),
     projection: Projection::PerDraw,
     clip_layer_depth: true,
     attributes: ATTRIBUTES,
     instance_attributes: &[],
     textures: &[ProgramTexture::UNUSED, IMAGE],
     properties: &[],
+    defines: &["FEATURE_ROWS", "ROW_INLINE", "PER_FEATURE", "FEATURE_STREAM", "TILE_CLIP"],
     sources: Sources::NONE
         .wgsl(&wgsl::LINE_SDF_ROW_BUFFER)
         .msl(&msl::LINE_SDF_ROW_BUFFER)
@@ -198,13 +211,14 @@ pub static LINE_SDF_ROW_BUFFER: Program = Program {
 pub static LINE_GRADIENT_SDF: Program = Program {
     name: "LineGradientSDFShader",
     buffers: &[line_drawable::<LineSDFDrawableUBO>(), line_tile_props::<LineSDFTilePropsUBO>(), LINE_PROPS],
-    paint_params: Some(Stages::Vertex),
+    paint_params: Some(Stages::Both),
     projection: Projection::PerDraw,
     clip_layer_depth: true,
     attributes: GRADIENT_ATTRIBUTES,
     instance_attributes: &[],
     textures: &[FEATURE_ROWS_TEXTURE, IMAGE, IMAGE_DASH],
     properties: &[],
+    defines: &["FEATURE_ROWS", "ROW_INLINE", "PER_FEATURE", "FEATURE_STREAM", "TILE_CLIP"],
     sources: Sources::NONE
         .wgsl(&wgsl::LINE_GRADIENT_SDF)
         .msl(&msl::LINE_GRADIENT_SDF)
@@ -216,13 +230,14 @@ pub static LINE_GRADIENT_SDF: Program = Program {
 pub static LINE_GRADIENT_SDF_ROW_BUFFER: Program = Program {
     name: "LineGradientSDFRowBufferShader",
     buffers: &[line_drawable::<LineSDFDrawableUBO>(), line_tile_props::<LineSDFTilePropsUBO>(), LINE_PROPS, LINE_ROWS],
-    paint_params: Some(Stages::Vertex),
+    paint_params: Some(Stages::Both),
     projection: Projection::PerDraw,
     clip_layer_depth: true,
     attributes: GRADIENT_ATTRIBUTES,
     instance_attributes: &[],
     textures: &[ProgramTexture::UNUSED, IMAGE, IMAGE_DASH],
     properties: &[],
+    defines: &["FEATURE_ROWS", "ROW_INLINE", "PER_FEATURE", "FEATURE_STREAM", "TILE_CLIP"],
     sources: Sources::NONE
         .wgsl(&wgsl::LINE_GRADIENT_SDF_ROW_BUFFER)
         .msl(&msl::LINE_GRADIENT_SDF_ROW_BUFFER)

@@ -78,6 +78,11 @@ pub(crate) struct FillBucket {
     /// `outline_end_arcs` say how each of `vertices` and `outline_ends`
     /// moves with the corner distance, and are empty otherwise.
     pub(crate) rounds_corners: bool,
+    /// The tile units in a meter on the ground at the tile's center
+    /// ([`tile_units_per_ground_meter`](crate::layers::fill_extrusion::bucket::tile_units_per_ground_meter)),
+    /// the scale that the corner distance takes across the tile: 0 where the
+    /// layers don't round corners.
+    pub(crate) units_per_meter: f64,
     pub(crate) arcs: GeometryVec<FillArcVertex>,
     pub(crate) outline_end_arcs: GeometryVec<FillArcVertex>,
     /// `vertices` with the rows of their features in the binders' rows,
@@ -101,12 +106,14 @@ pub(crate) struct FillBucket {
 impl FillBucket {
     /// A bucket with no features of the layers of `paint_property_binders`,
     /// which splits its polygons as `subdivision_granularity` says, and
-    /// rounds their corners if `rounds_corners`.
+    /// rounds their corners if `rounds_corners`, in a tile with
+    /// `units_per_meter` tile units in a meter on the ground.
     #[must_use]
     pub(crate) fn new(
         mut paint_property_binders: LayerBinders<FillBinders>,
         subdivision_granularity: SubdivisionGranularitySetting,
         rounds_corners: bool,
+        units_per_meter: f64,
     ) -> Self {
         let has_rows = pad_layer_rows(&mut paint_property_binders);
         FillBucket {
@@ -118,6 +125,7 @@ impl FillBucket {
             triangle_segments: Vec::new(),
             subdivision_granularity,
             rounds_corners,
+            units_per_meter,
             arcs: GeometryVec::default(),
             outline_end_arcs: GeometryVec::default(),
             row_vertices: GeometryVec::default(),

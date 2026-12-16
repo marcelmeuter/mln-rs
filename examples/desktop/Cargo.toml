@@ -29,10 +29,17 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 # The benchmark mode's fixtures and camera paths, the benchmarks' (benchmark.rs).
 mln_bench_workload.workspace = true
-# Only for its features: the sessions shape the style's font faces, and the
-# system's fonts that the map falls back to, in-process, and decode MLT.
-mln_engine = { workspace = true, features = ["font-face-shaper", "mlt"] }
-mln_runtime = { workspace = true, features = ["default", "webgpu"] }
+mln_engine = { workspace = true, features = [
+  "font-face-shaper",
+  "mlt",
+  "sqlite-cache",
+  "system-fonts",
+  "metal",
+  "vulkan",
+  "d3d12",
+  "gl",
+  "webgpu",
+] }
 # The responses of the offline mode's resource provider.
 mln_style.workspace = true
 # Shared Lab core, plugin registry, style catalog, and runtime style helpers.
@@ -74,15 +81,11 @@ mln_gl.workspace = true
 # Loads the OpenFreeMap Liberty style over HTTPS through a runtime's map, as
 # the app does, and parses it, then sets the projections that the controls
 # offer, and adds the catalog's terrain to VersaTiles' Satellite
-# (src/styles.rs). Needs network access, so it is ignored by default:
+# (examples/common/src/style.rs). Needs network access, so it is ignored by default:
 # `cargo test -p mln-rs-desktop -- --ignored`.
 [[test]]
 name = "liberty_style_test"
 path = "tests/liberty_style_test.rs"
-
-# The renderer is a dependency for its feature only.
-[package.metadata.cargo-udeps.ignore]
-normal = ["mln_engine"]
 
 [lints]
 workspace = true

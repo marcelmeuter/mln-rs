@@ -1,6 +1,7 @@
 // The native half of TestHost.java: loads a test executable into the Java
-// VM's process and calls its main, which the target-android environment
-// exports, and the executable reaches the VM through JNI_GetCreatedJavaVMs.
+// VM's process, calls its JNI_OnLoad with the VM, as Android does when an app
+// loads its native library, then its main. The target-android environment's
+// builds export both.
 
 #include <dlfcn.h>
 #include <jni.h>
@@ -28,6 +29,16 @@ JNIEXPORT jint JNICALL Java_org_maplibre_mlnrs_TestHost_run(
   if (!executable) {
     fprintf(stderr, "test-host: %s\n", dlerror());
     return 127;
+  }
+  // An executable that doesn't link mln_style has no JNI_OnLoad.
+  jint (*on_load)(JavaVM*, void*) =
+    (jint (*)(JavaVM*, void*))dlsym(executable, "JNI_OnLoad");
+  if (on_load) {
+    JavaVM* vm;
+    if ((*env)->GetJavaVM(env, &vm) != JNI_OK || on_load(vm, NULL) == JNI_ERR) {
+      fprintf(stderr, "test-host: JNI_OnLoad failed\n");
+      return 127;
+    }
   }
   int (*test_main)(int, char**) =
     (int (*)(int, char**))dlsym(executable, "main");

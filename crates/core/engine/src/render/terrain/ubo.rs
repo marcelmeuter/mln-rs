@@ -1,6 +1,4 @@
-//! The terrain's blocks, and the lights of a hillshade's slopes, which the
-//! terrain's surface shades a drape of a hillshade's slopes with, as the
-//! hillshade does.
+//! The terrain's uniform blocks.
 
 use mln_gfx::shaders::block::uniform_block;
 
@@ -19,6 +17,12 @@ uniform_block! {
         /// sampling an ancestor's stand-in drape while the tile's own drape
         /// renders. Identity is `[1.0, 0.0, 0.0, 0.0]`.
         pub drape_coords: [f32; 4],
+        /// `[u_offset, v_offset, u_scale, v_scale]` for flat Mercator tile
+        /// shadow coordinates when `SHADOWS` is enabled.
+        pub shadow_flat: [f32; 4],
+        /// `[origin_u, origin_v, origin_z, 0.0]` for globe anchor-relative
+        /// shadow coordinates when `SHADOWS` is enabled.
+        pub shadow_globe: [f32; 4],
     }
 }
 
@@ -74,8 +78,9 @@ impl TerrainFog {
 
 uniform_block! {
     /// The uniform block of the terrain's programs: how the surface stands
-    /// ([`TerrainProps`]), which its vertex stage reads, and the fog over it
-    /// ([`TerrainFog`]), which its fragment stage reads.
+    /// ([`TerrainProps`]), which its vertex stage reads, the fog over it
+    /// ([`TerrainFog`]), which its fragment stage reads, and per-frame shadow
+    /// receiver parameters read under `SHADOWS`.
     pub struct TerrainSurfaceUBO {
         pub unpack: [f32; 4],
         pub unpack_scale: f32,
@@ -87,6 +92,14 @@ uniform_block! {
         pub depth_range: [f32; 2],
         pub ground_blend: f32,
         pub horizon_blend: f32,
+        /// `[ground_darkening, depth_bias, 0.0, 0.0]`.
+        pub shadow_params: [f32; 4],
+        /// `[shear_u, shear_v, z_scale, z_offset]` for flat Mercator elevation terms.
+        pub shadow_flat_z: [f32; 4],
+        /// Rows 0..2 of the globe shadow linear 3×3 transform (`w = 0`).
+        pub shadow_globe_row0: [f32; 4],
+        pub shadow_globe_row1: [f32; 4],
+        pub shadow_globe_row2: [f32; 4],
     }
 }
 
@@ -105,34 +118,29 @@ impl TerrainSurfaceUBO {
             depth_range: fog.depth_range,
             ground_blend: fog.ground_blend,
             horizon_blend: fog.horizon_blend,
+            shadow_params: [0.0; 4],
+            shadow_flat_z: [0.0; 4],
+            shadow_globe_row0: [0.0; 4],
+            shadow_globe_row1: [0.0; 4],
+            shadow_globe_row2: [0.0; 4],
         }
     }
-}
 
-/// Maximum number of illumination sources supported
-pub const MAX_ILLUMINATION_SOURCES: usize = 4;
-
-uniform_block! {
-    /// The hillshade shader's per-tile uniform block.
-    pub struct HillshadeTilePropsUBO {
-        pub latrange: [f32; 2],
-        pub exaggeration: f32,
-        pub method: i32,
-        pub num_lights: i32,
-        pub pad0: f32,
-        pub pad1: f32,
-        pub pad2: f32,
-    }
-}
-
-uniform_block! {
-    /// Evaluated properties that do not depend on the tile. The
-    /// colors are the premultiplied `mln::Color` as r, g, b, a floats.
-    pub struct HillshadeEvaluatedPropsUBO {
-        pub accent: [f32; 4],
-        pub altitudes: [f32; 4],
-        pub azimuths: [f32; 4],
-        pub shadows: [[f32; 4]; MAX_ILLUMINATION_SOURCES],
-        pub highlights: [[f32; 4]; MAX_ILLUMINATION_SOURCES],
+    /// The block of a shadow-receiving surface under `fog` and per-frame shadow state.
+    #[must_use]
+    pub const fn with_shadow(
+        props: &TerrainProps,
+        fog: &TerrainFog,
+        shadow_params: [f32; 4],
+        shadow_frame: crate::render::shadow::ShadowFrameReceiver,
+    ) -> TerrainSurfaceUBO {
+        TerrainSurfaceUBO {
+            shadow_params,
+            shadow_flat_z: shadow_frame.flat_z,
+            shadow_globe_row0: shadow_frame.globe_rows[0],
+            shadow_globe_row1: shadow_frame.globe_rows[1],
+            shadow_globe_row2: shadow_frame.globe_rows[2],
+            ..TerrainSurfaceUBO::new(props, fog)
+        }
     }
 }

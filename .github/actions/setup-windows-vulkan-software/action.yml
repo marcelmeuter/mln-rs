@@ -60,6 +60,9 @@ runs:
         $ProgressPreference = "SilentlyContinue"
 
         function Save-CheckedArchive($Url, $Path, $ExpectedHash) {
+          if ((Test-Path $Path) -and (Get-FileHash $Path -Algorithm SHA256).Hash -eq $ExpectedHash) {
+            return
+          }
           Invoke-WebRequest -Uri $Url -OutFile $Path -MaximumRetryCount 3 -RetryIntervalSec 5
           $actualHash = (Get-FileHash $Path -Algorithm SHA256).Hash
           if ($actualHash -ne $ExpectedHash) {

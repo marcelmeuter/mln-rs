@@ -1,0 +1,91 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 256,
+      "height": 256,
+      "allowed": 0.002,
+      "description": "In EPSG:3413 away from the central meridian, north points toward the pole, to the left: a skillion roof that faces north slopes down along the meridian, the line, and is as high as its pitch makes it over the polar tile's ground meters."
+    }
+  },
+  "projection": {
+    "type": "EPSG:3413"
+  },
+  "center": [45.0, 75.0],
+  "zoom": 13.5,
+  "pitch": 50,
+  "bearing": 0,
+  "light": {
+    "anchor": "map",
+    "color": "#fff8ee",
+    "intensity": 0.55,
+    "position": [1.5, 130, 45]
+  },
+  "sources": {
+    "meridian": {
+      "type": "geojson",
+      "data": {
+        "type": "Feature",
+        "properties": {},
+        "geometry": {
+          "type": "LineString",
+          "coordinates": [
+            [45.0, 74.99],
+            [45.0, 75.01]
+          ]
+        }
+      }
+    },
+    "building": {
+      "type": "geojson",
+      "data": {
+        "type": "Feature",
+        "properties": {},
+        "geometry": {
+          "type": "Polygon",
+          "coordinates": [
+            [
+              [44.99826, 74.99955],
+              [45.00174, 74.99955],
+              [45.00174, 75.00045],
+              [44.99826, 75.00045],
+              [44.99826, 74.99955]
+            ]
+          ]
+        }
+      }
+    }
+  },
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "#e8ecef"
+      }
+    },
+    {
+      "id": "meridian",
+      "type": "line",
+      "source": "meridian",
+      "paint": {
+        "line-color": "#4f6d7a",
+        "line-width": 2
+      }
+    },
+    {
+      "id": "building",
+      "type": "fill-extrusion",
+      "source": "building",
+      "layout": {
+        "fill-extrusion-roof-shape": "skillion",
+        "fill-extrusion-roof-direction": 0
+      },
+      "paint": {
+        "fill-extrusion-height": 70,
+        "fill-extrusion-color": "#e4dfd5",
+        "fill-extrusion-roof-color": "#c45b44"
+      }
+    }
+  ]
+}

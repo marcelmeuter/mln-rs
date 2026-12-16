@@ -3,6 +3,7 @@
 
 use approx::assert_abs_diff_eq;
 use mln_style::constants::LATITUDE_MAX;
+use rstest::rstest;
 
 use super::*;
 
@@ -90,10 +91,10 @@ fn zoom_around_the_pole_keeps_the_centers_meridian() {
     );
 }
 
-// Without a zoom, a jump bounds a center past the Mercator range by the zoom
-// it lands on, and an ease or a flight by the zoom they start from.
+// Moving the center alone keeps the planet's size. A jump, ease and flight
+// can all reach the same latitude when the polar cap fits in the view.
 #[test]
-fn jump_bounds_the_pole_by_the_zoom_it_lands_on() {
+fn center_only_moves_reach_the_same_latitude_near_the_pole() {
     let landing_zoom = -0.512_965_868_530_333_8;
     let mut jump = square_globe(ll(10.0, 0.0), 3.0);
     jump.jump_to(&CameraOptions { center: Some(ll(89.0, 30.0)), ..Default::default() });
@@ -105,11 +106,11 @@ fn jump_bounds_the_pole_by_the_zoom_it_lands_on() {
     let start = start_clock(&mut ease);
     ease.ease_to(&CameraOptions { center: Some(ll(89.0, 30.0)), ..Default::default() }, &linear_second());
     run_to(&mut ease, start, 0.5);
-    assert_abs_diff_eq!(47.994_753_684_245_89, ease.view().center(WrapMode::Wrapped).latitude(), epsilon = 1e-6);
+    assert_abs_diff_eq!(49.5, ease.view().center(WrapMode::Wrapped).latitude(), epsilon = 1e-6);
     assert_abs_diff_eq!(7.785_022_180_215_378, ease.view().center(WrapMode::Wrapped).longitude(), epsilon = 1e-6);
-    assert_abs_diff_eq!(2.442_592_415_258_865, ease.view().zoom(), epsilon = 1e-6);
+    assert_abs_diff_eq!(2.399_372_004_308_248_5, ease.view().zoom(), epsilon = 1e-6);
     run_to(&mut ease, start, 1.0);
-    assert_abs_diff_eq!(85.989_507_368_491_77, ease.view().center(WrapMode::Wrapped).latitude(), epsilon = 1e-6);
+    assert_abs_diff_eq!(89.0, ease.view().center(WrapMode::Wrapped).latitude(), epsilon = 1e-6);
     assert_abs_diff_eq!(30.0, ease.view().center(WrapMode::Wrapped).longitude(), epsilon = 1e-9);
     assert_abs_diff_eq!(landing_zoom, ease.view().zoom(), epsilon = 1e-6);
 
@@ -117,87 +118,51 @@ fn jump_bounds_the_pole_by_the_zoom_it_lands_on() {
     let start = start_clock(&mut fly);
     fly.fly_to(&CameraOptions { center: Some(ll(89.0, 30.0)), ..Default::default() }, &linear_second(), false);
     run_to(&mut fly, start, 1.0);
-    assert_abs_diff_eq!(85.989_507_368_491_32, fly.view().center(WrapMode::Wrapped).latitude(), epsilon = 1e-6);
+    assert_abs_diff_eq!(89.0, fly.view().center(WrapMode::Wrapped).latitude(), epsilon = 1e-6);
     assert_abs_diff_eq!(landing_zoom, fly.view().zoom(), epsilon = 1e-6);
 }
 
 // Eases onto, off, and at the pole, halfway and at the end: a zoom in at the
 // pole eases the center back to the edge of the Mercator range.
-#[test]
-fn eases_onto_and_off_the_pole() {
-    struct Frame {
-        latitude: f64,
-        longitude: f64,
-        zoom: f64,
-    }
-    struct Ease {
-        name: &'static str,
-        start: LatLng,
-        start_zoom: f64,
-        camera: CameraOptions,
-        halves: [Frame; 2],
-    }
-    for ease in [
-        Ease {
-            name: "onto the pole",
-            start: ll(60.0, 20.0),
-            start_zoom: 2.0,
-            camera: CameraOptions { center: Some(ll(90.0, 20.0)), zoom: Some(0.0), ..Default::default() },
-            halves: [
-                Frame { latitude: 78.056_126_393_663_16, longitude: 20.0, zoom: 0.994_903_828_064_923_2 },
-                Frame { latitude: 90.0, longitude: 20.0, zoom: 0.0 },
-            ],
-        },
-        Ease {
-            name: "onto the pole without a zoom",
-            start: ll(60.0, 20.0),
-            start_zoom: 1.0,
-            camera: CameraOptions { center: Some(ll(89.5, 50.0)), ..Default::default() },
-            halves: [
-                Frame { latitude: 74.75, longitude: 29.139_640_453_666_175, zoom: 0.073_305_922_392_733_92 },
-                Frame { latitude: 89.5, longitude: 50.0, zoom: -1.535_051_843_768_116_9 },
-            ],
-        },
-        Ease {
-            name: "off the pole",
-            start: ll(90.0, 0.0),
-            start_zoom: 0.0,
-            camera: CameraOptions { center: Some(ll(30.0, 40.0)), zoom: Some(1.0), ..Default::default() },
-            halves: [
-                Frame {
-                    latitude: 68.786_796_564_403_57,
-                    longitude: 24.852_188_049_491_588,
-                    zoom: 0.904_706_743_992_299_1,
-                },
-                Frame { latitude: 30.0, longitude: 40.0, zoom: 1.0 },
-            ],
-        },
-        Ease {
-            name: "zooming in at the pole",
-            start: ll(90.0, 0.0),
-            start_zoom: 0.5,
-            camera: CameraOptions { zoom: Some(4.0), ..Default::default() },
-            halves: [
-                Frame { latitude: 86.500_619_756_682_55, longitude: 0.0, zoom: 2.25 },
-                Frame { latitude: LATITUDE_MAX, longitude: 0.0, zoom: 4.0 },
-            ],
-        },
-    ] {
-        let mut transform = square_globe(ease.start, ease.start_zoom);
-        let start = start_clock(&mut transform);
-        transform.ease_to(&ease.camera, &linear_second());
-        for half in 1..=2 {
-            run_to(&mut transform, start, f64::from(half) / 2.0);
-            let expected = &ease.halves[(half - 1) as usize];
-            let latitude = center(&transform).latitude();
-            assert!((expected.latitude - latitude).abs() < 1e-6, "{} at {half}/2: latitude {latitude}", ease.name);
-            assert_abs_diff_eq!(
-                expected.longitude,
-                transform.view().center(WrapMode::Wrapped).longitude(),
-                epsilon = 1e-6
-            );
-            assert_abs_diff_eq!(expected.zoom, transform.view().zoom(), epsilon = 1e-6);
-        }
+#[rstest]
+#[case::onto_pole(
+    square_globe(ll(60.0, 20.0), 2.0),
+    CameraOptions { center: Some(ll(90.0, 20.0)), zoom: Some(0.0), ..Default::default() },
+    (78.056_126_393_663_16, 20.0, 0.994_903_828_064_923_2),
+    (90.0, 20.0, 0.0)
+)]
+#[case::toward_pole_without_zoom(
+    square_globe(ll(60.0, 20.0), 1.0),
+    CameraOptions { center: Some(ll(89.5, 50.0)), ..Default::default() },
+    (74.75, 29.139_640_453_666_175, 0.073_305_922_392_733_92),
+    (89.5, 50.0, -1.535_051_843_768_116_9)
+)]
+#[case::off_pole(
+    square_globe(ll(90.0, 0.0), 0.0),
+    CameraOptions { center: Some(ll(30.0, 40.0)), zoom: Some(1.0), ..Default::default() },
+    (68.786_796_564_403_57, 24.852_188_049_491_588, 0.904_706_743_992_299_1),
+    (30.0, 40.0, 1.0)
+)]
+#[case::zoom_in_at_pole(
+    square_globe(ll(90.0, 0.0), 0.5),
+    CameraOptions { zoom: Some(4.0), ..Default::default() },
+    (86.500_619_756_682_55, 0.0, 2.25),
+    (LATITUDE_MAX, 0.0, 4.0)
+)]
+fn eases_onto_and_off_the_pole(
+    #[case] mut transform: Transform,
+    #[case] camera: CameraOptions,
+    #[case] halfway: (f64, f64, f64),
+    #[case] end: (f64, f64, f64),
+) {
+    let start = start_clock(&mut transform);
+    transform.ease_to(&camera, &linear_second());
+    for (time, (latitude, longitude, zoom)) in [(0.5, halfway), (1.0, end)] {
+        run_to(&mut transform, start, time);
+        let at = center(&transform);
+        assert!((latitude - at.latitude()).abs() < 1e-6, "at {time} s: latitude {}", at.latitude());
+        assert_abs_diff_eq!(longitude, at.longitude(), epsilon = 1e-6);
+        assert_abs_diff_eq!(zoom, transform.view().zoom(), epsilon = 1e-6);
     }
 }
 

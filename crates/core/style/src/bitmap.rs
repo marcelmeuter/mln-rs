@@ -116,14 +116,12 @@ impl<M: AlphaMode> Image<M> {
     }
 
     pub fn from_slice(size: Size, src: &[u8]) -> Result<Self, ImageError> {
-        let mut image = Image { size, data: Vec::new(), _mode: PhantomData };
-        if src.len() != image.bytes() {
+        // Checked: the bytes of a size past `usize` would wrap.
+        let bytes = M::CHANNELS.checked_mul(size.width as usize).and_then(|n| n.checked_mul(size.height as usize));
+        if bytes != Some(src.len()) {
             return Err(ImageError::WrongLength);
         }
-        if image.bytes() != 0 {
-            image.data = src.to_vec();
-        }
-        Ok(image)
+        Ok(Image { size, data: src.to_vec(), _mode: PhantomData })
     }
 
     /// Takes the buffer as is, without checking its length against `size`.
@@ -312,6 +310,10 @@ mod tests {
     fn from_slice_takes_only_a_buffer_that_fills_the_size() {
         assert_eq!(PremultipliedImage::from_slice(Size::new(1, 1), &[1, 2, 3]), Err(ImageError::WrongLength));
         assert_eq!(PremultipliedImage::from_slice(Size::new(1, 1), &[1, 2, 3, 4]).unwrap().data, [1, 2, 3, 4]);
+        // A size whose bytes are past `usize` is no slice's.
+        let huge = Size::new(1 << 31, 1 << 31);
+        assert_eq!(PremultipliedImage::from_slice(huge, &[]), Err(ImageError::WrongLength));
+        assert_eq!(AlphaImage::from_slice(Size::new(u32::MAX, u32::MAX), &[]), Err(ImageError::WrongLength));
     }
 
     #[test]

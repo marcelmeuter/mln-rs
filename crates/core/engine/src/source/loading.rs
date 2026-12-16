@@ -1,12 +1,8 @@
 //! What a source type's loading half returns: how a source's description
-//! loads, what it reports about itself, and what an offline download fetches
-//! for it.
-
-use std::sync::Arc;
+//! loads, and what an offline download fetches for it.
 
 use mln_style::error::Error;
-use mln_style::sources::GeoJSONOptions;
-use mln_style::tileset::{Tileset, VectorEncoding};
+use mln_style::tileset::Tileset;
 
 /// Where a job hands its result: called at most once, from any thread,
 /// while the job runs or later. Dropping it uncalled drops the result.
@@ -41,23 +37,6 @@ pub enum Fetch {
 /// What describing a source found: its description, `None` for data that
 /// describes nothing, or why the source failed to load.
 pub type Described<D> = Result<Option<D>, Error>;
-
-/// What a source reports about itself, whichever its type. A member that
-/// the type doesn't have is `None`.
-#[derive(Clone, Debug, Default)]
-pub struct SourceSummary {
-    /// The URL that the source loads its description from.
-    pub url: Option<String>,
-    /// The size of the source's tiles, in pixels.
-    pub tile_size: Option<u16>,
-    /// The tileset that the style lists, for a tileset source without a URL.
-    pub inline_tileset: Option<Tileset>,
-    /// How a vector source's tiles are encoded: as its loaded tileset says,
-    /// else as the style does.
-    pub vector_encoding: Option<VectorEncoding>,
-    /// A GeoJSON source's options.
-    pub geojson: Option<Arc<GeoJSONOptions>>,
-}
 
 /// What an offline download of a source fetches.
 #[derive(Clone, Debug, Default, PartialEq)]

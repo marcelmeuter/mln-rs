@@ -1,5 +1,6 @@
-//! `mln_completion`: the callback that receives an asynchronous function's
-//! result, exactly once, with its `user_data` released after it.
+//! An accepted `mln_completion` delivers one result and then releases its
+//! `user_data`. If queue disposal prevents delivery, only the queue's
+//! native cleanup hook can free that data.
 //!
 //! A function checks its completion first ([`PendingCompletion::new`]) and
 //! accepts it only once the call succeeds, so a failed call never runs it and
@@ -12,8 +13,8 @@ use std::sync::Arc;
 use mln_style::error::ErrorKind;
 
 use crate::buffer::{LentText, Strided};
-use crate::callback::{self, UserData};
-use crate::delivery::{Call, Hold, Queue};
+use crate::callback::{self, CallbackData, UserData};
+use crate::delivery::Queue;
 use crate::error::Error;
 use crate::generated::types::{
     MLN_STATUS_CANCELLED, MLN_STATUS_OK, mln_buffer_view, mln_completion, mln_completion_result,
@@ -102,19 +103,19 @@ type Callback = unsafe extern "C" fn(*mut c_void, *const mln_completion_result);
 
 struct Sink {
     callback: Callback,
-    user_data: UserData,
+    data: CallbackData,
     release: crate::generated::types::mln_user_data_release,
     queue: Option<Arc<Queue>>,
-    hold: Option<Hold>,
 }
 
 impl Sink {
     fn deliver<V: CompletionValue>(self, result: Result<V, Error>, generations: Generations) {
-        let Self { callback, user_data, release, queue, hold } = self;
+        let Self { callback, data, release, queue } = self;
         let run = move || {
             if process_exit::exiting() {
                 return;
             }
+            let user_data = data.take();
             invoke(callback, user_data, &result, generations);
             if let Some(release) = release
                 && !process_exit::exiting()
@@ -126,9 +127,9 @@ impl Sink {
         };
         match queue {
             None => run(),
-            // A released queue refuses the call, and reported the user data
-            // abandoned when it closed.
-            Some(queue) => drop(queue.push_last(Call::new(run), hold)),
+            Some(queue) => {
+                queue.push(run);
+            }
         }
     }
 }
@@ -189,8 +190,8 @@ impl PendingCompletion {
         let user_data = UserData::new(descriptor.user_data);
         // The result owns the user data, even without a release, so a queue
         // that never runs it reports the user data abandoned.
-        let hold = queue.as_ref().map(|queue| queue.hold(user_data)).transpose()?.flatten();
-        Ok(Self(Sink { callback, user_data, release: descriptor.release_user_data, queue, hold }))
+        let data = CallbackData::new(user_data, queue.as_ref().and_then(|queue| queue.abandon));
+        Ok(Self(Sink { callback, data, release: descriptor.release_user_data, queue }))
     }
 
     /// As [`Self::new`], for a command, which takes null when its caller
@@ -209,6 +210,7 @@ impl PendingCompletion {
 
     /// Commits to running the completion once.
     pub(crate) fn accept(self) -> Completion {
+        self.0.data.accept();
         Completion(Some(self.0))
     }
 }
@@ -228,19 +230,24 @@ impl Completion {
     }
 }
 
-/// Delivers the result of a runtime command to `sink` once it arrives:
-/// `finish` turns it into the completion's result and generations, on the
-/// thread that resolves it. Without a sink, a failure that isn't a
-/// cancellation is logged as one warning, so it isn't lost.
-pub(crate) fn forward<T: Send + 'static, V: CompletionValue>(
-    completion: mln_runtime::Completion<T>,
-    sink: Option<Completion>,
+/// Builds a runtime [`Reply`](mln_runtime::Reply) that delivers a command's
+/// result to `pending` once it arrives: `finish` turns it into the completion's
+/// result and generations on the thread that resolves it. If submitting the
+/// command fails synchronously, the `Reply` drops without accepting `pending`.
+pub(crate) fn reply<T: Send + 'static, V: CompletionValue>(
+    pending: Option<PendingCompletion>,
     finish: impl FnOnce(Result<T, mln_style::error::Error>) -> (Result<V, Error>, Generations) + Send + 'static,
-) {
-    completion.on_complete(move |result| {
+) -> mln_runtime::Reply<T> {
+    mln_runtime::Reply::callback(move |result| {
         let (result, generations) = finish(result);
-        complete_or_log(sink, result, generations);
-    });
+        complete_or_log(pending.map(PendingCompletion::accept), result, generations);
+    })
+}
+
+/// Zero-allocation runtime [`Reply`](mln_runtime::Reply) for fire-and-forget
+/// commands: ignores success and logs non-cancellation failures.
+pub(crate) fn discard_reply<T>() -> mln_runtime::Reply<T> {
+    mln_runtime::Reply::discard(|error| log_discarded(&error.into()))
 }
 
 /// Delivers a command's result to `sink`. Without a sink, a failure that
@@ -283,8 +290,8 @@ pub(crate) mod tests {
     use parking_lot::Mutex;
 
     use super::*;
+    use crate::delivery::mln_delivery_queue_dispatch;
     use crate::delivery::tests::{Log, queue, queue_with_abandon};
-    use crate::delivery::{mln_delivery_queue_dispatch, mln_delivery_queue_release};
     use crate::generated::types::{
         MLN_LOG_EVENT_GENERAL, MLN_LOG_SEVERITY_WARNING, MLN_STATUS_INVALID_STATE, MLN_STATUS_NOT_FOUND, mln_status,
     };
@@ -422,14 +429,12 @@ pub(crate) mod tests {
 
     #[test]
     fn a_command_without_a_completion_logs_its_failure_as_a_warning() {
-        let finish =
-            |result: Result<(), mln_style::error::Error>| (result.map_err(Error::from), Generations::default());
         let warnings = discard_warnings(|| {
-            forward(mln_runtime::Completion::ready(Ok(())), None, finish);
+            complete_or_log(None, Ok(()), Generations::default());
             let failed = mln_style::error::Error::new(ErrorKind::InvalidState, "map has no open command group");
-            forward(mln_runtime::Completion::ready(Err(failed)), None, finish);
+            complete_or_log::<()>(None, Err(Error::from(failed)), Generations::default());
             let cancelled = mln_style::error::Error::new(ErrorKind::Cancelled, "the map was released");
-            forward(mln_runtime::Completion::ready(Err(cancelled)), None, finish);
+            complete_or_log::<()>(None, Err(Error::from(cancelled)), Generations::default());
         });
         assert_eq!(
             [format!("discarded command failed status={MLN_STATUS_INVALID_STATE} error=map has no open command group")],
@@ -442,8 +447,9 @@ pub(crate) mod tests {
         let log = Log::new();
         let (queue, _) = queue_with_abandon(Some(Log::abandon));
         drop(pending(&descriptor(log.pointer('1'), 0)));
-        drop(pending(&descriptor(log.pointer('2'), queue)));
-        mln_delivery_queue_release(queue);
+        let rejected = pending(&descriptor(log.pointer('2'), queue));
+        crate::base::tests::dispose(queue);
+        drop(rejected);
         assert_eq!(log.take(), "");
     }
 
@@ -458,7 +464,7 @@ pub(crate) mod tests {
         assert_eq!(check(&mln_completion { size: 4, ..valid }), "mln_completion.size is too small");
         assert_eq!(check(&mln_completion { callback: None, ..valid }), "completion requires a callback");
         let released = queue();
-        mln_delivery_queue_release(released);
+        crate::base::tests::dispose(released);
         assert!(check(&mln_completion { queue: released, ..valid }).contains("stale"));
         // SAFETY: null.
         unsafe {
@@ -482,7 +488,7 @@ pub(crate) mod tests {
         assert_eq!(unsafe { mln_delivery_queue_dispatch(queue, core::ptr::null_mut()) }, MLN_STATUS_OK);
         assert_eq!(log.take(), "1c1r");
         assert_eq!(seen(user_data)[0].values, [5]);
-        mln_delivery_queue_release(queue);
+        crate::base::tests::dispose(queue);
     }
 
     #[test]
@@ -494,11 +500,64 @@ pub(crate) mod tests {
         pending(&queued).accept().complete(Ok(()), Generations::default());
         let in_flight =
             pending(&mln_completion { release_user_data: None, ..descriptor(log.pointer('2'), queue) }).accept();
-        mln_delivery_queue_release(queue);
-        let mut reports: Vec<char> = log.take().chars().collect();
-        reports.sort_unstable();
-        assert_eq!(reports.into_iter().collect::<String>(), "12aa");
+        crate::base::tests::dispose(queue);
+        assert_eq!(log.take(), "1a");
         drop(in_flight);
-        assert_eq!(log.take(), "");
+        assert_eq!(log.take(), "2a");
+    }
+
+    #[test]
+    fn a_synchronous_submit_failure_never_invokes_or_releases_the_completion() {
+        use crate::generated::types::{MLN_STATUS_INVALID_ARGUMENT, mln_logical_extent};
+        use crate::map::tests::{create_map, options, release_map};
+        use crate::render_session::tests::{attach_options, offscreen_target};
+        use crate::runtime::tests::{create, release};
+
+        let log = Log::new();
+        let runtime = create();
+        let map = create_map(runtime, &options(1.0));
+
+        // 1. Synchronous argument rejection on a live map (empty resize).
+        let bad_resize = descriptor(log.pointer('1'), 0);
+        let empty = mln_logical_extent { width: 0, height: 32, scale_factor: 1.0 };
+        // SAFETY: local descriptor, null diagnostic.
+        let status = unsafe { crate::map::mln_map_resize(map, empty, &raw const bad_resize, core::ptr::null_mut()) };
+        assert_eq!(status, MLN_STATUS_INVALID_ARGUMENT);
+
+        // 2. Synchronous state rejection on a released map across command, resize, and attach.
+        release_map(map);
+        let repaint = descriptor(log.pointer('2'), 0);
+        // SAFETY: local descriptor, null diagnostic.
+        assert_eq!(
+            unsafe { crate::map::mln_map_request_repaint(map, &raw const repaint, core::ptr::null_mut()) },
+            MLN_STATUS_INVALID_STATE
+        );
+        let resize = descriptor(log.pointer('3'), 0);
+        let extent = mln_logical_extent { width: 64, height: 64, scale_factor: 1.0 };
+        // SAFETY: local descriptor, null diagnostic.
+        assert_eq!(
+            unsafe { crate::map::mln_map_resize(map, extent, &raw const resize, core::ptr::null_mut()) },
+            MLN_STATUS_INVALID_STATE
+        );
+        let attach = descriptor(log.pointer('4'), 0);
+        let target = offscreen_target(32, 32);
+        let opts = attach_options();
+        // SAFETY: local arguments, null diagnostic.
+        assert_eq!(
+            unsafe {
+                crate::render_target::mln_map_attach_target(
+                    map,
+                    &raw const target,
+                    0,
+                    &raw const opts,
+                    &raw const attach,
+                    core::ptr::null_mut(),
+                )
+            },
+            MLN_STATUS_INVALID_STATE
+        );
+
+        assert_eq!(log.take(), "", "rejected submits must neither invoke nor release user_data");
+        release(runtime);
     }
 }

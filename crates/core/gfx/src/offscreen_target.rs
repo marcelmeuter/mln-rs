@@ -102,13 +102,18 @@ impl<G: Gpu + ?Sized> FrameTarget for OffscreenTarget<G> {
             color: image.color,
             depth_stencil: Some(image.depth_stencil),
             keeps_depth: false,
+            depth_attachable_to_any_color: true,
             targets: TargetFormats { color: Some(COLOR), depth_stencil: Some(DEPTH_STENCIL) },
         })
     }
 
-    /// The frame is read back when it is read.
-    fn end_frame(&mut self, _gpu: &mut G) -> Result<Handoff, Error> {
-        Ok(if self.image.is_some() { Handoff::ReadBack } else { Handoff::Dropped })
+    /// Submits the frame's work; the image is read back when it is read.
+    fn end_frame(&mut self, gpu: &mut G) -> Result<Handoff, Error> {
+        if self.image.is_none() {
+            return Ok(Handoff::Dropped);
+        }
+        gpu.flush(false).map_err(|error| Error::failed(format!("Submitting an offscreen frame failed: {error}")))?;
+        Ok(Handoff::ReadBack)
     }
 
     /// Destroys the textures of the last frame, which the `Gpu` keeps until

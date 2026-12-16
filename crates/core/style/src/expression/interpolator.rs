@@ -48,6 +48,11 @@ impl From<CubicBezierInterpolator> for [f64; 4] {
 }
 
 impl CubicBezierInterpolator {
+    /// Linear curve from `(0, 0)` to `(1, 1)`.
+    pub const LINEAR: Self = Self::new(0.0, 0.0, 1.0, 1.0);
+    /// Symmetric ease-in-out curve `(0.42, 0.0, 0.58, 1.0)`.
+    pub const EASE_IN_OUT: Self = Self::new(0.42, 0.0, 0.58, 1.0);
+
     /// The curve through the control points (x1, y1, x2, y2), or `None`
     /// unless every point is finite and x1 and x2 are within [0, 1].
     #[must_use]
@@ -58,14 +63,20 @@ impl CubicBezierInterpolator {
     }
 
     #[must_use]
-    pub(crate) fn new(x1: f64, y1: f64, x2: f64, y2: f64) -> Self {
+    pub(crate) const fn new(x1: f64, y1: f64, x2: f64, y2: f64) -> Self {
         CubicBezierInterpolator { bezier: UnitBezier::new(x1, y1, x2, y2), control_points: [x1, y1, x2, y2] }
     }
 
-    /// The control points (x1, y1, x2, y2) as given.
+    /// The control points `(x1, y1, x2, y2)` as given.
     #[must_use]
-    pub(crate) fn control_points(&self) -> [f64; 4] {
+    pub const fn control_points(&self) -> [f64; 4] {
         self.control_points
+    }
+
+    /// Evaluates the curve at `x` in `[0, 1]`.
+    #[must_use]
+    pub fn solve(&self, x: f64) -> f64 {
+        self.bezier.solve(x, 1e-6)
     }
 
     #[must_use]

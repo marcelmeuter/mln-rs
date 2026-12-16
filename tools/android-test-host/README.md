@@ -7,9 +7,12 @@ the locale-sensitive expressions (`android.icu`). A test executable that
 
 `launcher.sh` starts Android's runtime on the device with `app_process`, as
 Android starts an app's process, and runs `TestHost.java`. Its native half,
-`test-host.c`, loads the test executable into the process and calls its `main`,
-which the target-android environment's builds export. The library finds the
-process's Java VM (`mln_style::android::java_vm`). Each test still runs in a
+`test-host.c`, loads the test executable into the process, calls its
+`JNI_OnLoad` with the Java VM, as Android does for an app's native library, and
+then its `main`. The target-android environment's builds export both, and build
+the libraries with the `mln_android_test_host` cfg, which gives them that
+`JNI_OnLoad` (`mln_style::android`): it gives the library the VM on every API
+level, as an app's Android initialization does. Each test still runs in a
 process of its own, so nextest runs them in parallel.
 
 - `build.sh` builds the test host for an ABI, in the target-android environment:

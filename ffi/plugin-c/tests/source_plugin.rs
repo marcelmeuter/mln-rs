@@ -2,19 +2,18 @@
 //! map invalidation, and `mln_delivery_queue` built purely on the C Plugin ABI
 //! (`mln_plugin` and `libmaplibre_native_c`).
 
-mod common;
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, ThreadId};
 
-use common::{CDeliveryQueue, CMapHost, RegistryBuilder};
 use mln_plugin::{
     CanonicalTileId, LatLng, LatLngBounds, SourcePlugin, SourceTypeOptions, Status, TileCancelInfo, TileFetchInfo,
     TileRequest, TileResponse, TileTimes,
 };
 use mln_plugin_c::abi::raw::STATUS_NATIVE_ERROR as MLN_STATUS_NATIVE_ERROR;
+
+use crate::common::{CDeliveryQueue, CMapHost, RegistryBuilder};
 
 const FULL_TILE_GEOJSON_TEMPLATE: &str = r#"{
   "type": "FeatureCollection",
@@ -124,8 +123,7 @@ fn direct_geojson_source_renders_queries_and_drops_cleanly() {
     let saw_custom_option = Arc::new(AtomicBool::new(false));
     let (drop_signal, dropped) = watch_drop();
 
-    let mut builder = RegistryBuilder::new().expect("RegistryBuilder::new");
-    builder.register_builtins().expect("register_builtins");
+    let mut builder = RegistryBuilder::with_builtins().expect("RegistryBuilder::new");
     builder
         .register_source(DirectGeoJsonSource {
             fetches: Arc::clone(&fetches),
@@ -214,8 +212,7 @@ fn async_worker_thread_source_delivers_and_invalidates() {
     let fetches = Arc::new(AtomicUsize::new(0));
     let (drop_signal, dropped) = watch_drop();
 
-    let mut builder = RegistryBuilder::new().expect("RegistryBuilder::new");
-    builder.register_builtins().expect("register_builtins");
+    let mut builder = RegistryBuilder::with_builtins().expect("RegistryBuilder::new");
     builder
         .register_source(AsyncVersionedSource {
             version: Arc::clone(&version),
@@ -321,8 +318,7 @@ fn delivery_queue_source_runs_callbacks_and_release_on_queue_thread() {
     let dropped_on_queue_thread = Arc::new(AtomicBool::new(false));
     let dropped = Arc::new(AtomicBool::new(false));
 
-    let mut builder = RegistryBuilder::new().expect("RegistryBuilder::new");
-    builder.register_builtins().expect("register_builtins");
+    let mut builder = RegistryBuilder::with_builtins().expect("RegistryBuilder::new");
     builder
         .register_source_with_queue(
             QueuedSource {
@@ -364,8 +360,7 @@ fn invalid_style_option_override_rejects_source() {
     let fetches = Arc::new(AtomicUsize::new(0));
     let (drop_signal, dropped) = watch_drop();
 
-    let mut builder = RegistryBuilder::new().expect("RegistryBuilder::new");
-    builder.register_builtins().expect("register_builtins");
+    let mut builder = RegistryBuilder::with_builtins().expect("RegistryBuilder::new");
     builder
         .register_source(DirectGeoJsonSource {
             fetches: Arc::clone(&fetches),
@@ -421,8 +416,7 @@ fn missing_failed_and_unanswered_tile_requests_complete_cleanly() {
     let mode = Arc::new(AtomicUsize::new(0));
     let fetches = Arc::new(AtomicUsize::new(0));
 
-    let mut builder = RegistryBuilder::new().expect("RegistryBuilder::new");
-    builder.register_builtins().expect("register_builtins");
+    let mut builder = RegistryBuilder::with_builtins().expect("RegistryBuilder::new");
     builder
         .register_source(OutcomeSource { mode: Arc::clone(&mode), fetches: Arc::clone(&fetches) })
         .expect("register_source");
@@ -450,7 +444,7 @@ fn missing_failed_and_unanswered_tile_requests_complete_cleanly() {
     let count_1 = fetches.load(Ordering::Acquire);
     assert!(count_1 > count_0);
 
-    // Mode 2: drop TileRequest unanswered (mln_tile_request_release) fails the tile load cleanly.
+    // Mode 2: drop TileRequest unanswered (mln_handle_dispose) fails the tile load cleanly.
     mode.store(2, Ordering::Release);
     host.clear_source_tiles("dyn-src");
     let (status_2, _msg_2) = host.try_render_still();

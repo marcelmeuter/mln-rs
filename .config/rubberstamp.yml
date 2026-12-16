@@ -5,10 +5,11 @@ context: >-
   mln-rs is a MapLibre map renderer written in Rust, targeting desktop, mobile,
   and the browser. `src/` is the `mln-rs` facade crate, `crates/` holds the
   published Rust libraries (`core/`, `backends/`, `plugin-sdk/`, and
-  `plugins/`), `ffi/` holds the C API (`c/`), C plugin adapter (`plugin-c/`),
-  runtime (`runtime/`), and browser font-shaper module (`web-shaper/`),
-  `examples/` holds the desktop and browser apps, `tools/` holds developer and
-  test tooling, and `.config/mise/` defines build and test tasks.
+  `plugins/`), `ffi/` holds the C API (`c/`), plugin ABI (`plugin-abi/`), C
+  plugin adapter (`plugin-c/`), runtime (`runtime/`), and browser font-shaper
+  module (`web-shaper/`), `examples/` holds the desktop and browser apps,
+  `tools/` holds developer and test tooling, and `.config/mise/` defines build
+  and test tasks.
 
 labels:
   context: >-
@@ -139,6 +140,7 @@ ci:
               - tools/render-test/allowed-opengl.json
               - tools/render-test/ignores/all.json
               - tools/render-test/ignores/metal.json
+              - tools/render-test/ignores/moltenvk.json
               - tools/render-test/testdata/**
               - tools/render-test/expectations/**
           then: apply
@@ -200,8 +202,8 @@ ci:
               - tools/render-test/allowed-opengl.json
               - tools/render-test/allowed-swiftshader.json
               - tools/render-test/ignores/all.json
+              - tools/render-test/ignores/no-anisotropy.json
               - tools/render-test/ignores/android-*.json
-              - tools/render-test/ignores/mali.json
               - tools/render-test/testdata/**
               - tools/render-test/expectations/**
           then: apply
@@ -366,6 +368,7 @@ ci:
               - tools/render-test/allowed-opengl.json
               - tools/render-test/allowed-ohos-*.json
               - tools/render-test/ignores/all.json
+              - tools/render-test/ignores/no-anisotropy.json
               - tools/render-test/ignores/ohos-*.json
               - tools/render-test/testdata/**
               - tools/render-test/expectations/**

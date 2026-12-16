@@ -54,6 +54,11 @@ static void create_rejects_malformed_options(void) {
   MLN_TEST_INVALID(
     mln_gpu_device_create(&options, &device, MLN_TEST_DIAGNOSTIC)
   );
+  options.fields = MLN_GPU_DEVICE_OPTION_POWER_PREFERENCE;
+  options.power_preference = (mln_gpu_power_preference)0;
+  MLN_TEST_INVALID(
+    mln_gpu_device_create(&options, &device, MLN_TEST_DIAGNOSTIC)
+  );
   MLN_TEST_INVALID(mln_gpu_device_create(NULL, NULL, MLN_TEST_DIAGNOSTIC));
   device = UINT64_C(1);
   MLN_TEST_INVALID(mln_gpu_device_create(NULL, &device, MLN_TEST_DIAGNOSTIC));
@@ -61,11 +66,10 @@ static void create_rejects_malformed_options(void) {
   MLN_TEST_INVALID(mln_gpu_device_get_capabilities(
     MLN_HANDLE_NULL, &capabilities, MLN_TEST_DIAGNOSTIC
   ));
-  mln_gpu_device_vulkan_context_result result = {.size = sizeof(result)};
-  MLN_TEST_INVALID(mln_gpu_device_get_vulkan_context(
-    MLN_HANDLE_NULL, &result, MLN_TEST_DIAGNOSTIC
+  mln_gpu_device_native_context context = {.size = sizeof(context)};
+  MLN_TEST_INVALID(mln_gpu_device_get_native_context(
+    MLN_HANDLE_NULL, &context, MLN_TEST_DIAGNOSTIC
   ));
-  mln_gpu_device_release(MLN_HANDLE_NULL);
 }
 
 static void wrap_rejects_malformed_descriptors(void) {
@@ -73,8 +77,8 @@ static void wrap_rejects_malformed_descriptors(void) {
   MLN_TEST_INVALID(mln_gpu_device_wrap(NULL, &device, MLN_TEST_DIAGNOSTIC));
   mln_gpu_device_descriptor descriptor = {
     .size = sizeof(mln_gpu_device_descriptor) - 1,
-    .kind = MLN_GPU_DEVICE_KIND_WEB_GPU,
-    .data.web_gpu = {.device = 1},
+    .kind = MLN_GPU_DEVICE_KIND_WEB_GL,
+    .data.web_gl = {.context = 1},
   };
   MLN_TEST_INVALID(
     mln_gpu_device_wrap(&descriptor, &device, MLN_TEST_DIAGNOSTIC)
@@ -88,15 +92,15 @@ static void wrap_rejects_malformed_descriptors(void) {
   MLN_TEST_INVALID(
     mln_gpu_device_wrap(&descriptor, &device, MLN_TEST_DIAGNOSTIC)
   );
-  descriptor.kind = MLN_GPU_DEVICE_KIND_WEB_GPU;
-  descriptor.data.web_gpu.device = 0;
+  descriptor.kind = MLN_GPU_DEVICE_KIND_WEB_GL;
+  descriptor.data.web_gl.context = 0;
   MLN_TEST_INVALID(
     mln_gpu_device_wrap(&descriptor, &device, MLN_TEST_DIAGNOSTIC)
   );
   // Validation reads the handle, which names no object outside a browser.
-  descriptor.data.web_gpu.device = 1;
+  descriptor.data.web_gl.context = 1;
   MLN_TEST_INVALID(mln_gpu_device_wrap(&descriptor, NULL, MLN_TEST_DIAGNOSTIC));
-  // No build wraps a GPUDevice yet.
+  // Only a browser build wraps a WebGL2 context.
   MLN_TEST_STATUS(
     MLN_STATUS_UNSUPPORTED,
     mln_gpu_device_wrap(&descriptor, &device, MLN_TEST_DIAGNOSTIC)
@@ -117,7 +121,7 @@ static mln_render_backend_flags backend_flag(mln_render_backend backend) {
 
 static void create_reports_each_backend_that_the_build_lacks(void) {
   const mln_render_backend_flags supported =
-    mln_supported_render_backend_mask();
+    mln_test_library_capabilities().render_backends;
   for (size_t index = 0; index < sizeof(all_backends) / sizeof(all_backends[0]);
        index += 1) {
     if ((supported & backend_flag(all_backends[index])) != 0) continue;
@@ -153,16 +157,17 @@ static mln_gpu_device_capabilities capabilities_of(mln_gpu_device device) {
 static void a_device_reports_its_backend_and_renders_offscreen(void) {
   const mln_gpu_device native = create_device(NULL);
   const mln_gpu_device_capabilities capabilities = capabilities_of(native);
-  mln_gpu_device_release(native);
+  mln_handle_dispose(native, NULL);
   TEST_ASSERT_NOT_EQUAL_UINT32(
-    0, mln_supported_render_backend_mask() & backend_flag(capabilities.backend)
+    0, mln_test_library_capabilities().render_backends &
+         backend_flag(capabilities.backend)
   );
   TEST_ASSERT_NOT_EQUAL_UINT32(
     0, capabilities.target_kinds & MLN_RENDER_TARGET_KIND_FLAG_OFFSCREEN
   );
 
   const mln_render_backend_flags supported =
-    mln_supported_render_backend_mask();
+    mln_test_library_capabilities().render_backends;
   for (size_t index = 0; index < sizeof(all_backends) / sizeof(all_backends[0]);
        index += 1) {
     if ((supported & backend_flag(all_backends[index])) == 0) continue;
@@ -184,7 +189,60 @@ static void a_device_reports_its_backend_and_renders_offscreen(void) {
     TEST_ASSERT_NOT_EQUAL_UINT32(
       0, named.target_kinds & MLN_RENDER_TARGET_KIND_FLAG_OFFSCREEN
     );
-    mln_gpu_device_release(device);
+    // Of these backends, only a Vulkan device reports its native objects.
+    mln_gpu_device_native_context context = {.size = sizeof(context)};
+    const mln_status got =
+      mln_gpu_device_get_native_context(device, &context, MLN_TEST_DIAGNOSTIC);
+    if (all_backends[index] == MLN_RENDER_BACKEND_VULKAN) {
+      MLN_TEST_OK(got);
+      TEST_ASSERT_EQUAL_UINT32(MLN_GPU_DEVICE_KIND_VULKAN, context.kind);
+    } else {
+      TEST_ASSERT_EQUAL_INT(MLN_STATUS_UNSUPPORTED, got);
+    }
+    mln_handle_dispose(device, NULL);
+  }
+}
+
+// A power preference picks among the GPUs that a backend can render on, so
+// it never keeps a backend from making a device. An OpenGL device ignores it.
+static void each_power_preference_makes_a_device_on_each_backend(void) {
+  static const mln_gpu_power_preference preferences[] = {
+    MLN_GPU_POWER_PREFERENCE_LOW_POWER,
+    MLN_GPU_POWER_PREFERENCE_HIGH_PERFORMANCE,
+  };
+  const mln_render_backend_flags supported =
+    mln_test_library_capabilities().render_backends;
+  for (size_t index = 0; index < sizeof(all_backends) / sizeof(all_backends[0]);
+       index += 1) {
+    if ((supported & backend_flag(all_backends[index])) == 0) continue;
+    mln_gpu_device_options options = {.size = sizeof(options)};
+    options.fields = MLN_GPU_DEVICE_OPTION_BACKEND;
+    options.backend = all_backends[index];
+    mln_gpu_device device = MLN_HANDLE_NULL;
+    const mln_status created =
+      mln_gpu_device_create(&options, &device, MLN_TEST_DIAGNOSTIC);
+    // A backend of the build may have no GPU on this host.
+    if (
+      created == MLN_STATUS_NATIVE_ERROR || created == MLN_STATUS_UNSUPPORTED
+    ) {
+      continue;
+    }
+    MLN_TEST_OK(created);
+    mln_handle_dispose(device, NULL);
+    options.fields |= MLN_GPU_DEVICE_OPTION_POWER_PREFERENCE;
+    for (size_t preference = 0;
+         preference < sizeof(preferences) / sizeof(preferences[0]);
+         preference += 1) {
+      options.power_preference = preferences[preference];
+      device = MLN_HANDLE_NULL;
+      MLN_TEST_OK(
+        mln_gpu_device_create(&options, &device, MLN_TEST_DIAGNOSTIC)
+      );
+      TEST_ASSERT_EQUAL_UINT32(
+        all_backends[index], capabilities_of(device).backend
+      );
+      mln_handle_dispose(device, NULL);
+    }
   }
 }
 
@@ -246,11 +304,12 @@ static mln_gpu_device create_vulkan_device(const uint8_t* uuid) {
 }
 
 static mln_vulkan_context_descriptor device_context(mln_gpu_device device) {
-  mln_gpu_device_vulkan_context_result result = {.size = sizeof(result)};
+  mln_gpu_device_native_context context = {.size = sizeof(context)};
   MLN_TEST_OK(
-    mln_gpu_device_get_vulkan_context(device, &result, MLN_TEST_DIAGNOSTIC)
+    mln_gpu_device_get_native_context(device, &context, MLN_TEST_DIAGNOSTIC)
   );
-  return result.context;
+  TEST_ASSERT_EQUAL_UINT32(MLN_GPU_DEVICE_KIND_VULKAN, context.kind);
+  return context.data.vulkan;
 }
 
 static PFN_vkVoidFunction instance_function(
@@ -308,7 +367,7 @@ static void render_one_frame(
   const mln_render_frame_batch batch =
     mln_test_render_wait_for_results(fixture);
   const mln_render_frame_result result = mln_test_render_batch_result(batch, 0);
-  mln_render_frame_batch_release(batch);
+  mln_handle_dispose(batch, NULL);
   TEST_ASSERT_EQUAL_UINT64(token, result.token);
   TEST_ASSERT_EQUAL_UINT32(MLN_RENDER_RESULT_RENDERED, result.disposition);
 }
@@ -316,7 +375,7 @@ static void render_one_frame(
 static void detach(const mln_test_render_fixture* fixture) {
   MLN_TEST_RENDER_AWAIT(
     MLN_STATUS_OK, fixture,
-    mln_render_session_detach(fixture->session, &completion.descriptor, NULL)
+    mln_map_detach_target(fixture->map, &completion.descriptor, NULL)
   );
 }
 
@@ -356,7 +415,7 @@ static void a_session_renders_with_the_device_context(void) {
 
   mln_test_render_fixture_destroy(&fixture);
   mln_test_graphics_destroy(graphics);
-  mln_gpu_device_release(device);
+  mln_handle_dispose(device, NULL);
   mln_test_destroy_map(map);
   mln_test_destroy_runtime(runtime);
 }
@@ -407,7 +466,7 @@ static void create_picks_the_gpu_that_adapter_uuid_names(void) {
   const mln_gpu_device first = create_vulkan_device(NULL);
   const mln_vulkan_context_descriptor context = device_context(first);
   const gpu_list list = list_gpus(&context);
-  mln_gpu_device_release(first);
+  mln_handle_dispose(first, NULL);
   for (uint32_t index = 0; index < list.count; index += 1) {
     if (!list.graphics[index]) continue;
     const mln_gpu_device named = create_vulkan_device(list.uuids[index]);
@@ -415,7 +474,7 @@ static void create_picks_the_gpu_that_adapter_uuid_names(void) {
     uint8_t picked[VK_UUID_SIZE];
     physical_device_uuid(&named_context, named_context.physical_device, picked);
     TEST_ASSERT_EQUAL_HEX8_ARRAY(list.uuids[index], picked, VK_UUID_SIZE);
-    mln_gpu_device_release(named);
+    mln_handle_dispose(named, NULL);
   }
 
   // Byte `index` differs from that byte of GPU `index`'s UUID, so it matches
@@ -454,13 +513,13 @@ static void a_released_device_lasts_until_its_session_detaches(void) {
   );
   render_one_frame(&fixture, 1);
 
-  mln_gpu_device_release(device);
+  mln_handle_dispose(device, NULL);
   render_one_frame(&fixture, 2);
   // The host's own objects on the device go before the session does.
   MLN_TEST_RENDER_AWAIT(
     MLN_STATUS_OK, &fixture,
-    mln_render_session_release_target(
-      fixture.session, &completion.descriptor, NULL
+    mln_map_release_target(
+      fixture.map, &completion.descriptor, NULL
     )
   );
   mln_test_render_fixture_destroy_textures(&fixture);
@@ -478,6 +537,7 @@ MLN_TEST_GROUP {
   RUN_TEST(create_reports_each_backend_that_the_build_lacks);
   RUN_TEST(wrap_rejects_malformed_descriptors);
   RUN_TEST(a_device_reports_its_backend_and_renders_offscreen);
+  RUN_TEST(each_power_preference_makes_a_device_on_each_backend);
   RUN_TEST(create_reports_a_missing_adapter);
 #if !defined(MLN_FFI_TEST_OPENGL_EGL)
   RUN_TEST(create_reports_an_unusable_client_api);

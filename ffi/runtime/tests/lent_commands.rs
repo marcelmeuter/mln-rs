@@ -9,14 +9,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use mln_engine::map::MapMode;
-use mln_runtime::{AttachOptions, BackendType, Map, MapOptions, RenderSession, RenderTarget, Runtime};
+use mln_runtime::{AttachOptions, BackendType, Map, MapOptions, RenderTarget, Runtime};
 use mln_style::bitmap::PremultipliedImage;
 use mln_style::size::Size;
 use parking_lot::Mutex;
 
 use crate::support::lends::{self, LendingHost, PrerenderParameters, RenderParameters, runtime};
-use crate::support::still::pixel;
-use crate::support::{device_of, result_of, wait};
+use crate::support::{device_of, map_with, pixel, wait};
 
 const SIDE: u32 = 64;
 
@@ -65,52 +64,43 @@ impl Calls {
         // Every prerender of a frame comes before its renders.
         assert_eq!(self.prerenders.load(Ordering::Relaxed), self.renders.load(Ordering::Relaxed) + 1);
         let frame = parameters.frame;
-        *self.frame.lock() = Some((frame.width, frame.height, frame.projection.far_depth, parameters.layer_depth));
+        *self.frame.lock() = Some((frame.width, frame.height, frame.transform.far_depth, parameters.layer_depth));
         self.renders.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 /// A static map of the style on `runtime`, with `host`'s layer below the
-/// layer named `before`, or above every layer, and an offscreen session that
-/// draws it on `backend`. `None` where the machine has no device of
-/// `backend`.
-fn session(
-    runtime: &Runtime,
-    backend: BackendType,
-    host: Arc<dyn LendingHost>,
-    before: Option<&str>,
-) -> Option<(Map, RenderSession)> {
+/// layer named `before`, or above every layer, and an attached offscreen target
+/// on `backend`. `None` where the machine has no device of `backend`.
+fn session(runtime: &Runtime, backend: BackendType, host: Arc<dyn LendingHost>, before: Option<&str>) -> Option<Map> {
     let device = device_of(backend)?;
     let size = Size::new(SIDE, SIDE);
     let options = MapOptions {
-        map: mln_engine::map::MapOptions { map_mode: MapMode::Static, size, pixel_ratio: 1.0, ..Default::default() },
+        map: mln_engine::map::MapOptions { map_mode: MapMode::Static, size, scale_factor: 1.0, ..Default::default() },
         ..Default::default()
     };
-    let (map, created) = runtime.create_map(options).unwrap();
-    result_of(created).unwrap();
-    wait(map.set_style_json(STYLE));
-    wait(map.add_style_layer(lends::layer("quad", host), before.map(str::to_owned)));
+    let map = map_with(runtime, options);
+    wait(|r| map.set_style_json(STYLE, r));
+    wait(|r| map.add_style_layer(lends::layer("quad", host), before.map(str::to_owned), r));
     let target = RenderTarget::Offscreen { size, device: Some(device) };
-    let (session, attached) = map.attach(target, AttachOptions::default()).unwrap();
-    result_of(attached).unwrap();
-    Some((map, session))
+    wait(|r| map.attach_target(target, AttachOptions::default(), r));
+    Some(map)
 }
 
-/// Draws a still image of `map` with `session`, and reads its pixels.
-fn still(map: &Map, session: &RenderSession) -> PremultipliedImage {
-    wait(map.request_still_image());
-    wait(session.read_texture())
+/// Draws a still image of `map`, and reads its pixels.
+fn still(map: &Map) -> PremultipliedImage {
+    wait(|r| map.request_still_image(r));
+    wait(|r| map.read_texture(r))
 }
 
 /// Renders the style with `host`'s layer below the layer named `before`, or
-/// above every layer, on `backend`, and releases the session, which drops
+/// above every layer, on `backend`, and releases the map, which drops
 /// its renderer. `None` where the machine has no device of `backend`.
 fn render(backend: BackendType, host: Arc<dyn LendingHost>, before: Option<&str>) -> Option<PremultipliedImage> {
     let runtime = runtime();
-    let (map, session) = session(&runtime, backend, host, before)?;
-    let image = still(&map, &session);
-    wait(session.release());
-    wait(map.release());
+    let map = session(&runtime, backend, host, before)?;
+    let image = still(&map);
+    wait(|r| map.release(r));
     Some(image)
 }
 
@@ -376,7 +366,7 @@ mod gl {
 
     use glow::HasContext as _;
     use khronos_egl as egl;
-    use mln_runtime::{Map, RenderSession};
+    use mln_runtime::Map;
 
     use super::{
         Arc, BackendType, Calls, LendingHost, Mutex, Ordering, PrerenderParameters, RenderParameters, check, lends,
@@ -473,29 +463,29 @@ void main() { color = vec4(0.0, 1.0, 0.0, 1.0); }
 
     #[test]
     fn a_host_deinitializes_on_its_context_however_its_layer_goes() {
-        type LetGo<'a> = &'a dyn Fn(&Map, &RenderSession);
+        type LetGo<'a> = &'a dyn Fn(&Map);
         let ends: [(&str, LetGo<'_>); 4] = [
-            ("a removed layer", &|map, session| {
-                wait(map.remove_style_layer("quad"));
-                still(map, session);
+            ("a removed layer", &|map| {
+                wait(|r| map.remove_style_layer("quad", r));
+                still(map);
             }),
-            ("a replaced host", &|map, session| {
-                wait(map.remove_style_layer("quad"));
-                wait(map.add_style_layer(lends::layer("quad", Arc::new(Host::default())), None));
-                still(map, session);
+            ("a replaced host", &|map| {
+                wait(|r| map.remove_style_layer("quad", r));
+                wait(|r| map.add_style_layer(lends::layer("quad", Arc::new(Host::default())), None, r));
+                still(map);
             }),
-            ("cleared data", &|_, session| wait(session.clear_data())),
-            ("a released session", &|_, session| wait(session.release())),
+            ("cleared data", &|map| wait(|r| map.clear_data(r))),
+            ("a released map", &|map| wait(|r| map.release(r))),
         ];
         let runtime = runtime();
         for (end, let_go) in ends {
             let host = Arc::new(Host::default());
-            let Some((map, session)) = session(&runtime, BackendType::OpenGL, Arc::<Host>::clone(&host), None) else {
+            let Some(map) = session(&runtime, BackendType::OpenGL, Arc::<Host>::clone(&host), None) else {
                 return;
             };
-            still(&map, &session);
+            still(&map);
             assert_eq!(host.calls.renders.load(Ordering::Relaxed), 1, "{end}");
-            let_go(&map, &session);
+            let_go(&map);
             assert_eq!(host.calls.deinitializations.load(Ordering::Relaxed), 1, "{end}");
             assert_eq!(*host.deinitialized_on_its_context.lock(), Some(true), "{end}: the context was current");
         }
@@ -799,11 +789,11 @@ mod ending {
         for &backend in BACKENDS {
             let runtime = runtime();
             let host = Arc::new(Host::default());
-            let Some((map, session)) = session(&runtime, backend, Arc::<Host>::clone(&host), None) else {
+            let Some(map) = session(&runtime, backend, Arc::<Host>::clone(&host), None) else {
                 continue;
             };
-            still(&map, &session);
-            wait(session.clear_data());
+            still(&map);
+            wait(|r| map.clear_data(r));
             assert_eq!(host.deinitializations.load(Ordering::Relaxed), 1, "{backend:?}");
             assert_eq!(host.losses.load(Ordering::Relaxed), 0, "{backend:?}");
         }

@@ -22,10 +22,10 @@
 use mln_plugin::{
     AttributeDesc, AttributeFormat, Color, ColorMode, CrsPoint, CullFaceMode, DepthMode, DrawMode, DrawOptions,
     DrawRange, Draws, Error, EvaluateCx, EvaluatedLayer, Evaluation, ExprArg, ExprEvalCx, ExprOverloadDesc, ExprParams,
-    ExprType, ExprValue, ExpressionPlugin, GlslEsSource, GlslSource, Host, LatLng, LayerDesc, LayerInput,
-    LayerInstance, LayerPlugin, Mesh, MeshDesc, MslSource, PrepareCx, Program, ProgramDesc, ProjectionDesc,
-    ProjectionMode, ProjectionPlugin, RenderPasses, Result, TileBuildCx, TileCx, TileGeometryBuilder, TileMatrixSet,
-    VertexAttribute, VertexBinding, WgslSource,
+    ExprType, ExprValue, ExpressionPlugin, GlslEsSource, GlslSource, Host, IndexStreamId, LatLng, LayerDesc,
+    LayerInput, LayerInstance, LayerPlugin, Mesh, MeshDesc, MslSource, PrepareCx, Program, ProgramDesc, ProjectionDesc,
+    ProjectionPlugin, ProjectionUniforms, RenderPasses, Result, TileBuildCx, TileCx, TileGeometryBuilder,
+    TileMatrixSet, VertexAttribute, VertexBinding, VertexStreamId, WgslSource,
 };
 use mln_plugin_c::PluginRegistrar;
 
@@ -136,7 +136,7 @@ impl LayerPlugin for DynamicLayerPlugin {
             name: "test.dynamic-layer.program",
             buffers: &[],
             paint_params: None,
-            projection: ProjectionMode::None,
+            projection: ProjectionUniforms::None,
             attributes: &attributes,
             instance_attributes: &[],
             textures: &[],
@@ -204,14 +204,14 @@ impl LayerInstance for DynamicLayerInstance {
         let Some(geom) = tile.geometry() else {
             return Ok(None);
         };
-        let vertex_count = geom.vertex_count(0);
+        let vertex_count = geom.vertex_count(VertexStreamId::new(0));
         if vertex_count == 0 {
             return Ok(None);
         }
-        let Some(vb) = tile.geometry_vertices(0) else {
+        let Some(vb) = tile.geometry_vertices(VertexStreamId::new(0)) else {
             return Ok(None);
         };
-        let Some(ib) = tile.geometry_indexes(0) else {
+        let Some(ib) = tile.geometry_indexes(IndexStreamId::new(0)) else {
             return Ok(None);
         };
         let ranges = geom.draw_ranges();

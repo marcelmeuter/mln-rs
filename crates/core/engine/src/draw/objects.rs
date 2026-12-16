@@ -21,15 +21,16 @@ use mln_gfx::depth_mode::DepthMode;
 use mln_gfx::draw_mode::DrawMode;
 use mln_gfx::gfx_types::{AttributeDataType, DrawModeType, PrimitiveType};
 use mln_gfx::gpu::{
-    BindGroupEntry, BindingsDesc, BindingsId, BufferId, BufferSlice, DepthState, Draw, DynamicState, FixedState,
-    GeometryDesc, GeometryId, Gpu, GpuError, PipelineId, PipelineKey, SamplerId, Scissor, ShaderId, ShaderKey,
+    BindGroupEntry, BindingsDesc, BindingsId, BufferId, BufferSlice, CompileJob, DepthState, Draw, DynamicState,
+    FixedState, GeometryDesc, GeometryId, Gpu, GpuError, PipelineId, PipelineKey, SamplerId, ShaderId, ShaderKey,
     StencilState, TargetFormats, TextureId, VertexAttribute as GpuVertexAttribute, VertexBufferBinding,
     VertexBufferLayout, VertexStep,
 };
 use mln_gfx::shaders::bindings::{BUFFER_IDS, BlockBinding, MAX_TEXTURES, PerTexture, TextureSlot, VerticesBinding};
-use mln_gfx::shaders::program::Program;
+use mln_gfx::shaders::program::{Define, Program};
 use mln_gfx::stencil_mode::StencilMode;
 use mln_gfx::texture2d::SamplerState;
+use mln_gfx::types::CullFaceSideType;
 use mln_style::hash::HashMap;
 use smallvec::SmallVec;
 
@@ -426,6 +427,14 @@ pub(crate) struct DrawObjects {
     geometry: Option<(BufferId, SmallVec<[SegmentGeometry; 1]>)>,
 }
 
+/// The pass state a draw's pipeline depends on besides its mesh's own.
+#[derive(Clone, Copy)]
+pub(crate) struct PipelinePass {
+    pub(crate) depth: DepthState,
+    pub(crate) stencil: StencilState,
+    pub(crate) targets: TargetFormats,
+}
+
 impl DrawObjects {
     /// The objects of `geometry`, drawn with `shader` in `color_mode` and
     /// `cull_face_mode`, binding `textures`.
@@ -582,6 +591,78 @@ impl DrawObjects {
         drawn.is_ok()
     }
 
+    /// The shader the objects draw with, made through `gpu` on first use.
+    fn shader_id(&mut self, gpu: &mut dyn Gpu, context: &mut Context) -> Result<ShaderId, GpuError> {
+        match self.shader_id {
+            Some(id) => Ok(id),
+            None => Ok(*self.shader_id.insert(context.shader(gpu, &self.shader)?)),
+        }
+    }
+
+    /// The pipeline the objects drew with in `variant`, or the key of the
+    /// one they draw with there, of the shader `shader_id`. Makes the vertex
+    /// slots of their bindings on first use; new buffers in the layouts of
+    /// the old ones keep the pipelines.
+    fn pipeline_key(&mut self, shader_id: ShaderId, variant: PipelineVariant) -> Result<PipelineId, PipelineKey> {
+        if self.vertex_slots.is_none() {
+            let slots = vertex_slots(self.shader.program(), &self.attribute_bindings, &self.instance_bindings);
+            let layouts = slots.iter().map(|slot| &slot.layout);
+            if !layouts.clone().eq(self.pipeline_layouts.iter()) {
+                self.pipeline_layouts = layouts.cloned().collect();
+                self.pipelines.clear();
+            }
+            self.vertex_slots = Some(slots);
+        }
+        if let Some(&(_, id)) = self.pipelines.iter().find(|(cached, _)| *cached == variant) {
+            return Ok(id);
+        }
+        Err(PipelineKey {
+            shader: shader_id,
+            vertex_buffers: self.pipeline_layouts.clone(),
+            state: fixed_state(variant, &self.color_mode, self.cull_face_mode),
+            targets: variant.targets,
+        })
+    }
+
+    /// Only triangles have faces. Some backends can cull just one side,
+    /// so discard fully culled triangles before making a pipeline.
+    fn draws_nothing(&self, ranges: Option<&Range<usize>>) -> bool {
+        (self.cull_face_mode.enabled
+            && self.cull_face_mode.side == CullFaceSideType::FrontAndBack
+            && self.mode.primitive_type() == PrimitiveType::Triangle)
+            || selected(&self.ranges, ranges).iter().all(|range| range.index_count == 0)
+    }
+
+    /// Starts compiling, through `gpu`, the pipeline the objects would draw
+    /// with in `pass` for `ranges`, unless they have it
+    /// ([`Context::prepare_pipeline`]), as a draw of them makes it; a draw of
+    /// them takes what the compile made. Makes their shader.
+    pub(crate) fn prepare_pipeline(
+        &mut self,
+        gpu: &mut dyn Gpu,
+        context: &mut Context,
+        pass: PipelinePass,
+        ranges: Option<&Range<usize>>,
+        spawn: &mut dyn FnMut(CompileJob),
+    ) -> Result<(), GpuError> {
+        if self.draws_nothing(ranges) {
+            return Ok(());
+        }
+        let shader_id = self.shader_id(gpu, context)?;
+        let variant = PipelineVariant {
+            primitive: self.mode.kind,
+            depth: pass.depth,
+            stencil: pass.stencil,
+            targets: pass.targets,
+        };
+        if let Err(key) = self.pipeline_key(shader_id, variant)
+            && let Some(id) = context.prepare_pipeline(gpu, key, spawn)
+        {
+            self.pipelines.push((variant, id));
+        }
+        Ok(())
+    }
+
     fn draw_in(
         &mut self,
         gpu: &mut dyn Gpu,
@@ -591,8 +672,8 @@ impl DrawObjects {
         stencil_mode: StencilMode,
         at: DrawAt,
     ) -> Result<(), GpuError> {
-        let DrawAt { global_index, ranges } = at;
-        let Some(DrawTarget { size, targets, scissor }) = parameters.draw_target() else {
+        let DrawAt { global_index, ranges: at_ranges } = at;
+        let Some(DrawTarget { targets, scissor }) = parameters.draw_target() else {
             return Ok(());
         };
         let context = &mut *parameters.context;
@@ -607,63 +688,48 @@ impl DrawObjects {
             return Err(GpuError::Invalid("its indexes aren't uploaded".to_owned()));
         };
 
-        let shader_id = match self.shader_id {
-            Some(id) => id,
-            None => *self.shader_id.insert(context.shader(gpu, &self.shader)?),
+        if self.draws_nothing(at_ranges.as_ref()) {
+            return Ok(());
+        }
+        let shader_id = self.shader_id(gpu, context)?;
+        let mode = self.mode;
+        let variant = PipelineVariant {
+            primitive: mode.kind,
+            depth: DepthState::from(&depth_mode),
+            stencil: StencilState::from(&stencil_mode),
+            targets,
         };
-        let bindings = frame.bindings(gpu, context, self, shader_id)?;
-        let slots = if let Some(slots) = &self.vertex_slots {
-            slots
-        } else {
-            let slots = vertex_slots(self.shader.program(), &self.attribute_bindings, &self.instance_bindings);
-            // New buffers in the layouts of the old ones keep the
-            // pipelines.
-            let layouts = slots.iter().map(|slot| &slot.layout);
-            if !layouts.clone().eq(self.pipeline_layouts.iter()) {
-                self.pipeline_layouts = layouts.cloned().collect();
-                self.pipelines.clear();
+        let pipeline = match self.pipeline_key(shader_id, variant) {
+            Ok(id) => id,
+            Err(key) => {
+                let id = context.pipeline(gpu, &key)?;
+                self.pipelines.push((variant, id));
+                id
             }
-            self.vertex_slots.insert(slots)
+        };
+        let ranges = selected(&self.ranges, at_ranges.as_ref());
+        // After the pipeline, as bindings can cost less after one
+        // (`Gpu::create_bindings`).
+        let bindings = frame.bindings(gpu, context, self, shader_id)?;
+        let Some(slots) = &self.vertex_slots else {
+            return Err(GpuError::Invalid("its vertex slots aren't made".to_owned()));
         };
         let geometries = match &mut self.geometry {
             Some((indices, geometries)) if *indices == index_buffer => geometries,
             geometry => &mut geometry.insert((index_buffer, SmallVec::new())).1,
         };
-        let full = Scissor { x: 0, y: 0, width: size.width, height: size.height };
         let dynamic = DynamicState {
             depth_range: depth_mode.range,
-            scissor: scissor.unwrap_or(full),
+            scissor,
             stencil_reference: stencil_mode.ref_ as u32,
             blend_constant: self.color_mode.blend_color,
             line_width: 1.0,
         };
-        let depth = DepthState::from(&depth_mode);
-        let stencil = StencilState::from(&stencil_mode);
-        let mut draws = 0;
-        let mode = self.mode;
-        // A selection past the ranges draws none of them.
-        let ranges = match ranges {
-            Some(ranges) => self.ranges.get(ranges).unwrap_or_default(),
-            None => &self.ranges[..],
-        };
+        let mut draws = 0u32;
         for range in ranges {
             if range.index_count == 0 {
                 continue;
             }
-            let variant = PipelineVariant { primitive: mode.kind, depth, stencil, targets };
-            let pipeline = if let Some(&(_, id)) = self.pipelines.iter().find(|(cached, _)| *cached == variant) {
-                id
-            } else {
-                let key = PipelineKey {
-                    shader: shader_id,
-                    vertex_buffers: self.pipeline_layouts.clone(),
-                    state: fixed_state(variant, &self.color_mode, self.cull_face_mode),
-                    targets,
-                };
-                let id = context.pipeline(gpu, &key)?;
-                self.pipelines.push((variant, id));
-                id
-            };
             let line_width = if mode.primitive_type() == PrimitiveType::Line { mode.size } else { 1.0 };
             let (start, base_vertex) = segment_start(range.base_vertex)?;
             let geometry = if let Some((_, geometry)) = geometries.iter().find(|(at, _)| *at == start) {
@@ -693,9 +759,7 @@ impl DrawObjects {
             })?;
             draws += 1;
         }
-        let stats = context.rendering_stats();
-        stats.num_draw_calls += draws;
-        stats.total_draw_calls += draws;
+        context.rendering_stats().count_draws(draws);
         Ok(())
     }
 
@@ -739,6 +803,7 @@ impl DrawObjects {
 
     /// The buffer the draws bind as the storage buffer `id`, of the
     /// vertices read there as of the last upload.
+    #[cfg(test)]
     pub(crate) fn storage_buffer(&self, id: VerticesBinding) -> Option<BufferId> {
         self.storage_vertices.iter().find(|(at, ..)| *at == id).and_then(|&(_, _, buffer)| buffer)
     }
@@ -788,6 +853,13 @@ impl DrawObjects {
         }
     }
 
+    pub(crate) fn reads_destination_alpha(&self) -> bool {
+        use mln_gfx::types::ColorBlendFactorType::{DstAlpha, OneMinusDstAlpha, SrcAlphaSaturate};
+        let blend = self.color_mode.blend_function;
+        matches!(blend.src_factor(), DstAlpha | OneMinusDstAlpha | SrcAlphaSaturate)
+            || matches!(blend.dst_factor(), DstAlpha | OneMinusDstAlpha)
+    }
+
     /// Blends as `color_mode` says from the next draw on.
     pub(crate) fn set_color_mode(&mut self, color_mode: ColorMode) {
         if self.color_mode != color_mode {
@@ -800,28 +872,14 @@ impl DrawObjects {
     /// Toggles `define` on the mesh's shader key, keeping the same program and
     /// attributes. Invalidates cached pipelines, geometry, and bindings only
     /// when the define's presence changes.
-    pub(crate) fn set_shader_define(&mut self, define: &str, enabled: bool) {
-        let has = self.shader.defines().iter().any(|existing| existing == define);
-        if has == enabled {
+    pub(crate) fn set_shader_define(&mut self, define: Define, enabled: bool) {
+        if !self.shader.set_define(define, enabled) {
             return;
         }
-        self.shader = if enabled {
-            self.shader.with_define(define)
-        } else {
-            ShaderKey::new(
-                self.shader.program(),
-                self.shader.defines().iter().filter(|existing| existing.as_str() != define).cloned(),
-            )
-        };
         self.shader_id = None;
         self.pipelines.clear();
         self.geometry = None;
         self.storage_epoch += 1;
-    }
-
-    /// How the objects blend.
-    pub(crate) fn color_mode(&self) -> ColorMode {
-        self.color_mode
     }
 }
 
@@ -985,6 +1043,7 @@ impl Mesh {
     }
 
     /// See `DrawObjects::storage_buffer`.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn storage_buffer(&self, context: &Context, id: VerticesBinding) -> Option<BufferId> {
         context.mesh(self)?.storage_buffer(id)
@@ -1038,7 +1097,7 @@ impl Mesh {
     }
 
     /// See `DrawObjects::set_shader_define`.
-    pub fn set_shader_define(&self, res: &mut Resources<'_>, define: &str, enabled: bool) {
+    pub fn set_shader_define(&self, res: &mut Resources<'_>, define: Define, enabled: bool) {
         if let Some(objects) = res.context.mesh_mut(self) {
             objects.set_shader_define(define, enabled);
         }
@@ -1048,6 +1107,15 @@ impl Mesh {
 /// The slots of the textures `program` samples.
 fn sampled_slots(program: &Program) -> impl Iterator<Item = TextureSlot> + use<> {
     TextureSlot::all().zip(program.textures).filter(|(_, texture)| !texture.is_unused()).map(|(slot, _)| slot)
+}
+
+/// The ranges of `ranges` that `selection` selects, all of them for none: a
+/// selection past the ranges selects none of them.
+fn selected<'a>(ranges: &'a [DrawRange], selection: Option<&Range<usize>>) -> &'a [DrawRange] {
+    match selection {
+        Some(selection) => ranges.get(selection.clone()).unwrap_or_default(),
+        None => ranges,
+    }
 }
 
 fn fixed_state(variant: PipelineVariant, color_mode: &ColorMode, cull: CullFaceMode) -> FixedState {

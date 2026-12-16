@@ -1,6 +1,8 @@
 pub(crate) mod feature_index;
+mod geometry;
 
 pub use feature_index::{FeatureIndex, IndexedSubfeature, translate_query_geometry};
+pub use geometry::RenderedQueryGeometry;
 use mln_style::filter::Filter;
 
 /// Options for query rendered features.

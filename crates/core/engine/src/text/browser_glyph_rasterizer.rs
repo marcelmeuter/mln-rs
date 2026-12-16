@@ -60,6 +60,8 @@ struct Canvas {
     context: OffscreenCanvasRenderingContext2d,
     /// The context's `font`, as last set.
     font: String,
+    /// The context's `lang`, as last set.
+    lang: String,
 }
 
 impl BrowserGlyphRasterizer {
@@ -86,11 +88,16 @@ impl BrowserGlyphRasterizer {
 }
 
 impl LocalGlyphRasterizer for BrowserGlyphRasterizer {
-    fn rasterize_glyph(&self, font_stack: &FontStack, glyph_id: GlyphID) -> Option<Glyph> {
-        self.rasterize_glyphs(font_stack, &[glyph_id]).into_iter().next().flatten()
+    fn rasterize_glyph(&self, font_stack: &FontStack, glyph_id: GlyphID, language: Option<&str>) -> Option<Glyph> {
+        self.rasterize_glyphs(font_stack, &[glyph_id], language).into_iter().next().flatten()
     }
 
-    fn rasterize_glyphs(&self, font_stack: &FontStack, glyph_ids: &[GlyphID]) -> Vec<Option<Glyph>> {
+    fn rasterize_glyphs(
+        &self,
+        font_stack: &FontStack,
+        glyph_ids: &[GlyphID],
+        language: Option<&str>,
+    ) -> Vec<Option<Glyph>> {
         if glyph_ids.is_empty() {
             return Vec::new();
         }
@@ -108,7 +115,7 @@ impl LocalGlyphRasterizer for BrowserGlyphRasterizer {
             let CanvasState::Made(canvas) = state else {
                 return vec![None; glyph_ids.len()];
             };
-            canvas.draw_batch(&font, glyph_ids)
+            canvas.draw_batch(&font, language, glyph_ids)
         })
     }
 }
@@ -125,15 +132,32 @@ impl Canvas {
         context.set_text_baseline("alphabetic");
         context.set_text_align("left");
         context.set_fill_style_str("black");
-        Ok(Canvas { _canvas: canvas, context, font: String::new() })
+        Ok(Canvas { _canvas: canvas, context, font: String::new(), lang: "inherit".to_owned() })
     }
 
-    /// Draws `glyph_ids` in `font` in tiled batches of up to [`BATCH_CAPACITY`]
-    /// cells, issuing one `getImageData` readback per batch.
-    fn draw_batch(&mut self, font: &str, glyph_ids: &[GlyphID]) -> Vec<Option<Glyph>> {
+    /// Draws `glyph_ids` in `font` and `language` in tiled batches of up to
+    /// [`BATCH_CAPACITY`] cells, issuing one `getImageData` readback per batch.
+    fn draw_batch(&mut self, font: &str, language: Option<&str>, glyph_ids: &[GlyphID]) -> Vec<Option<Glyph>> {
         if self.font != font {
             self.context.set_font(font);
-            self.font = font.to_owned();
+            font.clone_into(&mut self.font);
+        }
+        let lang = language.filter(|lang| !lang.is_empty()).unwrap_or("inherit");
+        if self.lang != lang {
+            // Use `Reflect::set` rather than a generated setter so browsers
+            // without `CanvasTextDrawingStyles.lang` (such as WebKit 26.5)
+            // degrade gracefully without panicking.
+            match Reflect::set(&self.context, &JsValue::from_str("lang"), &JsValue::from_str(lang)) {
+                Ok(_) => lang.clone_into(&mut self.lang),
+                Err(error) => {
+                    tracing::warn!(
+                        target: log_target::GLYPH,
+                        lang,
+                        error = ?error,
+                        "Unable to set canvas language for local glyphs",
+                    );
+                }
+            }
         }
         let mut results: Vec<Option<Glyph>> = (0..glyph_ids.len()).map(|_| None).collect();
         let mut base = 0;

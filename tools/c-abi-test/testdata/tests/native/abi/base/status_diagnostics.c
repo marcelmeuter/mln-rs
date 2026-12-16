@@ -11,8 +11,8 @@ static void a_failed_call_writes_its_diagnostic_and_a_successful_call_clears_it(
   MLN_TEST_INVALID(mln_map_get_snapshot(MLN_HANDLE_NULL, &view, &diagnostic));
   TEST_ASSERT_GREATER_THAN_size_t(0, strlen(diagnostic.message));
 
-  uint32_t network_status = 0;
-  MLN_TEST_OK(mln_network_get_status(&network_status, &diagnostic));
+  mln_network_state network = {.size = sizeof(network)};
+  MLN_TEST_OK(mln_network_get_state(&network, &diagnostic));
   TEST_ASSERT_EQUAL_size_t(0, strlen(diagnostic.message));
 }
 
@@ -34,8 +34,9 @@ static void a_malformed_style_fails_with_the_parser_text(void) {
   mln_test_drain_all(runtime);
 
   mln_test_completion completion = mln_test_completion_default(0);
-  MLN_TEST_OK(mln_map_set_style_json(
-    map, MLN_BUFFER_LITERAL("{"), &completion.descriptor, NULL
+  MLN_TEST_OK(mln_map_set_style(
+    map, MLN_TEST_JSON_TEXT(MLN_BUFFER_LITERAL("{")), &completion.descriptor,
+    NULL
   ));
   MLN_TEST_STATUS(
     MLN_STATUS_INVALID_ARGUMENT, mln_test_completion_finish(&completion)
@@ -79,8 +80,8 @@ static void android_initialization_requires_its_environment_and_context(void) {
 #endif
 }
 
-// The backend mask decides which render targets a binding offers. A build
-// can draw with more backends than the preset's.
+// The reported render backends decide which render targets a binding offers. A
+// build can draw with more backends than the preset's.
 static void the_library_reports_its_built_backend(void) {
 #if defined(MLN_FFI_TEST_BACKEND_METAL)
   const uint32_t expected = MLN_RENDER_BACKEND_FLAG_METAL;
@@ -92,7 +93,7 @@ static void the_library_reports_its_built_backend(void) {
 #error "the native suite builds for exactly one render backend"
 #endif
   TEST_ASSERT_EQUAL_HEX32(
-    expected, mln_supported_render_backend_mask() & expected
+    expected, mln_test_library_capabilities().render_backends & expected
   );
 }
 

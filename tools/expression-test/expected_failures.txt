@@ -50,6 +50,7 @@ array/invalid-length/expression
 array/invalid-length/negative
 array/invalid-length/non-integer
 array/invalid-length/string
+distance-from-camera/property-unsupported
 distance/expression-geometry
 distance/feature-without-geometry
 distance/invalid-geometry

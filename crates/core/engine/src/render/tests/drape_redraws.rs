@@ -16,17 +16,17 @@ use mln_style::size::Size;
 use mln_style::sources::GeoJSONOptions;
 use mln_style::tile_id::CanonicalTileID;
 use mln_style::time::Instant;
-use mln_style::types::{ProjectionDefinition, ProjectionType};
-use mln_style::{Edit, Style};
+use mln_style::{Edit, MapProjection, Style};
 use parking_lot::Mutex;
 
-use super::{TestRenderer, style_of, update_parameters};
+use super::{TestRenderer, still, style_with_registry, update_parameters};
 use crate::camera::transform::Transform;
 use crate::camera::{CameraOptions, ConstrainMode, Elevation};
 use crate::map::{MapMode, TerrainOptions};
-use crate::render::events::{RenderMode, RendererEvent};
-use crate::render::update_parameters::UpdateParameters;
-use crate::storage::{FileSource, Resource, Responder, Response};
+use crate::render::events::{RenderMode, RendererEvent, Repaint};
+use crate::render::update_parameters::{StillImageId, UpdateParameters};
+use crate::storage::stub_file_source::{ResponseType, StubFileSource};
+use crate::storage::{FileSource, Response};
 use crate::tile::OverscaledTileID;
 use crate::tile_store::tile::TileOperation;
 
@@ -70,46 +70,52 @@ fn png(pixel: [u8; 4]) -> Response {
     for texel in image.data.as_chunks_mut::<4>().0 {
         *texel = pixel;
     }
-    let mut response = Response::new();
-    response.data = Some(Arc::new(crate::image::encode_png(&image)));
-    response
+    Response::ok(Arc::new(crate::image::encode_png(&image)))
 }
 
 /// Answers every tile request at once, sea level for the DEM, grey for the
 /// raster source, but the raster tile `held`, which waits until released.
-#[derive(Default)]
 struct Tiles {
-    held: Mutex<Option<CanonicalTileID>>,
-    waiting: Mutex<Vec<(Responder, Response)>>,
-}
-
-impl FileSource for Tiles {
-    fn load(&self, resource: &Resource, responder: Responder) {
-        let data = resource.tile_data.as_ref().expect("only tiles are requested");
-        let tile = CanonicalTileID::new(data.z as u8, data.x as u32, data.y as u32);
-        let dem = data.url_template.starts_with("dem/");
-        // (1 · 65536 + 134 · 256 + 160) · 0.1 − 10000 = 0 m.
-        let response = png(if dem { [1, 134, 160, 255] } else { [128, 128, 128, 255] });
-        if !dem && *self.held.lock() == Some(tile) {
-            self.waiting.lock().push((responder, response));
-        } else {
-            responder.send(response);
-        }
-    }
-
-    fn can_request(&self, _resource: &Resource) -> bool {
-        true
-    }
+    held: Arc<Mutex<Option<CanonicalTileID>>>,
+    source: Arc<StubFileSource>,
 }
 
 impl Tiles {
+    fn holding(held: Option<CanonicalTileID>) -> Self {
+        let held = Arc::new(Mutex::new(held));
+        let held_ref = Arc::clone(&held);
+        let source = StubFileSource::new(ResponseType::Synchronous);
+        source.set_global_response(move |resource| {
+            let data = resource.tile_data.as_ref().expect("only tiles are requested");
+            let tile = CanonicalTileID::new(data.z, data.x, data.y);
+            let dem = data.url_template.starts_with("dem/");
+            if !dem && *held_ref.lock() == Some(tile) { None } else { Some(Self::response(dem)) }
+        });
+        Self { held, source: Arc::new(source) }
+    }
+
+    fn response(dem: bool) -> Response {
+        // (1 · 65536 + 134 · 256 + 160) · 0.1 − 10000 = 0 m.
+        png(if dem { [1, 134, 160, 255] } else { [128, 128, 128, 255] })
+    }
+
+    fn file_source(&self) -> Arc<dyn FileSource> {
+        Arc::<StubFileSource>::clone(&self.source)
+    }
+
     /// Answers the held tile.
     fn release(&self) {
         *self.held.lock() = None;
-        let waiting = std::mem::take(&mut *self.waiting.lock());
-        for (responder, response) in waiting {
-            responder.send(response);
-        }
+        self.source.respond_held(|resource| {
+            let data = resource.tile_data.as_ref().expect("only tiles are requested");
+            Some(Self::response(data.url_template.starts_with("dem/")))
+        });
+    }
+}
+
+impl Default for Tiles {
+    fn default() -> Self {
+        Self::holding(None)
     }
 }
 
@@ -140,7 +146,6 @@ impl TileWork {
                 self.unanswered.remove(&tile);
                 self.parsing.remove(&tile);
             }
-            TileOperation::NullOp => {}
         }
     }
 
@@ -154,7 +159,7 @@ impl TileWork {
 /// seen from above over four terrain tiles, drawn frame by frame.
 struct DrapedMap {
     renderer: TestRenderer,
-    tiles: Arc<Tiles>,
+    tiles: Tiles,
     style: Arc<Style>,
     transform: Transform,
     /// The ground the renderer last told of, which the updates carry, as a
@@ -164,8 +169,8 @@ struct DrapedMap {
     terrain: TerrainOptions,
     /// Whether the updates report the camera as moving.
     camera_moving: bool,
-    /// Whether the updates request a still image.
-    still_image_request: bool,
+    /// The still image request that the updates carry, if any.
+    still_image: Option<StillImageId>,
     /// The held frame clock carried in updates, if any.
     time_point: Option<Instant>,
     work: TileWork,
@@ -178,6 +183,10 @@ struct DrapedMap {
 
 impl DrapedMap {
     fn new(tiles: Tiles) -> Self {
+        Self::with_style(tiles, crate::tests::registry(), STYLE)
+    }
+
+    fn with_style(tiles: Tiles, registry: Arc<crate::Registry>, json: &str) -> Self {
         let pool = crate::exec::pool::Pool::local();
         let queued = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let arrived = Arc::clone(&queued);
@@ -190,14 +199,14 @@ impl DrapedMap {
             ..Default::default()
         });
         DrapedMap {
-            renderer: TestRenderer::new(Size::new(SIDE, SIDE), &pool),
-            tiles: Arc::new(tiles),
-            style: Arc::new(style_of(STYLE)),
+            style: Arc::new(style_with_registry(&registry, json)),
+            renderer: TestRenderer::with_registry(Size::new(SIDE, SIDE), registry, &pool),
+            tiles,
             transform,
             elevation: None,
             terrain: TerrainOptions::default(),
             camera_moving: false,
-            still_image_request: false,
+            still_image: None,
             time_point: None,
             work: TileWork::default(),
             pool,
@@ -209,13 +218,13 @@ impl DrapedMap {
     /// whether it requested an immediate repaint, any scheduled repaint time,
     /// and the tiles and stacks of the drapes it drew.
     fn frame_info(&mut self) -> (bool, bool, Option<Instant>, BTreeSet<(OverscaledTileID, usize)>) {
-        let file_source: Arc<dyn FileSource> = Arc::<Tiles>::clone(&self.tiles);
+        let file_source = self.tiles.file_source();
         let parameters = UpdateParameters {
             file_source: Some(file_source),
             terrain: self.terrain,
             elevation: self.elevation.clone(),
             camera_moving: self.camera_moving,
-            still_image_request: self.still_image_request,
+            still_image: self.still_image,
             time_point: self.time_point,
             ..update_parameters(Arc::clone(&self.style), self.transform.view().clone(), MapMode::Continuous)
         };
@@ -224,14 +233,17 @@ impl DrapedMap {
         let mut repaint_at = None;
         for event in self.renderer.frame(&Arc::new(parameters)) {
             match event {
-                RendererEvent::RenderFrameFinished { mode, needs_repaint, repaint_at: at, error, .. } => {
+                RendererEvent::RenderFrameFinished { mode, repaint: requested, error, .. } => {
                     assert!(error.is_none(), "the frame failed: {error:?}");
                     full = mode == RenderMode::Full;
-                    repaint = needs_repaint;
-                    repaint_at = at;
+                    repaint = requested == Repaint::Now;
+                    repaint_at = match requested {
+                        Repaint::At(at) => Some(at),
+                        Repaint::Idle | Repaint::Now => None,
+                    };
                 }
                 RendererEvent::TerrainElevation(elevation) => self.elevation = elevation,
-                RendererEvent::TileAction { op, id, source_id } => self.work.record(op, (source_id, id)),
+                RendererEvent::TileAction { op, id, source_id } => self.work.record(op, (source_id, id.unwrap_to(0))),
                 _ => {}
             }
         }
@@ -265,7 +277,7 @@ impl DrapedMap {
             drawn.extend(self.frame().1);
             let worked = self.queued.swap(false, std::sync::atomic::Ordering::SeqCst);
             self.pool.run_all();
-            if !worked && self.work.idle(self.tiles.waiting.lock().len()) {
+            if !worked && self.work.idle(self.tiles.source.held().len()) {
                 drawn.extend(self.frame().1);
                 return drawn;
             }
@@ -353,16 +365,19 @@ fn a_pan_keeps_the_drapes() {
 /// transition, draws the drapes again, once.
 #[test]
 fn a_change_of_the_globes_scale_draws_every_drape_again() {
-    let globe = |transition| ProjectionDefinition {
-        from: ProjectionType::Mercator,
-        to: ProjectionType::VerticalPerspective,
-        transition,
+    let globe = |transition| {
+        crate::camera::ViewProjection::between(
+            MapProjection::mercator(),
+            MapProjection::vertical_perspective(),
+            transition,
+        )
+        .unwrap()
     };
     let mut map = DrapedMap::new(Tiles::default());
-    map.transform.set_projection(globe(1.0).into());
+    map.transform.set_projection(globe(1.0));
     map.settle();
     let drapes = map.textured();
-    map.transform.set_projection(globe(0.5).into());
+    map.transform.set_projection(globe(0.5));
     let (_, drawn) = map.frame();
     assert_eq!(drapes, map.textured(), "the same drapes cover the view");
     assert_eq!(drapes, drawn);
@@ -445,8 +460,8 @@ fn a_new_image_draws_every_drape_again() {
 #[test]
 fn a_new_source_tile_draws_the_drapes_it_overlaps_again() {
     let held = CanonicalTileID::new(3, 3, 3);
-    let (mut map, drapes) = settled(Tiles { held: Mutex::new(Some(held)), ..Tiles::default() });
-    assert!(!map.tiles.waiting.lock().is_empty(), "the held tile was requested");
+    let (mut map, drapes) = settled(Tiles::holding(Some(held)));
+    assert!(!map.tiles.source.held().is_empty(), "the held tile was requested");
     map.tiles.release();
     let drawn = map.settle();
     let overlapping: BTreeSet<_> = drapes.into_iter().filter(|(drape, _)| held.is_child_of(&drape.canonical)).collect();
@@ -531,6 +546,7 @@ fn a_rotation_draws_again_only_the_stacks_that_draw_by_the_bearing() {
     ];
     for (layers, expected) in cases {
         let (mut map, drapes) = settled(Tiles::default());
+        map.transform.set_limits(crate::camera::CameraLimits::fixed()).unwrap();
         for &(layer, before) in layers {
             map.add_layer(layer, before);
         }
@@ -754,12 +770,12 @@ fn continuous_zoom_defers_drape_redraws_until_step_or_settle() {
     assert!(drawn.is_empty());
     assert!(repaint);
 
-    map.still_image_request = true;
+    map.still_image = Some(still(1));
     map.transform.jump_to(&CameraOptions { zoom: Some(2.50), ..Default::default() });
     let (_, repaint, drawn) = map.frame_status();
     assert_eq!(drapes, drawn, "still image request redraws immediately even while zooming");
     assert!(!repaint);
-    map.still_image_request = false;
+    map.still_image = None;
 
     // A held gesture whose zoom stops changing refines (2/frame) instead of looping.
     map.transform.jump_to(&CameraOptions { zoom: Some(2.45), ..Default::default() });
@@ -983,6 +999,88 @@ fn new_child_drapes_sample_retired_ancestor_while_rendering_progressively() {
     assert_eq!(0, map.renderer.renderer.terrain().drapes().retired_count());
 }
 
+#[test]
+fn a_repaint_requested_during_prepare_preserves_coverage_and_refines_on_time() {
+    use mln_style::layer::dynamic::{DynamicLayerDesc, DynamicStyleLayerType};
+    use mln_style::layer::{LayerTypeInfo, SourceKind};
+
+    use crate::draw::Draws;
+    use crate::layer::OnTerrain;
+    use crate::layer::dynamic::{
+        DynamicFrameTile, DynamicLayerConfig, DynamicLayerHandler, DynamicLayerInstance, DynamicLayerType,
+        DynamicLayerValues, DynamicPrepareCx,
+    };
+
+    #[derive(Clone, Copy)]
+    struct Overlay {
+        split: Instant,
+    }
+
+    impl DynamicLayerHandler for Overlay {
+        fn create_instance(&self, _: &DynamicLayerValues) -> Box<dyn DynamicLayerInstance> {
+            Box::new(*self)
+        }
+    }
+
+    impl DynamicLayerInstance for Overlay {
+        fn prepare(&mut self, cx: &mut DynamicPrepareCx<'_, '_>, _: &[DynamicFrameTile<'_>], _: &mut Draws) {
+            if cx.frame.time_point() == Some(self.split) {
+                cx.request_repaint_after(DELAY);
+            }
+        }
+    }
+
+    const DELAY: Duration = Duration::from_secs(2);
+    let start = crate::tests::start_time();
+    let split = start + Duration::from_millis(16);
+    let overlay = DynamicStyleLayerType::new(DynamicLayerDesc {
+        info: LayerTypeInfo::borrowed("test:overlay", SourceKind::None, true),
+        properties: vec![],
+        reports_content_elevation: false,
+    })
+    .unwrap();
+    let mut config = DynamicLayerConfig::new(overlay);
+    config.terrain = OnTerrain::Drapes;
+    let mut builder = crate::tests::registry_builder();
+    builder.add_dynamic_layer_type(DynamicLayerType::new(config, Arc::new(Overlay { split }))).unwrap();
+    let style = r#"{
+        "version": 8,
+        "terrain": {"source": "dem"},
+        "sources": {"dem": {"type": "raster-dem", "tiles": ["dem/{z}/{x}/{y}.png"], "tileSize": 256}},
+        "layers": [{"id": "background", "type": "background"}, {"id": "overlay", "type": "test:overlay"}]
+    }"#;
+    let mut map = DrapedMap::with_style(Tiles::default(), builder.build(), style);
+    map.time_point = Some(start);
+    map.transform.jump_to(&CameraOptions { center: Some(LatLng::new(0.0, 0.0).unwrap()), ..Default::default() });
+    map.settle();
+
+    // Four children replace the four parents. The overlay asks for a later
+    // frame while the first children draw.
+    map.time_point = Some(split);
+    map.transform.jump_to(&CameraOptions { zoom: Some(3.5), ..Default::default() });
+    let (_, repaint, _, drawn) = map.frame_info();
+    let drapes = map.renderer.renderer.terrain().drapes();
+    let tiles = drapes.sizes();
+    assert_eq!(tiles.len(), 4);
+    assert_eq!(drawn.len(), 2);
+    for (tile, _) in &tiles {
+        assert!(drapes.texture(0, tile).is_some(), "missing coverage for {tile:?}");
+    }
+    assert!(repaint, "the waiting children need the next frame");
+
+    map.time_point = Some(split + Duration::from_millis(16));
+    let (_, _, deadline, _) = map.frame_info();
+    assert_eq!(map.textured().len(), 4);
+    assert_eq!(deadline, Some(split + DELAY));
+
+    // Even during a small zoom, every tile must show the overlay's new
+    // evaluation when the deadline arrives.
+    map.time_point = deadline;
+    map.camera_moving = true;
+    map.transform.jump_to(&CameraOptions { zoom: Some(3.55), ..Default::default() });
+    assert_eq!(map.frame_info().3.len(), 4);
+}
+
 /// Brand-new terrain drapes that have no retired ancestor stand-in (such as
 /// parent tiles entering while zooming out rapidly, or new tiles entering on a
 /// fast pan) must draw immediately even when `camera_moving` is true so tiles
@@ -1011,7 +1109,7 @@ fn brand_new_drapes_without_stand_in_render_immediately_during_motion() {
     assert_eq!(4, drawn_zoom_out.len(), "all parent drapes draw immediately on zoom out: {drawn_zoom_out:?}");
     assert_eq!(4, map.textured().len(), "no parent tile left blank");
     assert!(!repaint_zoom_out);
-    assert_eq!(crate::render::terrain::DrapeRepaint::None, map.renderer.renderer.terrain().drapes().repaint());
+    assert_eq!(Repaint::Idle, map.renderer.renderer.terrain().drapes().repaint());
 
     // Fast pan at the same zoom onto unrelated tiles during active motion
     // (no retired ancestor): likewise all 4 draw immediately without flashing blank.
@@ -1023,7 +1121,7 @@ fn brand_new_drapes_without_stand_in_render_immediately_during_motion() {
     let (_, _, drawn_pan) = map.frame_status();
     assert_eq!(4, drawn_pan.len(), "all brand-new drapes draw immediately on pan: {drawn_pan:?}");
     assert_eq!(4, map.textured().len(), "no panned tile left blank");
-    assert_eq!(crate::render::terrain::DrapeRepaint::None, map.renderer.renderer.terrain().drapes().repaint());
+    assert_eq!(Repaint::Idle, map.renderer.renderer.terrain().drapes().repaint());
 }
 
 /// A standalone viewport-lit hillshade stack renders into a tile-size drape
@@ -1071,17 +1169,16 @@ fn pooled_drape_textures_are_counted_and_released_when_idle() {
         zoom: Some(3.0),
         ..Default::default()
     });
-    let (_, _, repaint_at, drawn_after_drop) = map.frame_info();
+    let (_, _, _, drawn_after_drop) = map.frame_info();
     assert!(drawn_after_drop.is_empty());
     let pooled_now = map.renderer.renderer.terrain().drapes().pooled_count();
     assert_eq!(3, pooled_now, "dropped tile textures enter the pool during motion");
     let expected_deadline = pause_at + Duration::from_millis(100);
     assert_eq!(
-        crate::render::terrain::DrapeRepaint::At(expected_deadline),
+        Repaint::At(expected_deadline),
         map.renderer.renderer.terrain().drapes().repaint(),
         "drapes schedule idle cleanup rather than immediate repaint"
     );
-    assert_eq!(Some(expected_deadline), repaint_at, "schedules idle cleanup for pooled textures");
     let stats_pooled = map.renderer.renderer.rendering_stats().terrain;
     assert_eq!(1, stats_pooled.drapes);
     assert_eq!(
@@ -1101,7 +1198,10 @@ fn pooled_drape_textures_are_counted_and_released_when_idle() {
     assert_eq!(3, drawn_reuse.len());
     assert_eq!(0, map.renderer.renderer.terrain().drapes().pooled_count());
 
-    // Dropping 3 tiles again and advancing to the cleanup deadline releases the pool.
+    // Dropping 3 tiles again schedules the cleanup deadline: once the dropped
+    // source tiles finish fading out while `camera_moving` stays true,
+    // `RenderFrameFinished` carries `Repaint::At(second_deadline)` directly,
+    // and advancing to the deadline releases the pool.
     let second_pause = pause_at + Duration::from_millis(32);
     map.time_point = Some(second_pause);
     map.transform.jump_to(&CameraOptions {
@@ -1109,14 +1209,31 @@ fn pooled_drape_textures_are_counted_and_released_when_idle() {
         zoom: Some(3.0),
         ..Default::default()
     });
-    let (_, _, second_repaint_at, _) = map.frame_info();
+    map.frame_info();
     let second_deadline = second_pause + Duration::from_millis(100);
-    assert_eq!(Some(second_deadline), second_repaint_at);
+    assert_eq!(Repaint::At(second_deadline), map.renderer.renderer.terrain().drapes().repaint());
+    assert_eq!(3, map.renderer.renderer.terrain().drapes().pooled_count());
+
+    // Drain any immediate repaints (such as dropped source tiles finishing fade)
+    // before the cleanup deadline; the settled frame must report the deadline
+    // on `RenderFrameFinished`.
+    let mut now = second_pause;
+    let repaint_at_settled = loop {
+        now += Duration::from_millis(16);
+        assert!(now < second_deadline, "immediate repaints did not settle before cleanup deadline");
+        map.time_point = Some(now);
+        let (_, repaint_now, repaint_at, _) = map.frame_info();
+        if !repaint_now {
+            break repaint_at;
+        }
+    };
+    assert_eq!(Some(second_deadline), repaint_at_settled);
     assert_eq!(3, map.renderer.renderer.terrain().drapes().pooled_count());
 
     map.time_point = Some(second_deadline);
-    let (_, _, repaint_at_done, _) = map.frame_info();
-    assert_eq!(crate::render::terrain::DrapeRepaint::None, map.renderer.renderer.terrain().drapes().repaint());
+    let (_, repaint_done, repaint_at_done, _) = map.frame_info();
+    assert!(!repaint_done);
+    assert_eq!(Repaint::Idle, map.renderer.renderer.terrain().drapes().repaint());
     assert_eq!(None, repaint_at_done);
     assert_eq!(0, map.renderer.renderer.terrain().drapes().pooled_count(), "pool cleared at deadline");
 }

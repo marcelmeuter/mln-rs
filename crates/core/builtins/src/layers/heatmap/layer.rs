@@ -1,3 +1,4 @@
+use mln_engine::layer::binders::PaintBinders as _;
 // The tiles are drawn (additively, kernel density) into a half-float
 // target of the layer's own; the layer's draw on the frame colors that
 // texture through the color ramp.
@@ -6,17 +7,16 @@ use std::rc::Rc;
 
 use glam::dcamera::rh::proj::opengl::orthographic;
 use mln_engine::draw::ground::height_binding;
-use mln_engine::draw::projection::{TileTransform, globe_extrude_scale, tile_projection};
+use mln_engine::draw::projection::{TileTransform, globe_extrude_scale, tile_projection_ubo};
 use mln_engine::draw::rows::{
-    FEATURE_ROWS_DEFINE, FeatureRowVertex, NOT_IN_ROW, bind_rows, reads_row_buffer, row_offset, row_quads,
+    FEATURE_ROWS_DEFINE, FeatureRowVertex, NOT_IN_ROW, RowLayout, bind_rows, reads_row_buffer, row_offset, row_quads,
 };
 use mln_engine::draw::{
     Depth, Draw, Draws, Group, IndexBuffer, LayerFrame, Mesh, MeshDesc, Pass, Target, Texture, Textures, Uniforms,
     VertexBinding, VertexBuffer,
 };
-use mln_engine::layer::binders::PaintBinders as _;
 use mln_engine::layer::{
-    EvaluateCx, Evaluation, Features, FrameTile, Layer, LayerValues, OnTerrain, PrepareCx, TileCx, TileData,
+    EvaluateCx, Evaluation, Features, FrameTile, Layer, LayerValues, OnTerrain, PrepareCx, ShadersCx, TileCx, TileData,
     bucket_indexes, bucket_vertices,
 };
 use mln_engine::tile::OverscaledTileID;
@@ -94,7 +94,7 @@ enum HeatmapRows {
 fn heatmap_rows(
     binders: &HeatmapBinders,
     evaluated: &HeatmapPaintProperties<PossiblyEvaluated>,
-) -> (HeatmapRows, Vec<String>) {
+) -> (HeatmapRows, RowLayout) {
     let rows = &binders.interleaved_vertex_buffer;
     if rows.stride == 0 {
         return (HeatmapRows::None, Vec::new());
@@ -120,21 +120,21 @@ fn heatmap_rows(
     if let Some((row, layout)) = inline_row(&varying) {
         return (HeatmapRows::Inline(row), layout);
     }
-    let quads = std::iter::once(format!("ROW_QUADS={}u", row_quads(rows)));
-    let layout = varying.iter().map(|(name, offset, _)| format!("ROW_{name}={offset}u"));
+    let quads = std::iter::once(("QUADS", row_quads(rows)));
+    let layout = varying.iter().map(|(name, offset, _)| (*name, *offset));
     (HeatmapRows::Table, quads.chain(layout).collect())
 }
 
 /// The draw's own row of the properties `varying`, each a name, its offset
 /// in the bucket's rows and its tile value, and the row's layout, where
 /// each has a tile value.
-fn inline_row(varying: &[(&str, u32, Option<[f32; 4]>)]) -> Option<([f32; 4], Vec<String>)> {
+fn inline_row(varying: &[(&'static str, u32, Option<[f32; 4]>)]) -> Option<([f32; 4], RowLayout)> {
     let mut row = [0.0f32; 4];
     let mut layout = Vec::new();
     for (index, &(name, _, value)) in varying.iter().enumerate() {
         let at = index * 2;
         row.get_mut(at..at + 2)?.copy_from_slice(&value?[..2]);
-        layout.push(format!("ROW_{name}={at}u"));
+        layout.push((name, at as u32));
     }
     Some((row, layout))
 }
@@ -205,6 +205,16 @@ impl Layer for RenderHeatmapLayer {
         if *evaluated.paint.heatmap_opacity.uniform() > 0.0 { Evaluation::TRANSLUCENT } else { Evaluation::NONE }
     }
 
+    /// The kernels' shader, of the variant that reads the constant paint
+    /// values from uniforms, and the shader that colors their heat.
+    fn shaders(&self, cx: &mut ShadersCx<'_, '_, Self>) {
+        let uniforms = HeatmapBinders::uniforms(&cx.values.evaluated.paint);
+        let kernels = cx.res.shader_key(&programs::HEATMAP, uniforms, cx.projection);
+        cx.add(kernels);
+        let texture = cx.res.shader_key(&programs::HEATMAP_TEXTURE, Uniforms::default(), ProjectionVariant::Mercator);
+        cx.add(texture);
+    }
+
     /// The draw of a tile's kernels into the layer's target.
     fn tile(
         &mut self,
@@ -236,13 +246,11 @@ impl Layer for RenderHeatmapLayer {
             HeatmapRows::Table => {
                 let feature_rows = bucket_vertices(geometry, &bucket.feature_rows)?;
                 vertex_bindings.push(VertexBinding::of::<FeatureRowVertex>(&feature_rows));
-                shader = shader.with_define(FEATURE_ROWS_DEFINE);
+                shader = shader.with_define(programs::HEATMAP.define(FEATURE_ROWS_DEFINE));
             }
-            HeatmapRows::Inline(_) => shader = shader.with_define(ROW_INLINE_DEFINE),
+            HeatmapRows::Inline(_) => shader = shader.with_define(programs::HEATMAP.define(ROW_INLINE_DEFINE)),
         }
-        for define in layout {
-            shader = shader.with_define(&define);
-        }
+        shader = shader.with_row_layout(layout);
         let mesh = res.mesh(MeshDesc {
             shader,
             color_mode: ColorMode::additive(),
@@ -270,8 +278,8 @@ impl Layer for RenderHeatmapLayer {
     }
 
     /// Pushes the tiles' draws into the layer's target, of half the
-    /// view's size, and the layer's draw of the frame, which colors the
-    /// target's heat onto it.
+    /// view's size and at least a texel each way, and the layer's draw of
+    /// the frame, which colors the target's heat onto it.
     fn prepare(
         &mut self,
         cx: &mut PrepareCx<'_, '_, Self>,
@@ -279,7 +287,7 @@ impl Layer for RenderHeatmapLayer {
         out: &mut Draws,
     ) {
         let viewport_size = cx.frame.view.size();
-        let size = mln_gfx::Size::new(viewport_size.width / 2, viewport_size.height / 2);
+        let size = mln_gfx::Size::new((viewport_size.width / 2).max(1), (viewport_size.height / 2).max(1));
         // The tiles' draws add their heat to none.
         let target = self
             .target
@@ -379,13 +387,11 @@ impl RenderHeatmapLayer {
                     HeatmapRows::Table => {
                         let feature_rows = bucket_vertices(geometry, &bucket.feature_rows)?;
                         instances.push(per_quad(VertexBinding::of::<FeatureRowVertex>(&feature_rows)));
-                        shader = shader.with_define(FEATURE_ROWS_DEFINE);
+                        shader = shader.with_define(programs::HEATMAP.define(FEATURE_ROWS_DEFINE));
                     }
-                    HeatmapRows::Inline(_) => shader = shader.with_define(ROW_INLINE_DEFINE),
+                    HeatmapRows::Inline(_) => shader = shader.with_define(programs::HEATMAP.define(ROW_INLINE_DEFINE)),
                 }
-                for define in layout {
-                    shader = shader.with_define(&define);
-                }
+                shader = shader.with_row_layout(layout);
                 if let Some(heights) = heights_buffer {
                     instances.push(per_quad(height_binding(heights, "ground_height")));
                 }
@@ -433,9 +439,9 @@ impl RenderHeatmapLayer {
     ) -> (HeatmapDrawableUBO, ProjectionUBO) {
         let zoom = frame.view.zoom() as f32;
         let tile_id = tile_id.to_unwrapped();
-        let projection = tile_projection(&tile_id, frame, TileTransform::NONE);
+        let projection = tile_projection_ubo(&tile_id, frame, TileTransform::NONE);
         let drawable = HeatmapDrawableUBO {
-            matrix: projection.fallback_matrix.as_mat4().to_cols_array(),
+            matrix: projection.fallback_matrix,
             extrude_scale: tile_id.pixels_to_tile_units(1.0, zoom),
             weight_t: binders.heatmap_weight.interpolation_factor(zoom),
             radius_t: binders.heatmap_radius.interpolation_factor(zoom),
@@ -445,7 +451,7 @@ impl RenderHeatmapLayer {
                 HeatmapRows::None | HeatmapRows::Table => [0.0; 4],
             },
         };
-        (drawable, projection.ubo())
+        (drawable, projection)
     }
 
     /// The block that the tiles' draws into the target share, of a

@@ -157,13 +157,13 @@ static bool transition_ended(void* context) {
   if (wait->demand_pending) {
     mln_render_frame_batch batch = MLN_HANDLE_NULL;
     const mln_status drained =
-      mln_test_drain_frame_results(wait->fixture->session, &batch, NULL);
+      mln_test_drain_frame_results(wait->fixture->map, &batch, NULL);
     if (drained != MLN_STATUS_OK) {
       wait->failed = true;
       return true;
     }
     if (batch == MLN_HANDLE_NULL) return false;
-    mln_render_frame_batch_release(batch);
+    mln_handle_dispose(batch, NULL);
     wait->demand_pending = false;
   }
   if (atomic_load(&wait->probe->releases) > 0) {
@@ -171,7 +171,7 @@ static bool transition_ended(void* context) {
   }
   mln_frame_demand demand = {.size = sizeof(mln_frame_demand)};
   if (
-    mln_render_session_demand_frame(wait->fixture->session, &demand, NULL) !=
+    mln_map_demand_frame(wait->fixture->map, &demand, NULL) !=
     MLN_STATUS_OK
   ) {
     wait->failed = true;
@@ -198,13 +198,13 @@ static bool settled_result(void* context) {
   mln_render_frame_batch batch = MLN_HANDLE_NULL;
   const mln_test_render_fixture* fixture = context;
   if (
-    mln_test_drain_frame_results(fixture->session, &batch, NULL) !=
+    mln_test_drain_frame_results(fixture->map, &batch, NULL) !=
       MLN_STATUS_OK ||
     batch == MLN_HANDLE_NULL
   ) {
     return false;
   }
-  mln_render_frame_batch_release(batch);
+  mln_handle_dispose(batch, NULL);
   return true;
 }
 
@@ -240,7 +240,7 @@ static void a_rendered_ease_completes_at_its_target(void) {
 
   mln_frame_demand demand = {.size = sizeof(mln_frame_demand)};
   demand.flags = MLN_FRAME_DEMAND_FORCE;
-  MLN_TEST_OK(mln_render_session_demand_frame(fixture.session, &demand, NULL));
+  MLN_TEST_OK(mln_map_demand_frame(fixture.map, &demand, NULL));
   MLN_TEST_OK(mln_test_render_step_until(
     &fixture, settled_result, (void*)&fixture, mln_test_deadline_default(),
     "a fence frame"
@@ -255,8 +255,8 @@ static void a_rendered_ease_completes_at_its_target(void) {
 
 static void an_unobserved_animation_publishes_its_final_snapshot(void) {
   mln_runtime runtime = mln_test_create_runtime();
-  mln_map_options options = mln_test_map_options();
-  options.fields |= MLN_MAP_OPTION_EVENT_MASK;
+  mln_map_create_options options = mln_test_map_options();
+  options.fields |= MLN_MAP_CREATE_OPTION_EVENT_MASK;
   options.event_mask = MLN_RUNTIME_EVENT_FLAG_NONE;
   mln_map map = mln_test_create_map_with_options(runtime, &options);
   MLN_TEST_OK(mln_test_map_set_style_json(map, mln_test_background_style_json));
@@ -269,21 +269,24 @@ static void an_unobserved_animation_publishes_its_final_snapshot(void) {
   MLN_TEST_OK(mln_map_get_snapshot(map, &initial, NULL));
   TEST_ASSERT_TRUE(initial.transition_in_progress);
 
+  // Each frame samples the animation, and the map publishes the sample
+  // before the frame draws, so the snapshot after a frame tells whether
+  // another has anything to show.
   mln_render_frame_result result;
+  mln_map_snapshot snapshot = {.size = sizeof(snapshot)};
   do {
     mln_frame_demand demand = {.size = sizeof(mln_frame_demand)};
     demand.flags |= MLN_FRAME_DEMAND_WAIT_FOR_UPDATE;
     MLN_TEST_OK(
-      mln_render_session_demand_frame(fixture.session, &demand, NULL)
+      mln_map_demand_frame(fixture.map, &demand, NULL)
     );
     mln_render_frame_batch batch = mln_test_render_wait_for_results(&fixture);
     result = mln_test_render_batch_result(batch, 0);
-    mln_render_frame_batch_release(batch);
+    mln_handle_dispose(batch, NULL);
     TEST_ASSERT_EQUAL_UINT32(MLN_RENDER_RESULT_RENDERED, result.disposition);
-  } while (result.needs_repaint);
+    MLN_TEST_OK(mln_map_get_snapshot(map, &snapshot, NULL));
+  } while (snapshot.transition_in_progress);
 
-  mln_map_snapshot snapshot = {.size = sizeof(snapshot)};
-  MLN_TEST_OK(mln_map_get_snapshot(map, &snapshot, NULL));
   TEST_ASSERT_DOUBLE_WITHIN(1e-9, 5.0, snapshot.view.camera.zoom);
   TEST_ASSERT_FALSE(snapshot.transition_in_progress);
   TEST_ASSERT_GREATER_THAN_UINT64(started, snapshot.generation);
@@ -366,8 +369,8 @@ static void an_immediate_command_completes_before_its_completion(void) {
 
 static void the_handler_runs_whatever_the_event_mask_selects(void) {
   mln_runtime runtime = mln_test_create_runtime();
-  mln_map_options options = mln_test_map_options();
-  options.fields |= MLN_MAP_OPTION_EVENT_MASK;
+  mln_map_create_options options = mln_test_map_options();
+  options.fields |= MLN_MAP_CREATE_OPTION_EVENT_MASK;
   options.event_mask = MLN_RUNTIME_EVENT_FLAG_NONE;
   mln_map map = mln_test_create_map_with_options(runtime, &options);
 
@@ -456,7 +459,7 @@ static void a_later_change_replaces_a_running_one(void) {
   TEST_ASSERT_EQUAL_INT(0, atomic_load(&partial.calls));
   TEST_ASSERT_TRUE(read_settled_snapshot(runtime, map).transition_in_progress);
   MLN_TEST_AWAIT_OK(
-    mln_map_cancel_camera_transitions(map, &completion.descriptor, NULL)
+    mln_map_cancel_camera_transitions(map, NULL, &completion.descriptor, NULL)
   );
   assert_ended(&partial, MLN_CAMERA_TRANSITION_OUTCOME_CANCELLED, "partial");
 
@@ -465,11 +468,11 @@ static void a_later_change_replaces_a_running_one(void) {
   mln_test_transition_end_init(&limited);
   const mln_camera_update zoom_in = ease_to_zoom(18.0, 60000.0, &limited);
   update_camera(map, &zoom_in);
-  mln_bound_options bounds = {.size = sizeof(mln_bound_options)};
-  bounds.fields = MLN_BOUND_OPTION_MAX_ZOOM;
+  mln_map_options bounds = {.size = sizeof(mln_map_options)};
+  bounds.fields = MLN_MAP_OPTION_MAX_ZOOM;
   bounds.max_zoom = 5.0;
   MLN_TEST_AWAIT_OK(
-    mln_map_set_bounds(map, &bounds, &completion.descriptor, NULL)
+    mln_map_set_options(map, &bounds, &completion.descriptor, NULL)
   );
   assert_ended(&limited, MLN_CAMERA_TRANSITION_OUTCOME_REPLACED, "bounds");
   TEST_ASSERT_DOUBLE_WITHIN(1e-9, 5.0, query_camera(map).zoom);
@@ -504,11 +507,11 @@ static void free_camera_options_and_a_constraining_resize_cancel(void) {
 
   // The 64-pixel view fits inside the bounds, east of their center, and a
   // wider view crosses their east edge, so the resize moves the camera.
-  mln_map_viewport_options viewport = {.size = sizeof(viewport)};
-  viewport.fields = MLN_MAP_VIEWPORT_OPTION_CONSTRAIN_MODE;
+  mln_map_options viewport = {.size = sizeof(viewport)};
+  viewport.fields = MLN_MAP_OPTION_CONSTRAIN_MODE;
   viewport.constrain_mode = MLN_CONSTRAIN_MODE_SCREEN;
   MLN_TEST_AWAIT_OK(
-    mln_map_set_viewport_options(map, &viewport, &completion.descriptor, NULL)
+    mln_map_set_options(map, &viewport, &completion.descriptor, NULL)
   );
   update.camera = (mln_camera_options){.size = sizeof(mln_camera_options)};
   update.camera.fields = MLN_CAMERA_OPTION_CENTER | MLN_CAMERA_OPTION_ZOOM |
@@ -516,11 +519,11 @@ static void free_camera_options_and_a_constraining_resize_cancel(void) {
   update.camera.center = (mln_lat_lng){.latitude = 0.0, .longitude = 9.0};
   update.camera.zoom = 5.0;
   update_camera(map, &update);
-  mln_bound_options bounds = {.size = sizeof(mln_bound_options)};
-  bounds.fields = MLN_BOUND_OPTION_BOUNDS;
+  mln_map_options bounds = {.size = sizeof(mln_map_options)};
+  bounds.fields = MLN_MAP_OPTION_BOUNDS;
   bounds.bounds = (mln_lat_lng_bounds){{-10.0, -10.0}, {10.0, 10.0}};
   MLN_TEST_AWAIT_OK(
-    mln_map_set_bounds(map, &bounds, &completion.descriptor, NULL)
+    mln_map_set_options(map, &bounds, &completion.descriptor, NULL)
   );
   TEST_ASSERT_DOUBLE_WITHIN(1e-9, 9.0, query_camera(map).center.longitude);
 
@@ -565,7 +568,9 @@ static void cancel_camera_transitions_commits_and_leaves_the_camera(void) {
   const mln_camera_update eased = ease_to_zoom(18.0, 60000.0, &probe);
   update_camera(map, &eased);
   mln_test_completion cancel = mln_test_completion_default(0);
-  MLN_TEST_OK(mln_map_cancel_camera_transitions(map, &cancel.descriptor, NULL));
+  MLN_TEST_OK(
+    mln_map_cancel_camera_transitions(map, NULL, &cancel.descriptor, NULL)
+  );
   MLN_TEST_OK(mln_test_completion_finish(&cancel));
   TEST_ASSERT_EQUAL_INT(1, atomic_load(&probe.calls));
   assert_ended(&probe, MLN_CAMERA_TRANSITION_OUTCOME_CANCELLED, "cancelled");
@@ -580,7 +585,7 @@ static void cancel_camera_transitions_commits_and_leaves_the_camera(void) {
   );
 
   MLN_TEST_AWAIT_OK(
-    mln_map_cancel_camera_transitions(map, &completion.descriptor, NULL)
+    mln_map_cancel_camera_transitions(map, NULL, &completion.descriptor, NULL)
   );
   TEST_ASSERT_EQUAL_DOUBLE(
     settled, read_settled_snapshot(runtime, map).view.camera.zoom
@@ -589,17 +594,17 @@ static void cancel_camera_transitions_commits_and_leaves_the_camera(void) {
 
   mln_completion rejected = mln_test_discard_completion();
   MLN_TEST_INVALID(
-    mln_map_cancel_camera_transitions(MLN_HANDLE_NULL, &rejected, NULL)
+    mln_map_cancel_camera_transitions(MLN_HANDLE_NULL, NULL, &rejected, NULL)
   );
   mln_completion invalid_completion = {.size = sizeof(mln_completion)};
   MLN_TEST_INVALID(
-    mln_map_cancel_camera_transitions(map, &invalid_completion, NULL)
+    mln_map_cancel_camera_transitions(map, NULL, &invalid_completion, NULL)
   );
   mln_test_destroy_map(map);
   mln_test_destroy_runtime(runtime);
 }
 
-static void cancel_camera_transitions_with_id_ends_only_its_identity(void) {
+static void cancelling_one_transition_id_ends_only_its_animations(void) {
   mln_runtime runtime = mln_test_create_runtime();
   mln_map map = mln_test_create_map(runtime);
   mln_camera_update update = {
@@ -646,8 +651,8 @@ static void cancel_camera_transitions_with_id_ends_only_its_identity(void) {
   update_camera(map, &bearing_ease);
   TEST_ASSERT_TRUE(read_settled_snapshot(runtime, map).transition_in_progress);
 
-  MLN_TEST_AWAIT_OK(mln_map_cancel_camera_transitions_with_id(
-    map, UINT64_MAX, &completion.descriptor, NULL
+  MLN_TEST_AWAIT_OK(mln_map_cancel_camera_transitions(
+    map, &(const uint64_t){UINT64_MAX}, &completion.descriptor, NULL
   ));
   assert_ended(&zoom, MLN_CAMERA_TRANSITION_OUTCOME_CANCELLED, "zoom");
   assert_ended(&pitch, MLN_CAMERA_TRANSITION_OUTCOME_CANCELLED, "pitch");
@@ -656,11 +661,11 @@ static void cancel_camera_transitions_with_id_ends_only_its_identity(void) {
   TEST_ASSERT_TRUE(cancelled.transition_in_progress);
   TEST_ASSERT_EQUAL_INT(0, atomic_load(&bearing.calls));
 
-  MLN_TEST_AWAIT_OK(mln_map_cancel_camera_transitions_with_id(
-    map, 8, &completion.descriptor, NULL
+  MLN_TEST_AWAIT_OK(mln_map_cancel_camera_transitions(
+    map, &(const uint64_t){8}, &completion.descriptor, NULL
   ));
-  MLN_TEST_AWAIT_OK(mln_map_cancel_camera_transitions_with_id(
-    map, UINT64_MAX, &completion.descriptor, NULL
+  MLN_TEST_AWAIT_OK(mln_map_cancel_camera_transitions(
+    map, &(const uint64_t){UINT64_MAX}, &completion.descriptor, NULL
   ));
   const mln_map_snapshot unchanged = read_settled_snapshot(runtime, map);
   TEST_ASSERT_EQUAL_DOUBLE(
@@ -680,13 +685,13 @@ static void cancel_camera_transitions_with_id_ends_only_its_identity(void) {
   TEST_ASSERT_FALSE(read_settled_snapshot(runtime, map).transition_in_progress);
 
   mln_completion rejected = mln_test_discard_completion();
-  MLN_TEST_INVALID(mln_map_cancel_camera_transitions_with_id(
-    MLN_HANDLE_NULL, 7, &rejected, NULL
+  MLN_TEST_INVALID(mln_map_cancel_camera_transitions(
+    MLN_HANDLE_NULL, &(const uint64_t){7}, &rejected, NULL
   ));
   mln_completion invalid_completion = {.size = sizeof(mln_completion)};
-  MLN_TEST_INVALID(
-    mln_map_cancel_camera_transitions_with_id(map, 7, &invalid_completion, NULL)
-  );
+  MLN_TEST_INVALID(mln_map_cancel_camera_transitions(
+    map, &(const uint64_t){7}, &invalid_completion, NULL
+  ));
   mln_test_destroy_map(map);
   mln_test_destroy_runtime(runtime);
 }
@@ -755,7 +760,7 @@ static void an_animated_delta_reports_its_end_once(void) {
   MLN_TEST_OK(mln_test_map_fence(map));
   TEST_ASSERT_EQUAL_INT(0, atomic_load(&cancelled.calls));
   MLN_TEST_AWAIT_OK(
-    mln_map_cancel_camera_transitions(map, &completion.descriptor, NULL)
+    mln_map_cancel_camera_transitions(map, NULL, &completion.descriptor, NULL)
   );
   assert_ended(&cancelled, MLN_CAMERA_TRANSITION_OUTCOME_CANCELLED, "delta");
 
@@ -831,7 +836,7 @@ static void release_transition_close(void* user_data) {
 static void a_map_release_or_dispose_ends_running_transitions(void) {
   mln_runtime runtime = mln_test_create_runtime();
   mln_map map = MLN_HANDLE_NULL;
-  const mln_map_options map_options = mln_test_map_options();
+  const mln_map_create_options map_options = mln_test_map_options();
   MLN_TEST_OK(mln_test_map_create_status(runtime, &map_options, &map));
   mln_test_transition_end released;
   mln_test_transition_end_init(&released);
@@ -863,7 +868,7 @@ static void a_map_release_or_dispose_ends_running_transitions(void) {
   mln_test_transition_end_init(&dispose);
   const mln_camera_update dispose_ease = ease_to_zoom(6.0, 60000.0, &dispose);
   update_camera(disposed, &dispose_ease);
-  MLN_TEST_OK(mln_map_dispose(disposed, NULL));
+  MLN_TEST_OK(mln_handle_dispose(disposed, NULL));
   assert_ended(&dispose, MLN_CAMERA_TRANSITION_OUTCOME_CLOSED, "dispose");
   TEST_ASSERT_EQUAL_UINT64(0, atomic_load(&dispose.generation));
 
@@ -956,8 +961,14 @@ static void a_rendered_fit_ease_ends_where_the_query_fits(void) {
 
   mln_test_completion query =
     mln_test_completion_default(sizeof(mln_camera_options));
-  MLN_TEST_OK(mln_map_camera_for_lat_lng_bounds(
-    map, fit_region, NULL, &query.descriptor, NULL
+  MLN_TEST_OK(mln_map_camera_for_area(
+    map,
+    &(mln_camera_fit_area){
+      .size = sizeof(mln_camera_fit_area),
+      .kind = MLN_CAMERA_FIT_AREA_KIND_BOUNDS,
+      .data.bounds = fit_region
+    },
+    NULL, &query.descriptor, NULL
   ));
   mln_camera_options fit = {.size = sizeof(mln_camera_options)};
   MLN_TEST_OK(mln_test_completion_finish_value(&query, &fit, sizeof(fit)));
@@ -969,8 +980,14 @@ static void a_rendered_fit_ease_ends_where_the_query_fits(void) {
   update.animation.fields = MLN_ANIMATION_OPTION_DURATION;
   update.animation.duration_ms = 20.0;
   update.animation.end_handler = mln_test_transition_end_handler(&probe);
-  MLN_TEST_AWAIT_OK(mln_map_fit_camera_to_lat_lng_bounds(
-    map, fit_region, &update, &completion.descriptor, NULL
+  MLN_TEST_AWAIT_OK(mln_map_fit_camera(
+    map,
+    &(mln_camera_fit_area){
+      .size = sizeof(mln_camera_fit_area),
+      .kind = MLN_CAMERA_FIT_AREA_KIND_BOUNDS,
+      .data.bounds = fit_region
+    },
+    &update, &completion.descriptor, NULL
   ));
 
   render_until_ended(&fixture, &probe);
@@ -997,8 +1014,14 @@ static void a_fit_command_ends_its_handler_when_it_runs(void) {
   mln_test_transition_end_init(&jumped);
   mln_camera_fit_update update = {.size = sizeof(mln_camera_fit_update)};
   update.animation.end_handler = mln_test_transition_end_handler(&jumped);
-  MLN_TEST_AWAIT_OK(mln_map_fit_camera_to_lat_lng_bounds(
-    map, fit_region, &update, &completion.descriptor, NULL
+  MLN_TEST_AWAIT_OK(mln_map_fit_camera(
+    map,
+    &(mln_camera_fit_area){
+      .size = sizeof(mln_camera_fit_area),
+      .kind = MLN_CAMERA_FIT_AREA_KIND_BOUNDS,
+      .data.bounds = fit_region
+    },
+    &update, &completion.descriptor, NULL
   ));
   TEST_ASSERT_EQUAL_INT(1, atomic_load(&jumped.calls));
   assert_ended(&jumped, MLN_CAMERA_TRANSITION_OUTCOME_COMPLETED, "fit jump");
@@ -1007,14 +1030,20 @@ static void a_fit_command_ends_its_handler_when_it_runs(void) {
   mln_test_transition_end failed;
   mln_test_transition_end_init(&failed);
   update.mode = MLN_CAMERA_UPDATE_MODE_EASE;
-  update.fit.fields = MLN_CAMERA_FIT_OPTION_PADDING;
-  update.fit.padding = (mln_edge_insets){.top = 64.0};
+  update.fit.fields = MLN_CAMERA_FIT_OPTION_MARGIN;
+  update.fit.margin = (mln_edge_insets){.top = 64.0};
   update.animation.fields = MLN_ANIMATION_OPTION_DURATION;
   update.animation.duration_ms = 60000.0;
   update.animation.end_handler = mln_test_transition_end_handler(&failed);
   mln_test_completion command = mln_test_completion_default(0);
-  MLN_TEST_OK(mln_map_fit_camera_to_lat_lng_bounds(
-    map, fit_region, &update, &command.descriptor, NULL
+  MLN_TEST_OK(mln_map_fit_camera(
+    map,
+    &(mln_camera_fit_area){
+      .size = sizeof(mln_camera_fit_area),
+      .kind = MLN_CAMERA_FIT_AREA_KIND_BOUNDS,
+      .data.bounds = fit_region
+    },
+    &update, &command.descriptor, NULL
   ));
   MLN_TEST_INVALID(mln_test_completion_finish(&command));
   mln_test_completion_destroy(&command);
@@ -1036,7 +1065,7 @@ MLN_TEST_GROUP {
   RUN_TEST(a_later_change_replaces_a_running_one);
   RUN_TEST(free_camera_options_and_a_constraining_resize_cancel);
   RUN_TEST(cancel_camera_transitions_commits_and_leaves_the_camera);
-  RUN_TEST(cancel_camera_transitions_with_id_ends_only_its_identity);
+  RUN_TEST(cancelling_one_transition_id_ends_only_its_animations);
   RUN_TEST(an_animated_delta_reports_its_end_once);
   RUN_TEST(an_animated_delta_replaces_the_running_one);
   RUN_TEST(a_map_release_or_dispose_ends_running_transitions);

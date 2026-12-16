@@ -312,15 +312,15 @@ static void unknown_source_field(void* call) {
 static mln_status submit_query(
   void* context, const void* descriptor, mln_diagnostic* diagnostic
 ) {
-  const mln_render_session session = *(const mln_render_session*)context;
+  const mln_map session = *(const mln_map*)context;
   const query_call* call = descriptor;
   mln_completion completion = mln_test_discard_completion();
   if (call->source_query) {
-    return mln_render_session_query_source_features(
+    return mln_map_query_source_features(
       session, call->source_id, &call->source, &completion, diagnostic
     );
   }
-  return mln_render_session_query_rendered_features(
+  return mln_map_query_rendered_features(
     session, &call->geometry, &call->rendered, &completion, diagnostic
   );
 }
@@ -351,11 +351,11 @@ static void hold_root_fetch(
     const mln_tile_request previous =
       atomic_exchange(&state->root_request, request);
     if (previous != MLN_HANDLE_NULL) {
-      mln_tile_request_release(previous);
+      mln_handle_dispose(previous, NULL);
     }
     atomic_fetch_add(&state->fetches, 1);
   } else {
-    mln_tile_request_release(request);
+    mln_handle_dispose(request, NULL);
   }
   mln_test_pulse();
 }
@@ -405,8 +405,7 @@ static void source_queries_read_the_named_source_layers(void) {
 
   mln_registry_builder builder = MLN_HANDLE_NULL;
   mln_registry registry = MLN_HANDLE_NULL;
-  MLN_TEST_OK(mln_registry_builder_create(&builder, NULL));
-  MLN_TEST_OK(mln_registry_builder_register_builtins(builder, NULL));
+  MLN_TEST_OK(mln_registry_builder_create(true, &builder, NULL));
   const mln_plugin_source_type_options source_options = {
     .size = sizeof(mln_plugin_source_type_options),
     .name = MLN_BUFFER_LITERAL("test.query-vector"),
@@ -421,13 +420,13 @@ static void source_queries_read_the_named_source_layers(void) {
     builder, &source_options, &handler, NULL
   ));
   MLN_TEST_OK(mln_registry_builder_build(builder, &registry, NULL));
-  mln_registry_builder_release(builder);
+  mln_handle_dispose(builder, NULL);
 
   mln_runtime runtime = mln_test_create_runtime_with_options((mln_runtime_options){
     .size = sizeof(mln_runtime_options),
     .registry = registry,
   });
-  mln_registry_release(registry);
+  mln_handle_dispose(registry, NULL);
   mln_map map = mln_test_create_map(runtime);
   mln_test_load_style_and_wait(map, mln_test_background_style_json);
   MLN_TEST_AWAIT_OK(mln_map_add_style_source_json(
@@ -589,8 +588,12 @@ static mln_status cluster_children(
   uint32_t cluster_id, char* out, size_t capacity
 ) {
   mln_test_completion completion = mln_test_completion_buffer_view();
-  MLN_TEST_OK(mln_render_session_get_cluster_children(
-    fixture->session, mln_buffer_view_from_cstr(source_id), cluster_id,
+  MLN_TEST_OK(mln_map_get_cluster_features(
+    fixture->map, mln_buffer_view_from_cstr(source_id), cluster_id,
+    &(mln_cluster_feature_selection){
+      .size = sizeof(mln_cluster_feature_selection),
+      .kind = MLN_CLUSTER_FEATURE_KIND_CHILDREN
+    },
     &completion.descriptor, MLN_TEST_DIAGNOSTIC
   ));
   return finish_cluster_collection(fixture, &completion, out, capacity);
@@ -602,9 +605,14 @@ static mln_status cluster_leaves(
   size_t capacity
 ) {
   mln_test_completion completion = mln_test_completion_buffer_view();
-  MLN_TEST_OK(mln_render_session_get_cluster_leaves(
-    fixture->session, mln_buffer_view_from_cstr(source_id), cluster_id, limit,
-    offset, &completion.descriptor, MLN_TEST_DIAGNOSTIC
+  MLN_TEST_OK(mln_map_get_cluster_features(
+    fixture->map, mln_buffer_view_from_cstr(source_id), cluster_id,
+    &(mln_cluster_feature_selection){
+      .size = sizeof(mln_cluster_feature_selection),
+      .kind = MLN_CLUSTER_FEATURE_KIND_LEAVES,
+      .data.leaves = {.limit = limit, .offset = offset}
+    },
+    &completion.descriptor, MLN_TEST_DIAGNOSTIC
   ));
   return finish_cluster_collection(fixture, &completion, out, capacity);
 }
@@ -615,8 +623,8 @@ static mln_status cluster_expansion_zoom(
 ) {
   mln_test_completion completion =
     mln_test_completion_default(sizeof(uint32_t));
-  MLN_TEST_OK(mln_render_session_get_cluster_expansion_zoom(
-    fixture->session, mln_buffer_view_from_cstr(source_id), cluster_id,
+  MLN_TEST_OK(mln_map_get_cluster_expansion_zoom(
+    fixture->map, mln_buffer_view_from_cstr(source_id), cluster_id,
     &completion.descriptor, MLN_TEST_DIAGNOSTIC
   ));
   const mln_status status =
@@ -821,7 +829,7 @@ static void cluster_queries_read_the_most_recent_render_attempt(void) {
   mln_test_provider* provider = mln_test_provider_create(held_tile, 1);
   mln_runtime runtime = mln_test_create_runtime();
   mln_test_provider_install(runtime, provider);
-  mln_map_options options = mln_test_map_options();
+  mln_map_create_options options = mln_test_map_options();
   options.initial_extent =
     (mln_logical_extent){.width = 64, .height = 64, .scale_factor = 1.0};
   options.map_mode = MLN_MAP_MODE_STATIC;
@@ -910,14 +918,19 @@ static void cluster_queries_read_the_most_recent_render_attempt(void) {
   // A detached session has no renderer to read.
   MLN_TEST_RENDER_AWAIT(
     MLN_STATUS_OK, &fixture,
-    mln_render_session_detach(fixture.session, &completion.descriptor, NULL)
+    mln_map_detach_target(fixture.map, &completion.descriptor, NULL)
   );
   mln_completion discarded = mln_test_discard_completion();
   MLN_TEST_STATUS(
     MLN_STATUS_INVALID_STATE,
-    mln_render_session_get_cluster_leaves(
-      fixture.session, MLN_BUFFER_LITERAL("clustered"), id, 10, 0, &discarded,
-      MLN_TEST_DIAGNOSTIC
+    mln_map_get_cluster_features(
+      fixture.map, MLN_BUFFER_LITERAL("clustered"), id,
+      &(mln_cluster_feature_selection){
+        .size = sizeof(mln_cluster_feature_selection),
+        .kind = MLN_CLUSTER_FEATURE_KIND_LEAVES,
+        .data.leaves = {.limit = 10, .offset = 0}
+      },
+      &discarded, MLN_TEST_DIAGNOSTIC
     )
   );
   TEST_ASSERT_NOT_NULL(strstr(mln_test_last_error(), "not attached"));
@@ -952,20 +965,31 @@ static void empty_expansion_zoom_source(void* call) {
 static mln_status submit_cluster_query(
   void* context, const void* descriptor, mln_diagnostic* diagnostic
 ) {
-  const mln_render_session session = *(const mln_render_session*)context;
+  const mln_map session = *(const mln_map*)context;
   const cluster_call* call = descriptor;
   mln_completion completion = mln_test_discard_completion();
   switch (call->query) {
     case CLUSTER_CHILDREN:
-      return mln_render_session_get_cluster_children(
-        session, call->source_id, 1, &completion, diagnostic
+      return mln_map_get_cluster_features(
+        session, call->source_id, 1,
+        &(mln_cluster_feature_selection){
+          .size = sizeof(mln_cluster_feature_selection),
+          .kind = MLN_CLUSTER_FEATURE_KIND_CHILDREN
+        },
+        &completion, diagnostic
       );
     case CLUSTER_LEAVES:
-      return mln_render_session_get_cluster_leaves(
-        session, call->source_id, 1, 10, 0, &completion, diagnostic
+      return mln_map_get_cluster_features(
+        session, call->source_id, 1,
+        &(mln_cluster_feature_selection){
+          .size = sizeof(mln_cluster_feature_selection),
+          .kind = MLN_CLUSTER_FEATURE_KIND_LEAVES,
+          .data.leaves = {.limit = 10, .offset = 0}
+        },
+        &completion, diagnostic
       );
     case CLUSTER_EXPANSION_ZOOM:
-      return mln_render_session_get_cluster_expansion_zoom(
+      return mln_map_get_cluster_expansion_zoom(
         session, call->source_id, 1, &completion, diagnostic
       );
   }
@@ -1030,7 +1054,7 @@ static void malformed_queries_are_rejected_at_submission(void) {
   };
   mln_test_run_validation_table(
     cases, sizeof(cases) / sizeof(cases[0]), &defaults, sizeof(defaults),
-    submit_query, &fixture.session
+    submit_query, &fixture.map
   );
 
   static const mln_test_validation_case cluster_cases[] = {
@@ -1047,7 +1071,7 @@ static void malformed_queries_are_rejected_at_submission(void) {
   mln_test_run_validation_table(
     cluster_cases, sizeof(cluster_cases) / sizeof(cluster_cases[0]),
     &cluster_defaults, sizeof(cluster_defaults), submit_cluster_query,
-    &fixture.session
+    &fixture.map
   );
 
   TEST_ASSERT_EQUAL_UINT32(

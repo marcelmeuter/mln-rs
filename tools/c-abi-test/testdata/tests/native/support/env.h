@@ -56,20 +56,40 @@ static inline bool mln_test_all_zero(const void* bytes, size_t size) {
   return true;
 }
 
-// Whether every member of `info` is zero, as an absent TILE_JSON member reads.
-// The struct has trailing padding, so this compares members rather than bytes.
-static inline bool mln_test_tile_info_is_zero(
-  const mln_style_source_tile_info* info
-) {
-  return info->tile_urls == NULL && info->tile_url_count == 0 &&
-         info->min_zoom == 0.0 && info->max_zoom == 0.0 && info->scheme == 0;
-}
+// A JSON document of the JSON text, or at the URL, in the view that the
+// arguments make, for a call that takes an mln_json_document. The document
+// lives until the end of the enclosing block, and the view's bytes must outlive
+// the call.
+#define MLN_TEST_JSON_TEXT(...)          \
+  (&(const mln_json_document){           \
+    .size = sizeof(mln_json_document),   \
+    .kind = MLN_JSON_DOCUMENT_KIND_TEXT, \
+    .data = {.text = (__VA_ARGS__)},     \
+  })
+#define MLN_TEST_JSON_URL(...)          \
+  (&(const mln_json_document){          \
+    .size = sizeof(mln_json_document),  \
+    .kind = MLN_JSON_DOCUMENT_KIND_URL, \
+    .data = {.url = (__VA_ARGS__)},     \
+  })
+
+// Source options for mln_map_set_style_source_options() that set only
+// synchronous tiling, to `enabled`.
+#define MLN_TEST_SYNCHRONOUS_TILING(enabled)              \
+  (&(const mln_style_source_options){                     \
+    .size = sizeof(mln_style_source_options),             \
+    .fields = MLN_STYLE_SOURCE_OPTION_SYNCHRONOUS_TILING, \
+    .synchronous_tiling = (enabled),                      \
+  })
 
 // The calling thread's diagnostic, which these helpers pass to every C API
 // call. Tests pass MLN_TEST_DIAGNOSTIC to direct calls whose message they read.
 mln_diagnostic* mln_test_diagnostic(void);
 #define MLN_TEST_DIAGNOSTIC mln_test_diagnostic()
 const char* mln_test_last_error(void);
+
+// What this build of the library renders with, which the library must answer.
+mln_library_capabilities mln_test_library_capabilities(void);
 
 // These helpers track what they create per calling thread so the suite can
 // reclaim handles a test left behind. The matching destroy helpers untrack.
@@ -90,16 +110,16 @@ bool mln_test_park_map_worker_in_query(mln_map map, mln_test_gate* gate);
 mln_status mln_test_runtime_release(mln_runtime runtime);
 // Map options with a 256 by 256 initial extent at one device pixel per UI
 // pixel, the extent the cases assume unless they set their own.
-mln_map_options mln_test_map_options(void);
+mln_map_create_options mln_test_map_options(void);
 mln_map mln_test_create_map(mln_runtime runtime);
 // mln_test_create_map() with mln_test_empty_style_json loaded, for a case
 // that edits the style, which a map accepts only once a style has loaded.
 mln_map mln_test_create_styled_map(mln_runtime runtime);
 mln_map mln_test_create_map_with_options(
-  mln_runtime runtime, const mln_map_options* options
+  mln_runtime runtime, const mln_map_create_options* options
 );
 mln_status mln_test_map_create_status(
-  mln_runtime runtime, const mln_map_options* options, mln_map* out_map
+  mln_runtime runtime, const mln_map_create_options* options, mln_map* out_map
 );
 // Releases the map and waits for its release completion, after which the map's
 // callbacks have released their user data.
@@ -111,8 +131,6 @@ mln_status mln_test_map_start_release(
 );
 mln_status mln_test_map_get_event_mask(mln_map map, uint64_t* out_mask);
 mln_status mln_test_map_get_camera(mln_map map, mln_camera* out_camera);
-// Creates a projection of the map's current view.
-mln_map_projection mln_test_map_create_projection(mln_map map);
 mln_status mln_test_map_request_repaint(mln_map map);
 mln_status mln_test_map_set_event_mask(mln_map map, uint64_t mask);
 mln_status mln_test_map_set_style_json(mln_map map, mln_buffer_view json);

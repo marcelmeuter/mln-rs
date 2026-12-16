@@ -21,6 +21,16 @@ doctest = false
 
 [features]
 default = ["font-face-shaper", "mlt", "sqlite-cache", "system-fonts"]
+# The backends that render targets draw with, each where its platform has it:
+# Metal on Apple's, Vulkan elsewhere but in the browser, D3D12 on Windows,
+# OpenGL ES natively and the browser's WebGL2, and WebGPU (wgpu, and in the
+# browser the browser's) everywhere. Off by default so dependents that only
+# need the core engine or a single backend don't pull every backend.
+webgpu = ["dep:mln_webgpu", "dep:wgpu"]
+metal = ["dep:mln_mtl"]
+vulkan = ["dep:mln_vulkan"]
+d3d12 = ["dep:mln_d3d12"]
+gl = ["dep:mln_gl"]
 # The style's font faces shaped in-process with `text::Shaper`
 # (HarfRust), the default FontFaceEngine (src/text/font_face_engine.rs). The
 # workspace's packages depend on this crate without its default features,
@@ -47,14 +57,22 @@ memory-cache = []
 # source over a transport and a clock of the caller's. The crate's own tests
 # build the latter without the feature. Not API: hidden from the
 # documentation.
-bench = []
+bench = [
+  "mln_webgpu?/bench",
+  "mln_vulkan?/bench",
+  "mln_gl?/bench",
+  "mln_d3d12?/bench",
+  "mln_mtl?/bench",
+]
+# `testing`, test-only hooks (such as display refreshes for frame pacer tests).
+# Not API: hidden from the documentation.
+testing = []
 # `text::system_fonts`: the device's fonts, found through fontconfig,
 # Android's font matcher, CoreText or DirectWrite, as font faces for the
 # glyphs that no style font has.
 system-fonts = [
   "dep:libloading",
   "dep:memmap2",
-  "dep:objc2-core-foundation",
   "dep:objc2-core-graphics",
   "dep:objc2-core-text",
   "dep:sys-locale",
@@ -77,14 +95,17 @@ geo-types.workspace = true
 geo-index.workspace = true
 geojson.workspace = true
 glam.workspace = true
+hashlink.workspace = true
 httpdate.workspace = true
 harfrust.workspace = true
 i_overlay.workspace = true
 image-webp.workspace = true
 tracing.workspace = true
 mln_gfx.workspace = true
+mln_gl = { workspace = true, optional = true }
 mln_plugin.workspace = true
 mln_style.workspace = true
+mln_webgpu = { workspace = true, optional = true }
 mln_wire = { workspace = true, features = [
   "geo-types",
   "glam",
@@ -104,6 +125,8 @@ thiserror.workspace = true
 unicode-bidi.workspace = true
 unicode-linebreak.workspace = true
 unicode-properties.workspace = true
+# The host's WebGPU devices and surfaces.
+wgpu = { workspace = true, optional = true }
 wuff.workspace = true
 
 # Apple's platforms come with SQLite, and an app that links its own copy uses
@@ -112,33 +135,47 @@ wuff.workspace = true
 [target.'cfg(not(target_vendor = "apple"))'.dependencies]
 rusqlite = { workspace = true, optional = true, features = ["bundled"] }
 
-# The HTTP transport: the platform's HTTP stack where it has one (NSURLSession
-# on Apple platforms, HttpURLConnection on Android, the browser's fetch on
-# wasm), else ureq, with the system's trust store.
+# The HTTP transport (NSURLSession), the frame pacer's display links and run
+# loop, optional Metal backend, and optional system fonts through CoreText.
 [target.'cfg(target_vendor = "apple")'.dependencies]
 block2.workspace = true
+mln_mtl = { workspace = true, optional = true }
 objc2.workspace = true
-objc2-foundation.workspace = true
-# The system fonts, through CoreText.
-objc2-core-foundation = { workspace = true, optional = true, features = [
+objc2-core-foundation = { workspace = true, features = [
   "CFArray",
   "CFData",
   "CFNumber",
+  "CFRunLoop",
   "CFString",
 ] }
 objc2-core-graphics = { workspace = true, optional = true }
 objc2-core-text = { workspace = true, optional = true, features = [
   "CTFontTraits",
 ] }
+objc2-foundation = { workspace = true, features = [
+  "NSNotification",
+  "NSOperation",
+  "NSProcessInfo",
+  "NSRunLoop",
+] }
+objc2-quartz-core = { workspace = true, features = [
+  "CADisplayLink",
+  "CAFrameRateRange",
+] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+mln_d3d12 = { workspace = true, optional = true }
 ureq = { workspace = true, features = ["gzip", "native-tls-no-default"] }
-# The network monitor's route and interface notifications (IP Helper API).
+# The network monitor's route and interface notifications (IP Helper API),
+# the priorities of the library's threads, and finding a Java VM in the
+# process to detach them from.
 windows-sys = { workspace = true, features = [
   "Win32_Foundation",
   "Win32_NetworkManagement_IpHelper",
   "Win32_NetworkManagement_Ndis",
   "Win32_Networking_WinSock",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Threading",
 ] }
 # The system fonts, through DirectWrite's font fallback.
 windows = { workspace = true, optional = true, features = [
@@ -150,6 +187,14 @@ windows-core = { workspace = true, optional = true }
 # The network monitor's rtnetlink and PF_ROUTE sockets.
 [target.'cfg(any(all(target_os = "linux", not(target_env = "ohos")), target_os = "freebsd"))'.dependencies]
 libc.workspace = true
+
+# The priorities of the library's threads: nice values and quality-of-service
+# classes.
+[target.'cfg(any(target_os = "linux", target_vendor = "apple"))'.dependencies]
+libc.workspace = true
+
+[target.'cfg(not(any(all(target_vendor = "apple", not(target_os = "macos")), target_family = "wasm")))'.dependencies]
+mln_vulkan = { workspace = true, optional = true }
 
 [target.'cfg(not(any(target_family = "wasm", target_vendor = "apple", target_os = "windows", target_os = "android")))'.dependencies]
 rustls.workspace = true
@@ -171,17 +216,36 @@ zune-jpeg.workspace = true
 [target.'cfg(all(unix, not(target_vendor = "apple")))'.dependencies]
 libloading = { workspace = true, optional = true }
 
-# HttpURLConnection and the app's assets, and the app's languages for the
-# system fonts, through the app's Java VM.
+# HttpURLConnection and the app's assets, the app's languages for the
+# system fonts, through the app's Java VM, and the eventfd/timerfd of the
+# frame pacer's choreographer looper.
 [target.'cfg(target_os = "android")'.dependencies]
 jni.workspace = true
+libc.workspace = true
 
-# The browser's fetch and online/offline events.
+# The browser's fetch, online/offline events, pump, tile workers in Web Workers,
+# shaper module, and canvases.
 [target.'cfg(target_family = "wasm")'.dependencies]
 js-sys.workspace = true
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
-web-sys = { workspace = true, features = ["EventTarget"] }
+web-sys = { workspace = true, features = [
+  "DedicatedWorkerGlobalScope",
+  "EventTarget",
+  "HtmlCanvasElement",
+  "ImageBitmap",
+  "MessageChannel",
+  "MessageEvent",
+  "MessagePort",
+  "OffscreenCanvas",
+  "WebGl2RenderingContext",
+  "Worker",
+] }
+# wgpu's objects are Send and Sync on an instance without threads, as the
+# engine's handles need.
+wgpu = { workspace = true, optional = true, features = [
+  "fragile-send-sync-non-atomic-wasm",
+] }
 
 [dev-dependencies]
 approx.workspace = true
@@ -192,6 +256,7 @@ glam = { workspace = true, features = ["approx-05"] }
 httpmock.workspace = true
 mlt-core = { workspace = true, features = ["full-encoding"] }
 proptest.workspace = true
+rstest.workspace = true
 tempfile.workspace = true
 tracing-subscriber.workspace = true
 

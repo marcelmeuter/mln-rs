@@ -1,8 +1,159 @@
 //! The GLSL (for Vulkan, D3D12, OpenGL, and OpenGL ES) of the hillshades'
 //! programs.
 
-use mln_engine::draw::ground::glsl::hillshade_shading;
 use mln_gfx::shaders::source::{GlslEsDeclarations, GlslEsSource, GlslSource};
+
+macro_rules! hillshade_shading {
+    () => {
+        r"
+#define STANDARD 0
+#define COMBINED 1
+#define IGOR 2
+#define MULTIDIRECTIONAL 3
+#define BASIC 4
+
+float get_aspect(vec2 deriv) {
+    return deriv.x != 0.0 ? atan(deriv.y, -deriv.x) : PI / 2.0 * (deriv.y > 0.0 ? 1.0 : -1.0);
+}
+
+// MapLibre's legacy hillshade algorithm (Method 0: STANDARD), which scales
+// the slope exponentially by `curve`, a `HillshadeTilePropsUBO`'s
+// `curve_rate` and `curve_scale`.
+void standard_hillshade(vec2 deriv, float intensity, highp vec2 curve) {
+    float azimuth = props.azimuths.x + PI;
+    float slope = atan(0.625 * length(deriv));
+    float aspect = get_aspect(deriv);
+
+    // `exp2(...) - 1` cancels for a slope or a rate near 0, which `mediump`,
+    // a 16-bit float on most phone GPUs, would round to 0.
+    float scaledSlope = curve.x != 0.0 ? (exp2(curve.x * slope) - 1.0) * curve.y : slope;
+
+    float accent = cos(scaledSlope);
+    vec4 accent_color = (1.0 - accent) * props.accent * clamp(intensity * 2.0, 0.0, 1.0);
+
+    float shade = abs(mod((aspect + azimuth) / PI + 0.5, 2.0) - 1.0);
+    vec4 shade_color = mix(props.shadows[0], props.highlights[0], shade) * sin(scaledSlope) * clamp(intensity * 2.0, 0.0, 1.0);
+
+    fragColor = accent_color * (1.0 - shade_color.a) + shade_color;
+}
+
+// Basic directional hillshade (Method 4: BASIC)
+void basic_hillshade(vec2 deriv, float exaggeration) {
+    deriv = deriv * exaggeration * 2.0;
+    float azimuth = props.azimuths.x + PI;
+    float cos_az = cos(azimuth);
+    float sin_az = sin(azimuth);
+    float cos_alt = cos(props.altitudes.x);
+    float sin_alt = sin(props.altitudes.x);
+
+    // Calculate the cosine of the angle between the light vector and the surface normal
+    float cang = (sin_alt - (deriv.y * cos_az * cos_alt - deriv.x * sin_az * cos_alt)) / sqrt(1.0 + dot(deriv, deriv));
+    float shade = clamp(cang, 0.0, 1.0);
+
+    // Blend shadow and highlight based on intensity
+    if (shade > 0.5) {
+        fragColor = props.highlights[0] * (2.0 * shade - 1.0);
+    } else {
+        fragColor = props.shadows[0] * (1.0 - 2.0 * shade);
+    }
+}
+
+// Multidirectional hillshade (Method 3: MULTIDIRECTIONAL)
+void multidirectional_hillshade(vec2 deriv, float exaggeration, int num_lights) {
+    deriv = deriv * exaggeration * 2.0;
+    vec4 total_color = vec4(0.0, 0.0, 0.0, 0.0);
+
+    int count = min(num_lights, 4);
+
+    // Iterate through all light sources
+    for (int i = 0; i < 4; i++) {
+        if (i >= count) break;
+
+        // Select the light's altitude and azimuth from the vec4 UBOs: a local
+        // array indexed by the loop can live in scratch memory.
+        float altitude = i == 0 ? props.altitudes.x : i == 1 ? props.altitudes.y : i == 2 ? props.altitudes.z : props.altitudes.w;
+        float azimuth = i == 0 ? props.azimuths.x : i == 1 ? props.azimuths.y : i == 2 ? props.azimuths.z : props.azimuths.w;
+
+        float cos_alt = cos(altitude);
+        float sin_alt = sin(altitude);
+        // Negate cos/sin azimuth for correct light direction
+        float cos_az = -cos(azimuth);
+        float sin_az = -sin(azimuth);
+
+        // Calculate the cosine of the angle between the light vector and the surface normal
+        float cang = (sin_alt - (deriv.y * cos_az * cos_alt - deriv.x * sin_az * cos_alt)) / sqrt(1.0 + dot(deriv, deriv));
+        float shade = clamp(cang, 0.0, 1.0);
+
+        // Accumulate shadow/highlight contribution from each light
+        if (shade > 0.5) {
+            total_color += props.highlights[i] * (2.0 * shade - 1.0) / float(count);
+        } else {
+            total_color += props.shadows[i] * (1.0 - 2.0 * shade) / float(count);
+        }
+    }
+
+    fragColor = total_color;
+}
+
+// Combined shadow and highlight method (Method 1: COMBINED)
+void combined_hillshade(vec2 deriv, float exaggeration) {
+    // Only supports one light source (index 0)
+    deriv = deriv * exaggeration * 2.0;
+    float azimuth = props.azimuths.x + PI;
+    float cos_az = cos(azimuth);
+    float sin_az = sin(azimuth);
+    float cos_alt = cos(props.altitudes.x);
+    float sin_alt = sin(props.altitudes.x);
+
+    // Calculate the angle between the light vector and the surface normal
+    float cang = acos((sin_alt - (deriv.y * cos_az * cos_alt - deriv.x * sin_az * cos_alt)) / sqrt(1.0 + dot(deriv, deriv)));
+
+    cang = clamp(cang, 0.0, PI / 2.0);
+
+    // Calculate shade and highlight components from angle and slope magnitude
+    float shade = cang * atan(length(deriv)) * 4.0 / PI / PI;
+    float highlight = (PI / 2.0 - cang) * atan(length(deriv)) * 4.0 / PI / PI;
+
+    fragColor = props.shadows[0] * shade + props.highlights[0] * highlight;
+}
+
+// Igor's shadow/highlight method (Method 2: IGOR)
+void igor_hillshade(vec2 deriv, float exaggeration) {
+    // Only supports one light source (index 0)
+    deriv = deriv * exaggeration * 2.0;
+    float aspect = get_aspect(deriv);
+    float azimuth = props.azimuths.x + PI;
+
+    // Slope strength is magnitude of slope vector, normalized to [0, 1]
+    float slope_strength = atan(length(deriv)) * 2.0 / PI;
+
+    // Aspect strength is difference between aspect and light azimuth, normalized to [0, 1]
+    float aspect_strength = 1.0 - abs(mod((aspect + azimuth) / PI + 0.5, 2.0) - 1.0);
+
+    float shadow_strength = slope_strength * aspect_strength;
+    float highlight_strength = slope_strength * (1.0 - aspect_strength);
+
+    fragColor = props.shadows[0] * shadow_strength + props.highlights[0] * highlight_strength;
+}
+
+// Writes to `fragColor` the color of the slope `deriv`, shaded as
+// `method`/`exaggeration`/`curve`/`num_lights` say by the lights of `props`.
+void hillshade(vec2 deriv, float exaggeration, highp vec2 curve, int num_lights, int method) {
+    if (method == BASIC) {
+        basic_hillshade(deriv, exaggeration);
+    } else if (method == COMBINED) {
+        combined_hillshade(deriv, exaggeration);
+    } else if (method == IGOR) {
+        igor_hillshade(deriv, exaggeration);
+    } else if (method == MULTIDIRECTIONAL) {
+        multidirectional_hillshade(deriv, exaggeration, num_lights);
+    } else {
+        standard_hillshade(deriv, exaggeration, curve);
+    }
+}
+"
+    };
+}
 
 /// The DEM, which GL ES samples at `highp`.
 const HILLSHADE_PREPARE_DECLARATIONS: GlslEsDeclarations =
@@ -11,7 +162,7 @@ const HILLSHADE_PREPARE_DECLARATIONS: GlslEsDeclarations =
 pub(crate) const HILLSHADE: GlslSource = GlslSource {
     vertex: r"
 
-MLN_LOC(0) out vec2 v_pos;
+MLN_LOC(0) out highp vec2 v_pos;
 // Past 0 on a cap to a pole, whose vertex at the pole has 1.
 MLN_LOC(1) out float v_cap;
 
@@ -32,14 +183,16 @@ void main() {
     fragment: concat!(
         r"
 
-MLN_LOC(0) in vec2 v_pos;
+MLN_LOC(0) in highp vec2 v_pos;
 MLN_LOC(1) in float v_cap;
 
 ",
         hillshade_shading!(),
         r"
 void main() {
-    vec4 pixel = texture(u_image, v_pos);
+    highp vec2 dim = vec2(textureSize(u_image, 0));
+    highp vec2 sample_pos = (v_pos * (dim - 2.0) + 1.0) / dim;
+    vec4 pixel = texture(u_image, sample_pos);
     int num_lights = MLN_ELEM(tilePropsVector).num_lights;
     // Without lights, the slopes as they were prepared, which the terrain's
     // surface shades.
@@ -48,24 +201,40 @@ void main() {
         return;
     }
 
-    // Scale the derivative based on the mercator distortion at this latitude
-    vec2 latrange = MLN_ELEM(tilePropsVector).latrange;
 #ifdef MLN_GL
-    float lat_t = 1.0 - v_pos.y;
+    float row_t = clamp(v_pos.y, 0.0, 1.0);
 #else
-    float lat_t = v_pos.y;
+    float row_t = clamp(1.0 - v_pos.y, 0.0, 1.0);
 #endif
-    float scaleFactor = cos(radians((latrange.x - latrange.y) * lat_t + latrange.y));
+    // The ground's frame, blended across the tile from its corners, turns
+    // and scales the slopes into the ground's, facing east and south.
+    // Blended as a + (b - a) t, which keeps a constant frame exact. North
+    // turns around a pole, so only its direction is blended; the log2
+    // stretches blend apart with the vertical midpoint curvature.
+    vec4 frame0 = MLN_ELEM(tilePropsVector).ground_frames[0];
+    vec4 frame1 = MLN_ELEM(tilePropsVector).ground_frames[1];
+    vec4 frame2 = MLN_ELEM(tilePropsVector).ground_frames[2];
+    vec4 frame3 = MLN_ELEM(tilePropsVector).ground_frames[3];
+    vec4 top = frame0 + (frame1 - frame0) * v_pos.x;
+    vec4 bottom = frame2 + (frame3 - frame2) * v_pos.x;
+    vec4 frame = top + (bottom - top) * row_t;
+    vec2 north = length(frame.xy) > 1e-6 ? normalize(frame.xy) : vec2(0.0, -1.0);
+    vec2 east = vec2(-north.y, north.x);
+    vec2 stretch = exp2(frame.zw + MLN_ELEM(tilePropsVector).scale_curve * (4.0 * row_t * (1.0 - row_t)));
+    // South as -north, not the slope north negated: flat ground's slope
+    // stays +0, whose aspect is the same on every GPU.
 
     // The derivative is scaled back from [0, 1] texture range to world-space slope
     // Texture range [0, 1] corresponds to slope range [-4, 4]
-    vec2 deriv = ((pixel.rg - 128.0 / 255.0) * 8.0) / scaleFactor;
+    vec2 grid_slope = (pixel.rg - 128.0 / 255.0) * 8.0;
+    vec2 deriv = vec2(dot(grid_slope, east) * stretch.x, dot(grid_slope, -north) * stretch.y);
     // A cap to a pole has no DEM of its own, so it shades as flat ground.
     if (v_cap > 0.0) {
         deriv = vec2(0.0);
     }
 
-    hillshade(deriv, MLN_ELEM(tilePropsVector).exaggeration, num_lights, MLN_ELEM(tilePropsVector).method);
+    highp vec2 curve = vec2(MLN_ELEM(tilePropsVector).curve_rate, MLN_ELEM(tilePropsVector).curve_scale);
+    hillshade(deriv, MLN_ELEM(tilePropsVector).exaggeration, curve, num_lights, MLN_ELEM(tilePropsVector).method);
 }
 "
     ),
@@ -104,7 +273,7 @@ float getElevation(vec2 coord) {
 
 void main() {
     vec2 epsilon = 1.0 / tileProps.dimension;
-    float tileSize = tileProps.dimension.x - 2.0;
+    float tileSize = tileProps.dimension.x - 4.0;
 
     // queried pixels (using Sobel operator kernel):
     // +-----------+
@@ -159,3 +328,34 @@ void main() {
 };
 
 pub(crate) const HILLSHADE_PREPARE_ES: GlslEsSource = HILLSHADE_PREPARE.es(&HILLSHADE_PREPARE_DECLARATIONS);
+
+pub(crate) const TERRAIN_HILLSHADE: GlslSource = mln_engine::shaders::terrain::glsl::surface!(
+    hillshade_shading!(),
+    r"
+    int num_lights = MLN_ELEM(lightVector).num_lights;
+    if (num_lights != 0 && color.a != 0.0) {
+        float row_t = clamp(v_tile_pos.y, 0.0, 1.0);
+        vec4 frame0 = MLN_ELEM(lightVector).ground_frames[0];
+        vec4 frame1 = MLN_ELEM(lightVector).ground_frames[1];
+        vec4 frame2 = MLN_ELEM(lightVector).ground_frames[2];
+        vec4 frame3 = MLN_ELEM(lightVector).ground_frames[3];
+        vec4 top = frame0 + (frame1 - frame0) * v_tile_pos.x;
+        vec4 bottom = frame2 + (frame3 - frame2) * v_tile_pos.x;
+        vec4 frame = top + (bottom - top) * row_t;
+        vec2 north = length(frame.xy) > 1e-6 ? normalize(frame.xy) : vec2(0.0, -1.0);
+        vec2 east = vec2(-north.y, north.x);
+        vec2 stretch = exp2(frame.zw + MLN_ELEM(lightVector).scale_curve * (4.0 * row_t * (1.0 - row_t)));
+        vec2 grid_slope = (color.rg / color.a - 128.0 / 255.0) * 8.0;
+        vec2 deriv = vec2(dot(grid_slope, east) * stretch.x, dot(grid_slope, -north) * stretch.y);
+        if (v_cap > 0.0) {
+            deriv = vec2(0.0);
+        }
+        highp vec2 curve = vec2(MLN_ELEM(lightVector).curve_rate, MLN_ELEM(lightVector).curve_scale);
+        hillshade(deriv, MLN_ELEM(lightVector).exaggeration, curve, num_lights, MLN_ELEM(lightVector).method);
+        shaded = fragColor * color.a;
+    }
+"
+);
+
+pub(crate) const TERRAIN_HILLSHADE_ES: GlslEsSource =
+    TERRAIN_HILLSHADE.es(&mln_engine::shaders::terrain::glsl::TERRAIN_DECLARATIONS);

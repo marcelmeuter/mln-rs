@@ -48,7 +48,7 @@ static void expect_evaluates(
 ) {
   const mln_style_expression expression = create(json);
   expect_result(expression, inputs, expected);
-  mln_style_expression_release(expression);
+  mln_handle_dispose(expression, NULL);
 }
 
 static mln_status evaluate_status(
@@ -81,7 +81,7 @@ static void expect_image(
   MLN_TEST_OK(mln_style_expression_evaluate(
     expression, inputs, json, sizeof(json), &length, MLN_TEST_DIAGNOSTIC
   ));
-  mln_style_expression_release(expression);
+  mln_handle_dispose(expression, NULL);
   char name[64];
   snprintf(name, sizeof(name), "\"name\":\"%s\"", id);
   TEST_ASSERT_NOT_NULL_MESSAGE(strstr(json, name), json);
@@ -159,7 +159,7 @@ static void within_reads_the_canonical_tile(void) {
   outside.fields |= MLN_STYLE_EXPRESSION_INPUT_CANONICAL_TILE_ID;
   outside.canonical_tile_id = inside.canonical_tile_id;
   expect_result(expression, &outside, "false");
-  mln_style_expression_release(expression);
+  mln_handle_dispose(expression, NULL);
 }
 
 static void values_serialize_as_style_json(void) {
@@ -192,7 +192,7 @@ static void an_expected_type_coerces_strings_and_asserts_the_rest(void) {
     "{\"type\":\"Feature\",\"geometry\":null,\"properties\":{\"n\":5}}"
   );
   expect_result(expression, &inputs, "\"5\"");
-  mln_style_expression_release(expression);
+  mln_handle_dispose(expression, NULL);
 
   options.expected_type.kind = MLN_STYLE_EXPRESSION_TYPE_NUMBER;
   expression = create_typed("[\"get\", \"name\"]", &options);
@@ -203,7 +203,7 @@ static void an_expected_type_coerces_strings_and_asserts_the_rest(void) {
   MLN_TEST_INVALID(evaluate_status(expression, &inputs));
   TEST_ASSERT_NOT_NULL(strstr(mln_test_last_error(), "expression: "));
   TEST_ASSERT_NOT_NULL(strstr(mln_test_last_error(), "number"));
-  mln_style_expression_release(expression);
+  mln_handle_dispose(expression, NULL);
 
   // A color type converts a string literal, as a color layer property does.
   options.expected_type.kind = MLN_STYLE_EXPRESSION_TYPE_COLOR;
@@ -211,7 +211,7 @@ static void an_expected_type_coerces_strings_and_asserts_the_rest(void) {
     expression = create_typed("\"#00ff00\"", &options), NULL,
     "[\"rgba\",0.0,255.0,0.0,1.0]"
   );
-  mln_style_expression_release(expression);
+  mln_handle_dispose(expression, NULL);
 
   options.expected_type = (mln_style_expression_type){
     .kind = MLN_STYLE_EXPRESSION_TYPE_ARRAY,
@@ -220,7 +220,7 @@ static void an_expected_type_coerces_strings_and_asserts_the_rest(void) {
   };
   expression = create_typed("[\"literal\", [1, 2]]", &options);
   expect_result(expression, NULL, "[1.0,2.0]");
-  mln_style_expression_release(expression);
+  mln_handle_dispose(expression, NULL);
   MLN_TEST_INVALID(create_status("[\"literal\", [1, 2, 3]]", &options));
   MLN_TEST_INVALID(create_status("[\"literal\", [\"a\", \"b\"]]", &options));
 }
@@ -258,7 +258,7 @@ static void creation_rejects_invalid_arguments(void) {
     MLN_BUFFER_LITERAL("1"), NULL, &occupied, MLN_TEST_DIAGNOSTIC
   ));
   TEST_ASSERT_EQUAL_UINT64(expression, occupied);
-  mln_style_expression_release(expression);
+  mln_handle_dispose(expression, NULL);
 
   mln_style_expression_options options = {
     .size = sizeof(mln_style_expression_options)
@@ -307,7 +307,7 @@ static void info_reports_zoom_and_feature_dependence(void) {
     TEST_ASSERT_EQUAL_MESSAGE(
       cases[index].zoom_constant, info.is_zoom_constant, cases[index].json
     );
-    mln_style_expression_release(expression);
+    mln_handle_dispose(expression, NULL);
   }
 
   const mln_style_expression expression = create("1");
@@ -318,7 +318,7 @@ static void info_reports_zoom_and_feature_dependence(void) {
   MLN_TEST_INVALID(
     mln_style_expression_get_info(expression, &undersized, MLN_TEST_DIAGNOSTIC)
   );
-  mln_style_expression_release(expression);
+  mln_handle_dispose(expression, NULL);
 }
 
 static void a_short_buffer_reports_the_length_it_needs(void) {
@@ -350,7 +350,7 @@ static void a_short_buffer_reports_the_length_it_needs(void) {
   MLN_TEST_INVALID(mln_style_expression_evaluate(
     expression, NULL, fits, sizeof(fits), NULL, MLN_TEST_DIAGNOSTIC
   ));
-  mln_style_expression_release(expression);
+  mln_handle_dispose(expression, NULL);
 }
 
 static void absent_inputs_fail_the_expressions_that_need_them(void) {
@@ -375,7 +375,7 @@ static void absent_inputs_fail_the_expressions_that_need_them(void) {
         readers[index]
       );
       TEST_ASSERT_NOT_NULL(strstr(mln_test_last_error(), "unavailable"));
-      mln_style_expression_release(expression);
+      mln_handle_dispose(expression, NULL);
     }
 
     expect_evaluates("[\"feature-state\", \"x\"]", absent[input], "null");
@@ -448,14 +448,14 @@ static void evaluation_rejects_invalid_inputs(void) {
   inputs.available_images = &empty_id;
   MLN_TEST_INVALID(evaluate_status(expression, &inputs));
 
-  mln_style_expression_release(expression);
+  mln_handle_dispose(expression, NULL);
 }
 
 static void a_released_expression_is_stale(void) {
   const mln_style_expression expression = create("1");
-  mln_style_expression_release(expression);
-  mln_style_expression_release(expression);
-  mln_style_expression_release(MLN_HANDLE_NULL);
+  mln_handle_dispose(expression, NULL);
+  mln_handle_dispose(expression, NULL);
+  mln_handle_dispose(MLN_HANDLE_NULL, NULL);
 
   MLN_TEST_INVALID_STATE(evaluate_status(expression, NULL));
   mln_style_expression_info info = {.size = sizeof(info)};
@@ -477,7 +477,7 @@ static void evaluate_on_foreign_thread(void* argument) {
   probe->status = mln_style_expression_evaluate(
     probe->expression, NULL, probe->json, sizeof(probe->json), &length, NULL
   );
-  mln_style_expression_release(probe->expression);
+  mln_handle_dispose(probe->expression, NULL);
 }
 
 static void an_expression_evaluates_and_releases_on_another_thread(void) {

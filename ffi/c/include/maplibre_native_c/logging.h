@@ -63,7 +63,10 @@ typedef enum mln_log_event : uint32_t {
  * Threads:
  * Runs on the thread that logged the message, or on a background thread for the
  * severities that mln_log_set_async_severity_mask() selects. The callback can't
- * call the library.
+ * call the library. A MLN_LOG_EVENT_CRASH message, a panic in the library,
+ * which a release build ends the process right after, runs on the thread that
+ * panicked whatever the mask, but a handler's queue may not run it before the
+ * process ends.
  *
  * Lifetimes:
  * `message` stays valid until the callback returns.
@@ -93,15 +96,21 @@ typedef struct mln_log_handler {
 /**
  * Sends the log messages of every runtime in the process to a callback.
  *
- * The callback replaces the one set before.
+ * The callback replaces the one set before. A null `handler` removes the
+ * callback, and log messages go to the platform's log again.
+ *
+ * Each message goes to the callback that was set when the library logged it,
+ * and to the platform's log as that callback's `platform_severities` say. A
+ * replaced callback can still run after this returns, for messages logged
+ * before.
+ *
+ * Lifetimes:
+ * The replaced callback's `release_user_data` runs after its last call.
  */
 MLN_API mln_status mln_log_set_callback(
-  const mln_log_handler* handler, mln_diagnostic* out_diagnostic
+  const mln_log_handler* handler MLN_BINDING("nullable=true"),
+  mln_diagnostic* out_diagnostic
 ) MLN_NOEXCEPT;
-
-/** Sends log messages to the platform's log again, instead of a callback. */
-MLN_API mln_status
-mln_log_clear_callback(mln_diagnostic* out_diagnostic) MLN_NOEXCEPT;
 
 /**
  * Selects the severities that the library logs on a background thread.

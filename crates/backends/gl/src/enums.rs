@@ -25,6 +25,7 @@ pub(crate) fn color_blend_equation(value: ColorBlendEquationType) -> u32 {
         ColorBlendEquationType::Add => glow::FUNC_ADD,
         ColorBlendEquationType::Subtract => glow::FUNC_SUBTRACT,
         ColorBlendEquationType::ReverseSubtract => glow::FUNC_REVERSE_SUBTRACT,
+        ColorBlendEquationType::Max => glow::MAX,
     }
 }
 

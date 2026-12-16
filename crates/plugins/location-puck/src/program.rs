@@ -6,8 +6,8 @@ use bytemuck::{Pod, Zeroable};
 use mln_plugin::shaders::{GROUND_VISIBILITY_GLSL, GROUND_VISIBILITY_MSL, GROUND_VISIBILITY_WGSL};
 use mln_plugin::{
     AttributeDesc, AttributeFormat, BlockDesc, BlockMember, BlockMemberType, BufferDesc, BufferKind, GlslEsSource,
-    GlslSource, Host, MslSource, Program, ProgramDesc, ProjectionMode, Result, ShaderStages, TextureDesc, TextureRead,
-    Variants, WgslSource,
+    GlslSource, Host, MslSource, Program, ProgramDesc, ProjectionUniforms, Result, ShaderStages, TextureDesc,
+    TextureRead, Variants, WgslSource,
 };
 
 use crate::{glsl, msl, wgsl};
@@ -66,7 +66,7 @@ pub(crate) fn create_program(host: &Host<'_>) -> Result<Program> {
         name: "LocationPuckShader",
         buffers: &buffers,
         paint_params: Some(ShaderStages::Vertex),
-        projection: ProjectionMode::PerDraw,
+        projection: ProjectionUniforms::PerDraw,
         attributes: &attributes,
         instance_attributes: &[],
         textures: &textures,

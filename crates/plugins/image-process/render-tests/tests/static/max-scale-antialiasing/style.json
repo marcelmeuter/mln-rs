@@ -1,0 +1,111 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 128,
+      "height": 64,
+      "threshold": 0.05
+    }
+  },
+  "org.maplibre:targets": [
+    {
+      "id": "t",
+      "max-scale": 0.5
+    }
+  ],
+  "center": [0.0, 0.0],
+  "zoom": 4,
+  "sprite": "local://sprites/sprite",
+  "sources": {
+    "shapes": {
+      "type": "geojson",
+      "data": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {},
+            "geometry": {
+              "type": "LineString",
+              "coordinates": [
+                [-2.4, -0.9],
+                [-1.0, 0.9]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "kind": "circle"
+            },
+            "geometry": {
+              "type": "Point",
+              "coordinates": [0.2, 0.0]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "kind": "icon"
+            },
+            "geometry": {
+              "type": "Point",
+              "coordinates": [1.8, 0.0]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "#ffffff"
+      }
+    },
+    {
+      "id": "line",
+      "type": "line",
+      "org.maplibre:destination-target": "t",
+      "source": "shapes",
+      "filter": ["==", ["geometry-type"], "LineString"],
+      "paint": {
+        "line-color": "#000000",
+        "line-width": 4
+      }
+    },
+    {
+      "id": "circle",
+      "type": "circle",
+      "org.maplibre:destination-target": "t",
+      "source": "shapes",
+      "filter": ["==", ["get", "kind"], "circle"],
+      "paint": {
+        "circle-color": "#000000",
+        "circle-radius": 12
+      }
+    },
+    {
+      "id": "icon",
+      "type": "symbol",
+      "org.maplibre:destination-target": "t",
+      "source": "shapes",
+      "filter": ["==", ["get", "kind"], "icon"],
+      "layout": {
+        "icon-image": "dot.sdf",
+        "icon-size": 2,
+        "icon-allow-overlap": true
+      },
+      "paint": {
+        "icon-color": "#000000"
+      }
+    },
+    {
+      "id": "process",
+      "type": "org.maplibre.image-process",
+      "org.maplibre:source-target": "t"
+    }
+  ]
+}

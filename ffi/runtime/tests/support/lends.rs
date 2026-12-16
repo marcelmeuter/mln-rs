@@ -7,11 +7,11 @@
 use std::any::Any;
 use std::sync::{Arc, LazyLock};
 
-use mln_engine::camera::FrameProjection;
+use mln_engine::camera::FrameTransform;
 use mln_engine::draw::{AfterGpu, Draws, GpuEnd, LendAt, Lent};
 use mln_engine::layer::{EvaluateCx, Evaluation, FrameTile, Layer, LayerValues, NoTiles, PrepareCx};
 use mln_engine::{Registry, RegistryBuilder};
-use mln_runtime::{Applied, Completion, Error, Map, RuntimeOptions};
+use mln_runtime::{Applied, Error, Map, Reply, RuntimeOptions};
 use mln_style::layer::{Layer as StyleLayer, LayerStyle, LayerTypeInfo, NoProperties, SourceKind, StyleLayerType};
 
 use super::TestRuntime;
@@ -34,7 +34,7 @@ pub(crate) trait LendingHost: Send + Sync + 'static {
 pub(crate) struct Frame {
     pub(crate) width: u32,
     pub(crate) height: u32,
-    pub(crate) projection: FrameProjection,
+    pub(crate) transform: FrameTransform,
 }
 
 /// The frame's commands outside its passes, as the backend's
@@ -76,14 +76,14 @@ pub(crate) fn layer(id: &str, host: Arc<dyn LendingHost>) -> StyleLayer {
 }
 
 /// Adds a `lends` layer named `id` that `host` draws above `map`'s layers.
-pub(crate) fn add_layer(map: &Map, id: &str, host: impl LendingHost) -> Result<Completion<Applied>, Error> {
-    map.add_style_layer(layer(id, Arc::new(host)), None)
+pub(crate) fn add_layer(map: &Map, id: &str, host: impl LendingHost, reply: Reply<Applied>) -> Result<(), Error> {
+    map.add_style_layer(layer(id, Arc::new(host)), None, reply)
 }
 
 struct Lends;
 
 impl StyleLayerType for Lends {
-    const INFO: LayerTypeInfo = LayerTypeInfo { name: "lends", source: SourceKind::None, from_json: false };
+    const INFO: LayerTypeInfo = LayerTypeInfo::borrowed("lends", SourceKind::None, false);
 
     type LayoutProperties = NoProperties;
     type PaintProperties = NoProperties;
@@ -138,9 +138,9 @@ impl Layer for Lending {
 
     fn lend(&mut self, _at: LendAt, lent: Lent<'_>) {
         let Some(host) = &self.host else { return };
-        let Lent { raw, frame, projection, layer_depth, after_gpu } = lent;
+        let Lent { raw, frame, transform, layer_depth, after_gpu } = lent;
         self.drew.get_or_insert_with(|| after_gpu.clone());
-        let frame = &Frame { width: frame.size().width, height: frame.size().height, projection: *projection };
+        let frame = &Frame { width: frame.size().width, height: frame.size().height, transform: *transform };
         match layer_depth {
             None => host.prerender(&mut PrerenderParameters { encoder: raw, frame }),
             Some(layer_depth) => host.render(&mut RenderParameters { pass: raw, frame, layer_depth }),

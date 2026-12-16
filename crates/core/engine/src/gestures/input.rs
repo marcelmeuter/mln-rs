@@ -6,7 +6,6 @@
 //! ([`Input::Delta`]). The recognizer interprets them over time.
 
 use crate::geo::ScreenCoordinate;
-use crate::gestures::options::Axis;
 
 /// What kind of device a pointer is. Determines which slop applies and pairs
 /// double taps by device kind; touches may also track multiple pointers.
@@ -118,7 +117,7 @@ pub enum Input {
     /// recognized), which the host converts into camera units: `pan` moves
     /// the map's content on screen in logical pixels, `zoom` adds levels,
     /// `bearing` turns clockwise in degrees, and `pitch` tilts in degrees.
-    /// Zoom and turns hold `anchor` in place, or the padded camera center when
+    /// Zoom and turns hold `anchor` in place, or the camera's center when
     /// `anchor` is `None`. A pinch the platform recognized, which scales by
     /// `s` and turns its fingers `r` degrees clockwise, is a zoom of `log2(s)`
     /// and a bearing of `-r` around its center: the map turns with the
@@ -141,7 +140,7 @@ pub enum Input {
     /// The platform ended the deltas under way, as when the fingers of a
     /// pinch or a pan it recognized lift: they glide on at `fling`, or
     /// without one at the speed their continuous deltas had over their last
-    /// 100 ms, by the options' momentum. With no deltas under way, a fling
+    /// 100 ms, by the map's configured momentum. With no deltas under way, a fling
     /// starts and releases a gesture of its own, such as an Android Auto
     /// `onFling`. Discrete deltas still easing finish their ease. During a
     /// pointer gesture it does nothing: the pointers end the gesture.
@@ -177,7 +176,7 @@ pub enum Input {
 
 /// The speeds of a release the platform measured, per second in
 /// [`Input::Delta`]'s units. Zooms and turns hold `anchor` in place, or the
-/// padded camera center when `None`.
+/// camera's center when `None`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Fling {
     pub anchor: Option<ScreenCoordinate>,
@@ -207,12 +206,6 @@ pub enum GestureEvent {
     DoubleTap { id: u32, position: ScreenCoordinate },
     /// Two fingers tapped together, around `position`.
     TwoFingerTap { position: ScreenCoordinate },
-    /// A gesture, its glide or its snap moved `axis` to or across the
-    /// [`Notch`](crate::gestures::Notch) of `kind` at `value`, in the axis's unit, a
-    /// bearing in [0°, 360°): the host plays its feedback. A gesture that
-    /// starts at a notch reports it only once it leaves and comes back, an
-    /// axis reports at most one notch every 50 ms, and box zooms report none.
-    Notch { axis: Axis, value: f64, kind: u32 },
     /// The pointer `id` went down with [`DragAction::Defer`] at `origin` and
     /// crossed its slop at `position`. The recognizer holds the drag until the
     /// host sends [`Input::DragDecision`], a second finger starts a pinch, or

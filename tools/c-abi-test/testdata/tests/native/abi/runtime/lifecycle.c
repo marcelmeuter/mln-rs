@@ -111,7 +111,7 @@ static void expect_runtime_calls_reject(
   mln_runtime handle, mln_status expected
 ) {
   const mln_completion discard = mln_test_discard_completion();
-  const mln_map_options map_options = mln_test_map_options();
+  const mln_map_create_options map_options = mln_test_map_options();
   mln_map map = MLN_HANDLE_NULL;
   MLN_TEST_STATUS(expected, mln_runtime_release(handle, &discard, NULL));
   MLN_TEST_STATUS(
@@ -125,8 +125,7 @@ static void expect_runtime_calls_reject(
 
 // The null handle and a live handle of another kind name no runtime, so every
 // runtime entry point rejects them as invalid arguments. A released runtime
-// once named one, so the same entry points report it as invalid state, except
-// dispose, which has nothing left to do.
+// once named one, so the same entry points report it as invalid state.
 static void runtime_calls_reject_a_value_that_names_no_runtime(void) {
   mln_runtime live = mln_test_create_runtime();
   mln_map map = mln_test_create_map(live);
@@ -136,10 +135,6 @@ static void runtime_calls_reject_a_value_that_names_no_runtime(void) {
   expect_runtime_calls_reject(MLN_HANDLE_NULL, MLN_STATUS_INVALID_ARGUMENT);
   expect_runtime_calls_reject(map, MLN_STATUS_INVALID_ARGUMENT);
   expect_runtime_calls_reject(released, MLN_STATUS_INVALID_STATE);
-  MLN_TEST_INVALID(mln_runtime_dispose(MLN_HANDLE_NULL, NULL));
-  MLN_TEST_INVALID(mln_runtime_dispose(map, NULL));
-  MLN_TEST_INVALID(mln_map_dispose(MLN_HANDLE_NULL, NULL));
-  MLN_TEST_INVALID(mln_map_dispose(live, NULL));
 
   MLN_TEST_OK(mln_test_map_request_repaint(map));
   mln_test_destroy_map(map);
@@ -147,38 +142,39 @@ static void runtime_calls_reject_a_value_that_names_no_runtime(void) {
 }
 
 static void map_options_with_small_size(void* descriptor) {
-  ((mln_map_options*)descriptor)->size = sizeof(mln_map_options) - 1;
+  ((mln_map_create_options*)descriptor)->size =
+    sizeof(mln_map_create_options) - 1;
 }
 
 static void map_options_with_unknown_mode(void* descriptor) {
-  ((mln_map_options*)descriptor)->map_mode = 999;
+  ((mln_map_create_options*)descriptor)->map_mode = 999;
 }
 
 static void map_options_with_unknown_field(void* descriptor) {
-  ((mln_map_options*)descriptor)->fields = 1U << 31U;
+  ((mln_map_create_options*)descriptor)->fields = 1U << 31U;
 }
 
 // The initial extent is required, so the zeroed default options are rejected.
 static void map_options_without_extent(void* descriptor) {
-  *(mln_map_options*)descriptor =
-    (mln_map_options){.size = sizeof(mln_map_options)};
+  *(mln_map_create_options*)descriptor =
+    (mln_map_create_options){.size = sizeof(mln_map_create_options)};
 }
 
 static void map_options_with_zero_width(void* descriptor) {
-  ((mln_map_options*)descriptor)->initial_extent.width = 0;
+  ((mln_map_create_options*)descriptor)->initial_extent.width = 0;
 }
 
 static void map_options_with_infinite_scale(void* descriptor) {
-  ((mln_map_options*)descriptor)->initial_extent.scale_factor = INFINITY;
+  ((mln_map_create_options*)descriptor)->initial_extent.scale_factor = INFINITY;
 }
 
 static const mln_test_validation_case map_creation_cases[] = {
   {"undersized", map_options_with_small_size, MLN_STATUS_INVALID_ARGUMENT,
-   "mln_map_options.size"},
+   "mln_map_create_options.size"},
   {"unknown map mode", map_options_with_unknown_mode,
    MLN_STATUS_INVALID_ARGUMENT, "map_mode"},
   {"unknown field", map_options_with_unknown_field, MLN_STATUS_INVALID_ARGUMENT,
-   "mln_map_options.fields"},
+   "mln_map_create_options.fields"},
   {"zero initial extent", map_options_without_extent,
    MLN_STATUS_INVALID_ARGUMENT, "initial extent"},
   {"zero width", map_options_with_zero_width, MLN_STATUS_INVALID_ARGUMENT,
@@ -206,7 +202,7 @@ static mln_status create_map_from(
 
 static void map_creation_validates_its_options(void) {
   mln_runtime runtime = mln_test_create_runtime();
-  const mln_map_options defaults = mln_test_map_options();
+  const mln_map_create_options defaults = mln_test_map_options();
   mln_test_run_validation_table(
     map_creation_cases,
     sizeof(map_creation_cases) / sizeof(*map_creation_cases), &defaults,
@@ -218,7 +214,7 @@ static void map_creation_validates_its_options(void) {
 // Null options carry no initial extent, so creation rejects them.
 static void map_creation_checks_its_output(void) {
   mln_runtime runtime = mln_test_create_runtime();
-  const mln_map_options options = mln_test_map_options();
+  const mln_map_create_options options = mln_test_map_options();
   const mln_completion discard = mln_test_discard_completion();
   mln_map rejected = MLN_HANDLE_NULL;
   MLN_TEST_INVALID(
@@ -241,7 +237,12 @@ static void style_functions_reject_null_inputs(void) {
   mln_map map = mln_test_create_map(runtime);
   MLN_TEST_INVALID(mln_test_map_set_style_json(map, (mln_buffer_view){0}));
   TEST_ASSERT_NOT_NULL_MESSAGE(
-    strstr(mln_test_last_error(), "style JSON must not be empty"),
+    strstr(mln_test_last_error(), "style text must not be empty"),
+    mln_test_last_error()
+  );
+  MLN_TEST_INVALID(mln_map_set_style(map, NULL, NULL, MLN_TEST_DIAGNOSTIC));
+  TEST_ASSERT_NOT_NULL_MESSAGE(
+    strstr(mln_test_last_error(), "style must not be null"),
     mln_test_last_error()
   );
 
@@ -271,7 +272,7 @@ static void release_preflight_keeps_a_runtime_with_a_live_child(void) {
     MLN_STATUS_INVALID_STATE, mln_runtime_release(runtime, &discard, NULL)
   );
 
-  MLN_TEST_OK(mln_test_clear_resource_transform(runtime));
+  MLN_TEST_OK(mln_test_set_resource_transform(runtime, NULL));
   mln_test_destroy_map(map);
   mln_test_destroy_runtime(runtime);
 }
@@ -289,14 +290,14 @@ static void create_on_temporary_thread(void* argument) {
   if (probe->status != MLN_STATUS_OK) return;
 
   mln_test_completion create_map = mln_test_completion_default(0);
-  const mln_map_options map_options = mln_test_map_options();
+  const mln_map_create_options map_options = mln_test_map_options();
   probe->status = mln_runtime_create_map(
     probe->runtime, &map_options, &probe->map, &create_map.descriptor, NULL
   );
   if (probe->status == MLN_STATUS_OK) {
     probe->status = mln_test_completion_settle(&create_map);
     if (probe->status != MLN_STATUS_OK) {
-      (void)mln_map_dispose(probe->map, NULL);
+      (void)mln_handle_dispose(probe->map, NULL);
     }
   } else {
     mln_test_completion_reject(&create_map);
@@ -372,7 +373,7 @@ static void accepted_release_is_any_thread_and_retires_the_handle(void) {
 
   const mln_completion discard = mln_test_discard_completion();
   MLN_TEST_INVALID_STATE(
-    mln_runtime_clear_resource_transform(runtime, &discard, NULL)
+    mln_runtime_set_resource_transform(runtime, NULL, &discard, NULL)
   );
 }
 
@@ -403,15 +404,15 @@ static void disposal_waits_for_children_and_retires_callback_state(void) {
   };
   MLN_TEST_OK(mln_test_set_resource_provider(runtime, &provider));
   mln_map map = MLN_HANDLE_NULL;
-  const mln_map_options map_options = mln_test_map_options();
+  const mln_map_create_options map_options = mln_test_map_options();
   MLN_TEST_OK(mln_test_map_create_status(runtime, &map_options, &map));
-  MLN_TEST_OK(mln_runtime_dispose(runtime, NULL));
+  MLN_TEST_OK(mln_handle_dispose(runtime, NULL));
   const mln_completion discard = mln_test_discard_completion();
   MLN_TEST_INVALID_STATE(
-    mln_runtime_clear_resource_transform(runtime, &discard, NULL)
+    mln_runtime_set_resource_transform(runtime, NULL, &discard, NULL)
   );
   TEST_ASSERT_FALSE(atomic_load(&released));
-  MLN_TEST_OK(mln_map_dispose(map, NULL));
+  MLN_TEST_OK(mln_handle_dispose(map, NULL));
   TEST_ASSERT_TRUE(mln_test_wait_for_flag(&released));
 }
 
@@ -419,26 +420,35 @@ static void disposal_waits_for_children_and_retires_callback_state(void) {
 // handle retired.
 static void dispose_after_a_teardown_succeeds(void) {
   const mln_completion discard = mln_test_discard_completion();
-  const mln_map_options map_options = mln_test_map_options();
+  const mln_map_create_options map_options = mln_test_map_options();
   mln_runtime runtime = create_untracked_runtime();
   mln_map released_map = MLN_HANDLE_NULL;
   MLN_TEST_OK(mln_test_map_create_status(runtime, &map_options, &released_map));
   MLN_TEST_OK(mln_test_map_release(released_map));
-  MLN_TEST_OK(mln_map_dispose(released_map, NULL));
+  MLN_TEST_OK(mln_handle_dispose(released_map, NULL));
 
   mln_map disposed_map = MLN_HANDLE_NULL;
   MLN_TEST_OK(mln_test_map_create_status(runtime, &map_options, &disposed_map));
-  MLN_TEST_OK(mln_map_dispose(disposed_map, NULL));
-  MLN_TEST_OK(mln_map_dispose(disposed_map, NULL));
+  MLN_TEST_OK(mln_handle_dispose(disposed_map, NULL));
+  MLN_TEST_OK(mln_handle_dispose(disposed_map, NULL));
   MLN_TEST_INVALID_STATE(mln_map_release(disposed_map, &discard, NULL));
 
-  MLN_TEST_OK(mln_runtime_dispose(runtime, NULL));
-  MLN_TEST_OK(mln_runtime_dispose(runtime, NULL));
+  MLN_TEST_OK(mln_handle_dispose(runtime, NULL));
+  MLN_TEST_OK(mln_handle_dispose(runtime, NULL));
   MLN_TEST_INVALID_STATE(mln_runtime_release(runtime, &discard, NULL));
 
   mln_runtime released_runtime = mln_test_create_runtime();
   mln_test_destroy_runtime(released_runtime);
-  MLN_TEST_OK(mln_runtime_dispose(released_runtime, NULL));
+  MLN_TEST_OK(mln_handle_dispose(released_runtime, NULL));
+}
+
+// The null handle leaves nothing to dispose of, and a value that the library
+// never issued is no handle.
+static void dispose_accepts_the_null_handle_and_rejects_what_is_no_handle(
+  void
+) {
+  MLN_TEST_OK(mln_handle_dispose(MLN_HANDLE_NULL, NULL));
+  MLN_TEST_INVALID(mln_handle_dispose(UINT64_C(0xFF00000000000001), NULL));
 }
 
 typedef struct retirement_wait {
@@ -534,7 +544,7 @@ static void release_runtime_from_map_completion(
 static void a_map_release_completion_can_release_its_runtime(void) {
   const mln_runtime runtime = create_untracked_runtime();
   mln_map map = MLN_HANDLE_NULL;
-  const mln_map_options map_options = mln_test_map_options();
+  const mln_map_create_options map_options = mln_test_map_options();
   MLN_TEST_OK(mln_test_map_create_status(runtime, &map_options, &map));
   mln_test_completion runtime_release = mln_test_completion_default(0);
   release_parent parent = {
@@ -564,6 +574,7 @@ MLN_TEST_GROUP {
   RUN_TEST(style_functions_reject_null_inputs);
   RUN_TEST(disposal_waits_for_children_and_retires_callback_state);
   RUN_TEST(dispose_after_a_teardown_succeeds);
+  RUN_TEST(dispose_accepts_the_null_handle_and_rejects_what_is_no_handle);
   RUN_TEST(release_preflight_keeps_a_runtime_with_a_live_child);
   RUN_TEST(accepted_release_is_any_thread_and_retires_the_handle);
   RUN_TEST(runtime_and_map_outlive_the_creating_host_thread);

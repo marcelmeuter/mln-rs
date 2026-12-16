@@ -23,7 +23,7 @@ use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::ops::Deref;
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 
 use mln_engine::MapMode;
@@ -33,7 +33,7 @@ use mln_engine::draw::{AfterGpu, IndexBuffer, Mesh, Pass, Passes, SendAfterGpu, 
 use mln_engine::layer::binders::PaintAttributes;
 use mln_engine::layer::dynamic::{DynamicBucket, DynamicEvaluatedLayer};
 use mln_engine::layer::layer_resource::{LayerResource, ResourceDecodeBuilder};
-use mln_engine::layer::{Router, Routes};
+use mln_engine::layer::{FeatureTransformer, Router, Routes, TransformContext, TransformEdits, TransformPlanner};
 use mln_engine::tile::{OverscaledTileID, UnwrappedTileID};
 use mln_gfx::projection_variant::ProjectionVariant;
 use mln_gfx::shaders::program::Program;
@@ -46,14 +46,13 @@ use mln_style::crs::Crs;
 use mln_style::error::ErrorKind;
 use mln_style::expression::functions::DynamicOverload;
 use mln_style::hash::{HashMap, HashSet};
-use mln_style::layer::SourceKind;
 use mln_style::member::{ErasedMember, Place};
 use mln_style::tile_id::CanonicalTileID;
 use mln_style::time::Instant;
 use mln_style::types::TranslateAnchorType;
 use parking_lot::Mutex;
 
-use crate::callback::UserData;
+use crate::callback::{Ownership, UserData};
 use crate::error::Error;
 use crate::generated::types::{
     MLN_STATUS_ALREADY_EXISTS, MLN_STATUS_BUSY, MLN_STATUS_CANCELLED, MLN_STATUS_INVALID_ARGUMENT,
@@ -68,9 +67,7 @@ use crate::plugin_host::query::{HostFrameQueryCx, HostHitCx};
 use crate::plugin_host::resources::{HostDraws, HostResources};
 use crate::process_exit;
 
-// ---------------------------------------------------------------------------
 // Monotonic handle generator
-// ---------------------------------------------------------------------------
 
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 static NEXT_NATIVE_OWNER: AtomicUsize = AtomicUsize::new(1);
@@ -83,9 +80,7 @@ pub(crate) fn next_native_owner() -> usize {
     NEXT_NATIVE_OWNER.fetch_add(1, Ordering::Relaxed)
 }
 
-// ---------------------------------------------------------------------------
 // Thread-local scratch buffer pool & zero-alloc RPC reply buffers
-// ---------------------------------------------------------------------------
 
 const MAX_RETAINED_SCRATCH: usize = 64 * 1024;
 
@@ -299,9 +294,7 @@ pub(crate) fn status_to_error(status: raw::Status, message: String) -> Error {
     Error::new(kind, message)
 }
 
-// ---------------------------------------------------------------------------
 // Guest invocation target (Native function pointer vs Wasm bridge instance)
-// ---------------------------------------------------------------------------
 
 type NativeInvokeFn = unsafe extern "C" fn(
     *mut c_void,
@@ -318,14 +311,14 @@ pub(crate) enum GuestTarget {
         invoke: NativeInvokeFn,
         user_data: UserData,
         release_user_data: raw::UserDataReleaseFn,
-        accepted: AtomicBool,
+        ownership: Ownership,
     },
     #[cfg(target_family = "wasm")]
     Wasm {
         instance_id: u32,
         registration_id: u64,
         guard: Arc<web::WasmInstanceGuard>,
-        accepted: AtomicBool,
+        ownership: Ownership,
         send_release: bool,
     },
 }
@@ -333,9 +326,9 @@ pub(crate) enum GuestTarget {
 impl GuestTarget {
     pub(crate) fn accept(&self) {
         match self {
-            Self::Native { accepted, .. } => accepted.store(true, Ordering::Release),
+            Self::Native { ownership, .. } => ownership.accept(),
             #[cfg(target_family = "wasm")]
-            Self::Wasm { accepted, .. } => accepted.store(true, Ordering::Release),
+            Self::Wasm { ownership, .. } => ownership.accept(),
         }
     }
 
@@ -510,8 +503,8 @@ impl Drop for GuestTarget {
             return;
         }
         match self {
-            Self::Native { user_data, release_user_data, accepted, .. } => {
-                if *accepted.get_mut()
+            Self::Native { user_data, release_user_data, ownership, .. } => {
+                if ownership.is_owned()
                     && let Some(release) = *release_user_data
                 {
                     crate::export::catch_and_log(|| {
@@ -522,8 +515,8 @@ impl Drop for GuestTarget {
                 }
             }
             #[cfg(target_family = "wasm")]
-            Self::Wasm { instance_id, registration_id, guard, accepted, send_release } => {
-                if *accepted.get_mut() && *send_release {
+            Self::Wasm { instance_id, registration_id, guard, ownership, send_release } => {
+                if ownership.is_owned() && *send_release {
                     crate::export::catch_and_log(|| {
                         let _scope = CallScope::enter();
                         let _guard = ActiveWasmGuard::push(Arc::clone(guard));
@@ -562,7 +555,7 @@ pub(crate) fn parse_registration_target(
                 instance_id,
                 registration_id,
                 guard,
-                accepted: AtomicBool::new(false),
+                ownership: Ownership::default(),
                 send_release: send_release_on_wasm,
             }))
         }
@@ -605,15 +598,13 @@ pub(crate) fn parse_registration_target(
                 invoke,
                 user_data: UserData::new(cb.user_data),
                 release_user_data: cb.release_user_data,
-                accepted: AtomicBool::new(false),
+                ownership: Ownership::default(),
             }))
         }
     }
 }
 
-// ---------------------------------------------------------------------------
 // Per-load transactional staging (committed only after mln_plugin_entry returns OK)
-// ---------------------------------------------------------------------------
 
 #[derive(Default)]
 pub(crate) struct StagedLoad {
@@ -622,10 +613,12 @@ pub(crate) struct StagedLoad {
     projections: Vec<Crs>,
     members: Vec<Arc<dyn ErasedMember>>,
     routers: Vec<Arc<dyn Router>>,
+    feature_transforms: Vec<Arc<dyn FeatureTransformer>>,
     targets: Vec<Arc<GuestTarget>>,
     layer_names: HashSet<String>,
     function_names: HashSet<String>,
     projection_names: HashSet<String>,
+    transform_names: HashSet<String>,
 }
 
 impl StagedLoad {
@@ -643,6 +636,10 @@ impl StagedLoad {
 
     pub(crate) fn has_member(&self, place: Place, name: &str) -> bool {
         self.members.iter().any(|m| m.place() == place && m.name() == name)
+    }
+
+    pub(crate) fn has_feature_transform(&self, name: &str) -> bool {
+        self.transform_names.contains(name)
     }
 
     pub(crate) fn stage_layer(&mut self, staged_layer: layer::StagedLayer, target: Arc<GuestTarget>) {
@@ -673,6 +670,12 @@ impl StagedLoad {
         self.targets.push(target);
     }
 
+    pub(crate) fn stage_feature_transform(&mut self, transform: Arc<dyn FeatureTransformer>, target: Arc<GuestTarget>) {
+        self.transform_names.insert(transform.name().to_owned());
+        self.feature_transforms.push(transform);
+        self.targets.push(target);
+    }
+
     /// Commits all validated staged registrations into `builder` and appends
     /// their [`GuestTarget`]s to `keep_alive`.
     pub(crate) fn commit(
@@ -680,11 +683,11 @@ impl StagedLoad {
         builder: &mut mln_engine::RegistryBuilder,
         keep_alive: &mut Vec<Arc<dyn Any + Send + Sync>>,
     ) -> Result<(), Error> {
-        let mut leaked_layers = Vec::with_capacity(self.layers.len());
+        let mut built_layers = Vec::with_capacity(self.layers.len());
         for staged_layer in self.layers {
-            leaked_layers.push(staged_layer.leak()?);
+            built_layers.push(staged_layer.build()?);
         }
-        for layer_type in leaked_layers {
+        for layer_type in built_layers {
             builder.add_dynamic_layer_type(layer_type).map_err(|e| Error::invalid_argument(e.to_string()))?;
         }
         for (name, overloads) in self.expressions {
@@ -699,6 +702,11 @@ impl StagedLoad {
         for router in self.routers {
             builder.add_arc_router(router);
         }
+        for transform in self.feature_transforms {
+            builder
+                .add_arc_feature_transform(transform)
+                .map_err(|err| Error::new(ErrorKind::AlreadyExists, err.to_string()))?;
+        }
         for target in self.targets {
             keep_alive.push(target);
         }
@@ -706,9 +714,7 @@ impl StagedLoad {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Scoped thread-local call context (registration + borrowed handles)
-// ---------------------------------------------------------------------------
 
 pub(crate) struct RegistrationScope {
     pub(crate) builder: *const mln_engine::RegistryBuilder,
@@ -736,6 +742,9 @@ pub(crate) enum BorrowedEntry {
     ExprCompileCx(*mut HostExprCompileCx<'static>),
     StyleView(*const Style),
     Routes(*mut Routes),
+    TransformPlanner(*mut TransformPlanner),
+    TransformContext(*mut TransformContext<'static>),
+    TransformEdits(*mut TransformEdits),
     AfterGpu(*const AfterGpu),
 }
 
@@ -885,9 +894,7 @@ pub(crate) fn with_registration<R>(
     f(builder, staged)
 }
 
-// ---------------------------------------------------------------------------
 // Global (Send + Sync) and render-thread (!Send) owned handle tables
-// ---------------------------------------------------------------------------
 
 /// Handle map associating each persistent host handle with the [`HandleOwner`]
 /// that created or received it, enforcing ownership on lookup, mutation, and
@@ -1027,39 +1034,24 @@ pub(crate) fn with_render_handles<R>(f: impl FnOnce(&mut RenderHandleTables) -> 
     RENDER_HANDLES.with(|cell| f(&mut cell.lock()))
 }
 
-// ---------------------------------------------------------------------------
 // Shared conversion helpers
-// ---------------------------------------------------------------------------
 
 pub(crate) fn instant_to_ns(instant: Instant) -> i64 {
     mln_style::time::instant_to_ns(instant)
 }
 
 fn canonical_tile_id(z: u32, x: u32, y: u32) -> Result<CanonicalTileID, Error> {
-    if z > 32 {
-        return Err(Error::invalid_argument(format!("tile_id.canonical_z {z} exceeds maximum 32")));
-    }
-    let extent = 1u64 << z;
-    if u64::from(x) >= extent || u64::from(y) >= extent {
-        return Err(Error::invalid_argument(format!(
-            "tile_id coordinates ({x}, {y}) out of range for canonical_z {z}"
-        )));
-    }
-    Ok(CanonicalTileID::new(z as u8, x, y))
+    let z =
+        u8::try_from(z).map_err(|_| Error::invalid_argument(format!("tile_id.canonical_z {z} exceeds maximum 32")))?;
+    Ok(CanonicalTileID::try_new(z, x, y)?)
 }
 
 pub(crate) fn overscaled_tile_id(id: WireTileId) -> Result<OverscaledTileID, Error> {
     let canonical = canonical_tile_id(id.canonical_z, id.canonical_x, id.canonical_y)?;
     let overscaled_z =
         u8::try_from(id.overscaled_z).map_err(|_| Error::invalid_argument("tile_id.overscaled_z out of range"))?;
-    if overscaled_z < canonical.z {
-        return Err(Error::invalid_argument(format!(
-            "tile_id.overscaled_z {overscaled_z} must be >= canonical_z {}",
-            canonical.z
-        )));
-    }
     let wrap = i16::try_from(id.wrap).map_err(|_| Error::invalid_argument("tile_id.wrap out of range"))?;
-    Ok(OverscaledTileID::new(overscaled_z, wrap, canonical))
+    Ok(OverscaledTileID::try_new(overscaled_z, wrap, canonical)?)
 }
 
 pub(crate) fn unwrapped_tile_id(id: WireTileId) -> Result<UnwrappedTileID, Error> {
@@ -1172,18 +1164,6 @@ pub(crate) fn passes_from_flags(flags: u32) -> Option<Passes> {
         passes |= Passes::only(Pass::Translucent);
     }
     Some(passes)
-}
-
-pub(crate) fn to_layer_input(input: mln_plugin_abi::json::LayerInputJson) -> (SourceKind, bool) {
-    use mln_plugin_abi::json::LayerInputJson;
-    match input {
-        LayerInputJson::Frame => (SourceKind::None, false),
-        LayerInputJson::ViewportTiles => (SourceKind::None, true),
-        LayerInputJson::GeometryTiles => (SourceKind::Geometry, false),
-        LayerInputJson::RasterTiles => (SourceKind::Raster, false),
-        LayerInputJson::RasterDemTiles => (SourceKind::RasterDem, false),
-        LayerInputJson::SourceTiles => (SourceKind::Any, false),
-    }
 }
 
 #[cfg(test)]

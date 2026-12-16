@@ -4,11 +4,19 @@
 use crate::color::Color;
 use crate::expression::Image;
 use crate::property::stage::{PropertySet, Stage, Transitionable, Unevaluated};
-use crate::types::TranslateAnchorType;
+use crate::types::{FillExtrusionRoofShapeType, TranslateAnchorType};
 /// The layout properties of a fill-extrusion layer.
 #[derive(Clone, Debug, Default, PartialEq, PropertySet)]
 #[property_set(layout, crate = crate)]
 pub struct FillExtrusionLayoutProperties<S: Stage = Unevaluated> {
+    #[property(
+        data_driven,
+        interpolated = false,
+        default = crate::interpolate::NO_NUMBER
+    )]
+    pub fill_extrusion_roof_direction: S::Of<f32>,
+    #[property(data_driven, default = FillExtrusionRoofShapeType::Flat)]
+    pub fill_extrusion_roof_shape: S::Of<FillExtrusionRoofShapeType>,
     #[property(interpolated = false, default = 0.0_f32)]
     pub fill_extrusion_rounded_corner_distance: S::Of<f32>,
 }
@@ -16,6 +24,14 @@ pub struct FillExtrusionLayoutProperties<S: Stage = Unevaluated> {
 #[derive(Clone, Debug, Default, PartialEq, PropertySet)]
 #[property_set(paint, crate = crate)]
 pub struct FillExtrusionPaintProperties<S: Stage = Transitionable> {
+    #[property(default = 0.0_f32)]
+    pub fill_extrusion_ambient_occlusion_ground_intensity: S::Of<f32>,
+    #[property(default = 3.0_f32)]
+    pub fill_extrusion_ambient_occlusion_ground_radius: S::Of<f32>,
+    #[property(default = 0.0_f32)]
+    pub fill_extrusion_ambient_occlusion_wall_intensity: S::Of<f32>,
+    #[property(default = 3.0_f32)]
+    pub fill_extrusion_ambient_occlusion_wall_radius: S::Of<f32>,
     #[property(data_driven, default = 0.0_f32)]
     pub fill_extrusion_base: S::Of<f32>,
     #[property(data_driven, elevation, default = Color::black())]
@@ -26,6 +42,10 @@ pub struct FillExtrusionPaintProperties<S: Stage = Transitionable> {
     pub fill_extrusion_opacity: S::Of<f32>,
     #[property(cross_faded_data_driven, default = Image::default())]
     pub fill_extrusion_pattern: S::Of<Image>,
+    #[property(data_driven, default = Color::NONE)]
+    pub fill_extrusion_roof_color: S::Of<Color>,
+    #[property(data_driven, default = crate::interpolate::NO_NUMBER)]
+    pub fill_extrusion_roof_height: S::Of<f32>,
     #[property(data_driven, default = [0.0_f32, 0.0_f32])]
     pub fill_extrusion_translate: S::Of<[f32; 2]>,
     #[property(default = TranslateAnchorType::Map)]

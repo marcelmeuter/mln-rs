@@ -7,6 +7,7 @@ use mln_style::bitmap::PremultipliedImage;
 use mln_style::collections::VecSet;
 use mln_style::conversion::{Convertible, Error as ConversionError};
 use mln_style::crs::WorldMapping;
+use mln_style::layer::dynamic::UrlOrigin;
 use mln_style::layer::{Layer, convert_layer};
 use mln_style::layers::Fill;
 use mln_style::property::evaluation::PropertyEvaluationParameters;
@@ -29,7 +30,7 @@ use crate::text::glyph_store::ShapeResults;
 use crate::text::tagged_string::font_stack_hash;
 #[cfg(feature = "mlt")]
 use crate::tile::MltTile;
-use crate::tile::{MvtTile, OverscaledTileID, TileData};
+use crate::tile::{DataTileID, MvtTile, TileData};
 use crate::tile_store::contents::LayoutResult;
 use crate::worker::job::{
     DataCache, DataInput, DataKey, Job, JobId, JobResult, LayoutJob, LayoutOutput, Run, SourceKey, SourceStyle,
@@ -62,7 +63,7 @@ fn layer(json: &str, z: f64) -> Arc<dyn ErasedEvaluatedLayer> {
 /// [`layer`], of the type that `registry` registers under its type's name.
 fn layer_of(registry: &crate::Registry, json: &str, z: f64) -> Arc<dyn ErasedEvaluatedLayer> {
     let style = convert(json);
-    let layer_type = registry.layer_type(style.info().name).expect("a layer type of the registry");
+    let layer_type = registry.layer_type(style.style().type_name()).expect("a layer type of the registry");
     let mut render_layer = layer_type.create_render_layer(style.style()).expect("a layer of its type");
     render_layer.evaluate(&PropertyEvaluationParameters::new(z));
     Arc::clone(&render_layer.base().evaluated_properties)
@@ -81,9 +82,10 @@ fn style_in(layers: &[Arc<dyn ErasedEvaluatedLayer>], world: WorldMapping) -> Ar
     Arc::new(SourceStyle {
         version: 0,
         layers: layers.to_vec(),
+        transforms: Arc::default(),
         global_state: None,
         font_faces: None,
-        glyph_pbfs: true,
+        glyph_url: "glyphs/{fontstack}/{range}.pbf".to_owned(),
         world,
         layer_groups: std::sync::OnceLock::new(),
     })
@@ -91,7 +93,7 @@ fn style_in(layers: &[Arc<dyn ErasedEvaluatedLayer>], world: WorldMapping) -> Ar
 
 /// The job id of tile 0/0/0's `generation`.
 fn id(generation: u64) -> JobId {
-    let tile = TileKey { source: SourceKey(1), id: OverscaledTileID::new(0, 0, CanonicalTileID::new(0, 0, 0)) };
+    let tile = TileKey { source: SourceKey(1), id: DataTileID::new(0, CanonicalTileID::new(0, 0, 0)) };
     JobId::Tile { tile, generation }
 }
 
@@ -106,6 +108,7 @@ fn job(style: &Arc<SourceStyle>, data: DataInput, resolved: Resolved) -> Run {
         style: Arc::clone(style),
         available_images: Arc::new(VecSet::new()),
         data,
+        aux_tiles: Vec::new(),
         params: LayoutParams {
             mode: MapMode::Static,
             pixel_ratio: 1.0,
@@ -149,15 +152,10 @@ fn answer(dependencies: &Dependencies) -> Resolved {
             None => None,
         };
     }
-    let missing_images = dependencies
-        .images
-        .keys()
-        .filter(|id| !icon_map.contains_key(*id) && !pattern_map.contains_key(*id))
-        .cloned()
-        .collect();
-    let mut atlas = DynamicTextureAtlas::new();
+    let mut atlas = DynamicTextureAtlas::default();
     let glyph_page = atlas.pack_glyphs(&glyph_map);
     let image_page = atlas.pack_images(&icon_map, &pattern_map);
+    let missing_images = image_page.missing(&dependencies.images);
     Resolved {
         glyphs: glyph_page.positions,
         shaping: ShapeResults::new(),
@@ -513,7 +511,7 @@ fn filters_cross_in_the_world_of_the_map() {
     let data = TileData::Features(Arc::new(vec![point]));
     let within = layers(&[r#"{"id": "within", "type": "circle", "source": "s", "filter": ["within",
         {"type": "Polygon", "coordinates": [[[44, 44], [46, 44], [46, 46], [44, 46], [44, 44]]]}]}"#]);
-    let identity = crate::tests::registry().style().projection("identity").cloned().expect("the identity");
+    let identity = crate::tests::registry().style().projection("identity").expect("the identity").world().clone();
 
     let style = style_in(&within, identity);
     let mut codec = ThroughCodec::new();
@@ -657,11 +655,11 @@ fn answers_cross_without_pixels() {
 }
 
 /// Evaluated values without a wire form.
-struct Unknown(Arc<dyn mln_style::layer::ErasedLayerStyle>);
+struct Unknown(Arc<dyn mln_style::layer::ErasedLayerStyle>, Arc<dyn crate::layer::layer_type::ErasedLayerType>);
 
 impl ErasedEvaluatedLayer for Unknown {
-    fn entry(&self) -> &'static dyn crate::layer::layer_type::ErasedLayerType {
-        crate::layer::layer_type::entry::<crate::tests::types::layers::TestFeatures<mln_style::layers::Line>>()
+    fn entry(&self) -> &dyn crate::layer::layer_type::ErasedLayerType {
+        &*self.1
     }
     fn style(&self) -> &dyn mln_style::layer::ErasedLayerStyle {
         &*self.0
@@ -687,7 +685,10 @@ impl ErasedEvaluatedLayer for Unknown {
 fn failed_jobs_define_nothing() {
     let mut map = MapCodec::new(crate::tests::registry());
     let fill = layer(FILL, 0.0);
-    let unknown: Arc<dyn ErasedEvaluatedLayer> = Arc::new(Unknown(layer(LINE, 0.0).shared_style()));
+    let unknown: Arc<dyn ErasedEvaluatedLayer> = Arc::new(Unknown(
+        layer(LINE, 0.0).shared_style(),
+        crate::layer::layer_type::entry::<crate::tests::types::layers::TestFeatures<mln_style::layers::Line>>(),
+    ));
     let failed = style(&[Arc::clone(&fill), unknown]);
     assert!(map.encode_run(&job(&failed, DataInput::Cached(key(1)), Resolved::default())).is_err());
 
@@ -857,11 +858,12 @@ fn dem_decodes_cross() {
         else {
             panic!("not DEMs");
         };
-        assert_eq!((through.dim, through.stride, through.encoding), (16, 18, encoding));
+        assert_eq!((through.dim, through.stride, through.encoding), (16, 20, encoding));
         assert_eq!(through.range(), direct.range());
         assert!(direct.range().0 < direct.range().1, "{encoding:?}: the pixels differ");
         assert_eq!(through.image().data, direct.image().data);
-        assert_eq!(through.get(-1, 3), through.get(0, 3), "the border repeats the edge");
+        assert_eq!(through.get(-1, 3), through.get(0, 3), "the inner border repeats the edge");
+        assert_eq!(through.get(-2, 3), through.get(0, 3), "the outer border repeats the edge");
     }
 
     let not_square = || decode_job(Job::Dem { data: Payload::Shared(png(16, 8)), encoding: RasterEncoding::Mapbox });
@@ -891,10 +893,10 @@ fn malformed_dems_fail() {
 
     let image = |size, bytes| PremultipliedImage::from_vec(Size::new(size, size), vec![0; bytes]);
     let dems = [
-        (4, 5, image(6, 6 * 6 * 4)),
-        (-1, 1, image(1, 4)),
+        (4, 6, image(8, 8 * 8 * 4)),
+        (-1, 3, image(3, 3 * 3 * 4)),
         (i32::MAX, 1, image(1, 4)),
-        (32766, 32768, image(32768, 0)),
+        (32764, 32768, image(32768, 0)),
     ];
     let decode = |dim, stride, image| {
         let mut bytes = Vec::new();
@@ -907,10 +909,10 @@ fn malformed_dems_fail() {
         };
     }
     // The members `new` makes read back.
-    let JobResult::Dem(dem) = decode(2, 4, image(4, 4 * 4 * 4)) else {
+    let JobResult::Dem(dem) = decode(2, 6, image(6, 6 * 6 * 4)) else {
         panic!("a well-formed DEM fails");
     };
-    assert_eq!((dem.dim, dem.stride), (2, 4));
+    assert_eq!((dem.dim, dem.stride), (2, 6));
 }
 
 /// A plugin resource decode job crosses the wire codec with sub-resource
@@ -956,13 +958,13 @@ fn resource_decodes_cross() {
         }
     }
 
-    let style = DynamicStyleLayerType::leak(DynamicLayerDesc {
-        info: LayerTypeInfo { name: "test:wire-resource", source: SourceKind::Geometry, from_json: true },
+    let style = DynamicStyleLayerType::new(DynamicLayerDesc {
+        info: LayerTypeInfo::borrowed("test:wire-resource", SourceKind::Geometry, true),
         properties: vec![DynamicPropertyDesc {
-            name: "model",
+            name: std::borrow::Cow::Borrowed("model"),
             scope: PropertyScope::Layout,
             data_driven: true,
-            default: DynamicDefault::String(""),
+            default: DynamicDefault::String(std::borrow::Cow::Borrowed("")),
             attribute: None,
             paint_lays_out: false,
             resource: Some(ResourceSpec { usage: ResourceUse::DRAW, kind: 7 }),
@@ -971,9 +973,9 @@ fn resource_decodes_cross() {
         reports_content_elevation: false,
     })
     .unwrap();
-    let layer_type = DynamicLayerType::leak(DynamicLayerConfig::new(style), Arc::new(WireResourceHandler));
+    let layer_type = DynamicLayerType::new(DynamicLayerConfig::new(style), Arc::new(WireResourceHandler));
     let mut builder = RegistryBuilder::new();
-    builder.add_dynamic_layer_type(layer_type).unwrap();
+    builder.add_dynamic_layer_type(layer_type.clone()).unwrap();
     let registry = builder.build();
 
     let mut codec = ThroughCodec::of(&registry);
@@ -1047,9 +1049,12 @@ fn layout_resources_cross_without_reparsing() {
         }
 
         fn build_bucket(&self, cx: &mut DynamicBuildCx<'_>) -> Result<Option<DynamicBucket>, Error> {
-            let layout = cx.layer_resource(5, "https://example.com/box.glb", false);
-            // URL-only (`from_tile_data = true`) lookup finds style-authored remote URLs too.
-            assert_eq!(layout.map(|r| r.id), cx.layer_resource(5, "https://example.com/box.glb", true).map(|r| r.id));
+            let layout = cx.layer_resource(5, "https://example.com/box.glb", UrlOrigin::Style);
+            // URL-only (`UrlOrigin::TileData`) lookup finds style-authored remote URLs too.
+            assert_eq!(
+                layout.map(|r| r.id),
+                cx.layer_resource(5, "https://example.com/box.glb", UrlOrigin::TileData).map(|r| r.id)
+            );
             let mut bucket = DynamicBucket::default();
             if let Some(res) = layout {
                 bucket.metadata = res.bytes.clone();
@@ -1059,13 +1064,13 @@ fn layout_resources_cross_without_reparsing() {
     }
 
     let decode_calls = Arc::new(AtomicUsize::new(0));
-    let style_type = DynamicStyleLayerType::leak(DynamicLayerDesc {
-        info: LayerTypeInfo { name: "test:wire-layout-resource", source: SourceKind::Geometry, from_json: true },
+    let style_type = DynamicStyleLayerType::new(DynamicLayerDesc {
+        info: LayerTypeInfo::borrowed("test:wire-layout-resource", SourceKind::Geometry, true),
         properties: vec![DynamicPropertyDesc {
-            name: "model",
+            name: std::borrow::Cow::Borrowed("model"),
             scope: PropertyScope::Layout,
             data_driven: true,
-            default: DynamicDefault::String("https://example.com/box.glb"),
+            default: DynamicDefault::String(std::borrow::Cow::Borrowed("https://example.com/box.glb")),
             attribute: None,
             paint_lays_out: false,
             resource: Some(ResourceSpec { usage: ResourceUse::LAYOUT, kind: 5 }),
@@ -1074,12 +1079,12 @@ fn layout_resources_cross_without_reparsing() {
         reports_content_elevation: false,
     })
     .unwrap();
-    let layer_type = DynamicLayerType::leak(
+    let layer_type = DynamicLayerType::new(
         DynamicLayerConfig::new(style_type),
         Arc::new(LayoutOnlyHandler { decode_calls: Arc::clone(&decode_calls) }),
     );
     let mut builder = RegistryBuilder::new();
-    builder.add_dynamic_layer_type(layer_type).unwrap();
+    builder.add_dynamic_layer_type(layer_type.clone()).unwrap();
     let registry = builder.build();
 
     let json = serde_json::json!({
@@ -1091,7 +1096,7 @@ fn layout_resources_cross_without_reparsing() {
     let mut err = ConversionError::default();
     let converted = convert_layer(registry.style(), &Convertible::from(&json), &mut err).unwrap();
     let mut render_layer =
-        crate::layer::layer_type::ErasedLayerType::create_render_layer(layer_type, converted.style()).unwrap();
+        crate::layer::layer_type::ErasedLayerType::create_render_layer(&layer_type, converted.style()).unwrap();
     render_layer.evaluate(&PropertyEvaluationParameters::new(0.0));
     let source_style = style(&[Arc::clone(&render_layer.base().evaluated_properties)]);
     let data = tile_data();
@@ -1101,7 +1106,8 @@ fn layout_resources_cross_without_reparsing() {
     let JobResult::NeedsDeps(deps) = codec.run(&job(&source_style, full(&data), Resolved::default())) else {
         panic!("expected NeedsDeps");
     };
-    let expected_key = LayoutResourceKey::new("test:wire-layout-resource", 5, "https://example.com/box.glb", false);
+    let expected_key =
+        LayoutResourceKey::new("test:wire-layout-resource", 5, "https://example.com/box.glb", UrlOrigin::Style);
     assert!(deps.layer_resources.contains(&expected_key));
 
     // Pass 2: deliver pre-decoded LayoutResource twice (reused via SharedLayoutResource).

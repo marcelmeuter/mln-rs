@@ -26,13 +26,13 @@ use crate::conformance::programs;
 const MAX_PROBES: usize = 1024;
 
 /// A DEM the probes read: how its texels decode, the exaggeration, and its
-/// texels behind a one-texel border.
+/// texels behind a two-texel border.
 struct Dem {
     unpack: DemUnpack,
     exaggeration: f32,
     /// Its width in pixels, 0 for flat ground.
     dim: u32,
-    /// RGBA, `dim + 2` texels a side (1 for flat ground), row by row from
+    /// RGBA, `dim + 4` texels a side (1 for flat ground), row by row from
     /// the top.
     texels: Vec<u8>,
 }
@@ -43,7 +43,7 @@ impl Dem {
     /// `encoding` decodes to: in the corners, next to each other in the
     /// middle, and in the border.
     fn new(encoding: RasterEncoding, exaggeration: f32, dim: u32, ordinary: impl Fn(u32) -> [u8; 3]) -> Dem {
-        let side = dim + 2;
+        let side = dim + 4;
         // xorshift32, so that every backend's case reads the same texels.
         let mut state = 0x2545_f491_u32 ^ dim;
         let mut texels = Vec::with_capacity((side * side * 4) as usize);
@@ -55,14 +55,14 @@ impl Dem {
             texels.extend([r, g, b, 255]);
         }
         let (low, high) = ([0, 0, 0], [255, 255, 255]);
-        let half = dim / 2;
+        let half = dim / 2 + 1;
         for (x, y, rgb) in [
-            (1, 1, high),
-            (dim, dim, low),
+            (2, 2, high),
+            (dim + 1, dim + 1, low),
             (half, half, low),
             (half + 1, half, high),
-            (0, half, high),
-            (dim + 1, 0, low),
+            (1, half, high),
+            (dim + 2, 1, low),
         ] {
             let i = ((y * side + x) * 4) as usize;
             texels[i..i + 3].copy_from_slice(&rgb);
@@ -78,7 +78,7 @@ impl Dem {
     }
 
     fn side(&self) -> u32 {
-        if self.dim == 0 { 1 } else { self.dim + 2 }
+        if self.dim == 0 { 1 } else { self.dim + 4 }
     }
 
     /// The height in meters of the bordered texel at `x`, `y`.
@@ -155,7 +155,7 @@ pub fn terrain_heights(gpu: &mut impl Gpu) -> Result<(), GpuError> {
         Dem::new(custom, 1.5, 16, terrarium),
         Dem::flat(),
     ];
-    let shader = gpu.create_shader(&ShaderKey::new(&programs::TERRAIN_PROBE, []))?;
+    let shader = gpu.create_shader(&ShaderKey::new(&programs::TERRAIN_PROBE))?;
     // A tile's own DEM, a quadrant of it, and a sub-rect of an ancestor's.
     let coords =
         [DemCoords::OWN, DemCoords { scale: 0.5, offset: [0.5, 0.0] }, DemCoords { scale: 0.25, offset: [0.25, 0.75] }];

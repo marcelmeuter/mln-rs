@@ -2,46 +2,130 @@ use std::sync::Arc;
 
 use crate::conversion::to_value::make_style_property;
 use crate::conversion::{Convertible, Error};
+use crate::crs::{Crs, MERCATOR, WorldMapping};
 use crate::expression::{EvaluationContext, Functions, GlobalStateMap};
-use crate::feature::Value;
-use crate::property::convert::{check_elevation, convert_property_value};
-use crate::property::table::{Kind, StyleProperty};
+use crate::property::convert::{ParseOptions, check_elevation, convert_property_value};
+use crate::property::table::StyleProperty;
 use crate::property::value::{PropertyValue, StyleValue as _};
 use crate::subdivision_granularity::SubdivisionGranularitySetting;
-use crate::types::{ProjectionDefinition, ProjectionType, projection_type_from_name};
+use crate::types::{
+    ProjectionDefinition, ProjectionName, is_interpolable_projection_name, is_plain_only_projection_name,
+    is_valid_projection_name,
+};
 
-/// The name of the built-in identity projection, which passes longitude and
-/// latitude straight through as CRS coordinates.
-pub(crate) const IDENTITY_PROJECTION_NAME: &str = "identity";
-
-/// Whether `name` is a valid custom namespaced projection name: non-empty and
-/// containing a colon (such as `EPSG:3413`) or a dot (such as
-/// `org.maplibre.planar`).
-#[must_use]
-pub(crate) fn is_namespaced_projection_name(name: &str) -> bool {
-    !name.is_empty() && (name.contains(':') || name.contains('.'))
+/// The geometric surface a [`MapProjection`] maps geographic coordinates onto.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProjectionSurface {
+    /// A planar projection mapping longitude and latitude onto the `[0, 1] ×
+    /// [0, 1]` world square (`mercator`, `identity`, and custom CRS plugins).
+    Planar(WorldMapping),
+    /// The 3D sphere (`vertical-perspective`).
+    Spherical,
 }
 
-/// Whether `name`, as a plain `projection.type`, names a registered
-/// projection: either built-in [`IDENTITY_PROJECTION_NAME`] or a custom
-/// namespaced name ([`is_namespaced_projection_name`]). Bare names other than
-/// `identity` are reserved for style-spec built-in projections.
-#[must_use]
-pub(crate) fn is_registered_projection_name(name: &str) -> bool {
-    name == IDENTITY_PROJECTION_NAME || is_namespaced_projection_name(name)
+/// A map projection registered in a [`StyleRegistry`](crate::StyleRegistry):
+/// one of the style spec's built-in projections (`mercator`,
+/// `vertical-perspective`, `identity`) or a custom planar CRS plugin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MapProjection {
+    name: ProjectionName,
+    surface: ProjectionSurface,
+}
+
+impl Default for MapProjection {
+    fn default() -> Self {
+        Self::mercator()
+    }
+}
+
+impl MapProjection {
+    /// Built-in Web Mercator projection (`"mercator"`).
+    #[must_use]
+    pub fn mercator() -> Self {
+        Self { name: ProjectionName::MERCATOR, surface: ProjectionSurface::Planar(WorldMapping::default()) }
+    }
+
+    /// Built-in spherical vertical perspective projection (`"vertical-perspective"`).
+    #[must_use]
+    pub fn vertical_perspective() -> Self {
+        Self { name: ProjectionName::VERTICAL_PERSPECTIVE, surface: ProjectionSurface::Spherical }
+    }
+
+    /// Built-in identity planar projection (`"identity"`).
+    #[must_use]
+    pub fn identity() -> Self {
+        Self::from_crs(Arc::new(Crs::identity()))
+    }
+
+    /// A planar projection backed by a registered [`Crs`].
+    #[must_use]
+    pub fn from_crs(crs: Arc<Crs>) -> Self {
+        let name = ProjectionName::from(crs.name.as_str());
+        Self { name, surface: ProjectionSurface::Planar(WorldMapping::new(crs)) }
+    }
+
+    /// A planar projection wrapping a [`WorldMapping`].
+    #[must_use]
+    pub fn planar(world: WorldMapping) -> Self {
+        let name = ProjectionName::from(world.name());
+        Self { name, surface: ProjectionSurface::Planar(world) }
+    }
+
+    /// The projection's registered name (`"mercator"`, `"vertical-perspective"`,
+    /// `"identity"`, `"EPSG:3413"`, etc.).
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.name.as_str()
+    }
+
+    /// The projection's name as a [`ProjectionName`].
+    #[must_use]
+    pub fn projection_name(&self) -> &ProjectionName {
+        &self.name
+    }
+
+    /// The surface this projection draws onto.
+    #[must_use]
+    pub fn surface(&self) -> &ProjectionSurface {
+        &self.surface
+    }
+
+    /// Whether this projection draws onto the 3D sphere.
+    #[must_use]
+    pub fn is_spherical(&self) -> bool {
+        matches!(self.surface, ProjectionSurface::Spherical)
+    }
+
+    /// Whether this projection can blend smoothly with `other` (identical, or a
+    /// blend between spherical vertical perspective and Web Mercator).
+    #[must_use]
+    pub fn can_blend_with(&self, other: &Self) -> bool {
+        self == other
+            || (self.is_spherical() && matches!(&other.surface, ProjectionSurface::Planar(w) if *w == MERCATOR))
+            || (other.is_spherical() && matches!(&self.surface, ProjectionSurface::Planar(w) if *w == MERCATOR))
+    }
+
+    /// How longitude and latitude map to the world square: this projection's
+    /// planar mapping, or Web Mercator's for a spherical projection.
+    #[must_use]
+    pub fn world(&self) -> &WorldMapping {
+        match &self.surface {
+            ProjectionSurface::Planar(world) => world,
+            ProjectionSurface::Spherical => &MERCATOR,
+        }
+    }
 }
 
 /// The style's root `projection` object.
 ///
-/// Its `type` is a built-in projection, a transition or an expression
-/// between built-in projections, or the plain name of a registered
-/// projection, which the map looks up in its registry. A registered
-/// projection draws flat, as Mercator does.
+/// Its `type` is a projection name, the `globe` preset, or a transition or
+/// zoom expression between `mercator`, `vertical-perspective`, and `globe`.
+/// `identity` and custom namespaced projections (`EPSG:3413`,
+/// `org.maplibre.planar`, ...) are accepted as plain constant names only,
+/// never inside transitions or expressions.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Projection {
     kind: PropertyValue<ProjectionDefinition>,
-    /// The registered projection that `type` names, with `kind` undefined.
-    registered_name: Option<String>,
 }
 
 impl Projection {
@@ -72,10 +156,7 @@ impl Projection {
         if name != "type" {
             return StyleProperty::default();
         }
-        match &self.registered_name {
-            Some(registered_name) => StyleProperty::new(Value::String(registered_name.clone()), Kind::Constant),
-            None => make_style_property(&self.kind),
-        }
+        make_style_property(&self.kind)
     }
 
     #[must_use]
@@ -83,39 +164,39 @@ impl Projection {
         ProjectionDefinition::default()
     }
 
-    /// The built-in projection that `type` gives, or the transition or
-    /// expression between built-in projections; undefined when it names a
-    /// registered projection ([`registered_name`](Self::registered_name)).
+    /// The `type` property value: undefined (defaults to `mercator`), a
+    /// constant [`ProjectionDefinition`], or an expression.
     #[must_use]
     pub fn kind(&self) -> PropertyValue<ProjectionDefinition> {
         self.kind.clone()
     }
 
-    /// Sets `type` to a built-in projection, or a transition or expression
-    /// between built-in projections.
+    /// Sets `type` to a constant projection definition or an expression.
     pub fn set_type(&mut self, kind: PropertyValue<ProjectionDefinition>) {
         self.kind = kind;
-        self.registered_name = None;
     }
 
-    /// The registered projection that `type` names, if it names one.
+    /// If `type` is a plain single projection name (`from == to`, `transition ==
+    /// 1.0`), returns that name; `None` when unset, a transition, or an
+    /// expression.
     #[must_use]
-    pub fn registered_name(&self) -> Option<&str> {
-        self.registered_name.as_deref()
+    pub fn plain_name(&self) -> Option<&str> {
+        let def = self.kind.as_constant()?;
+        (def.from == def.to && def.transition == 1.0).then_some(def.from.as_str())
     }
 
-    /// Sets `type` to the plain name of a registered projection, which the
-    /// map looks up in its registry, as a style's `projection` names one.
-    /// Fails with [`ErrorKind::InvalidArgument`](crate::error::ErrorKind) for
-    /// a name that isn't a registered projection name.
-    pub fn set_registered_name(&mut self, name: &str) -> Result<(), crate::error::Error> {
-        if !is_registered_projection_name(name) {
+    /// Sets `type` to a single projection name (built-in, `globe` preset, or
+    /// namespaced plugin name). Fails with
+    /// [`ErrorKind::InvalidArgument`](crate::error::ErrorKind) for an invalid
+    /// name.
+    pub fn set_name(&mut self, name: &str) -> Result<(), crate::error::Error> {
+        if !is_valid_projection_name(name) {
             return Err(crate::error::Error::invalid_argument(format!(
-                "\"{name}\" doesn't name a registered projection: use a namespaced name with a colon or dot"
+                "\"{name}\" is not a valid projection name: use mercator, vertical-perspective, globe, identity, or a \
+                 namespaced name with a colon or dot"
             )));
         }
-        self.kind = PropertyValue::Undefined;
-        self.registered_name = Some(name.to_owned());
+        self.kind = PropertyValue::Constant(ProjectionDefinition::new(name));
         Ok(())
     }
 
@@ -139,28 +220,30 @@ impl Projection {
         }
     }
 
-    /// How finely tiles are subdivided for this projection, for the life of
-    /// the style: anything that can render a globe at some zoom gets the
-    /// globe granularity, so the Mercator hand-off at high zoom reuses the
-    /// same tiles.
+    /// How finely tiles are subdivided while this projection shows any of
+    /// the sphere: the globe granularity for a projection that can draw the
+    /// sphere at some zoom, none for any constant planar projection.
     #[must_use]
     pub fn subdivision_granularity(&self) -> SubdivisionGranularitySetting {
         if self.kind.is_undefined()
-            || self.kind.as_constant().is_some_and(|t| *t == ProjectionDefinition::new(ProjectionType::Mercator))
+            || self.kind.as_constant().is_some_and(|def| {
+                def.from == def.to
+                    && def.from != ProjectionName::GLOBE
+                    && def.from != ProjectionName::VERTICAL_PERSPECTIVE
+            })
         {
             return SubdivisionGranularitySetting::none();
         }
         SubdivisionGranularitySetting::globe()
     }
 
-    /// The definition at a zoom level and the style's global state, with
-    /// `globe` resolved; `mercator` when the style does not set one, and for
-    /// a registered projection.
+    /// The definition at `zoom` and the style's global state, with the `globe`
+    /// preset resolved; `mercator` when the style does not set one.
     #[must_use]
     pub fn evaluate(&self, zoom: f64) -> ProjectionDefinition {
         let definition = match &self.kind {
             PropertyValue::Undefined => Projection::default_type(),
-            PropertyValue::Constant(definition) => *definition,
+            PropertyValue::Constant(definition) => definition.clone(),
             PropertyValue::Expression(expression) => {
                 expression.evaluate(&EvaluationContext::new(zoom), Projection::default_type())
             }
@@ -173,14 +256,18 @@ impl Projection {
     /// projection.
     fn set_type_json(&mut self, value: &Convertible<'_>, functions: &Arc<Functions>, error: &mut Error) -> Option<()> {
         if let Some(name) = value.to_string()
-            && projection_type_from_name(&name).is_none()
-            && is_registered_projection_name(&name)
+            && !is_interpolable_projection_name(&name)
+            && is_plain_only_projection_name(&name)
         {
-            self.kind = PropertyValue::Undefined;
-            self.registered_name = Some(name);
+            self.kind = PropertyValue::Constant(ProjectionDefinition::new(name));
             return Some(());
         }
-        let kind = convert_property_value::<ProjectionDefinition>(value, error, false, false, true, functions)?;
+        let kind = convert_property_value::<ProjectionDefinition>(
+            value,
+            error,
+            ParseOptions { allow_data_expressions: false, convert_tokens: false, interpolated: true },
+            functions,
+        )?;
         if let Err(elevation) = check_elevation(kind.dependencies(), false) {
             *error = elevation;
             return None;

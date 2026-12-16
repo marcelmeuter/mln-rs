@@ -2,6 +2,7 @@
 //! tiles, buckets, tile-worker geometry building, and decoded resources.
 
 use core::cell::UnsafeCell;
+use std::num::NonZeroU64;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -9,7 +10,7 @@ use glam::Vec2;
 use mln_engine::MapMode;
 use mln_engine::camera::{TileProjector, View};
 use mln_engine::draw::projection::{
-    TileTransform, apply_volume_depth, camera_relative_projection, globe_extrude_scale, tile_projection,
+    TileTransform, camera_relative_projection, globe_extrude_scale, tile_projection_ubo_with_depth,
 };
 use mln_engine::draw::{DrawRange, LayerFrame, Pass, RenderTile};
 use mln_engine::image::ImageStore;
@@ -24,8 +25,6 @@ use mln_engine::layer::layer_resource::{
 use mln_engine::layer::{GeometryVec, bucket_indexes, bucket_vertices, paint_vertices};
 use mln_engine::placement::Shape;
 use mln_engine::tile::{OverscaledTileID, TileLayer};
-use mln_engine::tile_store::TileLodMode;
-use mln_engine::tile_store::tile_cover::{TileCoverParameters, tile_cover};
 use mln_gfx::shaders::layer_ubo::ProjectionUBO;
 use mln_plugin_abi::wire::{
     AddVerticesReq, BinderStatsReq, BoolReply, CameraRelativeProjectionReq, DecodedImageMeta, EvaluatedPaintQuery,
@@ -34,9 +33,10 @@ use mln_plugin_abi::wire::{
     TextureInfoReply, TileBuildCxInfoReply, TileBuildEvalLayoutReq, TileBuildResourceReq, TileGeometryInfoReply,
     TileInfoReply, TilePaintAttributesReq, TilePointF64Req, TileProjectionReq, TileUnitTranslationReq, U32Reply,
     U32Req, UpdateCxInfoReply, VertexStreamInfo, WireCollisionItem, WireCollisionShape, WireCollisionShapeKind,
-    WireDrawRange, WireFeatureId, WireFeatureType, WireFrameInfo, WireImageAlpha, WireLatLng, WireLightAnchor,
-    WireLightInfo, WireLoadedFeatureInfo, WirePlacementItemState, WireProjectedPoint, WireProjectionUbo,
-    WireStyleImageInfo, WireTileId, WireVec2, WireViewInfo, decode_binder_interp_req_borrowed,
+    WireDrawRange, WireFeatureId, WireFeatureType, WireFrameInfo, WireGroundFrame, WireImageAlpha, WireLatLng,
+    WireLightAnchor, WireLightInfo, WireLoadedFeatureInfo, WirePlacementItemState, WireProjectedPoint,
+    WireProjectionUbo, WireShadowFrame, WireShadowTileReceiver, WireStyleImageInfo, WireTileId, WireVec2, WireViewInfo,
+    decode_binder_interp_req_borrowed,
 };
 use mln_plugin_abi::{decode_wire, pod};
 use mln_style::PropertyEvaluationParameters;
@@ -50,9 +50,7 @@ use mln_style::geometry::{FeatureType, Point};
 use mln_style::layer::dynamic::{DynamicDefault, DynamicEvaluated, DynamicPropertyValue};
 use mln_style::property::evaluated::Evaluated;
 use mln_style::property::value::PropertyValue;
-use mln_style::range::Range;
 use mln_style::tile_id::CanonicalTileID;
-use mln_style::time::Instant;
 use mln_style::types::LightAnchorType;
 
 use crate::error::Error;
@@ -64,16 +62,10 @@ use crate::plugin_host::{
     push_borrowed, to_color, to_translate_anchor_wire, unwrapped_tile_id, with_render_handles,
 };
 
-// ---------------------------------------------------------------------------
 // Host wrapper types stored as borrowed entries during synchronous callbacks
-// ---------------------------------------------------------------------------
 
 pub(crate) struct HostEvaluateCx<'a> {
-    #[expect(dead_code, reason = "carried alongside parameters for evaluate scope clarity")]
-    pub(crate) evaluated: &'a DynamicEvaluatedLayer,
     pub(crate) parameters: &'a PropertyEvaluationParameters,
-    #[expect(dead_code, reason = "time_point is passed directly in LayerEvaluateReqPod")]
-    pub(crate) time_point: Option<Instant>,
 }
 
 pub(crate) struct HostTile<'a> {
@@ -261,9 +253,7 @@ fn reply_loaded_resource(
     HostReply::wire(&Some(LoadedResourceMeta { handle, id, buffer_count, image_count }))
 }
 
-// ---------------------------------------------------------------------------
 // Borrowed handle lookup helpers
-// ---------------------------------------------------------------------------
 
 pub(crate) fn borrow_evaluated_layer<'a>(handle: u64) -> Result<&'a DynamicEvaluatedLayer, Error> {
     match lookup_borrowed(handle) {
@@ -391,9 +381,7 @@ fn from_lat_lng(ll: LatLng) -> WireLatLng {
     WireLatLng { latitude: ll.latitude(), longitude: ll.longitude() }
 }
 
-// ---------------------------------------------------------------------------
 // 0x0200: EvaluatedLayer
-// ---------------------------------------------------------------------------
 
 pub(crate) fn evaluated_layer_id(handle: u64) -> Result<HostReply, Error> {
     let layer = borrow_evaluated_layer(handle)?;
@@ -502,9 +490,7 @@ pub(crate) fn evaluated_layer_paint(handle: u64, req: &[u8]) -> Result<HostReply
     HostReply::wire(&reply)
 }
 
-// ---------------------------------------------------------------------------
 // 0x0300: View & Frame
-// ---------------------------------------------------------------------------
 
 pub(crate) fn view_info(handle: u64) -> Result<HostReply, Error> {
     let v = borrow_view(handle)?;
@@ -514,7 +500,7 @@ pub(crate) fn view_info(handle: u64) -> Result<HostReply, Error> {
         height: size.height,
         zoom: v.zoom(),
         integer_zoom: v.integer_zoom(),
-        angle_rad: v.angle(),
+        angle_rad: -v.bearing_rad(),
         pitch_rad: v.pitch(),
         camera_to_center_distance: v.camera_to_center_distance(),
         is_globe: v.is_globe(),
@@ -554,18 +540,7 @@ pub(crate) fn view_ground_meters_per_world_unit(handle: u64, req: &[u8]) -> Resu
 
 pub(crate) fn view_world_copies(handle: u64) -> Result<HostReply, Error> {
     let v = borrow_view(handle)?;
-    let parameters = TileCoverParameters {
-        view: v.clone(),
-        tile_lod_min_radius: 3.0,
-        tile_lod_scale: 1.0,
-        tile_lod_pitch_threshold: core::f64::consts::FRAC_PI_3,
-        tile_lod_mode: TileLodMode::Default,
-        requested_zoom: None,
-        round_zoom: false,
-        max_content_elevation: 0.0,
-        content_overflows: false,
-    };
-    let wraps: Vec<i16> = tile_cover(&parameters, 0, Range::new(0, 0), None).iter().map(|t| t.wrap).collect();
+    let wraps: Vec<i16> = mln_engine::tile_store::tile_cover::visible_world_copies(v).into_vec();
     HostReply::wire(&wraps)
 }
 
@@ -606,6 +581,24 @@ pub(crate) fn view_tile_unit_translation(handle: u64, req: &[u8]) -> Result<Host
     HostReply::wire(&WireVec2 { x: tx, y: ty })
 }
 
+pub(crate) fn view_tile_ground_frame(handle: u64, req: &[u8]) -> Result<HostReply, Error> {
+    let v = borrow_view(handle)?;
+    let TilePointF64Req { tile_id, x, y } = decode_wire(req).map_err(abi_error)?;
+    let tile = unwrapped_tile_id(tile_id)?;
+    let frame = v.world().tile_ground_frame(&tile.canonical, [x, y]).and_then(|f| {
+        let [ex, ey, nx, ny] = [f.east[0] as f32, f.east[1] as f32, f.north[0] as f32, f.north[1] as f32];
+        (ex.is_finite() && ey.is_finite() && nx.is_finite() && ny.is_finite())
+            .then_some(WireGroundFrame { east: WireVec2 { x: ex, y: ey }, north: WireVec2 { x: nx, y: ny } })
+    });
+    HostReply::wire(&frame)
+}
+
+pub(crate) fn view_height_meters_per_world_unit(handle: u64) -> Result<HostReply, Error> {
+    let v = borrow_view(handle)?;
+    let center = v.center(WrapMode::Unwrapped);
+    HostReply::wire(&v.world().height_meters_per_world_unit(&center))
+}
+
 pub(crate) fn frame_info(handle: u64) -> Result<HostReply, Error> {
     let frame = borrow_frame(handle)?;
     let f = frame.inner;
@@ -635,23 +628,45 @@ pub(crate) fn frame_info(handle: u64) -> Result<HostReply, Error> {
         color: from_color(*light.color.uniform()),
         intensity: *light.intensity.uniform(),
     };
+    let shadow = f.shadow.as_deref().map(|s| {
+        let p = s.params();
+        let rx = s.frame_receiver();
+        WireShadowFrame {
+            intensity: p.intensity,
+            ground_darkening: p.ground_darkening,
+            normal_bias_m: p.normal_bias_m,
+            depth_bias: p.depth_bias,
+            slope_bias: p.slope_bias,
+            texel_size: p.texel_size,
+            flat_z: rx.flat_z,
+            globe_rows: rx.globe_rows,
+        }
+    });
     let view_handle = push_borrowed(BorrowedEntry::View(core::ptr::from_ref(f.view)))?;
-    HostReply::wire(&FrameMetaReply { info, view_handle, light: light_info })
+    HostReply::wire(&FrameMetaReply { info, view_handle, light: light_info, shadow })
+}
+
+fn to_tile_transform(t: mln_plugin_abi::wire::WireTileTransform) -> TileTransform {
+    TileTransform {
+        translate: t.translate,
+        anchor: to_translate_anchor_wire(t.translate_anchor),
+        near_clipped: t.near_clipped,
+        pixel_aligned: t.pixel_aligned,
+    }
 }
 
 pub(crate) fn frame_tile_projection(handle: u64, req: &[u8]) -> Result<HostReply, Error> {
     let frame = borrow_frame(handle)?;
     let TileProjectionReq { tile_id, transform: t } = decode_wire(req).map_err(abi_error)?;
     let tile = unwrapped_tile_id(tile_id)?;
-    let tile_transform = TileTransform {
-        translate: t.translate,
-        anchor: to_translate_anchor_wire(t.translate_anchor),
-        near_clipped: t.near_clipped,
-        pixel_aligned: t.pixel_aligned,
-    };
-    let mut proj = tile_projection(&tile, frame.inner, tile_transform);
-    apply_volume_depth(&mut proj, frame.inner, t.volume_depth, t.depth_setback);
-    HostReply::wire(&projection_ubo_to_wire(proj.ubo()))
+    let ubo = tile_projection_ubo_with_depth(
+        &tile,
+        frame.inner,
+        to_tile_transform(t),
+        t.volume_depth,
+        f64::from(t.depth_setback),
+    );
+    HostReply::wire(&projection_ubo_to_wire(ubo))
 }
 
 pub(crate) fn frame_camera_relative_projection(handle: u64, req: &[u8]) -> Result<HostReply, Error> {
@@ -709,9 +724,49 @@ pub(crate) fn frame_collision_shapes(handle: u64) -> Result<HostReply, Error> {
     HostReply::wire(&shapes)
 }
 
-// ---------------------------------------------------------------------------
+pub(crate) fn frame_shadow_map_texture(owner: HandleOwner, handle: u64) -> Result<HostReply, Error> {
+    let frame = borrow_frame(handle)?;
+    let shadow = frame
+        .inner
+        .shadow
+        .as_deref()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidState, "shadows are not active for this frame"))?;
+    let tex = shadow.map().clone();
+    let id = tex.id();
+    let tex_handle = next_handle();
+    with_render_handles(|tables| {
+        tables.textures.insert(owner, tex_handle, tex);
+    });
+    HostReply::wire(&TextureInfoReply { handle: tex_handle, id })
+}
+
+pub(crate) fn frame_shadow_caster_projection(handle: u64, req: &[u8]) -> Result<HostReply, Error> {
+    let frame = borrow_frame(handle)?;
+    let TileProjectionReq { tile_id, transform: t } = decode_wire(req).map_err(abi_error)?;
+    let shadow = frame
+        .inner
+        .shadow
+        .as_deref()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidState, "shadows are not active for this frame"))?;
+    let tile = unwrapped_tile_id(tile_id)?;
+    let ubo = shadow.caster_projection(&tile, to_tile_transform(t));
+    HostReply::wire(&projection_ubo_to_wire(ubo))
+}
+
+pub(crate) fn frame_shadow_tile_receiver(handle: u64, req: &[u8]) -> Result<HostReply, Error> {
+    let frame = borrow_frame(handle)?;
+    let TileProjectionReq { tile_id, transform: t } = decode_wire(req).map_err(abi_error)?;
+    let shadow = frame
+        .inner
+        .shadow
+        .as_deref()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidState, "shadows are not active for this frame"))?;
+    let tile = unwrapped_tile_id(tile_id)?;
+    let rx = shadow.tile_receiver(&tile, to_tile_transform(t));
+    HostReply::wire(&WireShadowTileReceiver { flat: rx.flat, globe: rx.globe })
+}
+
 // 0x0400: Tile & TileGeometry
-// ---------------------------------------------------------------------------
 
 pub(crate) fn tile_info(handle: u64) -> Result<HostReply, Error> {
     let tile = borrow_tile(handle)?;
@@ -725,7 +780,7 @@ pub(crate) fn tile_info(handle: u64) -> Result<HostReply, Error> {
     let (geometry_handle, placement_version) = match tile.inner.data() {
         DynamicTileData::Geometry { bucket, .. } => {
             let h = push_borrowed(BorrowedEntry::TileGeometry(core::ptr::from_ref(bucket)))?;
-            (h, bucket.placement_version)
+            (h, tile.inner.placement_version())
         }
         _ => (0, 0),
     };
@@ -833,14 +888,12 @@ pub(crate) fn tile_resource(owner: HandleOwner, handle: u64, req: &[u8]) -> Resu
 
 pub(crate) fn tile_placement_states(handle: u64) -> Result<HostReply, Error> {
     let tile = borrow_tile(handle)?;
-    let states: Vec<WirePlacementItemState> = match tile.inner.data() {
-        DynamicTileData::Geometry { bucket, .. } => bucket
-            .placement_states
-            .iter()
-            .map(|s| WirePlacementItemState { opacity: s.opacity, placed: s.placed })
-            .collect(),
-        _ => Vec::new(),
-    };
+    let states: Vec<WirePlacementItemState> = tile
+        .inner
+        .placement_states()
+        .iter()
+        .map(|s| WirePlacementItemState { opacity: s.opacity, placed: s.placed })
+        .collect();
     HostReply::wire(&states)
 }
 
@@ -883,9 +936,7 @@ pub(crate) fn tile_geometry_binder_statistics_max_f32(handle: u64, req: &[u8]) -
     HostReply::wire(&max)
 }
 
-// ---------------------------------------------------------------------------
 // 0x0500: UpdateCx, PrepareCx & PaintResources
-// ---------------------------------------------------------------------------
 
 pub(crate) fn update_cx_info(handle: u64) -> Result<HostReply, Error> {
     let cx = borrow_update_cx(handle)?;
@@ -902,6 +953,14 @@ pub(crate) fn update_cx_pick_tiles(handle: u64, req: &[u8]) -> Result<HostReply,
     let parsed: Result<Vec<OverscaledTileID>, Error> = raw_tiles.into_iter().map(overscaled_tile_id).collect();
     // SAFETY: `cx.raw_cx` lives for the enclosing synchronous `update` call.
     unsafe { (*cx.raw_cx).pick_tiles(parsed?) };
+    Ok(HostReply::empty())
+}
+
+pub(crate) fn update_cx_set_elevation_bounds(handle: u64, req: &[u8]) -> Result<HostReply, Error> {
+    let cx = borrow_update_cx(handle)?;
+    let (min_elevation, max_elevation) = pod::decode_f32_pair(req).map_err(abi_error)?;
+    // SAFETY: `cx.raw_cx` lives for the enclosing synchronous `update` call.
+    unsafe { (*cx.raw_cx).set_elevation_bounds(min_elevation, max_elevation) };
     Ok(HostReply::empty())
 }
 
@@ -1036,9 +1095,7 @@ pub(crate) fn paint_resource(owner: HandleOwner, handle: u64, req: &[u8]) -> Res
     reply_loaded_resource(owner, id, inner, resource)
 }
 
-// ---------------------------------------------------------------------------
 // 0x0600: TileBuildCx & TileGeometryBuilder
-// ---------------------------------------------------------------------------
 
 fn eval_layout_value<T>(
     cx: &HostBuildCx<'_>,
@@ -1167,7 +1224,7 @@ pub(crate) fn tile_build_cx_eval_layout(handle: u64, req: &[u8]) -> Result<HostR
         LayoutValueKind::String => {
             let v =
                 eval_layout_value(cx, layer_index, layout_slot, for_current_feature, |prop, def| match (prop, def) {
-                    (DynamicPropertyValue::String(pv), DynamicDefault::String(d)) => Some((pv, (*d).to_owned())),
+                    (DynamicPropertyValue::String(pv), DynamicDefault::String(d)) => Some((pv, d.as_ref().to_owned())),
                     _ => None,
                 })?;
             PropertyValueReply::String(v)
@@ -1182,18 +1239,18 @@ pub(crate) fn tile_build_cx_eval_layout(handle: u64, req: &[u8]) -> Result<HostR
                 .dynamic_type()
                 .layout_property(layout_slot as usize)
                 .ok_or_else(|| Error::invalid_argument(format!("layout slot {layout_slot} out of range")))?;
-            let DynamicDefault::Enum { variants, default } = desc.default else {
+            let DynamicDefault::Enum { variants, default } = &desc.default else {
                 return Err(Error::invalid_argument(format!("layout slot {layout_slot} is not an enum property")));
             };
             let val =
                 eval_layout_value(cx, layer_index, layout_slot, for_current_feature, |prop, def| match (prop, def) {
                     (DynamicPropertyValue::Enum(pv), DynamicDefault::Enum { variants, default }) => {
-                        let s = variants.get(*default as usize).copied().unwrap_or_default();
+                        let s = variants.get(*default as usize).map(AsRef::as_ref).unwrap_or_default();
                         Some((pv, s.to_owned()))
                     }
                     _ => None,
                 })?;
-            let idx = variants.iter().position(|v| *v == val.as_str()).map_or(default, |i| i as u32);
+            let idx = variants.iter().position(|v| v.as_ref() == val.as_str()).map_or(*default, |i| i as u32);
             PropertyValueReply::Enum(idx)
         }
     };
@@ -1219,10 +1276,10 @@ pub(crate) fn tile_build_cx_eval_draw_resource(handle: u64, req: &[u8]) -> Resul
     if !spec.usage.draws() {
         return Err(Error::invalid_argument(format!("layout slot {layout_slot} is not a draw resource property")));
     }
-    let from_tile_data = prop.url_from_tile_data();
+    let origin = prop.url_origin();
     let kind = spec.kind;
     let url = eval_layout_value(cx, layer_index, layout_slot, for_current_feature, |prop, def| match (prop, def) {
-        (DynamicPropertyValue::String(pv), DynamicDefault::String(d)) => Some((pv, (*d).to_owned())),
+        (DynamicPropertyValue::String(pv), DynamicDefault::String(d)) => Some((pv, d.as_ref().to_owned())),
         _ => None,
     })?;
     if url.is_empty() {
@@ -1230,7 +1287,7 @@ pub(crate) fn tile_build_cx_eval_draw_resource(handle: u64, req: &[u8]) -> Resul
     }
     // SAFETY: `build_tile_geometry` is synchronous on one tile worker thread.
     let resources = unsafe { &mut *cx.draw_resources.get() };
-    let index = u32::try_from(resources.add_draw_resource(kind, &url, from_tile_data))
+    let index = u32::try_from(resources.add_draw_resource(kind, &url, origin))
         .map_err(|_| Error::invalid_argument("too many draw resources"))?;
     HostReply::wire(&Some(index))
 }
@@ -1259,16 +1316,16 @@ pub(crate) fn tile_build_cx_eval_layout_resource(handle: u64, req: &[u8]) -> Res
     {
         return Err(Error::invalid_state("feature-dependent layout resource requires for_current_feature = true"));
     }
-    let from_tile_data = prop.url_from_tile_data();
+    let origin = prop.url_origin();
     let url = eval_layout_value(cx, layer_index, layout_slot, for_current_feature, |prop, def| match (prop, def) {
-        (DynamicPropertyValue::String(pv), DynamicDefault::String(d)) => Some((pv, (*d).to_owned())),
+        (DynamicPropertyValue::String(pv), DynamicDefault::String(d)) => Some((pv, d.as_ref().to_owned())),
         _ => None,
     })?;
     if url.is_empty() {
         return HostReply::wire(&Option::<u64>::None);
     }
     // SAFETY: `cx.raw_cx` lives for the enclosing synchronous callback.
-    let Some(resource) = (unsafe { (*cx.raw_cx).layer_resource(spec.kind, &url, from_tile_data) }) else {
+    let Some(resource) = (unsafe { (*cx.raw_cx).layer_resource(spec.kind, &url, origin) }) else {
         return HostReply::wire(&Option::<u64>::None);
     };
     HostReply::wire_with_payload(&Some(resource.id), resource.bytes.clone())
@@ -1353,6 +1410,21 @@ pub(crate) fn tile_build_cx_depend_on_image(handle: u64, req: &[u8]) -> Result<H
     Ok(HostReply::empty())
 }
 
+/// The ground frames at the tile points of `payload` (`[i16; 2]` each), as
+/// packed `[east_x, east_y, north_x, north_y]` (`f32`) per point: all NaN
+/// where the point has none.
+pub(crate) fn tile_build_cx_ground_frames(handle: u64, payload: &[u8]) -> Result<HostReply, Error> {
+    let cx = borrow_build_cx(handle)?;
+    let points = pod::decode_i16_pairs(payload).map_err(abi_error)?;
+    let frames: Vec<Option<[f32; 4]>> = cx
+        .world
+        .tile_ground_frames(&cx.canonical, &points)
+        .into_iter()
+        .map(|frame| frame.map(|f| [f.east[0] as f32, f.east[1] as f32, f.north[0] as f32, f.north[1] as f32]))
+        .collect();
+    Ok(HostReply::payload(pod::encode_ground_frames(&frames)))
+}
+
 pub(crate) fn tile_geom_builder_add_vertices(handle: u64, req: &[u8], payload: &[u8]) -> Result<HostReply, Error> {
     let bucket = borrow_bucket_builder(handle)?;
     let AddVerticesReq { vertex_count, stride } = decode_wire(req).map_err(abi_error)?;
@@ -1414,15 +1486,13 @@ pub(crate) fn tile_geom_builder_add_collision_item(handle: u64, req: &[u8]) -> R
         elevation: raw.elevation,
         base_box_px: raw.base_box_px,
         sort_key: raw.sort_key,
-        cross_tile_key: raw.cross_tile_key,
+        cross_tile_key: NonZeroU64::new(raw.cross_tile_key),
         feature_index: raw.feature_index,
     });
     HostReply::wire(&U32Reply { value: idx as u32 })
 }
 
-// ---------------------------------------------------------------------------
 // 0x0900: Decoded resources (ResourceBuilder, LoadedResource, WeakResource)
-// ---------------------------------------------------------------------------
 
 pub(crate) fn resource_builder_set_layout(handle: u64, payload: &[u8]) -> Result<HostReply, Error> {
     let builder = borrow_resource_builder(handle)?;

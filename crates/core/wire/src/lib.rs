@@ -359,10 +359,20 @@ impl<'a> Reader<'a> {
         self.fail("unknown variant")
     }
 
-    /// A sequence's length.
+    /// A sequence's length. Every item of a sequence takes at least a byte
+    /// of the message, so a length past the bytes left is malformed, and a
+    /// read of the items is bounded by the input.
     pub fn length(&mut self) -> Option<usize> {
         let len = self.varint()?;
-        usize::try_from(len).ok().or_else(|| self.fail("length too large"))
+        usize::try_from(len).ok().filter(|&len| len <= self.bytes.len()).or_else(|| self.fail("length too large"))
+    }
+
+    /// The length of a sequence of `T`s ([`Reader::length`]). A sequence of
+    /// zero-sized items, which write no bytes, doesn't compile, so that
+    /// every sequence that can be written can be read back.
+    pub fn length_of<T>(&mut self) -> Option<usize> {
+        const { assert!(size_of::<T>() > 0, "a sequence's items must take bytes") };
+        self.length()
     }
 }
 
@@ -599,9 +609,8 @@ pub fn write_seq<'a, T: Wire + 'a>(w: &mut Writer<'_>, items: &'a [T]) {
 
 /// Reads a sequence's length and its items.
 pub fn read_seq<T: Wire>(r: &mut Reader<'_>) -> Option<Vec<T>> {
-    let len = r.length()?;
-    // A malformed length doesn't reserve more than the input could hold.
-    let mut items = Vec::with_capacity(len.min(r.rest().len()));
+    let len = r.length_of::<T>()?;
+    let mut items = Vec::with_capacity(len);
     for _ in 0..len {
         items.push(T::read(r)?);
     }
@@ -705,7 +714,7 @@ impl<K: Wire + Ord, V: Wire> Wire for BTreeMap<K, V> {
         }
     }
     fn read(r: &mut Reader<'_>) -> Option<Self> {
-        let len = r.length()?;
+        let len = r.length_of::<(K, V)>()?;
         let mut map = BTreeMap::new();
         for _ in 0..len {
             let key = K::read(r)?;
@@ -747,8 +756,8 @@ mod hash {
             }
         }
         fn read(r: &mut Reader<'_>) -> Option<Self> {
-            let len = r.length()?;
-            let mut map = HashMap::with_capacity_and_hasher(len.min(r.rest().len()), S::default());
+            let len = r.length_of::<(K, V)>()?;
+            let mut map = HashMap::with_capacity_and_hasher(len, S::default());
             for _ in 0..len {
                 let key = K::read(r)?;
                 map.insert(key, V::read(r)?);
@@ -765,8 +774,8 @@ mod hash {
             }
         }
         fn read(r: &mut Reader<'_>) -> Option<Self> {
-            let len = r.length()?;
-            let mut set = HashSet::with_capacity_and_hasher(len.min(r.rest().len()), S::default());
+            let len = r.length_of::<T>()?;
+            let mut set = HashSet::with_capacity_and_hasher(len, S::default());
             for _ in 0..len {
                 set.insert(T::read(r)?);
             }
@@ -783,7 +792,7 @@ impl<T: Wire + Ord> Wire for BTreeSet<T> {
         }
     }
     fn read(r: &mut Reader<'_>) -> Option<Self> {
-        let len = r.length()?;
+        let len = r.length_of::<T>()?;
         let mut set = BTreeSet::new();
         for _ in 0..len {
             set.insert(T::read(r)?);
@@ -1005,6 +1014,20 @@ mod tests {
             assert!(from_slice::<Shape>(&bytes[..end]).is_err());
         }
         assert_eq!(from_slice::<Shape>(&[9]), Err(Error("unknown variant")));
+    }
+
+    /// A sequence's length past the bytes left is an error, so a read never
+    /// loops past the input, even for items whose read takes no bytes.
+    #[test]
+    fn a_length_past_the_bytes_left_is_an_error() {
+        let mut w = Writer::new();
+        write_varint(&mut w, u64::MAX);
+        let huge = w.finish().unwrap();
+        let mut count = Count(0);
+        assert_eq!(from_slice_in::<Vec<Counted>>(&huge, &mut count).err(), Some(Error("length too large")));
+        assert_eq!(count.0, 0);
+        assert_eq!(from_slice::<Vec<u8>>(&[3, 1, 2]), Err(Error("length too large")));
+        assert_eq!(from_slice::<Vec<u8>>(&[2, 1, 2]), Ok(vec![1, 2]));
     }
 
     struct Count(u32);

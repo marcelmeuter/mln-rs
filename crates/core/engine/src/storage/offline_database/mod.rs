@@ -22,8 +22,9 @@ use rusqlite::types::FromSqlError;
 use rusqlite::{Connection, Row, ffi};
 
 use crate::log_target;
+use crate::storage::cache_policy;
 use crate::storage::constants::DEFAULT_MAX_CACHE_SIZE;
-use crate::storage::resource::{Kind, Resource, TileData};
+use crate::storage::resource::{Resource, TileKey};
 
 /// The most rows whose `accessed` timestamp waits to be written. Reads of
 /// other rows while the queue is full don't update their timestamps.
@@ -101,7 +102,7 @@ fn delete_file(filename: &str) -> DbResult<()> {
     }
 }
 
-pub struct OfflineDatabase {
+pub(crate) struct OfflineDatabase {
     path: String,
     db: Option<Connection>,
 
@@ -133,14 +134,22 @@ impl Drop for OfflineDatabase {
 impl OfflineDatabase {
     /// The database at `path`, which it creates or migrates to the current
     /// schema. A database it can't open, it opens again at its next use.
-    pub fn new(path: impl Into<String>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new(path: impl Into<String>) -> Self {
+        Self::open(path, false)
+    }
+
+    /// Opens the database at `path` in either read-write (`read_only == false`)
+    /// or read-only (`read_only == true`) mode. Read-only opens never create,
+    /// migrate, or delete the database file.
+    pub(crate) fn open(path: impl Into<String>, read_only: bool) -> Self {
         let mut db = OfflineDatabase {
             path: path.into(),
             db: None,
             maximum_ambient_cache_size: DEFAULT_MAX_CACHE_SIZE,
             current_ambient_cache_size: None,
             autopack: true,
-            read_only: false,
+            read_only,
             pending_resource_accessed: BTreeMap::new(),
             pending_tile_accessed: BTreeMap::new(),
             pending_applied_for_eviction: false,
@@ -177,8 +186,10 @@ impl OfflineDatabase {
             return false;
         }
 
-        let regions = self.list_regions();
-        regions.map_or(true, |regions| regions.is_empty())
+        let has_region =
+            self.query_row("SELECT EXISTS(SELECT 1 FROM regions)", [], |row| Ok(row.get::<_, i64>(0)? != 0));
+        let has_region = self.report(has_region, "check regions").ok().flatten().unwrap_or(false);
+        !has_region
     }
 
     fn handle_error(&mut self, error: &DatabaseError, action: &str) {
@@ -199,7 +210,9 @@ impl OfflineDatabase {
                         error = %message,
                         "Offline database operation failed"
                     );
-                    if let Err(io_ex) = self.remove_existing() {
+                    if !self.read_only
+                        && let Err(io_ex) = self.remove_existing()
+                    {
                         self.handle_error(&io_ex, action);
                     }
                 } else {
@@ -230,7 +243,6 @@ impl OfflineDatabase {
             DatabaseError::InvalidArgument(_) => {
                 tracing::error!(target: log_target::DATABASE, action, "Offline database operation failed");
             }
-            // `RegionNotFound` is the caller's to report.
             DatabaseError::RegionNotFound(_) => {}
         }
     }
@@ -345,6 +357,7 @@ impl OfflineDatabase {
         self.autopack = autopack;
     }
 
+    #[cfg(test)]
     pub(crate) fn reopen_database_read_only(&mut self, read_only: bool) {
         if self.read_only == read_only {
             return;
@@ -359,7 +372,7 @@ impl OfflineDatabase {
     /// Deletes the database file and starts an empty one. Returns the error,
     /// if any.
     pub(crate) fn reset_database(&mut self) -> DbResult<()> {
-        let result = self.remove_existing().and_then(|()| self.initialize());
+        let result = self.check_flags().and_then(|()| self.remove_existing()).and_then(|()| self.initialize());
         self.report(result, "reset database")
     }
 }
@@ -392,12 +405,6 @@ fn exec(conn: &Connection, sql: &str) -> rusqlite::Result<()> {
         while rows.next()?.is_some() {}
     }
     Ok(())
-}
-
-/// The tile data of a tile resource. A tile resource without it is stored
-/// and found by its URL, as other resources are.
-fn tile_data(resource: &Resource) -> Option<&TileData> {
-    resource.tile_data.as_ref().filter(|_| resource.kind == Kind::Tile)
 }
 
 /// A table of copies.
@@ -476,18 +483,20 @@ pub(crate) const AMBIENT_CACHE_SIZE_SQL: &str = concat!(
      )"
 );
 
-/// Where the database stores a resource's copy: a tile by its tileset and
-/// coordinates in `tiles`, another resource by its cache key in `resources`.
+/// Where the database stores a resource's copy: a tile by its [`TileKey`]
+/// in `tiles`, whose `url_template` column holds the key's template, and
+/// another resource by its cache key in `resources`. The schema has no
+/// column for the key's format.
 enum Stored<'a> {
-    Tile(&'a TileData),
+    Tile(TileKey<'a>),
     Resource { url: String, kind: i32 },
 }
 
 impl<'a> Stored<'a> {
     fn of(resource: &'a Resource) -> Self {
-        match tile_data(resource) {
+        match resource.tile_key() {
             Some(tile) => Stored::Tile(tile),
-            None => Stored::Resource { url: OfflineDatabase::cache_key(resource), kind: resource.kind as i32 },
+            None => Stored::Resource { url: cache_policy::resource_url(resource), kind: resource.kind as i32 },
         }
     }
 

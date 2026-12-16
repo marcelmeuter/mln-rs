@@ -7,7 +7,7 @@
 #include "support/test_support.h"
 
 static void restore_log_defaults(void) {
-  (void)mln_log_clear_callback(NULL);
+  (void)mln_log_set_callback(NULL, NULL);
   (void)mln_log_set_async_severity_mask(MLN_LOG_SEVERITY_FLAG_DEFAULT, NULL);
 }
 
@@ -23,30 +23,28 @@ static void restoring_log_state(void (*body)(void)) {
   static void name(void) { restoring_log_state(name##_body); } \
   static void name##_body(void)
 
-static const char dump_separator[] =
-  "----------------------------------------------------------------------"
-  "----------";
-static const char dump_style_url[] = "styleURL: ";
+static const char discarded_failure[] = "discarded command failed";
 
-static bool is_dump_record(const char* message) {
-  return strcmp(message, dump_separator) == 0 ||
-         strncmp(message, dump_style_url, sizeof(dump_style_url) - 1) == 0;
+static bool is_discarded_failure(const char* message) {
+  return strstr(message, discarded_failure) != NULL;
 }
 
-// Writes the three dump records of a map with an empty style, synchronously
-// when the async mask leaves info records synchronous.
-static void dump_debug_logs(void) {
+// Fails a command that has no completion, which logs one warning record,
+// synchronously when the async mask leaves warnings synchronous.
+static void log_one_warning(void) {
   mln_runtime runtime = mln_test_create_runtime();
   mln_map map = mln_test_create_map(runtime);
-  MLN_TEST_OK(mln_test_map_set_style_json(map, mln_test_empty_style_json));
-  MLN_TEST_AWAIT_OK(mln_map_dump_debug_logs(map, &completion.descriptor, NULL));
+  MLN_TEST_OK(
+    mln_map_remove_style_layer(map, MLN_BUFFER_LITERAL("missing"), NULL, NULL)
+  );
+  MLN_TEST_OK(mln_test_map_fence(map));
   mln_test_destroy_map(map);
   mln_test_destroy_runtime(runtime);
 }
 
 enum { max_seen = 64 };
 
-// What the queue ran: this case's dump records and every release, copied
+// What the queue ran: this case's warning records and every release, copied
 // during each call. Dispatch runs on the case's thread.
 typedef struct seen_calls {
   size_t count;
@@ -66,7 +64,7 @@ static void record_log(
   mln_buffer_view message
 ) {
   if (!mln_test_lent_text_is_terminated(message)) seen.unterminated = true;
-  if (!is_dump_record(message.data) || seen.count == max_seen) return;
+  if (!is_discarded_failure(message.data) || seen.count == max_seen) return;
   const size_t slot = seen.count++;
   seen.kinds[slot] = 'l';
   seen.user_data[slot] = user_data;
@@ -109,28 +107,22 @@ LOG_STATE_CASE(a_queue_handler_copies_each_record) {
   const mln_log_handler handler = queue_handler(queue.handle, &tag);
   MLN_TEST_OK(mln_log_set_callback(&handler, NULL));
 
-  dump_debug_logs();
-  // The queue wakes inline on the logging thread, before the dump command that
-  // logged the records completes.
+  log_one_warning();
+  // The queue wakes inline on the logging thread, before the fence after the
+  // failed command completes.
   TEST_ASSERT_GREATER_THAN_INT(0, atomic_load(&queue.wakes));
-  MLN_TEST_OK(mln_log_clear_callback(NULL));
-  dump_debug_logs();
+  MLN_TEST_OK(mln_log_set_callback(NULL, NULL));
+  log_one_warning();
 
   dispatch_all(queue.handle);
-  TEST_ASSERT_EQUAL_size_t(4, seen.count);
-  static const char* const expected[3] = {
-    dump_separator, dump_style_url, dump_separator
-  };
-  for (size_t index = 0; index < 3; index += 1) {
-    TEST_ASSERT_EQUAL_CHAR('l', seen.kinds[index]);
-    TEST_ASSERT_EQUAL_PTR(&tag, seen.user_data[index]);
-    TEST_ASSERT_EQUAL_UINT32(MLN_LOG_SEVERITY_INFO, seen.severities[index]);
-    TEST_ASSERT_EQUAL_UINT32(MLN_LOG_EVENT_GENERAL, seen.events[index]);
-    TEST_ASSERT_EQUAL_INT64(INT64_MIN, seen.codes[index]);
-    TEST_ASSERT_EQUAL_STRING(expected[index], seen.messages[index]);
-  }
-  TEST_ASSERT_EQUAL_CHAR('r', seen.kinds[3]);
-  TEST_ASSERT_EQUAL_PTR(&tag, seen.user_data[3]);
+  TEST_ASSERT_EQUAL_size_t(2, seen.count);
+  TEST_ASSERT_EQUAL_CHAR('l', seen.kinds[0]);
+  TEST_ASSERT_EQUAL_PTR(&tag, seen.user_data[0]);
+  TEST_ASSERT_EQUAL_UINT32(MLN_LOG_SEVERITY_WARNING, seen.severities[0]);
+  TEST_ASSERT_EQUAL_UINT32(MLN_LOG_EVENT_GENERAL, seen.events[0]);
+  TEST_ASSERT_NOT_NULL(strstr(seen.messages[0], discarded_failure));
+  TEST_ASSERT_EQUAL_CHAR('r', seen.kinds[1]);
+  TEST_ASSERT_EQUAL_PTR(&tag, seen.user_data[1]);
   mln_test_delivery_queue_release(&queue);
 }
 
@@ -143,8 +135,8 @@ LOG_STATE_CASE(replace_and_clear_release_a_queue_handler_once) {
   MLN_TEST_OK(mln_log_set_callback(&first_handler, NULL));
   const mln_log_handler second_handler = queue_handler(queue.handle, &second);
   MLN_TEST_OK(mln_log_set_callback(&second_handler, NULL));
-  MLN_TEST_OK(mln_log_clear_callback(NULL));
-  MLN_TEST_OK(mln_log_clear_callback(NULL));
+  MLN_TEST_OK(mln_log_set_callback(NULL, NULL));
+  MLN_TEST_OK(mln_log_set_callback(NULL, NULL));
 
   dispatch_all(queue.handle);
   TEST_ASSERT_EQUAL_size_t(2, seen.count);
@@ -172,18 +164,24 @@ LOG_STATE_CASE(a_queue_handler_rejects_an_invalid_shape) {
   MLN_TEST_INVALID_STATE(mln_log_set_callback(&handler, NULL));
 }
 
-LOG_STATE_CASE(a_handler_on_a_released_queue_refuses_its_records) {
+LOG_STATE_CASE(a_log_handler_keeps_its_data_after_queue_disposal_until_cleared) {
   MLN_TEST_OK(mln_log_set_async_severity_mask(0, NULL));
   static mln_test_delivery_queue queue;
-  mln_test_delivery_queue_create(&queue);
-  int tag = 0;
-  const mln_log_handler handler = queue_handler(queue.handle, &tag);
+  mln_test_delivery_queue_create_abandoning(
+    &queue, mln_test_delivery_count_abandoned
+  );
+  static atomic_int abandoned;
+  atomic_store(&abandoned, 0);
+  const mln_log_handler handler = queue_handler(queue.handle, &abandoned);
   MLN_TEST_OK(mln_log_set_callback(&handler, NULL));
   mln_test_delivery_queue_release(&queue);
 
-  dump_debug_logs();
+  log_one_warning();
   TEST_ASSERT_EQUAL_INT(0, atomic_load(&queue.wakes));
-  MLN_TEST_OK(mln_log_clear_callback(NULL));
+  TEST_ASSERT_EQUAL_INT(0, atomic_load(&abandoned));
+  MLN_TEST_OK(mln_log_set_callback(NULL, NULL));
+  TEST_ASSERT_TRUE(mln_test_wait_for_count(&abandoned, 1));
+  TEST_ASSERT_EQUAL_INT(1, atomic_load(&abandoned));
 }
 
 // What a dispatched log handler saw. It runs on the dispatching thread, so
@@ -212,7 +210,7 @@ static void record_dispatched_log(
     atomic_fetch_add(&log->off_thread, 1);
     return;
   }
-  if (!is_dump_record(message.data)) return;
+  if (!is_discarded_failure(message.data)) return;
   log->records += 1;
   if (
     mln_log_set_async_severity_mask(MLN_LOG_SEVERITY_FLAG_ERROR, NULL) !=
@@ -246,15 +244,15 @@ LOG_STATE_CASE(a_dispatched_handler_may_call_the_c_api) {
   handler.release_user_data = release_dispatched_log;
   MLN_TEST_OK(mln_log_set_callback(&handler, NULL));
 
-  dump_debug_logs();
-  MLN_TEST_OK(mln_log_clear_callback(NULL));
+  log_one_warning();
+  MLN_TEST_OK(mln_log_set_callback(NULL, NULL));
   TEST_ASSERT_EQUAL_size_t(0, log.records);
   TEST_ASSERT_EQUAL_size_t(0, log.releases);
   MLN_TEST_OK(mln_delivery_queue_dispatch(queue.handle, NULL));
-  TEST_ASSERT_EQUAL_size_t(3, log.records);
+  TEST_ASSERT_EQUAL_size_t(1, log.records);
   TEST_ASSERT_EQUAL_size_t(0, log.refused_calls);
   TEST_ASSERT_EQUAL_size_t(1, log.releases);
-  TEST_ASSERT_EQUAL_size_t(3, log.records_at_release);
+  TEST_ASSERT_EQUAL_size_t(1, log.records_at_release);
   TEST_ASSERT_EQUAL_INT(0, atomic_load(&log.off_thread));
   mln_test_delivery_queue_release(&queue);
 }
@@ -263,6 +261,6 @@ MLN_TEST_GROUP {
   RUN_TEST(a_queue_handler_copies_each_record);
   RUN_TEST(replace_and_clear_release_a_queue_handler_once);
   RUN_TEST(a_queue_handler_rejects_an_invalid_shape);
-  RUN_TEST(a_handler_on_a_released_queue_refuses_its_records);
+  RUN_TEST(a_log_handler_keeps_its_data_after_queue_disposal_until_cleared);
   RUN_TEST(a_dispatched_handler_may_call_the_c_api);
 }

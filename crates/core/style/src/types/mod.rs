@@ -14,6 +14,10 @@ pub use color_array::ColorArray;
 pub use enums::*;
 pub use number_array::NumberArray;
 pub use position::Position;
-pub use projection_definition::{ProjectionDefinition, ProjectionType, projection_type_from_name};
+pub use projection_definition::{MAX_PROJECTION_NAME_LEN, ProjectionDefinition, ProjectionName};
+pub(crate) use projection_definition::{
+    is_interpolable_projection_name, is_namespaced_projection_name, is_plain_only_projection_name,
+    is_valid_projection_name,
+};
 pub use rotation::Rotation;
 pub use variable_anchor_offset_collection::{AnchorOffsetPair, VariableAnchorOffsetCollection};

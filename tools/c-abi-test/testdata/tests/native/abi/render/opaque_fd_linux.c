@@ -49,18 +49,21 @@ static mln_status start_attach(
       .export_kinds = MLN_GPU_EXPORT_KIND_FLAG_OPAQUE_FD,
     },
   };
-  mln_render_session_attach_options options = {
-    .size = sizeof(mln_render_session_attach_options),
+  mln_render_attach_options options = {
+    .size = sizeof(mln_render_attach_options),
     .driver = MLN_RENDER_DRIVER_CORE_WORKER,
     .keep_depth = attach_keep_depth,
   };
   options.frame_wake = mln_test_pulse_wake();
+  fixture->map = map;
   fixture->driver = MLN_RENDER_DRIVER_CORE_WORKER;
-  const mln_status status = mln_map_attach(
-    map, &target, device, &options, &fixture->session, &completion->descriptor,
-    MLN_TEST_DIAGNOSTIC
+  const mln_status status = mln_map_attach_target(
+    map, &target, device, &options, &completion->descriptor, MLN_TEST_DIAGNOSTIC
   );
-  if (status != MLN_STATUS_OK) mln_test_completion_reject(completion);
+  if (status != MLN_STATUS_OK) {
+    fixture->map = MLN_HANDLE_NULL;
+    mln_test_completion_reject(completion);
+  }
   return status;
 }
 
@@ -86,23 +89,11 @@ static void attach(
 static mln_opaque_fd_frame frame_memory(
   mln_acquired_frame frame, uint32_t logical_width, uint32_t logical_height
 ) {
-  mln_opaque_fd_frame memory = {.size = sizeof(mln_opaque_fd_frame)};
-  MLN_TEST_OK(
-    mln_acquired_frame_get_opaque_fd(frame, &memory, MLN_TEST_DIAGNOSTIC)
-  );
+  const mln_opaque_fd_frame memory =
+    mln_test_frame_texture(frame, MLN_ACQUIRED_FRAME_TEXTURE_KIND_OPAQUE_FD)
+      .opaque_fd;
   const mln_acquired_frame_info info = mln_test_frame_info(frame);
-  uint32_t width = 0;
-  uint32_t height = 0;
-  MLN_TEST_OK(mln_logical_extent_physical_size(
-    (mln_logical_extent){
-      .width = logical_width,
-      .height = logical_height,
-      .scale_factor = info.scale_factor,
-    },
-    &width, &height, MLN_TEST_DIAGNOSTIC
-  ));
-  TEST_ASSERT_EQUAL_UINT32(width, info.width);
-  TEST_ASSERT_EQUAL_UINT32(height, info.height);
+  mln_test_expect_physical_size(&info, logical_width, logical_height);
   TEST_ASSERT_EQUAL_UINT32(vulkan_rgba8, memory.format);
   TEST_ASSERT_TRUE(
     memory.allocation_size >= (uint64_t)info.width * info.height * 4
@@ -118,10 +109,10 @@ static void release_frame(mln_acquired_frame* frame) {
 }
 
 static void release_session(mln_test_render_fixture* fixture) {
-  if (fixture->session != MLN_HANDLE_NULL) {
-    (void)mln_test_render_session_release(fixture->session);
+  if (fixture->map != MLN_HANDLE_NULL) {
+    (void)mln_test_map_detach_target(fixture->map);
   }
-  fixture->session = MLN_HANDLE_NULL;
+  fixture->map = MLN_HANDLE_NULL;
 }
 
 static mln_map create_red_map(mln_runtime runtime) {
@@ -144,14 +135,14 @@ static void a_frame_renders_into_memory_that_the_host_imports(void) {
         MLN_STATUS_UNSUPPORTED, start_attach(map, device, &completion, &fixture)
       );
       mln_test_completion_destroy(&completion);
-      TEST_ASSERT_EQUAL_UINT64(MLN_HANDLE_NULL, fixture.session);
+      TEST_ASSERT_EQUAL_UINT64(MLN_HANDLE_NULL, fixture.map);
     } else {
       attach(map, device, &fixture);
-      mln_render_session_capabilities capabilities = {
-        .size = sizeof(mln_render_session_capabilities)
+      mln_render_capabilities capabilities = {
+        .size = sizeof(mln_render_capabilities)
       };
-      MLN_TEST_OK(mln_render_session_get_capabilities(
-        fixture.session, &capabilities, MLN_TEST_DIAGNOSTIC
+      MLN_TEST_OK(mln_map_get_render_capabilities(
+        fixture.map, &capabilities, MLN_TEST_DIAGNOSTIC
       ));
       TEST_ASSERT_EQUAL_UINT32(
         MLN_GPU_EXPORT_KIND_OPAQUE_FD, capabilities.export_kind
@@ -163,20 +154,18 @@ static void a_frame_renders_into_memory_that_the_host_imports(void) {
       frame = mln_test_render_and_acquire(&fixture, 1);
       const mln_opaque_fd_frame memory =
         frame_memory(frame, ring_width, ring_height);
-      // The ring's other getters report another kind of texture.
-      mln_dma_buf_frame buffer = {.size = sizeof(mln_dma_buf_frame)};
+      // The ring has no texture of another exported kind.
       MLN_TEST_STATUS(
         MLN_STATUS_UNSUPPORTED,
-        mln_acquired_frame_get_dma_buf(frame, &buffer, MLN_TEST_DIAGNOSTIC)
+        mln_test_frame_texture_status(
+          frame, MLN_ACQUIRED_FRAME_TEXTURE_KIND_DMA_BUF
+        )
       );
       // On the device, the ring's image is the one whose memory it shares.
       // The ring keeps no depth unless the attach asks it to.
-      mln_vulkan_texture_frame texture = {
-        .size = sizeof(mln_vulkan_texture_frame)
-      };
-      MLN_TEST_OK(mln_acquired_frame_get_vulkan_texture(
-        frame, &texture, MLN_TEST_DIAGNOSTIC
-      ));
+      const mln_vulkan_texture_frame texture =
+        mln_test_frame_texture(frame, MLN_ACQUIRED_FRAME_TEXTURE_KIND_VULKAN)
+          .vulkan;
       TEST_ASSERT_NOT_EQUAL_UINT64(0, texture.image);
       TEST_ASSERT_EQUAL_UINT32(memory.format, texture.format);
       TEST_ASSERT_EQUAL_UINT64(0, texture.depth_image);
@@ -188,7 +177,7 @@ static void a_frame_renders_into_memory_that_the_host_imports(void) {
   }
   release_frame(&frame);
   release_session(&fixture);
-  mln_gpu_device_release(device);
+  mln_handle_dispose(device, NULL);
   destroy_map_and_runtime(map, runtime);
 }
 
@@ -210,10 +199,10 @@ static void a_resize_keeps_the_memory_of_a_held_frame(void) {
 
       MLN_TEST_RENDER_AWAIT(
         MLN_STATUS_OK, &fixture,
-        mln_render_session_resize(
-          fixture.session,
-          mln_test_session_extent(
-            fixture.session,
+        mln_map_resize(
+          fixture.map,
+          mln_test_render_extent(
+            fixture.map,
             (mln_logical_size){.width = ring_height, .height = ring_width}
           ),
           &completion.descriptor, MLN_TEST_DIAGNOSTIC
@@ -233,7 +222,7 @@ static void a_resize_keeps_the_memory_of_a_held_frame(void) {
   release_frame(&next);
   release_frame(&held);
   release_session(&fixture);
-  mln_gpu_device_release(device);
+  mln_handle_dispose(device, NULL);
   destroy_map_and_runtime(map, runtime);
 }
 
@@ -260,12 +249,9 @@ static void a_ring_that_keeps_depth_shares_its_frames_depth(void) {
     frame = mln_test_render_and_acquire(&fixture, 1);
     const mln_opaque_fd_frame memory =
       frame_memory(frame, ring_width, ring_height);
-    mln_vulkan_texture_frame texture = {
-      .size = sizeof(mln_vulkan_texture_frame)
-    };
-    MLN_TEST_OK(mln_acquired_frame_get_vulkan_texture(
-      frame, &texture, MLN_TEST_DIAGNOSTIC
-    ));
+    const mln_vulkan_texture_frame texture =
+      mln_test_frame_texture(frame, MLN_ACQUIRED_FRAME_TEXTURE_KIND_VULKAN)
+        .vulkan;
     TEST_ASSERT_NOT_EQUAL_UINT64(0, texture.depth_image);
     TEST_ASSERT_NOT_EQUAL_UINT64(0, texture.depth_image_view);
     // VK_IMAGE_LAYOUT_GENERAL.
@@ -284,20 +270,12 @@ static void a_ring_that_keeps_depth_shares_its_frames_depth(void) {
   attach_keep_depth = false;
   release_frame(&frame);
   release_session(&fixture);
-  mln_gpu_device_release(device);
+  mln_handle_dispose(device, NULL);
   destroy_map_and_runtime(map, runtime);
-}
-
-static void getting_an_opaque_fd_needs_a_live_frame(void) {
-  mln_opaque_fd_frame memory = {.size = sizeof(mln_opaque_fd_frame)};
-  MLN_TEST_INVALID(
-    mln_acquired_frame_get_opaque_fd(MLN_HANDLE_NULL, &memory, NULL)
-  );
 }
 
 MLN_TEST_GROUP {
   RUN_TEST(a_frame_renders_into_memory_that_the_host_imports);
   RUN_TEST(a_resize_keeps_the_memory_of_a_held_frame);
   RUN_TEST(a_ring_that_keeps_depth_shares_its_frames_depth);
-  RUN_TEST(getting_an_opaque_fd_needs_a_live_frame);
 }

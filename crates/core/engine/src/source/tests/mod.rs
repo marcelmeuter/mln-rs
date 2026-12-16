@@ -2,6 +2,7 @@
 // and when, what their answers become, how long it keeps them, and how
 // GeoJSON and image sources follow their data.
 
+mod custom;
 mod fast_camera;
 mod geojson;
 mod globe;
@@ -22,9 +23,7 @@ use mln_style::sources::{raster_dem_source, raster_source, vector_source};
 use mln_style::subdivision_granularity::SubdivisionGranularitySetting;
 use mln_style::tile_id::CanonicalTileID;
 use mln_style::tileset::PartialTileset;
-use mln_style::types::ProjectionDefinition;
 use mln_style::{Edit, Source, Style};
-use parking_lot::Mutex;
 
 use crate::camera::transform::Transform;
 use crate::camera::{CameraOptions, ConstrainMode, TransformState};
@@ -34,9 +33,8 @@ use crate::layer::layer_type::{ErasedEvaluatedLayer, EvaluatedLayer};
 use crate::map::MapMode;
 use crate::source::render_source::RenderSource;
 use crate::storage::stub_file_source::{ResponseType, StubFileSource};
-use crate::storage::{FileSource, Kind, RequestOrder, Resource, Responder, Response};
-use crate::tile::OverscaledTileID;
-use crate::tile_store::TileLodMode;
+use crate::storage::{FileSource, Kind, Resource, Response};
+use crate::tile::DataTileID;
 use crate::tile_store::source_tiles::SourceTiles;
 use crate::tile_store::store::TileStore;
 use crate::tile_store::tile_parameters::TileParameters;
@@ -66,15 +64,12 @@ fn tile_parameters(
         mode,
         time: None,
         prefetch_zoom_delta: 0,
-        tile_lod_min_radius: 3.0,
-        tile_lod_scale: 1.0,
-        tile_lod_pitch_threshold: (60.0 / 180.0) * std::f64::consts::PI,
+        tile_lod_zoom_tolerance: crate::tile_store::DEFAULT_ZOOM_TOLERANCE,
         tile_lod_zoom_shift: 0.0,
-        tile_lod_mode: TileLodMode::Default,
         subdivision_granularity: SubdivisionGranularitySetting::none(),
         global_state: None,
         font_faces: None,
-        glyph_pbfs: true,
+        glyph_url: "glyphs/{fontstack}/{range}.pbf",
         placement_commits: 0,
         terrain: None,
     }
@@ -195,30 +190,21 @@ fn circle_layers() -> Vec<Arc<dyn ErasedEvaluatedLayer>> {
     vec![Arc::new(EvaluatedLayer::<Circle>::registered(LayerStyle::recover(layer.style()).unwrap()))]
 }
 
-/// A file source whose tile requests never answer, as tiles in flight: it
-/// records each request's tile and order, and each cancellation.
-#[derive(Default)]
-struct PendingTileSource {
-    requested: Arc<Mutex<Vec<(i8, i32, i32)>>>,
-    orders: Arc<Mutex<Vec<RequestOrder>>>,
-    cancelled: Arc<Mutex<Vec<(i8, i32, i32)>>>,
+/// A symbol layer "id" on "source", as evaluated values (a placing layer).
+fn symbol_layers() -> Vec<Arc<dyn ErasedEvaluatedLayer>> {
+    let layer = Layer::new(crate::tests::registry().style(), "symbol", "id", "source").unwrap();
+    vec![Arc::new(EvaluatedLayer::<mln_style::layers::Symbol>::registered(LayerStyle::recover(layer.style()).unwrap()))]
 }
 
-impl FileSource for PendingTileSource {
-    fn load(&self, resource: &Resource, responder: Responder) {
-        let data = resource.tile_data.as_ref().expect("only tiles are requested");
-        let tile = (data.z, data.x, data.y);
-        self.requested.lock().push(tile);
-        self.orders.lock().push(resource.order.clone());
-        let cancelled = Arc::clone(&self.cancelled);
-        responder.on_cancel(move || cancelled.lock().push(tile));
-        // The request stays open until it's cancelled.
-        std::mem::forget(responder);
-    }
-
-    fn can_request(&self, _resource: &Resource) -> bool {
-        true
-    }
+/// The tile coordinates `(z, x, y)` of each tile request in `resources`.
+fn requested_tiles(resources: &[Resource]) -> Vec<(u8, u32, u32)> {
+    resources
+        .iter()
+        .map(|resource| {
+            let data = resource.tile_data.as_ref().expect("only tiles are requested");
+            (data.z, data.x, data.y)
+        })
+        .collect()
 }
 
 /// A tiled source of tiles up to zoom 14, drawn with the camera of a map,
@@ -229,7 +215,7 @@ struct Frames {
     requests: Arc<AtomicUsize>,
     source: Source,
     store: TileStore,
-    render_source: Box<dyn RenderSource>,
+    render_source: RenderSource,
     layers: Vec<Arc<dyn ErasedEvaluatedLayer>>,
     prefetch_zoom_delta: u8,
     latitude: f64,
@@ -250,16 +236,18 @@ impl Frames {
     fn of(kind: Tiled, projection: &str, size: Size, min_zoom: u8) -> Self {
         let mut test = SourceTest::new();
         test.transform.resize(size).unwrap();
-        test.transform.set_projection(ProjectionDefinition::from_name(projection).into());
+        test.transform.set_projection(if projection == "vertical-perspective" {
+            crate::camera::ViewProjection::vertical_perspective()
+        } else {
+            crate::camera::ViewProjection::mercator()
+        });
         let file_source = Arc::new(StubFileSource::new(ResponseType::Manual));
         let requests = Arc::new(AtomicUsize::new(0));
         {
             let requests = Arc::clone(&requests);
             file_source.set_response(Kind::Tile, move |_| {
                 requests.fetch_add(1, Ordering::SeqCst);
-                let mut response = Response::new();
-                response.no_content = true;
-                Some(response)
+                Some(Response::no_content())
             });
         }
         let source = kind.source(PartialTileset { min_zoom: Some(min_zoom), max_zoom: Some(14), ..tiles_tileset() });
@@ -338,7 +326,7 @@ impl Frames {
     }
 
     /// The tiles still loading that no rendered tile stands in for.
-    fn bare_tiles(&self) -> Vec<OverscaledTileID> {
+    fn bare_tiles(&self) -> Vec<DataTileID> {
         let rendered: Vec<CanonicalTileID> = self.pyramid().rendered().map(|rendered| rendered.id.canonical).collect();
         self.pyramid()
             .cover()

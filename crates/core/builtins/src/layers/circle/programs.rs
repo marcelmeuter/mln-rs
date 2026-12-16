@@ -44,6 +44,7 @@ pub static CIRCLE: Program = Program {
     instance_attributes: &[],
     textures: TEXTURES,
     properties: &[],
+    defines: &["FEATURE_ROWS", "ROW_INLINE"],
     sources: Sources::NONE.wgsl(&wgsl::CIRCLE).msl(&msl::CIRCLE).glsl(&glsl::CIRCLE).glsl_es(&glsl::CIRCLE_ES),
 };
 
@@ -59,6 +60,7 @@ pub static CIRCLE_ROW_BUFFER: Program = Program {
     instance_attributes: &[],
     textures: ROW_BUFFER_TEXTURES,
     properties: &[],
+    defines: &["FEATURE_ROWS", "ROW_INLINE"],
     // No GL ES, whose vertex stages read no storage buffers.
     sources: Sources::NONE.wgsl(&wgsl::CIRCLE_ROW_BUFFER).msl(&msl::CIRCLE_ROW_BUFFER).glsl(&glsl::CIRCLE_ROW_BUFFER),
 };
@@ -77,6 +79,7 @@ pub static CIRCLE_GRID: Program = Program {
     instance_attributes: ATTRIBUTES,
     textures: TEXTURES,
     properties: &[],
+    defines: &["FEATURE_ROWS", "ROW_INLINE"],
     sources: Sources::NONE
         .wgsl(&wgsl::CIRCLE_GRID)
         .msl(&msl::CIRCLE_GRID)
@@ -96,6 +99,7 @@ pub static CIRCLE_GRID_ROW_BUFFER: Program = Program {
     instance_attributes: ATTRIBUTES,
     textures: ROW_BUFFER_TEXTURES,
     properties: &[],
+    defines: &["FEATURE_ROWS", "ROW_INLINE"],
     // No GL ES, whose vertex stages read no storage buffers.
     sources: Sources::NONE
         .wgsl(&wgsl::CIRCLE_GRID_ROW_BUFFER)

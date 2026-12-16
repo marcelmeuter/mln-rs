@@ -57,7 +57,7 @@ struct Pages {
 
 impl Pages {
     fn new() -> Self {
-        Pages { atlas: DynamicTextureAtlas::new(), images: Vec::new(), glyphs: Vec::new() }
+        Pages { atlas: DynamicTextureAtlas::default(), images: Vec::new(), glyphs: Vec::new() }
     }
 
     fn glyphs(&mut self, glyphs: &GlyphMap) -> &GlyphPage {
@@ -149,6 +149,56 @@ fn a_pack_that_fits_no_page_takes_a_new_one_as_large_as_it_needs() {
     assert_eq!(pages.atlas.page_count(), 2);
 }
 
+/// An image too large for the largest page gets no position, like a missing
+/// image, and the images packed with it still get theirs.
+#[test]
+fn an_image_larger_than_the_largest_page_is_left_out() {
+    let mut pages = Pages::new();
+    let padding = 2 * u32::from(super::PADDING);
+    let widest = super::MAX_SIDE - padding;
+    let icons = ImageMap::from_iter(
+        [
+            image("widest", false, Size::new(widest, 1)),
+            image("too wide", false, Size::new(widest + 1, 1)),
+            image("far too wide", false, Size::new(70_000, 1)),
+            image_16("small"),
+        ]
+        .map(|image| (image.id.clone(), image)),
+    );
+    let page = pages.images(&icons, &ImageMap::new());
+    let mut packed: Vec<&str> = page.icons.keys().map(String::as_str).collect();
+    packed.sort_unstable();
+    assert_eq!(packed, ["small", "widest"]);
+}
+
+#[rstest::rstest]
+#[case::below_start_size(256)]
+#[case::between_powers_of_two(768)]
+fn an_oversized_icon_leaves_the_rest_on_a_page_the_device_can_make(#[case] limit: u32) {
+    let mut atlas = DynamicTextureAtlas::new(limit);
+    let icons = ImageMap::from_iter(
+        [
+            image("fits", false, Size::new(limit - 2 * u32::from(super::PADDING), 8)),
+            image("too tall with padding", false, Size::new(8, limit)),
+        ]
+        .map(|image| (image.id.clone(), image)),
+    );
+    let page = atlas.pack_images(&icons, &ImageMap::new());
+    assert!(page.icons.contains_key("fits"));
+    assert!(!page.icons.contains_key("too tall with padding"));
+    assert_eq!(atlas.page_size(page.lease.page()), Some(Size::new(limit, limit)));
+}
+
+#[test]
+fn a_layout_that_exceeds_the_device_limit_leaves_no_oversized_page() {
+    let mut atlas = DynamicTextureAtlas::new(512);
+    let icons = ImageMap::from_iter(["a", "b"].map(|id| (id.to_owned(), image(id, false, Size::new(300, 300)))));
+    let page = atlas.pack_images(&icons, &ImageMap::new());
+    assert!(page.icons.is_empty());
+    assert_eq!(atlas.page_size(page.lease.page()), Some(super::DUMMY_SIZE));
+    assert_eq!(atlas.page_count(), 0);
+}
+
 /// A revision is forgotten with its last lease, so packing it again packs
 /// and uploads it under a new bin.
 #[test]
@@ -162,6 +212,15 @@ fn a_released_revision_is_packed_again_into_a_new_bin() {
     drop(released);
 
     assert_ne!(released_id, pages.image(&image, ImageType::Pattern).id());
+}
+
+#[test]
+fn a_glyph_that_fits_no_page_resolves_as_missing() {
+    let mut atlas = DynamicTextureAtlas::new(8);
+    let a = glyph('A');
+    let page = atlas.pack_glyphs(&GlyphMap::from([(0, font(&a))]));
+    assert!(page.positions[&0][&a.id].is_none());
+    assert_eq!(atlas.page_size(page.lease.page()), Some(super::DUMMY_SIZE));
 }
 
 /// Two font stacks' glyphs get bins of their own, whatever their font
@@ -210,7 +269,7 @@ fn missing_and_blank_glyphs_take_no_bin() {
 /// them, the next time the atlas packs or uploads.
 #[test]
 fn dropped_leases_free_their_bins_and_empty_pages() {
-    let mut atlas = DynamicTextureAtlas::new();
+    let mut atlas = DynamicTextureAtlas::default();
     let image = image_16("icon");
     let first = atlas.pack_images(&map(&image), &ImageMap::new());
     let second = atlas.pack_images(&map(&image), &ImageMap::new());
@@ -266,4 +325,27 @@ fn a_patched_pattern_is_queued_for_its_bin() {
     assert_eq!(pixel(2 + 3, 2 + 5), [3, 5, 0, 255]);
     assert_eq!(pixel(1, 2 + 5), [15, 5, 0, 255]);
     assert_eq!(pixel(2 + 3, 2 + 16), [3, 0, 0, 255]);
+}
+
+#[test]
+fn pack_patterns_leases_single_page_and_releases_on_drop() {
+    let mut atlas = DynamicTextureAtlas::default();
+    assert!(atlas.pack_patterns(&[]).is_none());
+
+    let a = Arc::new(image_16("a"));
+    let b = Arc::new(image_16("b"));
+    let lease = atlas.pack_patterns(&[Arc::clone(&a), Arc::clone(&b)]).expect("patterns fit");
+    assert_eq!(atlas.page_count(), 1);
+    assert_eq!(lease.pixel_size(), super::START_SIZE);
+    assert!(lease.position("a").is_some());
+    assert!(lease.position("b").is_some());
+
+    // Duplicate IDs collapse onto one bin.
+    let same = atlas.pack_patterns(&[Arc::clone(&a), Arc::clone(&a)]).expect("duplicate fits");
+    assert_eq!(same.page(), lease.page());
+    assert!(same.position("a").is_some());
+
+    drop((lease, same));
+    atlas.free_released();
+    assert_eq!(atlas.page_count(), 0);
 }

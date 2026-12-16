@@ -68,6 +68,12 @@ pub(crate) const MAX_SEGMENT_VERTICES: usize = u16::MAX as usize;
 /// each of `points`, and indexes their triangles into segments of
 /// `sort_key` ([`Indexed::add_keyed`]). `vertex` makes each corner from the
 /// point doubled, with the corner's right and top sides in the low bits.
+/// `coordinate` doubled, for a vertex that keeps a flag in its low bit,
+/// from the nearest tile coordinate that this holds, -16384 to 16383.
+pub(crate) fn doubled(coordinate: i16) -> i16 {
+    coordinate.clamp(i16::MIN / 2, i16::MAX / 2) * 2
+}
+
 pub(crate) fn add_point_quads<V: Copy>(
     vertices: &mut Vec<V>,
     triangles: &mut Indexed<'_>,
@@ -76,7 +82,7 @@ pub(crate) fn add_point_quads<V: Copy>(
     vertex: impl Fn([i16; 2]) -> V,
 ) {
     for p in points {
-        let (x, y) = (p.x.wrapping_mul(2), p.y.wrapping_mul(2));
+        let (x, y) = (doubled(p.x), doubled(p.y));
         let first = vertices.len();
         vertices.extend([[x, y], [x | 1, y], [x | 1, y | 1], [x, y | 1]].map(&vertex));
         triangles.add_keyed(vertices, first, sort_key, [[0, 1, 2], [0, 3, 2]]);
@@ -227,6 +233,21 @@ impl Indexed<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A coordinate a doubled `i16` can't hold, such as the edge of a
+    /// GeoJSON source's largest buffer at 16384, doubles from the nearest
+    /// one it can, on its own side of the tile.
+    #[test]
+    fn a_coordinate_doubles_from_the_nearest_one_an_i16_holds() {
+        assert_eq!(doubled(0), 0);
+        assert_eq!(doubled(100), 200);
+        assert_eq!(doubled(-100), -200);
+        assert_eq!(doubled(16_383), 32_766);
+        assert_eq!(doubled(16_384), 32_766);
+        assert_eq!(doubled(i16::MAX), 32_766);
+        assert_eq!(doubled(-16_384), i16::MIN);
+        assert_eq!(doubled(i16::MIN), i16::MIN);
+    }
 
     /// The primitives a draw of every segment fetches, as vertex values.
     fn drawn<const N: usize>(vertices: &[u32], indexes: &[u16], segments: &[SegmentBase]) -> Vec<[u32; N]> {

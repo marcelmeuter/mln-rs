@@ -1,0 +1,153 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 320,
+      "height": 192,
+      "description": "A roof shape set after the tiles are laid out lays them out again: the flat roofs become hipped.",
+      "operations": [
+        [
+          "wait"
+        ],
+        [
+          "setLayoutProperty",
+          "extrusion",
+          "fill-extrusion-roof-shape",
+          "hipped"
+        ],
+        [
+          "wait"
+        ]
+      ]
+    }
+  },
+  "sources": {
+    "geojson": {
+      "type": "geojson",
+      "data": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {},
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -0.00025153,
+                    -7.187e-05
+                  ],
+                  [
+                    -0.00017966,
+                    -7.187e-05
+                  ],
+                  [
+                    -0.00017966,
+                    7.187e-05
+                  ],
+                  [
+                    -0.00025153,
+                    7.187e-05
+                  ],
+                  [
+                    -0.00025153,
+                    -7.187e-05
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {},
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -0.00011678,
+                    -7.187e-05
+                  ],
+                  [
+                    8.98e-06,
+                    -7.187e-05
+                  ],
+                  [
+                    8.98e-06,
+                    7.187e-05
+                  ],
+                  [
+                    -0.00011678,
+                    7.187e-05
+                  ],
+                  [
+                    -0.00011678,
+                    -7.187e-05
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {},
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    5.39e-05,
+                    -7.187e-05
+                  ],
+                  [
+                    0.00023356,
+                    -7.187e-05
+                  ],
+                  [
+                    0.00023356,
+                    7.187e-05
+                  ],
+                  [
+                    5.39e-05,
+                    7.187e-05
+                  ],
+                  [
+                    5.39e-05,
+                    -7.187e-05
+                  ]
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "center": [
+    0.0,
+    5.389891743126024e-05
+  ],
+  "zoom": 18,
+  "pitch": 50,
+  "bearing": -20,
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "#e8e4dc"
+      }
+    },
+    {
+      "id": "extrusion",
+      "type": "fill-extrusion",
+      "source": "geojson",
+      "paint": {
+        "fill-extrusion-height": 12,
+        "fill-extrusion-color": "#d9cfc0",
+        "fill-extrusion-roof-color": "#b4533a"
+      }
+    }
+  ]
+}

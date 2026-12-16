@@ -17,3 +17,11 @@ mod planar;
 pub use epsg3413::{EPSG_3413_NAME, Epsg3413Plugin};
 pub use epsg4326::{EPSG_4326_NAME, Epsg4326Plugin};
 pub use planar::{PLANAR_NAME, PlanarPlugin};
+
+/// Registers the standard CRS projection plugins (`EPSG:3413` and `EPSG:4326`)
+/// on `registrar`.
+pub fn register<R: mln_plugin::PluginRegistrar>(registrar: &mut R) -> mln_plugin::Result<()> {
+    registrar.add_projection_plugin(Epsg3413Plugin::new())?;
+    registrar.add_projection_plugin(Epsg4326Plugin::new())?;
+    Ok(())
+}

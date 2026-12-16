@@ -94,6 +94,12 @@ fn an_unwrapped_id_wraps_x_into_its_world_and_clamps_y() {
         (2, 4, 3, 0, 3, 1),
         (1, -2, 1, 0, 1, -1),
         (1, -1, 0, 1, 0, -1),
+        // Past what a `u32` row and an `i16` wrap hold.
+        (1, 0, 4_294_967_296, 0, 1, 0),
+        (32, 0, i64::MAX, 0, u32::MAX, 0),
+        (0, i64::MIN, 0, 0, 0, i16::MIN),
+        (1, i64::MAX, 0, 1, 0, i16::MAX),
+        (0, 40_000, 0, 0, 0, i16::MAX),
     ];
     for (z, x, y, canonical_x, canonical_y, wrap) in cases {
         assert_eq!(u(z, x, y), uw(wrap, c(z, canonical_x, canonical_y)), "{z}/{x}/{y}");
@@ -108,7 +114,17 @@ fn an_unwrapped_id_wraps_x_into_its_world_and_clamps_y() {
 #[test]
 fn ids_format_as_zoom_x_y_and_wrap_or_overscaled_zoom() {
     assert_eq!("4/2/3=>6", ow(6, 0, c(4, 2, 3)).to_string());
+    assert_eq!("4/2/3+1=>6", ow(6, 1, c(4, 2, 3)).to_string());
+    assert_eq!("4/2/3-2=>6", ow(6, -2, c(4, 2, 3)).to_string());
+    assert_eq!("4/2/3=>6", DataTileID::new(6, c(4, 2, 3)).to_string());
     assert_eq!("4/2/3+1", uw(1, c(4, 2, 3)).to_string());
     assert_eq!("4/2/3-1", uw(-1, c(4, 2, 3)).to_string());
     assert_eq!("4/2/3+0", uw(0, c(4, 2, 3)).to_string());
+}
+
+#[test]
+fn overscaled_try_new_rejects_a_zoom_below_the_canonical_zoom() {
+    for (overscaled_z, ok) in [(4, true), (6, true), (3, false)] {
+        assert_eq!(OverscaledTileID::try_new(overscaled_z, 0, c(4, 2, 3)).is_ok(), ok, "{overscaled_z}");
+    }
 }

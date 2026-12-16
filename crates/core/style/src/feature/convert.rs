@@ -38,33 +38,42 @@ pub fn signed_area(ring: &[Point<i16>]) -> f64 {
 /// Classifies an array of rings into polygons with outer rings and holes.
 #[must_use]
 pub fn classify_rings(rings: &GeometryCollection) -> Vec<GeometryCollection> {
+    classify_rings_if(rings, |_| true)
+}
+
+/// Classifies only the polygons whose outer ring passes `include`, keeping
+/// each selected polygon's holes.
+pub fn classify_rings_if(
+    rings: &GeometryCollection,
+    mut include: impl FnMut(&[Point<i16>]) -> bool,
+) -> Vec<GeometryCollection> {
     let mut polygons: Vec<GeometryCollection> = Vec::new();
 
-    let len = rings.len();
-
-    if len <= 1 {
-        polygons.push(rings.clone());
+    if rings.len() <= 1 {
+        if rings.first().is_none_or(|ring| include(ring)) {
+            polygons.push(rings.clone());
+        }
         return polygons;
     }
 
     let mut polygon = GeometryCollection::new();
-    let mut ccw: i8 = 0;
-
+    let mut exterior = None;
+    let mut keep = false;
     for ring in rings.iter() {
         let area = signed_area(ring);
         if area == 0.0 {
             continue;
         }
-
-        if ccw == 0 {
-            ccw = if area < 0.0 { -1 } else { 1 };
+        let clockwise = area > 0.0;
+        if *exterior.get_or_insert(clockwise) == clockwise {
+            if !polygon.is_empty() {
+                polygons.push(std::mem::take(&mut polygon));
+            }
+            keep = include(ring);
         }
-
-        if ccw == (if area < 0.0 { -1 } else { 1 }) && !polygon.is_empty() {
-            polygons.push(std::mem::take(&mut polygon));
+        if keep {
+            polygon.push(ring.clone());
         }
-
-        polygon.push(ring.clone());
     }
 
     if !polygon.is_empty() {
@@ -158,11 +167,21 @@ fn tile_geometry(
         }
 
         FeatureType::Point => {
-            let first = geometries.first().ok_or(OutOfRange { index: 0, len: geometries.len() })?;
-            if let [p] = first.as_slice() {
-                Ok(Geometry::Point(point(p).into()))
+            if geometries.is_empty() {
+                return Err(OutOfRange { index: 0, len: 0 });
+            }
+            let mut points = geometries.iter().flat_map(|ring| ring.iter().map(|p| geo_types::Point(point(p))));
+            let Some(first) = points.next() else {
+                return Ok(Geometry::MultiPoint(geo_types::MultiPoint::new(Vec::new())));
+            };
+            if let Some(second) = points.next() {
+                let mut all = Vec::with_capacity(geometries.iter().map(Vec::len).sum());
+                all.push(first);
+                all.push(second);
+                all.extend(points);
+                Ok(Geometry::MultiPoint(geo_types::MultiPoint(all)))
             } else {
-                Ok(Geometry::MultiPoint(first.iter().map(|p| geo_types::Point(point(p))).collect()))
+                Ok(Geometry::Point(first))
             }
         }
 
@@ -255,6 +274,20 @@ mod tests {
         )
     }
 
+    #[test]
+    fn selecting_an_exterior_keeps_only_its_own_holes() {
+        let first = &[(0, 0), (0, 40), (40, 40), (40, 0), (0, 0)][..];
+        let hole = &[(10, 10), (20, 10), (20, 20), (10, 10)][..];
+        let second = &[(50, 0), (50, 40), (90, 40), (90, 0), (50, 0)][..];
+        let rings = collection(&[first, hole, second, first, hole]);
+        assert_eq!(classify_rings_if(&rings, |ring| ring[0].x == 50), [collection(&[second])]);
+        assert_eq!(
+            classify_rings_if(&rings, |ring| ring[0].x == 0),
+            [collection(&[first, hole]), collection(&[first, hole])]
+        );
+        assert_eq!(classify_rings_if(&collection(&[first]), |_| false), Vec::<GeometryCollection>::new());
+    }
+
     /// A ring of the first ring's winding starts a polygon; rings of the
     /// other winding are its holes; rings without area are dropped.
     #[test]
@@ -275,5 +308,28 @@ mod tests {
             let polygons = classify_rings(&collection(rings));
             assert_eq!(polygons.iter().map(|p| p.len()).collect::<Vec<_>>(), expected, "{rings:?}");
         }
+    }
+
+    #[test]
+    fn tile_geometry_flattens_multi_ring_points() {
+        let single = tile_geometry(FeatureType::Point, &collection(&[&[(10, 20)]]), |p| Coord {
+            x: f64::from(p.x),
+            y: f64::from(p.y),
+        })
+        .unwrap();
+        assert_eq!(single, Geometry::Point(geo_types::Point::new(10.0, 20.0)));
+
+        let multi = tile_geometry(FeatureType::Point, &collection(&[&[(10, 20)], &[(30, 40)]]), |p| Coord {
+            x: f64::from(p.x),
+            y: f64::from(p.y),
+        })
+        .unwrap();
+        assert_eq!(
+            multi,
+            Geometry::MultiPoint(geo_types::MultiPoint(vec![
+                geo_types::Point::new(10.0, 20.0),
+                geo_types::Point::new(30.0, 40.0),
+            ]))
+        );
     }
 }

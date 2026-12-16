@@ -176,6 +176,16 @@ mln_status mln_test_style_finish_text(
   mln_test_completion* completion, char* out, size_t capacity, bool* out_found
 );
 
+// Reads the source `id` of the map's style as JSON into `out`, null-terminated,
+// and reports whether the style has the source. A source whose JSON is longer
+// than `capacity - 1` bytes fails the test.
+bool mln_test_style_read_source(
+  mln_map map, const char* id, char* out, size_t capacity
+);
+
+// Whether the map's style has the source `id`.
+bool mln_test_style_source_exists(mln_map map, const char* id);
+
 #ifdef __cplusplus
 }
 #endif

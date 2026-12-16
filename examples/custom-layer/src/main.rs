@@ -72,7 +72,7 @@ impl LayerInstance for DotInstance {
 }
 
 /// The built-in types, `org.maplibre.ngon` and `org.example.dot`: the
-/// registry that a runtime takes (`mln_rs::Runtime::with_registry`).
+/// registry that a context takes (`mln_rs::Context::with_registry`).
 fn registry() -> Result<Arc<Registry>, Box<dyn std::error::Error>> {
     let mut builder = RegistryBuilder::new();
     mln_rs::mln_builtins::register_builtins(&mut builder)?;

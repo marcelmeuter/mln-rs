@@ -26,9 +26,7 @@ use crate::plugin_host::{
     to_translate_anchor_wire, unwrapped_tile_id,
 };
 
-// ---------------------------------------------------------------------------
 // Wrapper types
-// ---------------------------------------------------------------------------
 
 pub(crate) struct HostHitCx<'a> {
     evaluated: &'a DynamicEvaluatedLayer,
@@ -146,9 +144,7 @@ fn to_pitch_scale_type(a: WireAlignment) -> CirclePitchScaleType {
     }
 }
 
-// ---------------------------------------------------------------------------
 // HitCx host calls
-// ---------------------------------------------------------------------------
 
 pub(crate) fn hit_cx_info(handle: u64) -> Result<HostReply, Error> {
     let cx = borrow_hit_cx(handle)?;
@@ -277,22 +273,22 @@ pub(crate) fn hit_cx_eval_property(handle: u64, req: &[u8]) -> Result<HostReply,
                     .dynamic_type()
                     .layout_property(idx)
                     .ok_or_else(|| Error::invalid_argument(format!("layout slot {slot} out of range")))?;
-                let DynamicDefault::Enum { variants, default } = desc.default else {
+                let DynamicDefault::Enum { variants, default } = &desc.default else {
                     return Err(Error::invalid_argument(format!("layout slot {slot} is not an enum property")));
                 };
                 let val = cx.eval_layout_value(slot, |prop, def| match (prop, def) {
                     (DynamicPropertyValue::Enum(pv), DynamicDefault::Enum { variants, default }) => {
-                        let s = variants.get(*default as usize).copied().unwrap_or_default();
+                        let s = variants.get(*default as usize).map(AsRef::as_ref).unwrap_or_default();
                         Some((pv, s.to_owned()))
                     }
                     _ => None,
                 })?;
-                let resolved = variants.iter().position(|v| *v == val.as_str()).map_or(default, |i| i as u32);
+                let resolved = variants.iter().position(|v| v.as_ref() == val.as_str()).map_or(*default, |i| i as u32);
                 PropertyValueReply::Enum(resolved)
             }
             HitValueKind::String => {
                 PropertyValueReply::String(cx.eval_layout_value(slot, |prop, def| match (prop, def) {
-                    (DynamicPropertyValue::String(pv), DynamicDefault::String(d)) => Some((pv, (*d).to_owned())),
+                    (DynamicPropertyValue::String(pv), DynamicDefault::String(d)) => Some((pv, d.as_ref().to_owned())),
                     _ => None,
                 })?)
             }
@@ -311,7 +307,7 @@ pub(crate) fn hit_cx_translated_query_geometry(handle: u64, req: &[u8]) -> Resul
     let cx = borrow_hit_cx(handle)?;
     let HitTranslatedGeometryReq { translate, anchor } = decode_wire(req).map_err(abi_error)?;
     let anchor = to_translate_anchor_wire(anchor);
-    let bearing = cx.region.view.angle() as f32;
+    let bearing = -cx.region.view.bearing_rad() as f32;
     let translated = translate_query_geometry(
         cx.region.geometry,
         [translate.x, translate.y],
@@ -366,9 +362,7 @@ pub(crate) fn hit_cx_shows(handle: u64, req: &[u8]) -> Result<HostReply, Error> 
     HostReply::wire(&BoolReply { value: cx.region.shows(Point::new(x, y), elevation_m) })
 }
 
-// ---------------------------------------------------------------------------
 // FrameQueryCx host calls
-// ---------------------------------------------------------------------------
 
 pub(crate) fn frame_query_cx_info(handle: u64) -> Result<HostReply, Error> {
     let cx = borrow_frame_query_cx(handle)?;

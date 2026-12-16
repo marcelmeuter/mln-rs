@@ -58,6 +58,7 @@ impl Indexes {
     }
 
     /// Whether the CPU copy of the indexes is still there.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn has_data(&self) -> bool {
         matches!(self.place, Place::Data(_))
@@ -130,6 +131,7 @@ impl DrawIndexes {
     }
 
     /// Whether the CPU copy of the indexes is still there.
+    #[cfg(test)]
     pub(crate) fn has_data(&self, context: &Context) -> bool {
         self.indexes(context).is_some_and(Indexes::has_data)
     }

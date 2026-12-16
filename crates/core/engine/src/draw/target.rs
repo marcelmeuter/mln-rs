@@ -12,15 +12,13 @@
 //! into it ([`Target::holds`]), so that a layer whose target holds the same
 //! from frame to frame draws into it once.
 
-use mln_gfx::gpu::{
-    ColorAttachment, DepthStencilAttachment, Gpu, GpuError, LoadOp, Scissor, StoreOp, TargetFormats, TextureFormat,
-};
+use mln_gfx::gpu::{ColorAttachment, Gpu, GpuError, LoadOp, Scissor, TargetFormats, TextureFormat};
 use mln_gfx::texture2d::{SamplerState, texture_format};
 use mln_gfx::types::{TextureChannelDataType, TextureFilterType, TexturePixelType, TextureWrapType};
 use mln_gfx::{Rgba, Size};
 
 use crate::draw::context::Context;
-use crate::draw::resources::{GpuTexture, Resources};
+use crate::draw::resources::Resources;
 use crate::draw::store::{Shared, TargetKey, Texture};
 use crate::render::paint_parameters::{OpenPass, PaintParameters};
 use crate::render::pass::Pass;
@@ -39,10 +37,6 @@ pub(crate) struct TargetObjects {
     size: Size,
     /// The color the target clears to before its draws.
     clear: Rgba,
-    /// The depth the target's draws draw with, of its size, made with its
-    /// first pass where the backend draws with one
-    /// ([`Context::render_target_depth`]).
-    depth: Option<GpuTexture>,
     /// Whether the target holds what the draws into it drew, as
     /// [`Target::holds`] says.
     holds: bool,
@@ -66,7 +60,7 @@ impl Target {
                 ..SamplerState::default()
             });
         });
-        let key = context.add_target(TargetObjects { size, clear, depth: None, holds: false, drawn: false });
+        let key = context.add_target(TargetObjects { size, clear, holds: false, drawn: false });
         Target { key, texture }
     }
 
@@ -88,7 +82,7 @@ impl Target {
         let Some(objects) = context.target_mut(self).filter(|objects| objects.size != size) else {
             return;
         };
-        *objects = TargetObjects { size, clear: objects.clear, depth: None, holds: false, drawn: false };
+        *objects = TargetObjects { size, clear: objects.clear, holds: false, drawn: false };
         if let Some(mut texture) = context.texture_mut(&self.texture) {
             texture.set_size(size);
         }
@@ -115,68 +109,49 @@ impl Target {
         parameters: &mut PaintParameters<'_>,
         mut draw: impl FnMut(&mut dyn Gpu, &mut PaintParameters<'_>) -> bool,
     ) {
-        let begun = self.pass(gpu, parameters.context).and_then(|pass| parameters.begin_pass(gpu, pass).map(|()| pass));
-        let pass = match begun {
+        let pass = match self.pass(gpu, parameters.context) {
             Ok(pass) => pass,
             Err(error) => {
                 parameters.context.fail(format!("Beginning a render target's pass failed: {error}"));
                 return;
             }
         };
-        let frame = (
-            parameters.scissor_rect,
-            parameters.pass,
-            parameters.depth_range_size,
-            parameters.current_layer,
-            parameters.opaque_pass_cutoff,
+        let state = crate::render::paint_parameters::PassState::new(
+            Pass::Opaque,
+            crate::render::paint_parameters::LayerDepthLayout::for_groups(1, parameters.needs_horizon_depth_span()),
+            Scissor::whole(pass.size),
         );
-        parameters.scissor_rect = Scissor::whole(pass.size);
-        parameters.opaque_pass_cutoff = 0;
-        let num_sublayers = PaintParameters::NUM_SUBLAYERS as usize;
-        let mut drawn = true;
-        for pass in [Pass::Opaque, Pass::Translucent] {
-            parameters.pass = pass;
-            parameters.depth_range_size = 1.0 - (3 * num_sublayers) as f32 * PaintParameters::DEPTH_EPSILON;
-            parameters.current_layer = 0;
-            drawn &= draw(gpu, parameters);
-        }
-        let ended = parameters.end_pass(gpu);
-        if let Err(error) = &ended {
-            parameters.context.fail(format!("Ending a render target's pass failed: {error}"));
-        }
-        (
-            parameters.scissor_rect,
-            parameters.pass,
-            parameters.depth_range_size,
-            parameters.current_layer,
-            parameters.opaque_pass_cutoff,
-        ) = frame;
+        let result = parameters.with_pass(gpu, pass, state, |gpu, parameters| {
+            let mut drawn = true;
+            for pass in [Pass::Opaque, Pass::Translucent] {
+                parameters.pass_state.pass = pass;
+                parameters.pass_state.current_layer = 0;
+                drawn &= draw(gpu, parameters);
+            }
+            drawn
+        });
+        let drawn = match result {
+            Ok(drawn) => drawn,
+            Err(error) => {
+                parameters.context.fail(format!("Rendering a render target's pass failed: {error}"));
+                false
+            }
+        };
         if let Some(objects) = parameters.context.target_mut(self) {
-            objects.drawn = ended.is_ok() && drawn;
+            objects.drawn = drawn;
         }
     }
 
-    /// The pass that clears the target to its clear color and its depth to 1,
-    /// making them through `gpu`, the context's.
+    /// The pass that clears the target to its clear color, making its texture
+    /// through `gpu`, the context's.
     fn pass(&self, gpu: &mut dyn Gpu, context: &mut Context) -> Result<OpenPass, GpuError> {
         let (color, format, size) = self.color_attachment(gpu, context)?;
-        let depth_format = context.render_target_depth();
-        let objects = context.target(self).ok_or(GpuError::UnknownId("render target"))?;
-        if objects.depth.is_none()
-            && let Some(depth_format) = depth_format
-        {
-            let depth = context.device().attachment(gpu, "render target depth", size, depth_format)?;
-            if let Some(objects) = context.target_mut(self) {
-                objects.depth = Some(depth);
-            }
-        }
-        let depth = context.target(self).and_then(|objects| objects.depth.as_ref()).map(GpuTexture::id);
         Ok(OpenPass {
             label: "render target",
             color: Some(color),
-            depth_stencil: depth.map(|texture| DepthStencilAttachment::cleared(texture, StoreOp::Discard)),
+            depth_stencil: None,
             size,
-            targets: TargetFormats { color: Some(format), depth_stencil: depth.and(depth_format) },
+            targets: TargetFormats { color: Some(format), depth_stencil: None },
         })
     }
 }

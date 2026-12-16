@@ -26,6 +26,7 @@ pub(crate) fn handle_host_call(
         HostOp::RegisterProjection => projection::register_projection(owner, req, payload),
         HostOp::RegisterMember => extension::register_member(owner, req, payload),
         HostOp::RegisterRouter => extension::register_router(owner, req, payload),
+        HostOp::RegisterFeatureTransform => extension::register_feature_transform(owner, req, payload),
         HostOp::ClockNowNs => Ok(HostReply::inline(&pod::encode_i64(mln_style::time::clock_now_ns()))),
 
         // 0x0100: Shader programs & ground-height caches
@@ -33,7 +34,7 @@ pub(crate) fn handle_host_call(
         HostOp::ProgramRelease => Ok(program::release_program(owner, handle)),
         HostOp::ProgramBufferId => program::buffer_id(owner, handle, req),
         HostOp::ProgramTextureSlot => program::texture_slot(owner, handle, req),
-        HostOp::GroundHeightsCreate => Ok(resources::ground_heights_create(owner)),
+        HostOp::GroundHeightsCreate => resources::ground_heights_create(owner, handle),
         HostOp::GroundHeightsRelease => Ok(resources::ground_heights_release(owner, handle)),
         HostOp::GroundHeightsApply => resources::ground_heights_apply(owner, handle, req, payload),
 
@@ -54,12 +55,17 @@ pub(crate) fn handle_host_call(
         HostOp::ViewMapAlignedScaleAt => context::view_map_aligned_scale_at(handle, req),
         HostOp::ViewGlobeExtrudeScale => context::view_globe_extrude_scale(handle, req),
         HostOp::ViewTileUnitTranslation => context::view_tile_unit_translation(handle, req),
+        HostOp::ViewTileGroundFrame => context::view_tile_ground_frame(handle, req),
+        HostOp::ViewHeightMetersPerWorldUnit => context::view_height_meters_per_world_unit(handle),
         HostOp::FrameInfo => context::frame_info(handle),
         HostOp::FrameTileProjection => context::frame_tile_projection(handle, req),
         HostOp::FrameCameraRelativeProjection => context::frame_camera_relative_projection(handle, req),
         HostOp::FrameGroundHeight => context::frame_ground_height(handle, req),
         HostOp::FrameGroundDepthTexture => context::frame_ground_depth_texture(owner, handle),
         HostOp::FrameCollisionShapes => context::frame_collision_shapes(handle),
+        HostOp::FrameShadowMapTexture => context::frame_shadow_map_texture(owner, handle),
+        HostOp::FrameShadowCasterProjection => context::frame_shadow_caster_projection(handle, req),
+        HostOp::FrameShadowTileReceiver => context::frame_shadow_tile_receiver(handle, req),
 
         // 0x0400: Tile & TileGeometry
         HostOp::TileInfo => context::tile_info(handle),
@@ -78,6 +84,7 @@ pub(crate) fn handle_host_call(
         // 0x0500: UpdateCx, PrepareCx & PaintResources
         HostOp::UpdateCxInfo => context::update_cx_info(handle),
         HostOp::UpdateCxPickTiles => context::update_cx_pick_tiles(handle, req),
+        HostOp::UpdateCxSetElevationBounds => context::update_cx_set_elevation_bounds(handle, req),
         HostOp::PrepareCxInfo => context::prepare_cx_info(handle),
         HostOp::PrepareCxTileResources => context::prepare_cx_tile_resources(handle, req),
         HostOp::PrepareCxTakeTileChanges => context::prepare_cx_take_tile_changes(handle, req),
@@ -97,6 +104,7 @@ pub(crate) fn handle_host_call(
         HostOp::TileBuildCxPopulateBinders => context::tile_build_cx_populate_binders(handle, req),
         HostOp::TileBuildCxIndexCurrentFeature => context::tile_build_cx_index_current_feature(handle),
         HostOp::TileBuildCxDependOnImage => context::tile_build_cx_depend_on_image(handle, req),
+        HostOp::TileBuildCxGroundFrames => context::tile_build_cx_ground_frames(handle, payload),
         HostOp::TileGeomBuilderAddVertices => context::tile_geom_builder_add_vertices(handle, req, payload),
         HostOp::TileGeomBuilderAddIndexes => context::tile_geom_builder_add_indexes(handle, payload),
         HostOp::TileGeomBuilderAddDrawRange => context::tile_geom_builder_add_draw_range(handle, req),
@@ -165,13 +173,22 @@ pub(crate) fn handle_host_call(
         HostOp::FrameQueryCxPushFeatureJson => query::frame_query_cx_push_feature_json(handle, payload),
         HostOp::FrameQueryCxPushPointFeature => query::frame_query_cx_push_point_feature(handle, req),
 
-        // 0x0B00: Style extensions (ExprCompileCx, StyleView & Routes)
+        // 0x0B00: Style extensions (ExprCompileCx, StyleView, Routes & FeatureTransform)
         HostOp::ExprCompile => extension::expr_compile(owner, handle, req, payload),
         HostOp::CompiledExprRelease => Ok(extension::compiled_expr_release(owner, handle)),
         HostOp::StyleViewLayers => extension::style_view_layers(handle),
         HostOp::StyleViewRootMember => extension::style_view_root_member(handle, req),
         HostOp::StyleViewLayerMember => extension::style_view_layer_member(handle, req),
+        HostOp::StyleViewLayerInfos => extension::style_view_layer_infos(handle),
         HostOp::RoutesTarget => extension::routes_target(handle, req),
         HostOp::RoutesRoute => extension::routes_route(handle, req),
+        HostOp::TransformPlanAttach => extension::transform_plan_attach(handle, req, payload),
+        HostOp::TransformCxInfo => extension::transform_cx_info(handle),
+        HostOp::TransformCxLoadFeature => extension::transform_cx_load_feature(handle, req),
+        HostOp::TransformCxFeatureRing => extension::transform_cx_feature_ring(handle, req),
+        HostOp::TransformCxLoadAuxFeature => extension::transform_cx_load_aux_feature(handle, req),
+        HostOp::TransformCxAuxFeatureRing => extension::transform_cx_aux_feature_ring(handle, req),
+        HostOp::TransformBuilderDropFeature => extension::transform_builder_drop_feature(handle, req),
+        HostOp::TransformBuilderReplaceGeometry => extension::transform_builder_replace_geometry(handle, req, payload),
     }
 }

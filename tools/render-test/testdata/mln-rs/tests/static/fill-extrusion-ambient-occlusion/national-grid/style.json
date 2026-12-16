@@ -1,0 +1,200 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 256,
+      "height": 256,
+      "description": "On Ordnance Survey's National Grid, EPSG:27700, which the runner registers, the ground darkens toward the walls over the default 3 m of the projection's own meters, as on the Mercator map."
+    }
+  },
+  "sources": {
+    "geojson": {
+      "type": "geojson",
+      "data": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {
+              "base": 0,
+              "height": 22
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -1.50037943,
+                    51.9999461
+                  ],
+                  [
+                    -1.50020433,
+                    51.9999461
+                  ],
+                  [
+                    -1.50020433,
+                    52.0000359
+                  ],
+                  [
+                    -1.50002924,
+                    52.0000359
+                  ],
+                  [
+                    -1.50002924,
+                    52.0001797
+                  ],
+                  [
+                    -1.50037943,
+                    52.0001797
+                  ],
+                  [
+                    -1.50037943,
+                    51.9999461
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "base": 0,
+              "height": 7
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -1.49997076,
+                    52.0
+                  ],
+                  [
+                    -1.49967904,
+                    52.0
+                  ],
+                  [
+                    -1.49967904,
+                    52.0001437
+                  ],
+                  [
+                    -1.49997076,
+                    52.0001437
+                  ],
+                  [
+                    -1.49997076,
+                    52.0
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "base": 12,
+              "height": 18
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -1.50037943,
+                    51.9997664
+                  ],
+                  [
+                    -1.5001751,
+                    51.9997664
+                  ],
+                  [
+                    -1.5001751,
+                    51.9998742
+                  ],
+                  [
+                    -1.50037943,
+                    51.9998742
+                  ],
+                  [
+                    -1.50037943,
+                    51.9997664
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "base": 0,
+              "height": 1
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -1.49994169,
+                    51.9997844
+                  ],
+                  [
+                    -1.49964981,
+                    51.9997844
+                  ],
+                  [
+                    -1.49964981,
+                    51.9998922
+                  ],
+                  [
+                    -1.49994169,
+                    51.9998922
+                  ],
+                  [
+                    -1.49994169,
+                    51.9997844
+                  ]
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "center": [
+    -1.5,
+    52.0
+  ],
+  "pitch": 50,
+  "bearing": -20,
+  "zoom": 13.6,
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "#e6e9ec"
+      }
+    },
+    {
+      "id": "extrusion",
+      "type": "fill-extrusion",
+      "source": "geojson",
+      "paint": {
+        "fill-extrusion-base": [
+          "get",
+          "base"
+        ],
+        "fill-extrusion-height": [
+          "get",
+          "height"
+        ],
+        "fill-extrusion-color": "#f4f1ea",
+        "fill-extrusion-ambient-occlusion-ground-intensity": 0.8
+      }
+    }
+  ],
+  "projection": {
+    "type": "EPSG:27700"
+  }
+}

@@ -10,12 +10,15 @@ fn convert(json: &str) -> Result<Projection, String> {
         .ok_or(error.message)
 }
 
+use crate::feature::Value;
+use crate::property::table::Kind;
+
 fn definition(name: &str) -> ProjectionDefinition {
-    ProjectionDefinition::from_name(name)
+    ProjectionDefinition::new(name)
 }
 
 fn between(from: &str, to: &str, transition: f64) -> ProjectionDefinition {
-    ProjectionDefinition::between_names(from, to, transition)
+    ProjectionDefinition::between(from, to, transition)
 }
 
 #[test]
@@ -23,10 +26,11 @@ fn a_projection_evaluates_by_zoom() {
     let interpolated = r#"{"type": ["interpolate", ["linear"], ["zoom"], 10, "vertical-perspective", 12, "mercator"]}"#;
     for (json, zoom, expected) in [
         ("{}", 3.0, definition("mercator")),
-        // A registered projection draws flat, as Mercator does.
-        (r#"{"type": "EPSG:3413"}"#, 3.0, definition("mercator")),
-        (r#"{"type": "org.maplibre.planar"}"#, 3.0, definition("mercator")),
-        // The globe is the vertical perspective until zoom 11, Mercator from
+        // A registered projection evaluates to its own name.
+        (r#"{"type": "EPSG:3413"}"#, 3.0, definition("EPSG:3413")),
+        (r#"{"type": "org.maplibre.planar"}"#, 3.0, definition("org.maplibre.planar")),
+        (r#"{"type": "identity"}"#, 3.0, definition("identity")),
+        // The globe preset is vertical-perspective until zoom 11, mercator from
         // zoom 12, and blends in between.
         (r#"{"type": "globe"}"#, 11.0, definition("vertical-perspective")),
         (r#"{"type": "globe"}"#, 11.5, between("vertical-perspective", "mercator", 0.5)),
@@ -114,37 +118,39 @@ fn an_invalid_projection_is_refused_with_a_reason() {
     }
 }
 
-/// A registered projection is its name alone, which reads back as the
-/// `type` property and gives way to a built-in type that replaces it.
+/// A registered projection is stored as a constant definition, reads back as
+/// `type`, and gives way to another projection that replaces it.
 #[test]
 fn a_registered_projection_is_its_name() {
     let mut projection = convert(r#"{"type": "EPSG:3413"}"#).unwrap();
-    assert_eq!(Some("EPSG:3413"), projection.registered_name());
-    assert!(projection.kind().is_undefined());
+    assert_eq!(Some("EPSG:3413"), projection.plain_name());
+    assert_eq!(Some(&definition("EPSG:3413")), projection.kind().as_constant());
     assert_eq!((Kind::Constant, Value::String("EPSG:3413".to_owned())), {
         let property = projection.property("type");
         (property.kind(), property.value().clone())
     });
 
-    // A built-in projection's name, or another bare name without a colon or
-    // dot, names no registered projection, and changes nothing.
-    for name in ["globe", "orthographic", ""] {
-        let kind = projection.set_registered_name(name).err().map(|error| error.kind);
-        assert_eq!(Some(ErrorKind::InvalidArgument), kind, "{name}");
+    // An unknown bare name or oversized/NUL name is rejected, changing nothing.
+    let too_long = format!("test:{}", "a".repeat(123));
+    for name in ["orthographic", "", "test:bad\0name", too_long.as_str()] {
+        let kind = projection.set_name(name).err().map(|error| error.kind);
+        assert_eq!(Some(ErrorKind::InvalidArgument), kind, "{name:?}");
     }
-    assert_eq!(Some("EPSG:3413"), projection.registered_name());
-    projection.set_registered_name("identity").unwrap();
-    assert_eq!(Some("identity"), projection.registered_name());
-    projection.set_registered_name("org.maplibre.planar").unwrap();
-    assert_eq!(Some("org.maplibre.planar"), projection.registered_name());
+    assert_eq!(Some("EPSG:3413"), projection.plain_name());
+    projection.set_name("identity").unwrap();
+    assert_eq!(Some("identity"), projection.plain_name());
+    projection.set_name("org.maplibre.planar").unwrap();
+    assert_eq!(Some("org.maplibre.planar"), projection.plain_name());
+    projection.set_name("globe").unwrap();
+    assert_eq!(Some("globe"), projection.plain_name());
 
     projection.set_type(PropertyValue::Constant(definition("globe")));
-    assert_eq!(None, projection.registered_name());
+    assert_eq!(Some("globe"), projection.plain_name());
     assert_eq!(Value::String("globe".to_owned()), *projection.property("type").value());
 
     // Built-in `identity` and dot-namespaced registered projections convert from their name.
-    assert_eq!(Some("identity"), convert(r#"{"type": "identity"}"#).unwrap().registered_name());
-    assert_eq!(Some("org.maplibre.planar"), convert(r#"{"type": "org.maplibre.planar"}"#).unwrap().registered_name());
+    assert_eq!(Some("identity"), convert(r#"{"type": "identity"}"#).unwrap().plain_name());
+    assert_eq!(Some("org.maplibre.planar"), convert(r#"{"type": "org.maplibre.planar"}"#).unwrap().plain_name());
 }
 
 #[test]

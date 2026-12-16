@@ -1,0 +1,203 @@
+{
+  "version": 8,
+  "metadata": {
+    "test": {
+      "width": 256,
+      "height": 256,
+      "description": "On the globe, walls and ground darken as on the flat map: the scene 2048 times as large, with radii of 8 km."
+    }
+  },
+  "sources": {
+    "geojson": {
+      "type": "geojson",
+      "data": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {
+              "base": 0,
+              "height": 45056
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -0.6747037,
+                    44.739615
+                  ],
+                  [
+                    -0.363302,
+                    44.739615
+                  ],
+                  [
+                    -0.363302,
+                    44.92359
+                  ],
+                  [
+                    -0.0519003,
+                    44.92359
+                  ],
+                  [
+                    -0.0519003,
+                    45.2179499
+                  ],
+                  [
+                    -0.6747037,
+                    45.2179499
+                  ],
+                  [
+                    -0.6747037,
+                    44.739615
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "base": 0,
+              "height": 14336
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    0.0519003,
+                    44.85
+                  ],
+                  [
+                    0.5709031,
+                    44.85
+                  ],
+                  [
+                    0.5709031,
+                    45.14436
+                  ],
+                  [
+                    0.0519003,
+                    45.14436
+                  ],
+                  [
+                    0.0519003,
+                    44.85
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "base": 24576,
+              "height": 36864
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    -0.6747037,
+                    44.3716651
+                  ],
+                  [
+                    -0.3114017,
+                    44.3716651
+                  ],
+                  [
+                    -0.3114017,
+                    44.592435
+                  ],
+                  [
+                    -0.6747037,
+                    44.592435
+                  ],
+                  [
+                    -0.6747037,
+                    44.3716651
+                  ]
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "base": 0,
+              "height": 2048
+            },
+            "geometry": {
+              "type": "Polygon",
+              "coordinates": [
+                [
+                  [
+                    0.1038006,
+                    44.4084601
+                  ],
+                  [
+                    0.6228034,
+                    44.4084601
+                  ],
+                  [
+                    0.6228034,
+                    44.62923
+                  ],
+                  [
+                    0.1038006,
+                    44.62923
+                  ],
+                  [
+                    0.1038006,
+                    44.4084601
+                  ]
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "center": [
+    0,
+    44.85
+  ],
+  "pitch": 50,
+  "bearing": -20,
+  "zoom": 6.5,
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "#e6e9ec"
+      }
+    },
+    {
+      "id": "extrusion",
+      "type": "fill-extrusion",
+      "source": "geojson",
+      "paint": {
+        "fill-extrusion-base": [
+          "get",
+          "base"
+        ],
+        "fill-extrusion-height": [
+          "get",
+          "height"
+        ],
+        "fill-extrusion-color": "#f4f1ea",
+        "fill-extrusion-ambient-occlusion-wall-intensity": 0.8,
+        "fill-extrusion-ambient-occlusion-wall-radius": 8192,
+        "fill-extrusion-ambient-occlusion-ground-intensity": 0.8,
+        "fill-extrusion-ambient-occlusion-ground-radius": 8192
+      }
+    }
+  ],
+  "projection": {
+    "type": "globe"
+  }
+}

@@ -10,7 +10,7 @@ use mln_engine::draw::POS;
 use mln_engine::draw::rows::{FEATURE, FEATURE_ROWS_TEXTURE, feature_rows_buffer};
 use mln_gfx::gfx_types::AttributeDataType::{Short2, Short4};
 use mln_gfx::shaders::program::{
-    Attribute, Program, ProgramBuffer, ProgramTexture, Projection, Stages, Variants, VertexWord,
+    Attribute, Define, Program, ProgramBuffer, ProgramTexture, Projection, Stages, Variants, VertexWord,
 };
 use mln_gfx::shaders::source::Sources;
 
@@ -29,6 +29,8 @@ pub const ROUNDED_CORNERS_DEFINE: &str = "ROUNDED_CORNERS";
 /// The define of the pulled outlines whose bucket's vertices hold their
 /// features' rows (`FillRowVertex`), two words each rather than one.
 pub const FEATURE_WORD_DEFINE: &str = "FEATURE_WORD";
+/// The define of the fill programs' variants that clip to their tile.
+pub(crate) const TILE_CLIP: Define = FILL.define("TILE_CLIP");
 
 /// The fills' buffers: the draws of a layer's fill programs write one buffer
 /// of draws and one of tiles. The tiles' buffer takes the uniform block's
@@ -108,6 +110,7 @@ pub static FILL: Program = Program {
     instance_attributes: &[],
     textures: FILL_TEXTURES,
     properties: &[],
+    defines: &["FEATURE_ROWS", "FEATURE_WORD", "ROUNDED_CORNERS", "TILE_CLIP"],
     sources: Sources::NONE.wgsl(&wgsl::FILL).msl(&msl::FILL).glsl(&glsl::FILL).glsl_es(&glsl::FILL_ES),
 };
 
@@ -124,6 +127,7 @@ pub static FILL_ROW_BUFFER: Program = Program {
     attributes: FILL_ATTRIBUTES,
     instance_attributes: &[],
     properties: &[],
+    defines: &["FEATURE_ROWS", "FEATURE_WORD", "ROUNDED_CORNERS", "TILE_CLIP"],
 };
 
 pub static FILL_OUTLINE: Program = Program {
@@ -136,6 +140,7 @@ pub static FILL_OUTLINE: Program = Program {
     instance_attributes: &[],
     textures: FILL_TEXTURES,
     properties: &[],
+    defines: &["FEATURE_ROWS", "FEATURE_WORD", "ROUNDED_CORNERS", "TILE_CLIP"],
     // No MSL: Metal draws no lines wider than 1 px, so it draws every
     // outline as quads.
     sources: Sources::NONE.wgsl(&wgsl::FILL_OUTLINE).glsl(&glsl::FILL_OUTLINE).glsl_es(&glsl::FILL_OUTLINE_ES),
@@ -153,6 +158,7 @@ pub static FILL_OUTLINE_ROW_BUFFER: Program = Program {
     attributes: FILL_ATTRIBUTES,
     instance_attributes: &[],
     properties: &[],
+    defines: &["FEATURE_ROWS", "FEATURE_WORD", "ROUNDED_CORNERS", "TILE_CLIP"],
 };
 
 pub static FILL_PATTERN: Program = Program {
@@ -165,6 +171,7 @@ pub static FILL_PATTERN: Program = Program {
     instance_attributes: &[],
     textures: FILL_PATTERN_TEXTURES,
     properties: &[],
+    defines: &["FEATURE_ROWS", "FEATURE_WORD", "ROUNDED_CORNERS", "TILE_CLIP"],
     sources: Sources::NONE
         .wgsl(&wgsl::FILL_PATTERN)
         .msl(&msl::FILL_PATTERN)
@@ -187,6 +194,7 @@ pub static FILL_PATTERN_ROW_BUFFER: Program = Program {
     attributes: FILL_ATTRIBUTES,
     instance_attributes: &[],
     properties: &[],
+    defines: &["FEATURE_ROWS", "FEATURE_WORD", "ROUNDED_CORNERS", "TILE_CLIP"],
 };
 
 pub static FILL_OUTLINE_PATTERN: Program = Program {
@@ -199,6 +207,7 @@ pub static FILL_OUTLINE_PATTERN: Program = Program {
     instance_attributes: &[],
     textures: FILL_PATTERN_TEXTURES,
     properties: &[],
+    defines: &["FEATURE_ROWS", "FEATURE_WORD", "ROUNDED_CORNERS", "TILE_CLIP"],
     // No MSL, as for `FILL_OUTLINE`.
     sources: Sources::NONE
         .wgsl(&wgsl::FILL_OUTLINE_PATTERN)
@@ -218,6 +227,7 @@ pub static FILL_OUTLINE_PATTERN_ROW_BUFFER: Program = Program {
     attributes: FILL_ATTRIBUTES,
     instance_attributes: &[],
     properties: &[],
+    defines: &["FEATURE_ROWS", "FEATURE_WORD", "ROUNDED_CORNERS", "TILE_CLIP"],
 };
 
 pub static FILL_OUTLINE_INSTANCED: Program = Program {
@@ -230,6 +240,7 @@ pub static FILL_OUTLINE_INSTANCED: Program = Program {
     instance_attributes: FILL_OUTLINE_INSTANCE_ATTRIBUTES,
     textures: FILL_TEXTURES,
     properties: &[],
+    defines: &["FEATURE_ROWS", "FEATURE_WORD", "ROUNDED_CORNERS", "TILE_CLIP"],
     sources: Sources::NONE
         .wgsl(&wgsl::FILL_OUTLINE_INSTANCED)
         .msl(&msl::FILL_OUTLINE_INSTANCED)
@@ -252,6 +263,7 @@ pub static FILL_OUTLINE_INSTANCED_ROW_BUFFER: Program = Program {
     attributes: &[POS],
     instance_attributes: FILL_OUTLINE_INSTANCE_ATTRIBUTES,
     properties: &[],
+    defines: &["FEATURE_ROWS", "FEATURE_WORD", "ROUNDED_CORNERS", "TILE_CLIP"],
 };
 
 /// The outlines of [`FILL_OUTLINE_INSTANCED`] as quads without vertex
@@ -276,6 +288,7 @@ pub static FILL_OUTLINE_PULLED: Program = Program {
     instance_attributes: &[],
     textures: &[],
     properties: &[],
+    defines: &["FEATURE_ROWS", "FEATURE_WORD", "ROUNDED_CORNERS", "TILE_CLIP"],
     // No GL ES, whose vertex stages read no storage buffers.
     sources: Sources::NONE
         .wgsl(&wgsl::FILL_OUTLINE_PULLED)
@@ -293,6 +306,7 @@ pub static FILL_OUTLINE_PATTERN_INSTANCED: Program = Program {
     instance_attributes: FILL_OUTLINE_INSTANCE_ATTRIBUTES,
     textures: FILL_PATTERN_TEXTURES,
     properties: &[],
+    defines: &["FEATURE_ROWS", "FEATURE_WORD", "ROUNDED_CORNERS", "TILE_CLIP"],
     sources: Sources::NONE
         .wgsl(&wgsl::FILL_OUTLINE_PATTERN_INSTANCED)
         .msl(&msl::FILL_OUTLINE_PATTERN_INSTANCED)
@@ -316,4 +330,5 @@ pub static FILL_OUTLINE_PATTERN_INSTANCED_ROW_BUFFER: Program = Program {
     attributes: &[POS],
     instance_attributes: FILL_OUTLINE_INSTANCE_ATTRIBUTES,
     properties: &[],
+    defines: &["FEATURE_ROWS", "FEATURE_WORD", "ROUNDED_CORNERS", "TILE_CLIP"],
 };

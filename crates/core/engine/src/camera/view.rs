@@ -2,30 +2,32 @@
 //! and convert between the screen and the map.
 
 use std::f64::consts::PI;
+use std::sync::{Arc, OnceLock};
 
 use glam::dcamera::rh::proj::opengl::perspective;
-use glam::{DMat4, DVec2, DVec3, DVec4};
+use glam::{DMat3, DMat4, DVec2, DVec3, DVec4};
 use mln_style::constants::TILE_SIZE_D;
-use mln_style::crs::WorldMapping;
+use mln_style::crs::{
+    LocalGroundFrame, MERCATOR, NorthDirection, POLE_EPSILON_DEG, Pole, WorldMapping, wrap_degrees_signed,
+};
 use mln_style::error::Error;
 use mln_style::expression::CameraContext;
-use mln_style::geo::{LatLng, WrapMode};
+use mln_style::geo::{LatLng, UnwrappedLatLng, WrapMode};
 use mln_style::geometry::Point;
+use mln_style::interpolate::interpolate;
 use mln_style::size::Size;
-use mln_style::types::ProjectionDefinition;
 
 use crate::camera::camera::FreeCameraOptions;
 use crate::camera::camera_pose::CameraPose;
+use crate::camera::camera_projection::CameraProjection;
 use crate::camera::constants::{DEFAULT_FOV, MAX_ZOOM, MIN_ZOOM};
 use crate::camera::map_view::{Camera, LogicalExtent, MapView, ViewProjection, Viewport};
-use crate::camera::mode::ConstrainMode;
 use crate::camera::projection::{ProjectionData, mercator_tile_matrix};
-use crate::camera::projection_mode::{AxonometricMode, ProjectionMode};
 use crate::camera::tile_coordinate::TileCoordinate;
 use crate::camera::vertical_perspective_projection::VerticalPerspectiveProjection;
+use crate::camera::{ApparentZoom, GroundZoom, MercatorZoom};
 pub use crate::geo::NorthOrientation;
-use crate::geo::projection::Projection;
-use crate::geo::{EdgeInsets, ScreenCoordinate};
+use crate::geo::{EdgeInsets, Focus, ScreenCoordinate, world_size};
 use crate::tile::UnwrappedTileID;
 
 /// The largest pitch the Mercator horizon is computed for, in radians. Past
@@ -55,15 +57,6 @@ pub fn scale_zoom(scale: f64) -> f64 {
     round_for_accuracy(scale.log2())
 }
 
-/// The map's offset from the world's center that puts `center` at the
-/// center of a view at `scale` in `world`, in pixels: the negated center, as
-/// [`WorldMapping::project_from_center`] measures it. `None` where `world`
-/// has no place for it.
-pub(crate) fn center_offset(world: &WorldMapping, center: &LatLng, scale: f64) -> Option<(f64, f64)> {
-    let point = world.project_from_center(center, scale);
-    (point.x.is_finite() && point.y.is_finite()).then_some((-point.x, -point.y))
-}
-
 /// How many pixels apart the places are whose ground distance gives a
 /// registered projection's ground scale.
 const SCALE_SPAN_PX: f64 = 100.0;
@@ -76,73 +69,93 @@ fn modf_fraction(x: f64) -> f64 {
     (x - x.trunc()).copysign(x)
 }
 
+/// Navigation state in world units and radians, independent of viewport,
+/// clipping planes, and the matrices used to display it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Pose {
+    /// Where the center draws in the visible area.
+    pub(crate) focus: Focus,
+    /// World units from the middle of the world, retaining the unwrapped copy.
+    /// Keeping the origin here preserves precision near the prime meridian.
+    pub(crate) center_point: Point<f64>,
+    /// The center's altitude, in meters. It holds through changes of the
+    /// zoom and the center; the matrices derive its pixels.
+    pub(crate) center_altitude: f64,
+    /// 2^zoom for the public Mercator zoom, which sets the ground scale at
+    /// the center and selects the projection. On the globe, apparent zoom
+    /// (`zoom - log2(planet_scale(latitude))`) sets the planet's screen size.
+    /// The zoom floor, pitch curve, bearing lock, globe radius, pan speed
+    /// and globe paths use that apparent zoom.
+    pub(crate) scale: f64,
+    /// Clockwise radians from map north.
+    pub(crate) bearing: f64,
+    pub(crate) pitch: f64,
+    pub(crate) roll: f64,
+    pub(crate) fov: f64,
+}
+
+impl Pose {
+    pub(crate) fn center(&self, world: &WorldMapping) -> LatLng {
+        world.unproject_from_center(&self.center_point, 1.0 / TILE_SIZE_D, WrapMode::Unwrapped)
+    }
+
+    pub(crate) fn apparent_zoom(&self, projection: &ViewProjection) -> ApparentZoom {
+        let latitude =
+            if projection.globe_transition() > 0.0 { self.center(projection.world()).latitude() } else { 0.0 };
+        projection.apparent_zoom(MercatorZoom::from_scale(self.scale), latitude)
+    }
+
+    pub(crate) fn ground_zoom(&self, projection: &ViewProjection) -> GroundZoom {
+        projection.ground_zoom(self.apparent_zoom(projection))
+    }
+}
+
 /// What a view shows, in the units its math works in.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ViewParams {
     pub(crate) size: Size,
+    /// The viewport's padding, which leaves the visible area.
+    pub(crate) padding: EdgeInsets,
     pub(crate) frustum_offset: EdgeInsets,
     pub(crate) north_orientation: NorthOrientation,
-    /// The constrain mode of the map the view comes from, which
-    /// [`View::map_view`] reports.
-    pub(crate) constrain_mode: ConstrainMode,
     /// Whether the center of the map the view comes from stands on its
     /// terrain, which [`View::map_view`] reports.
     pub(crate) center_clamped_to_ground: bool,
-    /// Whether drags and zooms on the globe of the map the view comes from
-    /// turn the bearing, which [`View::map_view`] reports.
-    pub(crate) globe_free_bearing: bool,
-    /// What the view draws in: the style's built-in projection as it was
-    /// last set, or a registered projection.
+    /// How the camera projects the 3D scene onto the screen.
+    pub(crate) camera_projection: CameraProjection,
+    /// What the view draws in: the resolved map projection at the camera's zoom.
     pub(crate) projection: ViewProjection,
-    pub(crate) padding: EdgeInsets,
-    /// The map's offset from the world's center, in pixels at `scale`: the
-    /// negated center.
-    pub(crate) x: f64,
-    pub(crate) y: f64,
-    /// The center's altitude, in meters. It holds through changes of the
-    /// zoom and the center; the matrices derive its pixels.
-    pub(crate) center_altitude: f64,
-    pub(crate) scale: f64,
-    /// The rotation of the map, in radians counterclockwise: the negated
-    /// bearing.
-    pub(crate) angle: f64,
-    pub(crate) pitch: f64,
-    pub(crate) roll: f64,
-    pub(crate) fov: f64,
-    pub(crate) x_skew: f64,
-    pub(crate) y_skew: f64,
-    pub(crate) axonometric: bool,
-    /// How [`View::camera`] reports the center.
-    pub(crate) center_wrap: WrapMode,
+    pub(crate) pose: Pose,
     /// While terrain draws, the lowest ground near the center, in meters,
     /// exaggerated; the near and far planes then fit raised ground.
     pub(crate) terrain_min_elevation: Option<f64>,
+    /// The lowest content below ground (0 or negative), in meters, used to
+    /// extend the far plane without affecting `near_z`.
+    pub(crate) min_content_elevation: f64,
 }
 
 impl ViewParams {
-    pub(crate) fn new(constrain_mode: ConstrainMode) -> Self {
+    pub(crate) fn new() -> Self {
         ViewParams {
             size: Size::default(),
+            padding: EdgeInsets::default(),
             frustum_offset: EdgeInsets::default(),
             north_orientation: NorthOrientation::Upwards,
-            constrain_mode,
             center_clamped_to_ground: true,
-            globe_free_bearing: false,
-            projection: ViewProjection::BuiltIn(ProjectionDefinition::default()),
-            padding: EdgeInsets::default(),
-            x: 0.0,
-            y: 0.0,
-            center_altitude: 0.0,
-            scale: 1.0,
-            angle: 0.0,
-            pitch: 0.0,
-            roll: 0.0,
-            fov: DEFAULT_FOV,
-            x_skew: 0.0,
-            y_skew: 1.0,
-            axonometric: false,
-            center_wrap: WrapMode::Unwrapped,
+            camera_projection: CameraProjection::Perspective,
+            projection: ViewProjection::mercator(),
+            pose: Pose {
+                focus: Focus::default(),
+                center_point: Point::new(0.0, 0.0),
+                center_altitude: 0.0,
+                scale: 1.0,
+                bearing: 0.0,
+                pitch: 0.0,
+                roll: 0.0,
+                fov: DEFAULT_FOV,
+            },
             terrain_min_elevation: None,
+            min_content_elevation: 0.0,
         }
     }
 }
@@ -177,6 +190,58 @@ impl Matrices {
     };
 }
 
+/// A rectangle in a view, its edges in pixels from the view's top left.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ScreenRect {
+    pub(crate) left: f64,
+    pub(crate) top: f64,
+    pub(crate) right: f64,
+    pub(crate) bottom: f64,
+}
+
+impl ScreenRect {
+    pub(crate) fn width(&self) -> f64 {
+        self.right - self.left
+    }
+
+    pub(crate) fn height(&self) -> f64 {
+        self.bottom - self.top
+    }
+
+    /// This rectangle less `insets` on each side.
+    pub(crate) fn inset(&self, insets: &EdgeInsets) -> ScreenRect {
+        ScreenRect {
+            left: self.left + insets.left,
+            top: self.top + insets.top,
+            right: self.right - insets.right,
+            bottom: self.bottom - insets.bottom,
+        }
+    }
+
+    /// Whether `point` is inside this rectangle or on its edge: never for an
+    /// empty one.
+    pub(crate) fn contains(&self, point: ScreenCoordinate) -> bool {
+        self.left < self.right
+            && self.top < self.bottom
+            && (self.left..=self.right).contains(&point.x)
+            && (self.top..=self.bottom).contains(&point.y)
+    }
+
+    /// The largest rectangle inside this one with `point` in its middle, its
+    /// half extent on each axis how far the nearer edge is, or `None` where
+    /// `point` isn't inside this one, off its edges.
+    pub(crate) fn centered_on(&self, point: ScreenCoordinate) -> Option<ScreenRect> {
+        let half_width = (point.x - self.left).min(self.right - point.x);
+        let half_height = (point.y - self.top).min(self.bottom - point.y);
+        (half_width > 0.0 && half_height > 0.0).then_some(ScreenRect {
+            left: point.x - half_width,
+            top: point.y - half_height,
+            right: point.x + half_width,
+            bottom: point.y + half_height,
+        })
+    }
+}
+
 /// One view of a map: its camera, size and projection, and the matrices it
 /// draws with. A view never changes: a map that moves its camera makes a new
 /// one.
@@ -184,38 +249,69 @@ impl Matrices {
 /// Angles are in radians. A view with an empty size, or a camera whose
 /// projection can't be inverted, shows nothing.
 #[derive(Clone, Debug)]
-pub struct View {
+pub struct View(Arc<ViewData>);
+
+#[derive(Debug)]
+struct ViewData {
     params: ViewParams,
-    matrices: Matrices,
+    matrices: OnceLock<Matrices>,
 }
 
 impl PartialEq for View {
     /// Two views are equal if they show the same: the matrices follow.
     fn eq(&self, other: &Self) -> bool {
-        self.params == other.params
+        self.0.params == other.0.params
     }
 }
 
 impl Default for View {
     fn default() -> Self {
-        View::new(ViewParams::new(ConstrainMode::HeightOnly))
+        View::new(ViewParams::new())
     }
 }
 
 impl View {
     pub(crate) fn new(params: ViewParams) -> Self {
-        let mut view = View { params, matrices: Matrices::ZERO };
-        view.matrices = view.compute_matrices();
-        view
+        Self(Arc::new(ViewData { params, matrices: OnceLock::new() }))
+    }
+
+    /// Reuse the allocation while a command owns the only copy. Published
+    /// snapshots retain their own immutable parameters and geometry.
+    pub(super) fn replace(&mut self, params: ViewParams) {
+        if let Some(view) = Arc::get_mut(&mut self.0) {
+            view.params = params;
+            view.matrices.take();
+        } else {
+            *self = Self::new(params);
+        }
+    }
+
+    // Constraint and animation samples often never need a projection matrix.
+    fn matrices(&self) -> &Matrices {
+        self.0.matrices.get_or_init(|| self.compute_matrices())
     }
 
     pub(crate) fn params(&self) -> &ViewParams {
-        &self.params
+        &self.0.params
+    }
+
+    /// This view with its far plane extended to cover content down to
+    /// `min_content_elevation` meters below ground (0 or lower).
+    #[must_use]
+    pub(crate) fn with_min_content_elevation(&self, min_content_elevation: f64) -> Self {
+        let min_content_elevation =
+            if min_content_elevation.is_finite() { min_content_elevation.min(0.0) } else { 0.0 };
+        if min_content_elevation == self.params().min_content_elevation {
+            return self.clone();
+        }
+        let mut params = self.params().clone();
+        params.min_content_elevation = min_content_elevation;
+        View::new(params)
     }
 
     /// The matrices, from the view's parameters alone.
     fn compute_matrices(&self) -> Matrices {
-        if self.params.size.is_empty() {
+        if self.params().size.is_empty() {
             return Matrices::ZERO;
         }
         let projection = self.projection_matrix_with(self.near_z(), false);
@@ -227,10 +323,7 @@ impl View {
         };
         let mut matrices = Matrices { projection, inv_projection, coord, inverted_from_center, ..Matrices::ZERO };
         if self.is_globe() {
-            let globe_radius = VerticalPerspectiveProjection::globe_radius_pixels(
-                Projection::world_size(self.params.scale),
-                self.center(WrapMode::Unwrapped).latitude(),
-            );
+            let globe_radius = self.globe_radius();
             let globe_view_projection = VerticalPerspectiveProjection::globe_view_projection_matrix(self, globe_radius);
             matrices.globe_view_projection = globe_view_projection;
             matrices.inv_globe_view_projection = globe_view_projection.try_inverse().unwrap_or(DMat4::IDENTITY);
@@ -245,30 +338,152 @@ impl View {
     /// The size, in logical pixels.
     #[must_use]
     pub fn size(&self) -> Size {
-        self.params.size
+        self.params().size
     }
 
     /// Insets that move the vanishing point off the center of the view.
     #[must_use]
     pub(crate) fn frustum_offset(&self) -> EdgeInsets {
-        self.params.frustum_offset
+        self.params().frustum_offset
     }
 
-    /// Insets from the view's edges. The camera centers within the rest.
+    /// The viewport's padding: insets from the view's edges that leave the
+    /// visible area.
     #[must_use]
     pub(crate) fn padding(&self) -> EdgeInsets {
-        self.params.padding
+        self.params().padding
+    }
+
+    /// Where the center draws, as a fraction of the visible area.
+    #[must_use]
+    pub(crate) fn focus(&self) -> Focus {
+        self.params().pose.focus
     }
 
     #[must_use]
     pub(crate) fn north_orientation(&self) -> NorthOrientation {
-        self.params.north_orientation
+        self.params().north_orientation
+    }
+
+    /// Whether the active projection represents geographic coordinates with a
+    /// meaningful North direction (`true` on Mercator, the globe, and
+    /// spherical registered projections; `false` on planar projections such as
+    /// `identity` or `org.maplibre.planar`).
+    #[must_use]
+    pub fn is_geographic(&self) -> bool {
+        self.is_globe() || self.params().projection.world().is_geographic()
+    }
+
+    /// Where true geographic North points on screen at the camera's center,
+    /// ignoring pitch perspective.
+    #[must_use]
+    pub fn north_direction(&self) -> NorthDirection {
+        self.north_direction_at(&self.center(WrapMode::Unwrapped))
+    }
+
+    /// Where true geographic North points on screen at `lat_lng`, ignoring
+    /// pitch perspective.
+    ///
+    /// Accounts for the projection's local meridian orientation (or spherical
+    /// meridian orientation on the globe), camera bearing, roll, and
+    /// `north_orientation`. Returns [`NorthDirection::AtPole`] at either pole,
+    /// and [`NorthDirection::Unavailable`] on non-geographic projections,
+    /// outside the projection's domain, or on the occluded far side of the
+    /// globe.
+    #[must_use]
+    pub fn north_direction_at(&self, lat_lng: &LatLng) -> NorthDirection {
+        if !self.is_geographic() {
+            return NorthDirection::Unavailable;
+        }
+        let lat = lat_lng.latitude();
+        let lon = lat_lng.longitude();
+        if !lat.is_finite() || !lon.is_finite() || lat.abs() > 90.0 {
+            return NorthDirection::Unavailable;
+        }
+        let bearing_deg = mln_style::math::rad2deg(self.params().pose.bearing);
+        let roll_deg = mln_style::math::rad2deg(self.params().pose.roll);
+        let north_orient_deg = mln_style::math::rad2deg(self.north_orientation_angle());
+
+        let transition = self.projection_transition();
+        if transition == 0.0 {
+            return match self.params().projection.world().local_ground_frame_at(lat_lng) {
+                LocalGroundFrame::Geographic(frame) => {
+                    let north_az = frame.north_azimuth_deg();
+                    NorthDirection::Angle(wrap_degrees_signed(north_az + north_orient_deg - bearing_deg - roll_deg))
+                }
+                LocalGroundFrame::AtPole { pole, .. } => NorthDirection::AtPole(pole),
+                LocalGroundFrame::Planar(_) | LocalGroundFrame::Unavailable => NorthDirection::Unavailable,
+            };
+        }
+
+        if self.is_location_occluded(lat_lng) {
+            return NorthDirection::Unavailable;
+        }
+        if lat.abs() >= 90.0 - POLE_EPSILON_DEG {
+            return NorthDirection::AtPole(if lat >= 0.0 { Pole::North } else { Pole::South });
+        }
+
+        let (sin_phi, cos_phi) = mln_style::math::deg2rad(lat).sin_cos();
+        let (sin_lam, cos_lam) = mln_style::math::deg2rad(lon).sin_cos();
+        let tangent_north = DVec3::new(-sin_lam * sin_phi, cos_phi, -cos_lam * sin_phi);
+        let center = self.center(WrapMode::Unwrapped);
+        let rot = DMat3::from_rotation_z(-self.north_orientation_angle())
+            * DMat3::from_rotation_z(self.params().pose.roll)
+            * DMat3::from_rotation_z(self.params().pose.bearing)
+            * DMat3::from_rotation_x(mln_style::math::deg2rad(center.latitude()))
+            * DMat3::from_rotation_y(-mln_style::math::deg2rad(center.longitude()));
+        let v = rot * tangent_north;
+        let len = v.x.hypot(v.y);
+        if !len.is_finite() || len < 1e-9 {
+            return NorthDirection::Unavailable;
+        }
+        if transition < 1.0 {
+            let flat_deg = wrap_degrees_signed(north_orient_deg - bearing_deg - roll_deg);
+            let (sin_f, cos_f) = mln_style::math::deg2rad(flat_deg).sin_cos();
+            let bx = (1.0 - transition) * sin_f + transition * (v.x / len);
+            let by = (1.0 - transition) * cos_f + transition * (v.y / len);
+            if bx.hypot(by) >= 1e-9 {
+                return NorthDirection::Angle(wrap_degrees_signed(mln_style::math::rad2deg(bx.atan2(by))));
+            }
+        }
+        NorthDirection::Angle(wrap_degrees_signed(mln_style::math::rad2deg(v.x.atan2(v.y))))
+    }
+
+    /// Returns the `CameraOptions::bearing` value in `(-180, 180]` that aligns
+    /// geographic `heading_deg` (degrees clockwise from true North) with the
+    /// map's up axis at `lat_lng` (when the camera is centered at `lat_lng` on
+    /// the globe, or anywhere on flat projections).
+    ///
+    /// Pass `0.0` to align true North with map-up (for example, when resetting
+    /// a compass), or a course heading for heading-up navigation. Returns
+    /// `None` on non-geographic projections, at either pole, or outside the
+    /// projection's domain.
+    #[must_use]
+    pub fn bearing_for_heading_at(&self, lat_lng: &LatLng, heading_deg: f64) -> Option<f64> {
+        if !self.is_geographic() || !heading_deg.is_finite() {
+            return None;
+        }
+        let lat = lat_lng.latitude();
+        let lon = lat_lng.longitude();
+        if !lat.is_finite() || !lon.is_finite() || lat.abs() > 90.0 {
+            return None;
+        }
+        if self.is_globe() {
+            if lat.abs() >= 90.0 - POLE_EPSILON_DEG {
+                return None;
+            }
+            return Some(wrap_degrees_signed(heading_deg));
+        }
+        match self.params().projection.world().local_ground_frame_at(lat_lng) {
+            LocalGroundFrame::Geographic(frame) => Some(frame.grid_azimuth_deg(heading_deg)),
+            LocalGroundFrame::AtPole { .. } | LocalGroundFrame::Planar(_) | LocalGroundFrame::Unavailable => None,
+        }
     }
 
     /// The rotation that the north orientation adds, in radians.
     #[must_use]
     pub(crate) fn north_orientation_angle(&self) -> f64 {
-        match self.params.north_orientation {
+        match self.params().north_orientation {
             NorthOrientation::Upwards => 0.0,
             NorthOrientation::Rightwards => PI / 2.0,
             NorthOrientation::Downwards => PI,
@@ -280,21 +495,37 @@ impl View {
     /// ([`Viewport::center_clamped_to_ground`]).
     #[must_use]
     pub(crate) fn center_clamped_to_ground(&self) -> bool {
-        self.params.center_clamped_to_ground
+        self.params().center_clamped_to_ground
     }
 
-    /// Whether drags and zooms on the globe turn the bearing
-    /// ([`Viewport::globe_free_bearing`]).
-    #[must_use]
-    pub(crate) fn globe_free_bearing(&self) -> bool {
-        self.params.globe_free_bearing
+    /// The visible area: the view less the viewport's padding.
+    pub(crate) fn visible_area(&self) -> ScreenRect {
+        let Size { width, height } = self.size();
+        ScreenRect { left: 0.0, top: 0.0, right: f64::from(width), bottom: f64::from(height) }.inset(&self.padding())
     }
 
-    /// The center's offset from the middle of the view that the padding
-    /// makes, in pixels from the top left.
+    /// The pixel, from the top left, where the center would draw at `focus`,
+    /// its fraction of the way across the visible area.
+    pub(crate) fn focal_point_for(&self, focus: Focus) -> ScreenCoordinate {
+        // Interpolating between the edges puts a focus of 0 or 1 exactly on
+        // one.
+        let area = self.visible_area();
+        ScreenCoordinate::new(
+            interpolate(&area.left, &area.right, focus.x),
+            interpolate(&area.top, &area.bottom, focus.y),
+        )
+    }
+
+    /// The focal point: the pixel, from the top left, where the center
+    /// draws, the focus's fraction of the way across the visible area.
+    pub(crate) fn focal_point(&self) -> ScreenCoordinate {
+        self.focal_point_for(self.focus())
+    }
+
+    /// The focal point's offset from the middle of the view, in pixels.
     pub(crate) fn center_offset(&self) -> ScreenCoordinate {
-        let padding = &self.params.padding;
-        ScreenCoordinate::new(0.5 * (padding.left - padding.right), 0.5 * (padding.top - padding.bottom))
+        let (focal, size) = (self.focal_point(), self.size());
+        ScreenCoordinate::new(focal.x - 0.5 * f64::from(size.width), focal.y - 0.5 * f64::from(size.height))
     }
 
     // MARK: - Camera
@@ -303,15 +534,35 @@ impl View {
     /// the camera is in; a world that doesn't wrap has no copies.
     #[must_use]
     pub fn center(&self, wrap_mode: WrapMode) -> LatLng {
-        let offset = Point::new(-self.params.x, -self.params.y);
-        self.params.projection.world().unproject_from_center(&offset, self.params.scale, wrap_mode)
+        self.world().unproject_from_center(&self.params().pose.center_point, 1.0 / TILE_SIZE_D, wrap_mode)
+    }
+
+    /// Zoom in the units used for motion.
+    pub(crate) fn apparent_zoom(&self) -> ApparentZoom {
+        self.params().pose.apparent_zoom(&self.params().projection)
+    }
+
+    /// Zoom in the units used for dynamic limits.
+    pub(crate) fn ground_zoom(&self) -> GroundZoom {
+        self.params().pose.ground_zoom(&self.params().projection)
+    }
+
+    /// The globe's radius in logical pixels.
+    pub(crate) fn globe_radius(&self) -> f64 {
+        VerticalPerspectiveProjection::globe_radius_at(self.apparent_zoom())
+    }
+
+    /// The center in the world copy the camera is in.
+    #[must_use]
+    pub fn center_unwrapped(&self) -> UnwrappedLatLng {
+        UnwrappedLatLng::as_given(self.center(WrapMode::Unwrapped))
     }
 
     /// The world copy of `location` nearest the center, which bounds can keep
     /// past the antimeridian; `location` itself in a world that doesn't wrap.
     #[must_use]
     pub fn lat_lng_near_center(&self, location: &LatLng) -> LatLng {
-        if !self.params.projection.world().wraps() {
+        if !self.params().projection.world().wraps() {
             return *location;
         }
         let center = self.center(WrapMode::Unwrapped);
@@ -328,7 +579,7 @@ impl View {
     /// The center's altitude, in meters.
     #[must_use]
     pub fn center_altitude(&self) -> f64 {
-        self.params.center_altitude
+        self.params().pose.center_altitude
     }
 
     /// Meters per pixel at the zoom, as at the center: the scale of every
@@ -338,8 +589,8 @@ impl View {
         // At a zoom in the zoom range: the globe's zooms below it scale
         // heights as zoom 0 does.
         let scale = 2.0f64.powf(mln_style::math::clamp_f64(self.zoom(), MIN_ZOOM, MAX_ZOOM));
-        self.params.projection.world().height_meters_per_world_unit(&self.center(WrapMode::Unwrapped))
-            / Projection::world_size(scale)
+        self.params().projection.world().height_meters_per_world_unit(&self.center(WrapMode::Unwrapped))
+            / world_size(scale)
     }
 
     /// How many meters on the ground a world unit spans at `lat_lng`, whatever
@@ -357,12 +608,12 @@ impl View {
     /// [`ground_meters_per_world_unit_at`](Self::ground_meters_per_world_unit_at)
     /// a lng/lat in degrees.
     fn ground_meters_per_world_unit_at_lng_lat(&self, lng_lat: [f64; 2]) -> f64 {
-        let world = self.params.projection.world();
+        let world = self.params().projection.world();
         let coord = mln_style::crs::CrsLatLng::new(lng_lat[1], lng_lat[0]);
         let mut place = [[0.0; 2]];
         world.world_from_lat_lngs(&[coord], &mut place);
         let [dx, dy] = self.screen_x_axis_at(&Point::new(place[0][0], place[0][1]));
-        let span = SCALE_SPAN_PX / Projection::world_size(self.params.scale);
+        let span = SCALE_SPAN_PX / world_size(self.scale());
         world.ground_meters_per_world_unit(coord, [dx * span, dy * span])
     }
 
@@ -400,14 +651,14 @@ impl View {
     /// degrees.
     pub(crate) fn meters_per_pixel_at_lng_lat(&self, lng_lat: [f64; 2]) -> f64 {
         let scale = 2.0f64.powf(mln_style::math::clamp_f64(self.zoom(), MIN_ZOOM, MAX_ZOOM));
-        self.ground_meters_per_world_unit_at_lng_lat(lng_lat) / Projection::world_size(scale)
+        self.ground_meters_per_world_unit_at_lng_lat(lng_lat) / world_size(scale)
     }
 
     /// The direction in the world square of the screen's x axis at the place
     /// `at` on the flat map, a unit vector: the world square's x axis where
     /// the screen has no direction there, as while the size is empty.
     fn screen_x_axis_at(&self, at: &Point<f64>) -> [f64; 2] {
-        let screen = self.world_to_screen_coordinate(at);
+        let screen = self.world_to_pixel(at);
         let next = self.screen_coordinate_to_world_at(&ScreenCoordinate::new(screen.x + 1.0, screen.y), 0.0);
         let (dx, dy) = (next.x - at.x, next.y - at.y);
         let length = dx.hypot(dy);
@@ -418,15 +669,19 @@ impl View {
     fn center_altitude_pixels(&self) -> f64 {
         // A center at sea level, as on most maps, spares the conversion's
         // transcendental functions on every new view.
-        if self.params.center_altitude == 0.0 {
-            return self.params.center_altitude;
+        if self.params().pose.center_altitude == 0.0 {
+            return self.params().pose.center_altitude;
         }
-        self.params.center_altitude / self.meters_per_pixel()
+        self.params().pose.center_altitude / self.meters_per_pixel()
     }
 
     #[must_use]
     pub fn zoom(&self) -> f64 {
-        scale_zoom(self.params.scale)
+        self.mercator_zoom().as_f64()
+    }
+
+    pub(crate) fn mercator_zoom(&self) -> MercatorZoom {
+        MercatorZoom::from_scale(self.scale())
     }
 
     /// The zoom, rounded down and clamped to the `u8` range.
@@ -438,64 +693,85 @@ impl View {
     /// 2 to the power of the zoom.
     #[must_use]
     pub(crate) fn scale(&self) -> f64 {
-        self.params.scale
+        self.params().pose.scale
     }
 
     /// The map's offset from the world's center along x, in pixels at the
     /// scale: the negated center.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn x(&self) -> f64 {
-        self.params.x
+        -self.params().pose.center_point.x * world_size(self.scale())
     }
 
     /// The map's offset from the world's center along y.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn y(&self) -> f64 {
-        self.params.y
+        -self.params().pose.center_point.y * world_size(self.scale())
     }
 
     /// How lng/lat maps to the world square: Mercator, or the registered
     /// projection the map draws in.
     #[must_use]
     pub fn world(&self) -> &WorldMapping {
-        self.params.projection.world()
+        self.params().projection.world()
     }
 
     /// The center's place in the world square.
     pub(crate) fn center_world(&self) -> Point<f64> {
-        let world_size = Projection::world_size(self.params.scale);
-        Point::new(0.5 - self.params.x / world_size, 0.5 - self.params.y / world_size)
+        Point::new(0.5 + self.params().pose.center_point.x, 0.5 + self.params().pose.center_point.y)
     }
 
     /// The center's longitude, unwrapped, which tiles follow into another
-    /// world copy as the center crosses the antimeridian; 0 in a world that
-    /// doesn't wrap, which has no copies.
+    /// world copy as the center crosses the antimeridian; 0 on the full globe
+    /// and in a world that doesn't wrap, which have no copies.
     #[must_use]
     pub fn world_copy_longitude(&self) -> f64 {
-        if self.params.projection.world().wraps() { self.center(WrapMode::Unwrapped).longitude() } else { 0.0 }
+        if self.params().projection.world().wraps() && self.projection_transition() < 1.0 {
+            self.center(WrapMode::Unwrapped).longitude()
+        } else {
+            0.0
+        }
     }
 
-    /// The map's rotation, counterclockwise: the negated bearing.
+    /// The map's rotation, clockwise in radians.
     #[must_use]
-    pub fn angle(&self) -> f64 {
-        self.params.angle
+    pub fn bearing_rad(&self) -> f64 {
+        self.params().pose.bearing
     }
 
-    /// The tilt toward the horizon. 0 looks straight down.
+    /// The tilt toward the horizon. 0 looks straight down. A negative pitch,
+    /// which a gesture stretching past a flat map reaches, leans the camera
+    /// the other way, toward the bottom of the view: the same camera as the
+    /// positive pitch with the map turned and the view rolled half a turn.
     #[must_use]
     pub fn pitch(&self) -> f64 {
-        self.params.pitch
+        self.params().pose.pitch
+    }
+
+    /// The pitch and roll of the same camera with a pitch of at least 0: a
+    /// negative pitch is its opposite rolled half a turn, which puts the far
+    /// side of the map, its horizon and its far plane, up the view.
+    pub(crate) fn upright_pitch_and_roll(&self) -> (f64, f64) {
+        let Pose { pitch, roll, .. } = self.params().pose;
+        if pitch < 0.0 { (-pitch, mln_style::math::wrap(roll + PI, -PI, PI)) } else { (pitch, roll) }
+    }
+
+    /// Clockwise ground bearing in the same basis as `upright_pitch_and_roll`.
+    pub(crate) fn upright_bearing_rad(&self) -> f64 {
+        if self.pitch() < 0.0 { self.bearing_rad() - PI } else { self.bearing_rad() }
     }
 
     #[must_use]
     pub fn roll(&self) -> f64 {
-        self.params.roll
+        self.params().pose.roll
     }
 
     /// The vertical field of view in radians.
     #[must_use]
     pub fn fov(&self) -> f64 {
-        self.params.fov
+        self.params().pose.fov
     }
 
     /// The field of view that the perspective projections use: [`fov`]
@@ -505,47 +781,61 @@ impl View {
     ///
     /// [`fov`]: Self::fov
     pub(crate) fn perspective_fov(&self) -> f64 {
-        f64::from(self.params.fov as f32)
+        f64::from(self.params().pose.fov as f32)
     }
 
     /// The distance from the camera to the center, in pixels.
     #[must_use]
     pub fn camera_to_center_distance(&self) -> f64 {
-        0.5 * f64::from(self.params.size.height) / (self.params.fov / 2.0).tan()
+        0.5 * f64::from(self.params().size.height) / (self.params().pose.fov / 2.0).tan()
     }
 
-    /// How far above the center of the view, in pixels, the map ends and the
-    /// sky starts. It is 0.85 of the way to the flat map's geometric horizon,
-    /// and never past 89.25 degrees from straight down; at a pitch past that it
-    /// is negative.
+    /// How far up the map the horizon can lie from the focal point, in
+    /// pixels. Past 89.25 degrees of pitch it lies behind the focal point.
+    fn horizon_limit(&self, distance: f64) -> f64 {
+        distance * (max_mercator_horizon_angle() - self.upright_pitch_and_roll().0).tan()
+    }
+
+    /// Signed distance up the map from the focal point to the viewport center.
+    fn focal_to_center_up(&self) -> f64 {
+        let offset = self.center_offset();
+        DVec2::new(-offset.x, offset.y).dot(self.up_the_map())
+    }
+
+    /// The horizon for a centered view, 0.85 of the way to the flat map's
+    /// geometric horizon, within the limit on tile coverage.
     #[must_use]
     pub(crate) fn mercator_horizon(&self) -> f64 {
-        let pitch = self.params.pitch;
-        self.camera_to_center_distance()
-            * f64::min((PI / 2.0 - pitch).tan() * 0.85, (max_mercator_horizon_angle() - pitch).tan())
+        let pitch = self.upright_pitch_and_roll().0;
+        let distance = self.camera_to_center_distance();
+        (distance * ((PI / 2.0 - pitch).tan() * 0.85)).min(self.horizon_limit(distance))
+    }
+
+    /// How far up the map from the viewport center the sky starts, in pixels.
+    /// The horizon stays fixed until the focal point moves far enough that
+    /// the ground can no longer reach it.
+    #[must_use]
+    pub(crate) fn sky_horizon(&self) -> f64 {
+        self.mercator_horizon().min(self.horizon_limit(self.camera_to_center_distance()) - self.focal_to_center_up())
     }
 
     #[must_use]
-    pub(crate) fn projection_mode(&self) -> ProjectionMode {
-        ProjectionMode {
-            axonometric: Some(AxonometricMode::from(self.params.axonometric)),
-            x_skew: Some(self.params.x_skew),
-            y_skew: Some(self.params.y_skew),
-        }
+    pub(crate) fn camera_projection(&self) -> CameraProjection {
+        self.params().camera_projection
     }
 
     /// The camera, in degrees, as the map reports it.
     #[must_use]
     pub(crate) fn camera(&self) -> Camera {
         Camera {
-            center: self.center(self.params.center_wrap),
+            center: self.center(WrapMode::Unwrapped),
             center_altitude: self.center_altitude(),
-            padding: self.params.padding,
+            focus: self.focus(),
             zoom: self.zoom(),
-            bearing: mln_style::math::rad2deg(-self.params.angle),
-            pitch: mln_style::math::rad2deg(self.params.pitch),
-            roll: mln_style::math::rad2deg(self.params.roll),
-            fov: mln_style::math::rad2deg(self.params.fov),
+            bearing: mln_style::math::rad2deg(self.params().pose.bearing),
+            pitch: mln_style::math::rad2deg(self.params().pose.pitch),
+            roll: mln_style::math::rad2deg(self.params().pose.roll),
+            fov: mln_style::math::rad2deg(self.params().pose.fov),
         }
     }
 
@@ -555,23 +845,22 @@ impl View {
     pub fn map_view(&self, scale_factor: f64) -> MapView {
         MapView {
             camera: self.camera(),
-            extent: LogicalExtent { size: self.params.size, scale_factor },
-            projection_mode: self.projection_mode(),
+            extent: LogicalExtent { size: self.params().size, scale_factor },
             viewport: Viewport {
-                north_orientation: self.params.north_orientation,
-                constrain_mode: self.params.constrain_mode,
-                center_clamped_to_ground: self.params.center_clamped_to_ground,
-                globe_free_bearing: self.params.globe_free_bearing,
-                frustum_offset: self.params.frustum_offset,
+                padding: self.params().padding,
+                north_orientation: self.params().north_orientation,
+                center_clamped_to_ground: self.params().center_clamped_to_ground,
+                frustum_offset: self.params().frustum_offset,
+                camera_projection: self.params().camera_projection,
             },
-            projection: self.params.projection.clone(),
+            projection: self.params().projection.clone(),
         }
     }
 
     /// Whether the view shows anything: it has a size and a scale.
     #[must_use]
     pub(crate) fn is_valid(&self) -> bool {
-        !self.params.size.is_empty() && self.params.scale.is_finite() && self.params.scale > 0.0
+        !self.params().size.is_empty() && self.scale().is_finite() && self.scale() > 0.0
     }
 
     /// The camera's position and orientation, or the default pose while the
@@ -580,17 +869,14 @@ impl View {
         if !self.is_valid() {
             return CameraPose::default();
         }
-        let world_size = Projection::world_size(self.params.scale);
-        // x and y are the map's position, the camera's negated, from the
-        // middle of the world.
-        let center = DVec3::new(
-            0.5 * world_size - self.params.x,
-            0.5 * world_size - self.params.y,
-            self.center_altitude_pixels(),
-        );
+        let world_size = world_size(self.scale());
+        let point = self.params().pose.center_point;
+        let center =
+            DVec3::new((0.5 + point.x) * world_size, (0.5 + point.y) * world_size, self.center_altitude_pixels());
         // Orient the camera, then move it back from the center along its line
         // of sight.
-        let mut camera = CameraPose::from_angles(DVec3::ZERO, self.params.roll, self.params.pitch, self.params.angle);
+        let mut camera =
+            CameraPose::from_angles(DVec3::ZERO, self.params().pose.roll, self.params().pose.pitch, self.bearing_rad());
         camera.position = (center - camera.forward() * self.camera_to_center_distance()) / world_size;
         camera
     }
@@ -612,11 +898,11 @@ impl View {
     #[must_use]
     pub fn eye_position(&self) -> DVec3 {
         if self.is_globe() && self.is_valid() {
-            let eye = self.matrices.globe_camera_position;
+            let eye = self.matrices().globe_camera_position;
             return VerticalPerspectiveProjection::sphere_point_to_world(self, eye).unwrap_or(eye);
         }
         let position = self.camera_pose().position;
-        let world_size = Projection::world_size(self.params.scale);
+        let world_size = world_size(self.scale());
         DVec3::new(position.x, position.y, position.z * world_size * self.meters_per_pixel())
     }
 
@@ -633,37 +919,37 @@ impl View {
     #[must_use]
     pub(crate) fn near_plane_points(&self) -> [DVec3; 9] {
         let eye = self.eye_position();
-        if self.matrices.projection == DMat4::ZERO {
+        if self.matrices().projection == DMat4::ZERO {
             return [eye; 9];
         }
         let clip = |index: usize| DVec3::new((index % 3) as f64 - 1.0, (index / 3) as f64 - 1.0, 0.0);
         if self.is_globe() {
-            let inverse = self.matrices.inv_globe_view_projection;
+            let inverse = self.matrices().inv_globe_view_projection;
             return std::array::from_fn(|index| {
                 let point = inverse.project_point3(clip(index));
                 VerticalPerspectiveProjection::sphere_point_to_world(self, point).unwrap_or(eye)
             });
         }
-        let world_size = Projection::world_size(self.params.scale);
+        let world_size = world_size(self.scale());
         std::array::from_fn(|index| {
-            let point = self.matrices.inv_projection.project_point3(clip(index));
+            let point = self.matrices().inv_projection.project_point3(clip(index));
             DVec3::new(point.x / world_size, point.y / world_size, point.z)
         })
     }
 
     // MARK: - Projection
 
-    /// 0 is Mercator, 1 is the globe, in between is the transition.
+    /// 0 is flat, 1 is the globe, in between is the transition.
     #[must_use]
     pub(crate) fn projection_transition(&self) -> f64 {
-        self.params.projection.transition()
+        self.params().projection.globe_transition()
     }
 
     /// Whether the view draws the globe, also while it hands over to or from
     /// Mercator.
     #[must_use]
     pub fn is_globe(&self) -> bool {
-        self.params.projection.transition() > 0.0
+        self.params().projection.globe_transition() > 0.0
     }
 
     /// The globe while [`is_globe`](Self::is_globe), Mercator otherwise.
@@ -683,16 +969,13 @@ impl View {
         if !self.is_globe() {
             return self.clone();
         }
-        View::new(ViewParams {
-            projection: ViewProjection::BuiltIn(ProjectionDefinition::default()),
-            ..self.params.clone()
-        })
+        View::new(ViewParams { projection: ViewProjection::mercator(), ..self.params().clone() })
     }
 
     /// The tile-to-world matrix of a tile at the view's scale.
     #[must_use]
     pub(crate) fn tile_matrix(&self, tile_id: &UnwrappedTileID) -> DMat4 {
-        mercator_tile_matrix(tile_id, self.params.scale)
+        mercator_tile_matrix(tile_id, self.scale())
     }
 
     /// The projection of a tile, through `proj_matrix`.
@@ -705,7 +988,7 @@ impl View {
     /// The projection of a tile, through the projection matrix.
     #[must_use]
     pub fn projection_data(&self, tile_id: &UnwrappedTileID) -> ProjectionData {
-        self.projection_data_with(tile_id, &self.matrices.projection)
+        self.projection_data_with(tile_id, &self.matrices().projection)
     }
 
     /// The projection of a tile whose Mercator tile-to-clip matrix is
@@ -724,7 +1007,7 @@ impl View {
     /// (`TransformState::set_terrain_min_elevation`).
     #[must_use]
     pub fn terrain_min_elevation(&self) -> Option<f64> {
-        self.params.terrain_min_elevation
+        self.params().terrain_min_elevation
     }
 
     /// The distance from the camera to the near plane of the projection matrix,
@@ -733,10 +1016,42 @@ impl View {
     /// while terrain draws too.
     #[must_use]
     pub(crate) fn near_z(&self) -> f64 {
-        match self.params.terrain_min_elevation {
-            Some(_) => f64::from(self.params.size.height) / 50.0,
+        match self.params().terrain_min_elevation {
+            Some(_) => f64::from(self.params().size.height) / 50.0,
             None => 1.0,
         }
+    }
+
+    /// A tighter near plane for flat 2D layers when the horizon is visible:
+    /// half the minimum eye-space depth of any point on the `z = 0` plane
+    /// inside the viewport, bounded between [`near_z`](Self::near_z) and the
+    /// 3D near-clipped plane (`height / 50`). Keeping `far_z / near_z` smaller
+    /// steepens the NDC depth gradient across the horizon so GPUs that clip
+    /// against quantized window depth still cut cleanly at the far plane.
+    #[must_use]
+    pub(crate) fn horizon_near_z(&self) -> f64 {
+        let base = self.near_z();
+        if self.is_globe() || !self.shows_horizon() || self.params().terrain_min_elevation.is_some() {
+            return base;
+        }
+        let params = self.params();
+        let half_width = 0.5 * f64::from(params.size.width);
+        let half_height = 0.5 * f64::from(params.size.height);
+        if half_height <= 0.0 {
+            return base;
+        }
+        let camera_altitude =
+            params.pose.pitch.cos() * self.camera_to_center_distance() + self.center_altitude_pixels();
+        if camera_altitude <= 0.0 {
+            return base;
+        }
+        let offset = self.center_offset();
+        let max_dx = half_width + offset.x.abs();
+        let max_dy = half_height + offset.y.abs();
+        let tan_corner = (max_dx.hypot(max_dy) / half_height) * (self.perspective_fov() / 2.0).tan();
+        let cos_corner = 1.0 / (1.0 + tan_corner * tan_corner).sqrt();
+        let max_near = (f64::from(params.size.height) / 50.0).min(self.far_z() * 0.1).max(base);
+        (0.5 * camera_altitude * cos_corner).clamp(base, max_near)
     }
 
     /// In pixels at the zoom, how far the camera is from sea level along the
@@ -745,7 +1060,7 @@ impl View {
     #[must_use]
     pub(crate) fn camera_to_sea_level_distance(&self) -> f64 {
         let camera_to_center_distance = self.camera_to_center_distance();
-        let limited_pitch = self.params.pitch.min(max_mercator_horizon_angle());
+        let limited_pitch = self.upright_pitch_and_roll().0.min(max_mercator_horizon_angle());
         f64::max(
             camera_to_center_distance / 2.0,
             camera_to_center_distance + self.center_altitude_pixels() / limited_pitch.cos(),
@@ -757,37 +1072,59 @@ impl View {
     /// whichever is nearer, meets the plane of the lowest of the center, the
     /// ground and 100 m below the camera. The ground is sea level, or the
     /// terrain's lowest ground while terrain draws. The frustum offset shortens
-    /// it.
+    /// it. In a registered projection the depth below the camera is the same
+    /// share of its world as 100 m is of Mercator's, so that its far plane is
+    /// Mercator's for a view of the same share of the world.
     #[must_use]
     pub(crate) fn far_z(&self) -> f64 {
-        let params = &self.params;
+        self.far_z_with(self.params().min_content_elevation)
+    }
+
+    /// [`far_z`](Self::far_z) for the terrain surface alone, ignoring any
+    /// below-ground content extension (for fog depth normalization).
+    #[must_use]
+    pub(crate) fn terrain_far_z(&self) -> f64 {
+        self.far_z_with(0.0)
+    }
+
+    fn far_z_with(&self, min_content_elevation: f64) -> f64 {
+        let params = self.params();
         let camera_to_center_distance = self.camera_to_center_distance();
         let pixels_per_meter = 1.0 / self.meters_per_pixel();
 
         // Heights in pixels at the zoom.
-        let ground = params.terrain_min_elevation.unwrap_or(0.0) * pixels_per_meter;
+        let ground = (params.terrain_min_elevation.unwrap_or(0.0) + min_content_elevation.min(0.0)) * pixels_per_meter;
         let center_altitude = self.center_altitude_pixels();
-        let limited_pitch = params.pitch.min(max_mercator_horizon_angle());
+        let pitch = self.upright_pitch_and_roll().0;
+        let limited_pitch = pitch.min(max_mercator_horizon_angle());
         let camera_to_sea_level_distance = self.camera_to_sea_level_distance();
-        let camera_altitude = params.pitch.cos() * camera_to_center_distance + center_altitude;
-        let lowest = center_altitude.min(ground).min(camera_altitude - 100.0 * pixels_per_meter);
+        let camera_altitude = pitch.cos() * camera_to_center_distance + center_altitude;
+        // A fixed 100 m would reach far below the ground of a small world,
+        // such as the identity's 180 m one, and draw it to the horizon.
+        let world = params.projection.world();
+        let below_camera = 100.0 * (world.world_extent_meters() / MERCATOR.world_extent_meters());
+        let lowest = center_altitude.min(ground).min(camera_altitude - below_camera * pixels_per_meter);
         let lowest_plane = if lowest < 0.0 {
             camera_to_sea_level_distance - lowest / limited_pitch.cos()
         } else {
             camera_to_sea_level_distance
         };
 
-        // How far past the center, along the lowest plane, the ray at `angle`
-        // above the center of the view meets it: the law of sines in the
-        // triangle of the camera, the center and that point.
-        let ground_angle = PI / 2.0 + params.pitch;
-        let distance_past_center = |angle: f64| {
-            angle.sin() * lowest_plane / mln_style::math::clamp_f64(PI - ground_angle - angle, 0.01, PI - 0.01).sin()
-        };
-        let top_half_distance = distance_past_center(self.tan_fov_above_center().atan())
-            .min(distance_past_center(self.fov_center_to_horizon()));
+        (limited_pitch.sin() * self.distance_past_center(lowest_plane) + lowest_plane) * 1.01
+    }
 
-        (limited_pitch.sin() * top_half_distance + lowest_plane) * 1.01
+    /// How far past the center of the view, along a plane under the camera
+    /// that the line of sight meets `plane` pixels away, the view draws the
+    /// plane: to where the ray to its edge farthest up the map meets it, or
+    /// the ray to the horizon where that is nearer. The law of sines in the
+    /// triangle of the camera, the center and that place, whose angle there
+    /// is taken as no less than 0.01 radians.
+    fn distance_past_center(&self, plane: f64) -> f64 {
+        let ground_angle = PI / 2.0 + self.upright_pitch_and_roll().0;
+        let along = |angle: f64| {
+            angle.sin() * plane / mln_style::math::clamp_f64(PI - ground_angle - angle, 0.01, PI - 0.01).sin()
+        };
+        along(self.tan_fov_above_center().atan()).min(along(self.fov_center_to_horizon()))
     }
 
     /// Whether a flat map ends inside the view: its edge farthest up the map
@@ -797,30 +1134,25 @@ impl View {
         self.fov_center_to_horizon() < self.tan_fov_above_center().atan()
     }
 
-    /// The tangent of the angle from the center of the view, with the
-    /// padding, to its edge farthest up the map, in units where 1 is a pixel
-    /// at the center of the map: to the top edge of an upright view, and to
-    /// its farthest corner as the view turns.
+    /// The tangent of the angle from the focal point to the view's edge
+    /// farthest up the map, in units where 1 is a pixel at the center of the
+    /// map: to the top edge of an upright view, and to its farthest corner as
+    /// the view turns.
     fn tan_fov_above_center(&self) -> f64 {
-        let params = &self.params;
+        let params = self.params();
         let half_width = 0.5 * f64::from(params.size.width);
         let half_height = 0.5 * f64::from(params.size.height);
         let offset = self.center_offset();
-        // The view's reach from its padded center to each edge, in pixels.
+        // The view's reach from its focal point to each edge, in pixels.
         let (left, right) = (half_width + offset.x, half_width - offset.x);
         let (top, bottom) = (half_height + offset.y - params.frustum_offset.top, half_height - offset.y);
         let up = self.up_the_map();
         let reach = (up.x * right).max(-up.x * left) + (up.y * top).max(-up.y * bottom);
-        reach / half_height * (params.fov / 2.0).tan()
+        reach / half_height * (params.pose.fov / 2.0).tan()
     }
 
-    /// The angle from the center of the view, with the padding, up the map to
-    /// the horizon, where the map ends and the sky starts: at high pitch it is
-    /// below the top of the view. The sky draws the horizon
-    /// [`mercator_horizon`](Self::mercator_horizon) pixels up the map from the
-    /// center of the view without the padding, so the padding's offset up the
-    /// map moves it, but never past 89.25 degrees from straight down, nor below
-    /// the center.
+    /// The angle from the focal point up the map to the ground's horizon.
+    /// The ground must reach the focal point even when the sky starts below it.
     fn fov_center_to_horizon(&self) -> f64 {
         let camera_to_center = self.camera_to_center_distance();
         let horizon = self.mercator_horizon();
@@ -828,17 +1160,28 @@ impl View {
         if (horizon / camera_to_center).atan() <= min_horizon_angle {
             return min_horizon_angle;
         }
-        let offset = self.center_offset();
-        let offset_up = DVec2::new(-offset.x, offset.y).dot(self.up_the_map());
-        let farthest = camera_to_center * (max_mercator_horizon_angle() - self.params.pitch).tan();
-        (mln_style::math::clamp_f64(horizon + offset_up, 0.0, farthest) / camera_to_center).atan()
+        let reach =
+            mln_style::math::clamp_f64(horizon + self.focal_to_center_up(), 0.0, self.horizon_limit(camera_to_center));
+        (reach / camera_to_center).atan()
     }
 
-    /// The unit direction up the map in the view, x right and y up, which
-    /// the roll and the north orientation turn: a roll of 90 degrees turns
-    /// the left edge up.
-    fn up_the_map(&self) -> DVec2 {
-        let (sin, cos) = self.params.roll.sin_cos();
+    /// How far up the map from the focal point, in pixels, the view draws a
+    /// flat map's sea level: where the place [`far_z`](Self::far_z) reaches
+    /// on a plane at sea level draws, whatever the zoom and the center's
+    /// altitude. The far plane of a view whose lowest plane is under sea
+    /// level is farther.
+    pub(crate) fn sea_level_reach(&self) -> f64 {
+        let (sin, cos) = self.upright_pitch_and_roll().0.min(max_mercator_horizon_angle()).sin_cos();
+        let past = self.distance_past_center(1.0);
+        self.camera_to_center_distance() * past * cos / (1.0 + past * sin)
+    }
+
+    /// The unit direction up the map in the view, toward its far side, x
+    /// right and y up, which the roll and the north orientation turn: a roll
+    /// of 90 degrees turns the left edge up, and a negative pitch the bottom
+    /// edge.
+    pub(crate) fn up_the_map(&self) -> DVec2 {
+        let (sin, cos) = self.upright_pitch_and_roll().1.sin_cos();
         DVec2::from_angle(-self.north_orientation_angle()).rotate(DVec2::new(-sin, cos))
     }
 
@@ -846,7 +1189,7 @@ impl View {
     /// to the pixel grid if `aligned`; zero while the size is empty.
     #[must_use]
     pub(crate) fn projection_matrix_with(&self, near_z: f64, aligned: bool) -> DMat4 {
-        let params = &self.params;
+        let params = self.params();
         if params.size.is_empty() {
             return DMat4::ZERO;
         }
@@ -857,15 +1200,13 @@ impl View {
 
         let camera = self.camera_pose();
         let pixels_per_meter = 1.0 / self.meters_per_pixel();
-        let world_to_camera = camera.world_to_camera(params.scale, pixels_per_meter);
+        let world_to_camera = camera.world_to_camera(self.scale(), pixels_per_meter);
         let mut camera_to_clip = perspective(self.perspective_fov(), width / height, near_z, self.far_z());
 
-        // The vanishing point moves to the center of the padded view, from -1
-        // to 1 across it. An axonometric view has none.
-        if !params.axonometric {
-            camera_to_clip.z_axis.x = -offset.x * 2.0 / width;
-            camera_to_clip.z_axis.y = offset.y * 2.0 / height;
-        }
+        // The vanishing point moves to the focal point, from -1 to 1 across
+        // the view.
+        camera_to_clip.z_axis.x = -offset.x * 2.0 / width;
+        camera_to_clip.z_axis.y = offset.y * 2.0 / height;
 
         if params.north_orientation != NorthOrientation::Upwards {
             camera_to_clip *= DMat4::from_rotation_z(-self.north_orientation_angle());
@@ -873,11 +1214,23 @@ impl View {
 
         let mut proj_matrix = camera_to_clip * world_to_camera;
 
-        if params.axonometric {
-            // Without perspective, z skews x and y instead.
-            proj_matrix.z_axis.w = 0.0;
-            proj_matrix.z_axis.x = params.x_skew * pixels_per_meter;
-            proj_matrix.z_axis.y = params.y_skew * pixels_per_meter;
+        if let CameraProjection::Oblique { height_offset } = params.camera_projection {
+            // Without perspective on height, z shifts x and y by `height_offset`
+            // screen pixels (x right, y down) per pixel of height at camera
+            // center. Apply the shear relative to `center_altitude` so the
+            // camera center at its altitude stays centered with w = center_distance.
+            let center_distance = self.camera_to_center_distance();
+            let old_z = proj_matrix.z_axis;
+            let new_z = DVec4::new(
+                height_offset.x * pixels_per_meter * center_distance * 2.0 / width,
+                -height_offset.y * pixels_per_meter * center_distance * 2.0 / height,
+                old_z.z,
+                0.0,
+            );
+            proj_matrix.z_axis = new_z;
+            if params.pose.center_altitude != 0.0 {
+                proj_matrix.w_axis += (old_z - new_z) * params.pose.center_altitude;
+            }
         }
 
         // The pixel-aligned matrix, for raster tiles: the center moves to a
@@ -885,14 +1238,15 @@ impl View {
         // with the shift turned by the bearing and kept within half a pixel,
         // so that rasters at right angles draw crisp.
         if aligned {
-            let world_size = Projection::world_size(params.scale);
-            let dx = params.x - 0.5 * world_size;
-            let dy = params.y - 0.5 * world_size;
+            let world_size = world_size(self.scale());
+            let point = params.pose.center_point;
+            let dx = -(0.5 + point.x) * world_size;
+            let dy = -(0.5 + point.y) * world_size;
 
             let x_shift = f64::from(params.size.width % 2) / 2.0;
             let y_shift = f64::from(params.size.height % 2) / 2.0;
-            let angle_cos = params.angle.cos();
-            let angle_sin = params.angle.sin();
+            let angle_cos = self.bearing_rad().cos();
+            let angle_sin = -self.bearing_rad().sin();
             let dxa = -modf_fraction(dx) + angle_cos * x_shift + angle_sin * y_shift;
             let dya = -modf_fraction(dy) + angle_cos * y_shift + angle_sin * x_shift;
             proj_matrix *= DMat4::from_translation(DVec3::new(
@@ -909,53 +1263,50 @@ impl View {
     #[cfg(any(test, feature = "bench"))]
     #[must_use]
     pub(crate) fn projection_matrix(&self) -> DMat4 {
-        self.matrices.projection
+        self.matrices().projection
     }
 
     #[must_use]
     pub(crate) fn inverse_projection_matrix(&self) -> DMat4 {
-        self.matrices.inv_projection
+        self.matrices().inv_projection
     }
 
     /// The globe's view projection, from unit-sphere space to clip space,
     /// while [`is_globe`](Self::is_globe).
     #[must_use]
     pub(crate) fn globe_view_projection_matrix(&self) -> DMat4 {
-        self.matrices.globe_view_projection
+        self.matrices().globe_view_projection
     }
 
     #[must_use]
     pub(crate) fn inverse_globe_view_projection_matrix(&self) -> DMat4 {
-        self.matrices.inv_globe_view_projection
+        self.matrices().inv_globe_view_projection
     }
 
     /// The plane, as `ax + by + cz + d`, that separates the globe's visible
     /// hemisphere from its back.
     #[must_use]
     pub(crate) fn globe_clipping_plane(&self) -> DVec4 {
-        self.matrices.globe_clipping_plane
+        self.matrices().globe_clipping_plane
     }
 
     /// The camera in unit-sphere space.
     #[must_use]
     pub fn globe_camera_position(&self) -> DVec3 {
-        self.matrices.globe_camera_position
+        self.matrices().globe_camera_position
     }
 
     /// The center of the map in the units that `coord` takes: world pixels
     /// over the tile size, at the scale.
     fn center_coordinate(&self) -> DVec3 {
-        let world_size = Projection::world_size(self.params.scale);
-        DVec3::new(
-            (0.5 * world_size - self.params.x) / TILE_SIZE_D,
-            (0.5 * world_size - self.params.y) / TILE_SIZE_D,
-            0.0,
-        )
+        let point = self.params().pose.center_point;
+        let scale = self.scale();
+        DVec3::new((0.5 + point.x) * scale, (0.5 + point.y) * scale, 0.0)
     }
 
-    /// The matrix from world space in tiles to screen pixels, y up.
+    /// The matrix from world space in tiles to screen pixels, y down.
     fn coordinate_point_matrix(&self, proj_matrix: &DMat4) -> DMat4 {
-        let size = self.params.size;
+        let size = self.params().size;
         let pixel_matrix =
             DMat4::from_scale(DVec3::new(f64::from(size.width) / 2.0, -f64::from(size.height) / 2.0, 1.0))
                 * DMat4::from_translation(DVec3::new(1.0, -1.0, 0.0));
@@ -964,14 +1315,14 @@ impl View {
 
     // MARK: - Conversions
 
-    /// The screen point of a location, measured from the bottom edge (y up).
+    /// The screen point of a location, measured from the top edge (y down).
     #[must_use]
     pub fn lat_lng_to_screen_coordinate(&self, lat_lng: &LatLng) -> ScreenCoordinate {
         self.lat_lng_to_screen_coordinate_at(lat_lng, 0.0)
     }
 
     /// The screen point of a location `height` meters above sea level,
-    /// measured from the bottom edge (y up). The globe raises it along its
+    /// measured from the top edge (y down). The globe raises it along its
     /// vertical.
     #[must_use]
     pub(crate) fn lat_lng_to_screen_coordinate_at(&self, lat_lng: &LatLng, height: f64) -> ScreenCoordinate {
@@ -986,12 +1337,9 @@ impl View {
         self.clip_point_at(lat_lng, 0.0)
     }
 
-    /// [`lat_lng_to_screen_coordinate_with_clip`] of a location `height`
-    /// meters above sea level.
-    ///
-    /// [`lat_lng_to_screen_coordinate_with_clip`]: Self::lat_lng_to_screen_coordinate_with_clip
+    /// Top-left pixel and homogeneous clip position, both zero for an empty view.
     fn clip_point_at(&self, lat_lng: &LatLng, height: f64) -> (ScreenCoordinate, DVec4) {
-        if self.params.size.is_empty() {
+        if self.params().size.is_empty() {
             return (ScreenCoordinate::new(0.0, 0.0), DVec4::ZERO);
         }
 
@@ -999,35 +1347,41 @@ impl View {
             return VerticalPerspectiveProjection::lat_lng_to_screen_coordinate(self, lat_lng, height);
         }
 
-        let pt = self.params.projection.world().project(lat_lng, self.params.scale);
-        let p = self.matrices.coord * DVec4::new(pt.x / TILE_SIZE_D, pt.y / TILE_SIZE_D, height, 1.0);
-        (ScreenCoordinate::new(p.x / p.w, f64::from(self.params.size.height) - p.y / p.w), p)
+        let pt = self.params().projection.world().project(lat_lng, self.scale());
+        let p = self.matrices().coord * DVec4::new(pt.x / TILE_SIZE_D, pt.y / TILE_SIZE_D, height, 1.0);
+        (ScreenCoordinate::new(p.x / p.w, p.y / p.w), p)
     }
 
-    /// The screen point, measured from the bottom edge (y up), of a place in
+    /// The pixel, measured from the top left, of a place in
     /// the world square at sea level on the flat map; zero while the size is
     /// empty.
-    pub(crate) fn world_to_screen_coordinate(&self, world: &Point<f64>) -> ScreenCoordinate {
-        if self.params.size.is_empty() {
+    pub(crate) fn world_to_pixel(&self, world: &Point<f64>) -> ScreenCoordinate {
+        if self.params().size.is_empty() {
             return ScreenCoordinate::new(0.0, 0.0);
         }
-        let world_size = Projection::world_size(self.params.scale);
-        let p = self.matrices.coord
-            * DVec4::new(world.x * world_size / TILE_SIZE_D, world.y * world_size / TILE_SIZE_D, 0.0, 1.0);
-        ScreenCoordinate::new(p.x / p.w, f64::from(self.params.size.height) - p.y / p.w)
+        let p = self.world_to_homogeneous_pixel(world, 0.0);
+        ScreenCoordinate::new(p.x / p.w, p.y / p.w)
+    }
+
+    /// The pixel, measured from the top left, of a place in the world square
+    /// `height` meters above sea level on the flat map, in homogeneous
+    /// coordinates: before the divide by w, which is negative behind the
+    /// camera. Zero while the size is empty.
+    pub(crate) fn world_to_homogeneous_pixel(&self, world: &Point<f64>, height: f64) -> DVec4 {
+        let world_size = world_size(self.scale());
+        self.matrices().coord
+            * DVec4::new(world.x * world_size / TILE_SIZE_D, world.y * world_size / TILE_SIZE_D, height, 1.0)
     }
 
     /// Whether a place in the world square, at sea level on the flat map, is
     /// in front of the camera and inside the view: never for a place that is
     /// NaN, or while the size is empty.
     pub(crate) fn world_point_on_screen(&self, world: &Point<f64>) -> bool {
-        if self.params.size.is_empty() {
+        if self.params().size.is_empty() {
             return false;
         }
-        let world_size = Projection::world_size(self.params.scale);
-        let p = self.matrices.coord
-            * DVec4::new(world.x * world_size / TILE_SIZE_D, world.y * world_size / TILE_SIZE_D, 0.0, 1.0);
-        let (width, height) = (f64::from(self.params.size.width), f64::from(self.params.size.height));
+        let p = self.world_to_homogeneous_pixel(world, 0.0);
+        let (width, height) = (f64::from(self.params().size.width), f64::from(self.params().size.height));
         p.w > 0.0 && (0.0..=width).contains(&(p.x / p.w)) && (0.0..=height).contains(&(p.y / p.w))
     }
 
@@ -1035,17 +1389,17 @@ impl View {
     /// hides nothing.
     #[must_use]
     pub(crate) fn is_location_occluded(&self, lat_lng: &LatLng) -> bool {
-        if self.params.size.is_empty() || !self.is_globe() {
+        if self.params().size.is_empty() || !self.is_globe() {
             return false;
         }
         let surface = VerticalPerspectiveProjection::surface_vector(lat_lng);
         self.globe_clipping_plane().dot(surface.extend(1.0)) < 0.0
     }
 
-    /// The tile coordinate under a screen point (y up) at `at_zoom`.
+    /// The tile coordinate under a screen point (y down) at `at_zoom`.
     #[must_use]
-    pub(crate) fn screen_coordinate_to_tile_coordinate(&self, point: &ScreenCoordinate, at_zoom: u8) -> TileCoordinate {
-        if self.params.size.is_empty() {
+    pub(crate) fn tile_at_pixel(&self, point: &ScreenCoordinate, at_zoom: u8) -> TileCoordinate {
+        if self.params().size.is_empty() {
             return TileCoordinate { p: Point::new(0.0, 0.0), z: 0.0 };
         }
 
@@ -1056,7 +1410,7 @@ impl View {
                 0.0,
                 WrapMode::Unwrapped,
             ) {
-                Some(lat_lng) => TileCoordinate::from_lat_lng(f64::from(at_zoom), &lat_lng),
+                Some(lat_lng) => TileCoordinate::from_lat_lng(f64::from(at_zoom), &lat_lng, self.world()),
                 None => TileCoordinate { p: Point::new(0.0, 0.0), z: 0.0 },
             };
         }
@@ -1065,7 +1419,7 @@ impl View {
     }
 
     /// The tile coordinate at `at_zoom` where the line of sight through
-    /// `point` (y up) meets the plane `height` meters above sea level; where
+    /// `point` (y down) meets the plane `height` meters above sea level; where
     /// the line doesn't descend, the point at clip depth 0.
     fn mercator_screen_coordinate_to_tile_coordinate(
         &self,
@@ -1073,13 +1427,11 @@ impl View {
         at_zoom: u8,
         height: f64,
     ) -> TileCoordinate {
-        let flipped_y = f64::from(self.params.size.height) - point.y;
-
         // The point's depth isn't known: unproject it at two depths, and take
         // where the line between them meets the plane.
-        let inverted = self.matrices.inverted_from_center;
-        let offset0 = inverted.project_point3(DVec3::new(point.x, flipped_y, 0.0));
-        let offset1 = inverted.project_point3(DVec3::new(point.x, flipped_y, 1.0));
+        let inverted = self.matrices().inverted_from_center;
+        let offset0 = inverted.project_point3(DVec3::new(point.x, point.y, 0.0));
+        let offset1 = inverted.project_point3(DVec3::new(point.x, point.y, 1.0));
 
         let z0 = offset0.z;
         let z1 = offset1.z;
@@ -1088,27 +1440,23 @@ impl View {
 
         let offset = offset0 + (offset1 - offset0) * t;
         let center = self.center_coordinate();
-        let factor = f64::from(1i32.wrapping_shl(u32::from(at_zoom)));
-        let scale = self.params.scale;
+        let factor = 2f64.powi(i32::from(at_zoom));
+        let scale = self.scale();
         TileCoordinate {
             p: Point::new((center.x + offset.x) / scale * factor, (center.y + offset.y) / scale * factor),
             z: f64::from(at_zoom),
         }
     }
 
-    /// The location under `point`, measured from the bottom edge (y up).
+    /// The location under `point`, measured from the top edge (y down).
     /// Fails with [`ErrorKind::InvalidArgument`](mln_style::error::ErrorKind) for a
     /// NaN or infinite point.
-    pub(crate) fn screen_coordinate_to_lat_lng(
-        &self,
-        point: &ScreenCoordinate,
-        wrap_mode: WrapMode,
-    ) -> Result<LatLng, Error> {
+    pub fn screen_coordinate_to_lat_lng(&self, point: &ScreenCoordinate, wrap_mode: WrapMode) -> Result<LatLng, Error> {
         self.screen_coordinate_to_lat_lng_at(point, 0.0, wrap_mode)
     }
 
     /// The location where the line of sight through `point`, measured from
-    /// the bottom edge (y up), meets the plane `height` meters above sea
+    /// the top edge (y down), meets the plane `height` meters above sea
     /// level; where the line doesn't descend, as at sea level, the point it
     /// passes a little way from the camera. The globe meets the sphere
     /// `height` meters above sea level, and a line that misses it the
@@ -1121,7 +1469,7 @@ impl View {
         wrap_mode: WrapMode,
     ) -> Result<LatLng, Error> {
         // Without a size the point is Mercator's, as the tile coordinate is.
-        if self.is_globe() && !self.params.size.is_empty() {
+        if self.is_globe() && !self.params().size.is_empty() {
             if point.x.is_nan() || point.y.is_nan() {
                 return Err(Error::invalid_argument("screen coordinate must not be NaN"));
             }
@@ -1131,27 +1479,27 @@ impl View {
             return VerticalPerspectiveProjection::screen_coordinate_to_lat_lng(self, point, height, wrap_mode)
                 .ok_or_else(|| Error::invalid_argument("the camera shows no location"));
         }
-        let coord = if self.params.size.is_empty() {
-            self.screen_coordinate_to_tile_coordinate(point, 0)
+        let coord = if self.params().size.is_empty() {
+            self.tile_at_pixel(point, 0)
         } else {
             self.mercator_screen_coordinate_to_tile_coordinate(point, 0, height)
         };
-        self.params.projection.world().unproject(&coord.p, 1.0 / TILE_SIZE_D, wrap_mode)
+        self.params().projection.world().unproject(&coord.p, 1.0 / TILE_SIZE_D, wrap_mode)
     }
 
-    /// Whether the line of sight through `point`, measured from the bottom
-    /// edge (y up), meets the plane `height` meters above sea level at a
+    /// Whether the line of sight through `point`, measured from the top
+    /// edge (y down), meets the plane `height` meters above sea level at a
     /// place with a location of its own ([`WorldMapping::has_lat_lng`]):
     /// anywhere on the globe, and on the flat map not past where a
     /// registered projection's converter answers, as above or below the
     /// identity's square, which the map shows as it shows the sky.
     pub(crate) fn has_lat_lng_at(&self, point: &ScreenCoordinate, height: f64) -> bool {
         self.is_globe()
-            || self.params.projection.world().has_lat_lng(&self.screen_coordinate_to_world_at(point, height))
+            || self.params().projection.world().has_lat_lng(&self.screen_coordinate_to_world_at(point, height))
     }
 
     /// The place in the world square where the line of sight through
-    /// `point`, measured from the bottom edge (y up), meets the plane
+    /// `point`, measured from the top edge (y down), meets the plane
     /// `height` meters above sea level on the flat map, where
     /// [`screen_coordinate_to_lat_lng_at`](Self::screen_coordinate_to_lat_lng_at)
     /// finds its location.
@@ -1160,59 +1508,54 @@ impl View {
         self.mercator_screen_coordinate_to_tile_coordinate(point, 0, height).p
     }
 
-    /// The line of sight through `point`, measured from the bottom edge (y
-    /// up), from the near plane to the far plane: each end's Web Mercator
+    /// The line of sight through `point`, measured from the top edge (y
+    /// down), from the near plane to the far plane: each end's Web Mercator
     /// point at zoom 0 (x in the world copy the view shows it in) and its
     /// height in meters. `None` on the globe, while the view shows nothing,
     /// and for a point that isn't finite.
     #[must_use]
     pub fn line_of_sight(&self, point: &ScreenCoordinate) -> Option<(DVec3, DVec3)> {
-        if self.is_globe() || self.matrices.projection == DMat4::ZERO {
+        if self.is_globe() || self.matrices().projection == DMat4::ZERO {
             return None;
         }
-        let flipped_y = f64::from(self.params.size.height) - point.y;
         // The matrices are OpenGL's: clip depth runs from -1 at the near plane
         // to 1 at the far plane.
-        let inverted = self.matrices.inverted_from_center;
+        let inverted = self.matrices().inverted_from_center;
         let center = self.center_coordinate();
-        let scale = self.params.scale;
+        let scale = self.scale();
         let world = |depth: f64| {
-            let offset = inverted.project_point3(DVec3::new(point.x, flipped_y, depth));
+            let offset = inverted.project_point3(DVec3::new(point.x, point.y, depth));
             DVec3::new((center.x + offset.x) / scale, (center.y + offset.y) / scale, offset.z)
         };
         let (near, far) = (world(-1.0), world(1.0));
         (near.is_finite() && far.is_finite()).then_some((near, far))
     }
 
-    /// How much farther the bottom-left corner of the view is from the
+    /// How much farther the top-left corner of the view is from the
     /// camera than the center, by which queries pad what they look for; 0
     /// while the size is empty.
     #[must_use]
     pub(crate) fn max_pitch_scale_factor(&self) -> f64 {
-        if self.params.size.is_empty() {
+        if self.params().size.is_empty() {
             return 0.0;
         }
         // The globe pads queries with the Mercator factor, from the corner's
         // unclamped Mercator position.
-        let corner = self.mercator_screen_coordinate_to_tile_coordinate(
-            &ScreenCoordinate::new(0.0, f64::from(self.params.size.height)),
-            0,
-            0.0,
-        );
+        let corner = self.mercator_screen_coordinate_to_tile_coordinate(&ScreenCoordinate::new(0.0, 0.0), 0, 0.0);
         // A point on the screen has a LatLng unless the view holds NaN.
-        let world = self.params.projection.world();
+        let world = self.params().projection.world();
         let Ok(lat_lng) = world.unproject(&corner.p, 1.0 / TILE_SIZE_D, WrapMode::Unwrapped) else {
             return 0.0;
         };
 
-        let scale = self.params.scale;
+        let scale = self.scale();
         let pt = if self.is_globe() {
             Point::new(corner.p.x * scale, corner.p.y * scale)
         } else {
             let pt = world.project(&lat_lng, scale);
             Point::new(pt.x / TILE_SIZE_D, pt.y / TILE_SIZE_D)
         };
-        let top_point = self.matrices.coord * DVec4::new(pt.x, pt.y, 0.0, 1.0);
+        let top_point = self.matrices().coord * DVec4::new(pt.x, pt.y, 0.0, 1.0);
         top_point.w / self.camera_to_center_distance()
     }
 }

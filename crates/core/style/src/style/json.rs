@@ -265,7 +265,9 @@ impl Style {
     /// properties that [`set_root_property_json`](Self::set_root_property_json)
     /// can't change read as the style loaded them. `terrain` reads as the
     /// style holds it: with its default exaggeration filled in, and absent if
-    /// the style dropped it as it loaded.
+    /// the style dropped it as it loaded. A `sky` that sets none of its
+    /// properties reads as `{}`: it turns on the default sky, which no `sky`
+    /// doesn't.
     ///
     /// Fails with [`ErrorKind::InvalidArgument`](crate::error::ErrorKind) if
     /// `name` isn't a root property, or is `sources` or `layers`.
@@ -276,7 +278,7 @@ impl Style {
         }
         let value = match name {
             "light" => defined_properties_json(&**self.light()),
-            "sky" => self.sky().and_then(|sky| defined_properties_json(&**sky)),
+            "sky" => self.sky().map(|sky| defined_properties_json(&**sky).unwrap_or_else(|| serde_json::json!({}))),
             "terrain" => self.terrain().map(|terrain| {
                 serde_json::json!({ "source": terrain.source, "exaggeration": shortest_f64(terrain.exaggeration) })
             }),

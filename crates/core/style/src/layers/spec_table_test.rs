@@ -6,8 +6,10 @@ use crate::layers::{
     Background, Circle, ColorRelief, Fill, FillExtrusion, Heatmap, Hillshade, Line,
     Raster, Symbol,
 };
+use crate::light::Light;
 use crate::property::table::{Properties, PropertyInfo, PropertyTable};
-pub(super) const SPEC_TABLES: [(&str, &PropertyTable, &[PropertyInfo]); 10] = [
+use crate::sky::Sky;
+pub(super) const SPEC_TABLES: [(&str, &PropertyTable, &[PropertyInfo]); 12] = [
     (
         "fill",
         <LayerStyle<Fill> as Properties>::TABLE,
@@ -151,6 +153,14 @@ pub(super) const SPEC_TABLES: [(&str, &PropertyTable, &[PropertyInfo]); 10] = [
         "fill-extrusion",
         <LayerStyle<FillExtrusion> as Properties>::TABLE,
         &[
+            PropertyInfo::paint("fill-extrusion-ambient-occlusion-ground-intensity")
+                .interpolated(),
+            PropertyInfo::paint("fill-extrusion-ambient-occlusion-ground-radius")
+                .interpolated(),
+            PropertyInfo::paint("fill-extrusion-ambient-occlusion-wall-intensity")
+                .interpolated(),
+            PropertyInfo::paint("fill-extrusion-ambient-occlusion-wall-radius")
+                .interpolated(),
             PropertyInfo::paint("fill-extrusion-base").data_driven().interpolated(),
             PropertyInfo::paint("fill-extrusion-color")
                 .data_driven()
@@ -159,9 +169,17 @@ pub(super) const SPEC_TABLES: [(&str, &PropertyTable, &[PropertyInfo]); 10] = [
             PropertyInfo::paint("fill-extrusion-height").data_driven().interpolated(),
             PropertyInfo::paint("fill-extrusion-opacity").data_driven().interpolated(),
             PropertyInfo::paint("fill-extrusion-pattern").data_driven().cross_faded(),
+            PropertyInfo::paint("fill-extrusion-roof-color")
+                .data_driven()
+                .interpolated(),
+            PropertyInfo::paint("fill-extrusion-roof-height")
+                .data_driven()
+                .interpolated(),
             PropertyInfo::paint("fill-extrusion-translate").data_driven().interpolated(),
             PropertyInfo::paint("fill-extrusion-translate-anchor"),
             PropertyInfo::paint("fill-extrusion-vertical-gradient"),
+            PropertyInfo::layout("fill-extrusion-roof-direction").data_driven(),
+            PropertyInfo::layout("fill-extrusion-roof-shape").data_driven(),
             PropertyInfo::layout("fill-extrusion-rounded-corner-distance"),
         ],
     ),
@@ -212,6 +230,30 @@ pub(super) const SPEC_TABLES: [(&str, &PropertyTable, &[PropertyInfo]); 10] = [
             PropertyInfo::paint("background-color").interpolated(),
             PropertyInfo::paint("background-opacity").interpolated(),
             PropertyInfo::paint("background-pattern"),
+        ],
+    ),
+    (
+        "light",
+        <Light as Properties>::TABLE,
+        &[
+            PropertyInfo::paint("anchor"),
+            PropertyInfo::paint("position").interpolated(),
+            PropertyInfo::paint("color").interpolated(),
+            PropertyInfo::paint("intensity").interpolated(),
+            PropertyInfo::paint("shadow-intensity").interpolated(),
+        ],
+    ),
+    (
+        "sky",
+        <Sky as Properties>::TABLE,
+        &[
+            PropertyInfo::paint("sky-color").interpolated(),
+            PropertyInfo::paint("horizon-color").interpolated(),
+            PropertyInfo::paint("fog-color").interpolated(),
+            PropertyInfo::paint("fog-ground-blend").interpolated(),
+            PropertyInfo::paint("horizon-fog-blend").interpolated(),
+            PropertyInfo::paint("sky-horizon-blend").interpolated(),
+            PropertyInfo::paint("atmosphere-blend").interpolated(),
         ],
     ),
 ];

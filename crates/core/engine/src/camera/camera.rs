@@ -4,35 +4,45 @@ use glam::{DQuat, DVec3};
 use mln_style::geo::LatLng;
 use mln_style::unitbezier::UnitBezier;
 
-use crate::geo::{EdgeInsets, ScreenCoordinate};
+use crate::geo::{EdgeInsets, Focus, ScreenCoordinate};
 
 /// Various options for describing the viewpoint of a map. All fields are
 /// optional.
 /// A partial command replaces animations of its specified fields. Omitted
 /// fields keep their original animation timing. Flights couple center and
-/// zoom; anchored commands couple center with their specified fields.
+/// zoom; anchored commands couple center with their specified fields but
+/// `focus`.
 /// Replacing any member of a coupled group stops that group.
 /// Anchor and center points are mutually exclusive, with preference for the
 /// center point when both are set.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CameraOptions {
-    /// Coordinate at the center of the map.
+    /// Coordinate at the center of the map. Its longitude also picks the copy
+    /// of the world that the camera is in, which the camera keeps outside
+    /// -180 to 180, unless the map's bounds or
+    /// [`ConstrainMode::WidthAndHeight`](crate::camera::ConstrainMode::WidthAndHeight)
+    /// constrain it.
     pub center: Option<LatLng>,
     /// Altitude of the center of the map, in meters above sea level, which
     /// terrain that clamps the center (the map's `center_clamped_to_ground`)
     /// decides instead.
     pub center_altitude: Option<f64>,
-    /// Padding around the interior of the view that affects the frame of
-    /// reference for `center`.
-    pub padding: Option<EdgeInsets>,
-    /// Point of reference for `zoom` and `angle`, assuming an origin at the
+    /// Where `center` draws, as a fraction of the visible area, the view less
+    /// the viewport's padding ([`Camera::focus`](crate::camera::Camera::focus)).
+    /// Commands animate it as they do the bearing. Must be valid
+    /// ([`Focus::is_valid`]): a command with a focus that isn't, as with a NaN
+    /// zoom, doesn't start.
+    pub focus: Option<Focus>,
+    /// Point of reference for `zoom` and `bearing`, assuming an origin at the
     /// top-left corner of the view: a command keeps the location under it in
     /// place, over terrain the ground drawn there.
     pub anchor: Option<ScreenCoordinate>,
     /// Zero-based zoom level. Constrained to the minimum and maximum zoom
     /// levels.
     pub zoom: Option<f64>,
-    /// Bearing, measured in degrees from true north. Wrapped to [0, 360).
+    /// The rotation from north, in degrees clockwise. In a registered
+    /// projection, the rotation is from the projection's y axis, which
+    /// needn't point north.
     pub bearing: Option<f64>,
     /// Pitch toward the horizon measured in degrees, with 0 deg resulting in
     /// a two-dimensional map.
@@ -44,14 +54,57 @@ pub struct CameraOptions {
 }
 
 /// How a camera fits an area in the map's view.
+///
+/// The fit's frame is the visible area, the view less the viewport's
+/// padding, less `margin`. The fitted camera draws its center at the focal
+/// point, its `focus` of the way across the visible area. Its center is
+/// `center`, or else the one that puts the area's middle there: on the flat
+/// map, the middle of the box around the area as the fitted camera draws
+/// it, and on the globe the area's middle on the ground, which is the
+/// center of bounds, or for other locations the middle of the box around
+/// them on a map that draws each at its distance and direction from their
+/// average.
+///
+/// The flat map's fit centers the area's picture on the focal point, not in
+/// the frame, so that at any tilt `focus` says where the area goes and
+/// `margin` only how much room it keeps: with the focal point in the
+/// frame's middle the area fills the frame, and with it elsewhere the area
+/// reaches the frame's edge on the nearer side. On the globe, a tilted
+/// camera draws the nearer half of the area larger and the planet curves
+/// away, so there the area can reach one edge of the frame and leave room
+/// at the opposite one wherever the focal point is.
+///
+/// The fitted zoom is the highest that keeps the area inside the frame and
+/// on the ground the view draws, under the flat map's horizon and on the
+/// side of the globe the camera sees, no higher than `max_zoom`, within the
+/// map's zoom limits. An area that needs a lower zoom than the limits allow
+/// gets the lowest, as does one that no zoom shows whole on the globe, or
+/// that reaches past a focal point on the frame's edge. A tilted camera
+/// that the lowest zoom stops has the center of the one that would fit the
+/// area, and draws the area's middle off the focal point. Of bounds on the
+/// globe, the fit keeps the corners and the middles of the edges inside the
+/// frame, and the edges bulge past it a little between them.
+///
+/// A fit fails with
+/// [`ErrorKind::InvalidArgument`](mln_style::error::ErrorKind) where the
+/// frame is empty or the focal point is outside it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CameraFitOptions {
-    /// The space to leave between the area and each edge of the padded view.
+    /// The space to leave between the area and each edge of the visible
+    /// area. It doesn't move the focal point: a fit meant to center the area
+    /// in a frame off the visible area's middle sets `focus` to the frame's
+    /// middle.
     pub margin: EdgeInsets,
-    /// The fitted camera's padding. `None` keeps the padding that the map's
-    /// running camera changes head for, or else the map's padding.
-    pub padding: Option<EdgeInsets>,
-    /// The rotation from north, in degrees. `None` keeps the map's.
+    /// The fitted camera's focus. `None` keeps the map's.
+    pub focus: Option<Focus>,
+    /// The fitted camera's center, which the area fits around, as a
+    /// navigation camera follows its location with the route ahead in view.
+    /// `None` is the center that puts the area's middle at the focal
+    /// point.
+    pub center: Option<LatLng>,
+    /// The rotation from north, in degrees clockwise. In a registered
+    /// projection, the rotation is from the projection's y axis, which
+    /// needn't point north. `None` keeps the map's.
     pub bearing: Option<f64>,
     /// The tilt toward the horizon, in degrees. `None` keeps the map's.
     pub pitch: Option<f64>,
@@ -97,9 +150,10 @@ pub enum TransitionOutcome {
     #[default]
     Completed,
     /// `cancel_transitions` or `cancel_transitions_with_id`, a gesture's
-    /// begin or cancel phase, free camera options, or a resize that moved the
-    /// camera back inside its bounds stopped it. A command that fails before
-    /// it moves the camera also reports this.
+    /// begin or cancel phase, free camera options, or a resize or a change of
+    /// the viewport's padding that moved the camera back inside its bounds
+    /// stopped it. A command that fails before it moves the camera also
+    /// reports this.
     Cancelled,
     /// A later command took every field that the command (or a momentum part)
     /// was still animating, so it stopped. A later command that takes only
@@ -111,7 +165,7 @@ pub enum TransitionOutcome {
 
 /// How fast each part of a camera change moves, in its own unit per second.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct CameraVelocity {
+pub(crate) struct CameraVelocity {
     /// Logical pixels per second that the map's content moves on screen.
     pub(crate) pan: ScreenCoordinate,
     /// Zoom levels per second.
@@ -125,13 +179,9 @@ pub struct CameraVelocity {
 /// How a camera command ended, once every field of it has: completed,
 /// cancelled, replaced by later commands, or closed with the map. Other
 /// commands may still be animating. The C API reports the same outcomes.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TransitionEnd {
     pub outcome: TransitionOutcome,
-    /// How fast a momentum still moved when it was cancelled, as of the last
-    /// frame that moved the camera, which the next gesture can add to its own
-    /// release. Zero for every other end.
-    pub velocity: CameraVelocity,
     /// The generation of the first snapshot of the map that shows where the
     /// change left the camera, as `mln_runtime`'s map handles report it. 0
     /// when the map closed first, and from the map itself, which ends a
@@ -213,13 +263,22 @@ pub struct CameraDelta {
     /// held. It needs one of them, and it combines with `offset` and one of
     /// the others only in a delta without a duration.
     pub anchor: Option<ScreenCoordinate>,
-    /// How the gesture keeps moving after this delta, which only a delta in
-    /// the [`GesturePhase::End`] phase carries. Its parts' snaps apply only
-    /// to the parts the gesture changed. With momentum, `animation` may set
-    /// only its transition id, and the command ends when the momentum does.
-    pub momentum: Option<crate::camera::CameraMomentum>,
+    /// Raw release velocities and anchors when the gesture ends, which only a
+    /// delta in the [`GesturePhase::End`] phase carries. The map applies its
+    /// configured [`CameraMomentum`](crate::camera::CameraMomentum) and
+    /// [`CameraDetents`](crate::camera::CameraDetents) to the release; snaps apply
+    /// only to axes the gesture changed. With a release, `animation` may set
+    /// only its transition id, and the command ends when the resulting
+    /// momentum does.
+    pub release: Option<crate::camera::CameraRelease>,
     pub animation: AnimationOptions,
     pub phase: GesturePhase,
+    /// When `Some(id)` on [`GesturePhase::Begin`] or [`GesturePhase::Cancel`],
+    /// interrupts only running transitions tagged with `id` (and captures
+    /// caught glide velocity only from them) instead of all transitions.
+    pub interrupt_only: Option<u64>,
+    /// A wheel or key step covers its exact distance even across a detent.
+    pub discrete: bool,
 }
 
 /// How [`CameraUpdate`] moves the camera.
@@ -255,13 +314,13 @@ pub enum CameraError {
     /// An anchor needs an offset, scale, bearing or pitch to hold in place.
     #[error("a camera delta anchor requires scale, bearing, or pitch, or an offset to hold")]
     AnchorWithoutChange,
-    /// Only a delta in the end phase carries momentum.
-    #[error("only a camera delta in the end phase carries momentum")]
-    MomentumOutsideEnd,
-    /// A delta with momentum sets only its animation's transition id: the
-    /// momentum, not an animation, moves the camera.
-    #[error("a camera delta with momentum sets only the transition ID of its animation")]
-    MomentumWithAnimation,
+    /// Only a delta in the end phase carries a release.
+    #[error("only a camera delta in the end phase carries a release")]
+    ReleaseOutsideEnd,
+    /// A delta with a release sets only its animation's transition id: the
+    /// release's momentum, not an animation, moves the camera.
+    #[error("a camera delta with a release sets only the transition ID of its animation")]
+    ReleaseWithAnimation,
     /// An anchor combines with an offset and a scale, bearing or pitch only
     /// in an immediate delta: an anchored ease couples the center with its
     /// fields, so it would replace an animated pan.
@@ -288,9 +347,21 @@ impl CameraDelta {
         if self.anchor.is_some() && !anchored && self.offset.is_none() {
             return Err(CameraError::AnchorWithoutChange);
         }
-        if self.momentum.is_some() {
+        if let Some(release) = self.release {
+            if !release.pan.x.is_finite()
+                || !release.pan.y.is_finite()
+                || !release.zoom.is_finite()
+                || !release.bearing.is_finite()
+                || !release.pitch.is_finite()
+                || !finite_point(release.pan_anchor)
+                || !finite_point(release.zoom_anchor)
+                || !finite_point(release.bearing_anchor)
+                || !finite_point(release.pitch_anchor)
+            {
+                return Err(CameraError::NotFinite);
+            }
             if self.phase != GesturePhase::End {
-                return Err(CameraError::MomentumOutsideEnd);
+                return Err(CameraError::ReleaseOutsideEnd);
             }
             let a = &self.animation;
             if a.duration.is_some()
@@ -299,7 +370,7 @@ impl CameraDelta {
                 || a.max_duration.is_some()
                 || a.easing.is_some()
             {
-                return Err(CameraError::MomentumWithAnimation);
+                return Err(CameraError::ReleaseWithAnimation);
             }
         }
         if self.offset.is_some()

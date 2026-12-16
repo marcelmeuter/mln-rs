@@ -31,14 +31,6 @@
     "allowed": 0.0014,
     "reason": "The ridges, raised twice their height, and the edges of the number tiles land a fraction of a pixel from GL JS's."
   },
-  "runtime/tile-lod/distance-based-pitch-threshold": {
-    "allowed": 0.0035,
-    "reason": "The tile borders far off, which the expected image draws aliased into dashes, and mln-rs draws whole through the tiles' mips, at a level of detail that D3D12's WARP, CI's software rasterizer on Windows, picks furthest from the expected image: 0.0030 there, at most 0.0015 elsewhere."
-  },
-  "runtime/tile-lod/pitch-threshold": {
-    "allowed": 0.0035,
-    "reason": "The tile borders far off, which the expected image draws aliased into dashes, and mln-rs draws whole through the tiles' mips, at a level of detail that D3D12's WARP, CI's software rasterizer on Windows, picks furthest from the expected image: 0.0030 there, at most 0.0015 elsewhere."
-  },
   "static/fill-extrusion-opacity/function": {
     "allowed": 0.0003,
     "reason": "Single pixels along the extrusions' edges: 0.00026 on every GPU but Apple's, against the default 0.00025."
@@ -126,6 +118,10 @@
   "static/regressions/maplibre-gl-js#7704-dasharray": {
     "allowed": 0.001,
     "reason": "Two pixels at a dash's end draw more opaque than GL JS's, the same on every backend. Not yet explained."
+  },
+  "static/resampling/hillshade/tile-boundaries": {
+    "allowed": 0.007,
+    "reason": "The 4x-magnified slopes across the tiles' interiors, where CPU rasterizers (Mesa llvmpipe/lavapipe and SwiftShader) quantize linear RGBA8 samples back to 8 bits and igor shading amplifies each step past the 0.02 threshold: at most 0.0063 there; Apple's GPUs and D3D12 match at 0.0."
   },
   "static/sky/atmosphere-blend/function": {
     "allowed": 0.0004,

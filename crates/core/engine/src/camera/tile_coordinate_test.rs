@@ -16,25 +16,25 @@ use crate::tile::UnwrappedTileID;
 /// zoom 0 shows it, and where its tile coordinate at zoom 0 zooms to.
 #[test]
 fn a_tile_coordinate_is_the_place_in_the_world_square_times_the_tiles_across() {
-    // Positions, where a 512-pixel view of zoom 0 shows them (y up), and
+    // Positions, where a 512-pixel view of zoom 0 shows them (y down), and
     // their places in the world square (y down).
     let cases = [
         (0.0, 0.0, (256.0, 256.0), (0.5, 0.5)),
-        (LATITUDE_MAX, -LONGITUDE_MAX, (0.0, 512.0), (0.0, 0.0)),
-        (-LATITUDE_MAX, -LONGITUDE_MAX, (0.0, 0.0), (0.0, 1.0)),
-        (-LATITUDE_MAX, LONGITUDE_MAX, (512.0, 0.0), (1.0, 1.0)),
-        (LATITUDE_MAX, LONGITUDE_MAX, (512.0, 512.0), (1.0, 0.0)),
+        (LATITUDE_MAX, -LONGITUDE_MAX, (0.0, 0.0), (0.0, 0.0)),
+        (-LATITUDE_MAX, -LONGITUDE_MAX, (0.0, 512.0), (0.0, 1.0)),
+        (-LATITUDE_MAX, LONGITUDE_MAX, (512.0, 512.0), (1.0, 1.0)),
+        (LATITUDE_MAX, LONGITUDE_MAX, (512.0, 0.0), (1.0, 0.0)),
     ];
     let mut transform = Transform::new(ConstrainMode::HeightOnly);
     transform.resize(Size::new(TILE_SIZE_D as u32, TILE_SIZE_D as u32)).unwrap();
 
     for (lat, lng, (screen_x, screen_y), (x, y)) in cases {
         let position = LatLng::new(lat, lng).unwrap();
-        let at_zoom_0 = TileCoordinate::from_lat_lng(0.0, &position);
+        let at_zoom_0 = TileCoordinate::from_lat_lng(0.0, &position, transform.view().world());
         for zoom in [0, 1, 8, 16] {
             let tiles = f64::from(1u32 << zoom);
             let context = format!("{lat}, {lng} at zoom {zoom}");
-            let coordinate = TileCoordinate::from_lat_lng(f64::from(zoom), &position);
+            let coordinate = TileCoordinate::from_lat_lng(f64::from(zoom), &position, transform.view().world());
             assert_eq!(coordinate.z, f64::from(zoom), "{context}");
             assert_abs_diff_eq!(coordinate.p.x, x * tiles, epsilon = 1e-9);
             assert_abs_diff_eq!(coordinate.p.y, y * tiles, epsilon = 1e-7);
@@ -43,7 +43,7 @@ fn a_tile_coordinate_is_the_place_in_the_world_square_times_the_tiles_across() {
             assert_eq!(zoomed, coordinate, "{context}");
 
             let screen = ScreenCoordinate::new(screen_x, screen_y);
-            let shown = TileCoordinate::from_screen_coordinate(transform.view(), zoom, &screen);
+            let shown = transform.view().tile_at_pixel(&screen, zoom);
             assert_eq!(shown.z, coordinate.z, "{context}");
             assert_abs_diff_eq!(shown.p.x, coordinate.p.x, epsilon = 0.99);
             assert_abs_diff_eq!(shown.p.y, coordinate.p.y, epsilon = 0.99);

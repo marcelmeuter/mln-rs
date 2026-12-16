@@ -5,17 +5,16 @@
 //!   symbols), exercises its layer, expressions, projection, and JSON `config`
 //!   propagation, and checks missing-path / missing-symbol error statuses.
 
-mod common;
-
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use approx::assert_relative_eq;
-use common::{CMapHost, RegistryBuilder};
 use mln_plugin::Status;
 use mln_style::conversion::Convertible;
 use mln_style::expression::{EvaluationContext, ParsingContext, Value};
 use mln_style::geo::LatLng as StyleLatLng;
+
+use crate::common::{CMapHost, RegistryBuilder};
 
 fn dynamic_lib_filename(name: &str) -> String {
     if cfg!(target_os = "macos") {
@@ -95,8 +94,7 @@ fn library_path_loads_dynamic_test_plugin_with_config_and_default() {
     let lib_path_str = lib_path.to_str().expect("UTF-8 library path");
 
     // 1. Load with custom JSON config (blue layer + custom tag).
-    let mut builder = RegistryBuilder::new().expect("builder");
-    builder.register_builtins().expect("builtins");
+    let mut builder = RegistryBuilder::with_builtins().expect("builder");
     builder
         .load_library_path(lib_path_str, None, br#"{"color":[0.0,0.0,1.0,1.0],"tag":"dyn-ok"}"#)
         .expect("load dynamic_test_plugin with custom config");
@@ -128,7 +126,7 @@ fn library_path_loads_dynamic_test_plugin_with_config_and_default() {
             Value::String("dyn-ok".into())
         );
 
-        let proj = engine_reg.style().projection("test:dynamic-planar").expect("test:dynamic-planar");
+        let proj = engine_reg.style().projection("test:dynamic-planar").expect("test:dynamic-planar").world();
         let world = proj.world_from_lat_lng(&StyleLatLng::new(45.0, 45.0).expect("latlng"));
         assert_relative_eq!(world.x, 0.75, epsilon = 1e-12);
         assert_relative_eq!(world.y, 0.25, epsilon = 1e-12);
@@ -142,8 +140,7 @@ fn library_path_loads_dynamic_test_plugin_with_config_and_default() {
     drop(registry);
 
     // 2. Load with empty config: defaults to green layer and "default" tag.
-    let mut builder = RegistryBuilder::new().expect("builder");
-    builder.register_builtins().expect("builtins");
+    let mut builder = RegistryBuilder::with_builtins().expect("builder");
     builder
         .load_library_path(lib_path_str, Some("mln_plugin_entry"), &[])
         .expect("load dynamic_test_plugin with default config");

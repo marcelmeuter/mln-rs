@@ -185,10 +185,10 @@ impl<'a> Resources<'a> {
     }
 
     /// The key of the variant of `program` that reads its properties of
-    /// `uniforms` from their uniforms, for `projection`, at the frame's
-    /// pixel ratio.
+    /// `uniforms` from their uniforms, for `projection`.
+    #[must_use]
     pub fn shader_key(
-        &mut self,
+        &self,
         program: &'static Program,
         uniforms: Uniforms,
         projection: ProjectionVariant,
@@ -249,6 +249,9 @@ pub(crate) struct Device {
     pub(crate) queue: Rc<ReleaseQueue>,
     /// The last epoch a uniform buffer array took.
     uniform_epoch: u64,
+    /// Incremented whenever a failed submission may have dropped pending
+    /// uniform writes, so cached uniform bytes must be rewritten.
+    write_failure_epoch: u64,
     /// Why the first GPU failure since [`take_failure`](Self::take_failure)
     /// failed.
     failure: Option<String>,
@@ -277,6 +280,17 @@ impl Device {
     pub(crate) fn next_uniform_epoch(&mut self) -> u64 {
         self.uniform_epoch += 1;
         self.uniform_epoch
+    }
+
+    /// The current failure epoch for cached uniform buffer writes.
+    #[must_use]
+    pub(crate) fn write_failure_epoch(&self) -> u64 {
+        self.write_failure_epoch
+    }
+
+    /// Invalidates cached uniform buffer writes after a failed submission.
+    pub(crate) fn invalidate_uniform_writes(&mut self) {
+        self.write_failure_epoch = self.write_failure_epoch.wrapping_add(1);
     }
 
     /// A buffer of `gpu` of `usage` holding `data`.
@@ -395,7 +409,7 @@ impl Device {
         if let Some(bytes) = counted {
             self.stats.num_created_textures += 1;
             self.stats.num_active_textures += 1;
-            self.stats.mem_textures += bytes as i32;
+            self.stats.mem_textures = self.stats.mem_textures.saturating_add(bytes);
         }
         Ok(GpuTexture { id, counted, queue: Rc::clone(&self.queue) })
     }
@@ -453,70 +467,16 @@ fn write_bytes(gpu: &mut dyn Gpu, buffer: &Buffer, offset: usize, data: &[u8]) -
     }
 }
 
-/// What the tests of a crate of layer types read of the resources: not
-/// API.
+/// What the tests of a crate of layer types run resources over: not API.
+#[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 impl Resources<'_> {
-    /// Runs `f` with resources over `gpu`, at a pixel ratio of 1, which it
-    /// then tears down.
-    pub fn with_test_resources<R>(gpu: &mut dyn Gpu, f: impl FnOnce(&mut Resources<'_>) -> R) -> R {
-        let mut context = Context::new(*gpu.caps(), 1.0);
-        let result = f(&mut Resources::new(gpu, &mut context));
-        context.tear_down(gpu);
+    /// Runs `f` with resources over a fake GPU, which it then tears down.
+    pub fn with_test_resources<R>(f: impl FnOnce(&mut Resources<'_>) -> R) -> R {
+        let mut gpu = crate::draw::fake_gpu::FakeGpu::default();
+        let mut context = Context::new(*gpu.caps());
+        let result = f(&mut Resources::new(&mut gpu, &mut context));
+        context.tear_down(&mut gpu);
         result
-    }
-
-    /// The bytes of `vertices` that the next upload writes, empty once the
-    /// upload wrote and freed them.
-    #[must_use]
-    pub fn test_vertex_bytes(&self, vertices: &VertexBuffer) -> Option<&[u8]> {
-        self.context.vertices(vertices).map(crate::draw::vertices::Vertices::bytes)
-    }
-
-    /// Whether the next upload writes `vertices`.
-    #[must_use]
-    pub fn test_vertices_need_upload(&self, vertices: &VertexBuffer) -> bool {
-        self.context.vertices(vertices).is_some_and(crate::draw::vertices::Vertices::needs_upload)
-    }
-
-    /// The buffer of `vertices`, which this uploads.
-    pub fn test_upload_vertices(&mut self, vertices: &VertexBuffer) -> Option<mln_gfx::gpu::BufferId> {
-        self.context.upload_vertices(self.gpu, vertices).ok().flatten()
-    }
-
-    /// The buffer of `indexes`, which this uploads, and whether their data
-    /// stays after, with their count.
-    pub fn test_upload_indexes(&mut self, indexes: &IndexBuffer) -> (Option<mln_gfx::gpu::BufferId>, bool, usize) {
-        let mut draw = crate::draw::indexes::DrawIndexes::Shared(indexes.clone());
-        let uploaded = draw.upload(self.gpu, self.context).ok().and_then(|()| draw.buffer(self.context));
-        (uploaded, draw.has_data(self.context), draw.len(self.context))
-    }
-
-    /// Uploads `mesh`, as a frame that draws it does.
-    pub fn test_upload_mesh(&mut self, mesh: &Mesh) {
-        mesh.upload(self.gpu, self.context);
-    }
-
-    /// The buffer `mesh` binds as its storage buffer `id`, as of its last
-    /// upload.
-    #[must_use]
-    pub fn test_storage_buffer(
-        &self,
-        mesh: &Mesh,
-        id: mln_gfx::shaders::bindings::VerticesBinding,
-    ) -> Option<mln_gfx::gpu::BufferId> {
-        mesh.storage_buffer(self.context, id)
-    }
-
-    /// How `mesh` blends, if the context has it.
-    #[must_use]
-    pub fn test_color_mode(&self, mesh: &Mesh) -> Option<mln_gfx::ColorMode> {
-        self.context.mesh(mesh).map(crate::draw::objects::DrawObjects::color_mode)
-    }
-
-    /// The rendering stats so far.
-    #[must_use]
-    pub fn test_rendering_stats(&mut self) -> RenderingStats {
-        self.context.rendering_stats().clone()
     }
 }

@@ -23,8 +23,7 @@ uint32_t mln_test_backend_driver(void);
 // Otherwise writes the backend state, which mln_test_backend_destroy()
 // releases, and the submission's status.
 typedef bool (*mln_test_backend_attach_fn)(
-  mln_map map, const mln_render_session_attach_options* options,
-  void** out_state, mln_render_session* out_session,
+  mln_map map, const mln_render_attach_options* options, void** out_state,
   const mln_completion* completion, mln_status* out_status
 );
 
@@ -34,8 +33,7 @@ size_t mln_test_render_ring_depth(void);
 // Creates a borrowed ring of 64x64 textures on the host device, as many as
 // mln_test_render_ring_depth() gives, and attaches it.
 bool mln_test_backend_attach_borrowed(
-  mln_map map, const mln_render_session_attach_options* options,
-  void** out_state, mln_render_session* out_session,
+  mln_map map, const mln_render_attach_options* options, void** out_state,
   const mln_completion* completion, mln_status* out_status
 );
 
@@ -50,7 +48,7 @@ bool mln_test_render_fixture_create_with(
 
 // mln_test_render_fixture_start_attach() with `attach` on `driver`.
 mln_status mln_test_render_fixture_start_attach_with(
-  mln_map map, const mln_render_session_attach_options* options,
+  mln_map map, const mln_render_attach_options* options,
   const mln_completion* completion, mln_test_render_fixture* fixture,
   mln_test_backend_attach_fn attach, uint32_t driver
 );

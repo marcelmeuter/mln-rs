@@ -20,15 +20,14 @@ use crate::extension::CompiledExpr;
 use crate::program::{AttributeFormat, Program, ProgramDesc, TextureSlot};
 use crate::types::{
     Alignment, CollisionItem, CollisionShape, Color, ColorMode, CullFaceMode, DrawMode, DrawOptions, DrawRange,
-    FeatureId, FeatureType, FrameInfo, GpuEnd, LatLng, LayerInput, LendAt, LendFrame, LendStage, LightInfo, MapMode,
-    PlacementItemState, PlacementParams, PointI16, ProjectedPoint, ProjectionUbo, ProjectionVariant, RenderPass,
-    RenderPasses, SamplerState, ScreenPoint, SharedTargetInfo, StyleImageInfo, TerrainMode, TextureChannelType,
-    TextureFormat, TileChanges, TileId, TileOrder, TileTransform, Vec2, ViewInfo,
+    FeatureId, FeatureType, FrameInfo, GpuEnd, GroundFrame, IndexStreamId, LatLng, LayerInput, LendAt, LendFrame,
+    LendStage, LightInfo, MapMode, PlacementItemState, PlacementParams, PointI16, ProjectedPoint, ProjectionUbo,
+    ProjectionVariant, RenderPass, RenderPasses, SamplerState, ScreenPoint, ShadowFrameReceiver, ShadowParams,
+    ShadowTileReceiver, SharedTargetInfo, StyleImageInfo, TerrainMode, TextureChannelType, TextureFormat, TileChanges,
+    TileId, TileOrder, TileTransform, Vec2, VertexStreamId, ViewInfo,
 };
 
-// ---------------------------------------------------------------------------
 // Host handle for one-time plugin initialization
-// ---------------------------------------------------------------------------
 
 /// Borrowed host handle passed to [`LayerPlugin::init`] when a plugin is
 /// registered, allowing one-time creation of shared resources such as shader
@@ -48,16 +47,9 @@ impl<'a> Host<'a> {
     pub fn create_program(&self, desc: &ProgramDesc<'_>) -> Result<Program> {
         self.backend.create_program(desc)
     }
-
-    /// Creates a reusable ground-height sampler cache.
-    pub fn create_ground_heights(&self) -> Result<GroundHeights> {
-        self.backend.create_ground_heights()
-    }
 }
 
-// ---------------------------------------------------------------------------
 // Schema descriptors
-// ---------------------------------------------------------------------------
 
 /// Whether a custom property belongs to paint or layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -353,6 +345,8 @@ pub struct Evaluation {
     /// Whether the layer uses a non-normal composite blend mode (affects
     /// terrain drape stacking).
     pub blends: bool,
+    /// Whether the layer casts directional shadows into the frame's shadow map.
+    pub casts_shadow: bool,
     /// Per-frame placement parameters when [`LayerDesc::participates_in_placement`]
     /// is `true` (`None` skips placement for this frame).
     pub placement: Option<PlacementParams>,
@@ -371,6 +365,7 @@ impl Evaluation {
             reads_collision_shapes: false,
             reads_backdrop: false,
             blends: false,
+            casts_shadow: false,
             placement: None,
         }
     }
@@ -385,9 +380,7 @@ pub enum Hit {
     AtDistance(f64),
 }
 
-// ---------------------------------------------------------------------------
 // Layer blend & compositing
-// ---------------------------------------------------------------------------
 
 /// Compositing blend mode for a draw group.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -420,9 +413,7 @@ pub struct Composite {
     pub frame_depth: bool,
 }
 
-// ---------------------------------------------------------------------------
 // RAII GPU handles
-// ---------------------------------------------------------------------------
 
 /// Owned GPU vertex buffer handle.
 #[derive(Debug)]
@@ -639,9 +630,7 @@ impl GroundHeights {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Mesh descriptors
-// ---------------------------------------------------------------------------
 
 /// Attribute entry inside a [`VertexBinding`].
 #[derive(Clone, Copy, Debug)]
@@ -685,9 +674,7 @@ pub struct MeshDesc<'a> {
     pub textures: &'a [(TextureSlot, &'a Texture)],
 }
 
-// ---------------------------------------------------------------------------
 // Borrowed host contexts
-// ---------------------------------------------------------------------------
 
 /// Borrowed view of an evaluated custom style layer.
 #[derive(Clone, Copy)]
@@ -868,6 +855,14 @@ impl<'a> UpdateCx<'a> {
 
     pub fn pick_tiles(&mut self, tiles: &[TileId]) -> Result<()> {
         self.rw.pick_tiles(tiles)
+    }
+
+    /// Reports conservative `(min_elevation, max_elevation)` content bounds in
+    /// meters relative to ground for the current frame, used to fit shadow
+    /// slabs around geometry whose height is only known once draw resources
+    /// load.
+    pub fn set_elevation_bounds(&mut self, min_elevation: f32, max_elevation: f32) -> Result<()> {
+        self.rw.set_elevation_bounds(min_elevation, max_elevation)
     }
 }
 
@@ -1296,13 +1291,13 @@ impl<'a> Tile<'a> {
     }
 
     #[must_use]
-    pub fn geometry_vertices(&self, stream_index: usize) -> Option<VertexBuffer> {
-        self.backend.geometry_vertices(stream_index)
+    pub fn geometry_vertices(&self, stream: VertexStreamId) -> Option<VertexBuffer> {
+        self.backend.geometry_vertices(stream)
     }
 
     #[must_use]
-    pub fn geometry_indexes(&self, stream_index: usize) -> Option<IndexBuffer> {
-        self.backend.geometry_indexes(stream_index)
+    pub fn geometry_indexes(&self, stream: IndexStreamId) -> Option<IndexBuffer> {
+        self.backend.geometry_indexes(stream)
     }
 
     #[must_use]
@@ -1357,13 +1352,13 @@ impl<'a> TileGeometry<'a> {
     }
 
     #[must_use]
-    pub fn vertex_count(&self, stream_index: usize) -> usize {
-        self.backend.vertex_count(stream_index)
+    pub fn vertex_count(&self, stream: VertexStreamId) -> usize {
+        self.backend.vertex_count(stream)
     }
 
     #[must_use]
-    pub fn vertex_stride(&self, stream_index: usize) -> u32 {
-        self.backend.vertex_stride(stream_index)
+    pub fn vertex_stride(&self, stream: VertexStreamId) -> u32 {
+        self.backend.vertex_stride(stream)
     }
 
     #[must_use]
@@ -1372,8 +1367,8 @@ impl<'a> TileGeometry<'a> {
     }
 
     #[must_use]
-    pub fn index_count(&self, stream_index: usize) -> usize {
-        self.backend.index_count(stream_index)
+    pub fn index_count(&self, stream: IndexStreamId) -> usize {
+        self.backend.index_count(stream)
     }
 
     #[must_use]
@@ -1542,6 +1537,19 @@ impl<'a> TileBuildCx<'a> {
         self.backend.feature_ring(ring_index)
     }
 
+    /// The [`GroundFrame`] at each point of the tile in `points`, in the
+    /// map's projection: `None` where the projection has no location there or
+    /// its metric is singular (as at a cylindrical projection's poles). At an
+    /// exact pole where the projection is smooth (such as polar stereographic),
+    /// returns a grid-aligned metric frame.
+    ///
+    /// A frame depends only on the tile and the point, so a plugin can compute
+    /// it here once for geometry it draws in meters, such as a model standing
+    /// at a point, rather than every frame.
+    pub fn ground_frames(&self, points: &[PointI16]) -> Result<Vec<Option<GroundFrame>>> {
+        self.backend.ground_frames(points)
+    }
+
     pub fn populate_binders(&mut self, vertex_count: usize) -> Result<()> {
         self.backend.populate_binders(vertex_count)
     }
@@ -1571,11 +1579,11 @@ impl<'a> TileGeometryBuilder<'a> {
         Self { backend }
     }
 
-    pub fn add_vertices(&mut self, bytes: &[u8], vertex_count: usize, stride: u32) -> Result<usize> {
+    pub fn add_vertices(&mut self, bytes: &[u8], vertex_count: usize, stride: u32) -> Result<VertexStreamId> {
         self.backend.add_vertices(bytes, vertex_count, stride)
     }
 
-    pub fn add_indexes(&mut self, indexes: &[u16]) -> Result<usize> {
+    pub fn add_indexes(&mut self, indexes: &[u16]) -> Result<IndexStreamId> {
         self.backend.add_indexes(indexes)
     }
 
@@ -1640,8 +1648,9 @@ impl<'a> Frame<'a> {
     /// Computes a column-major world-to-clip matrix in `f64` relative to
     /// `origin_world` (`[world_x, world_y, altitude_m]`) before casting to `f32`.
     ///
-    /// Accounts for viewport padding, center altitude, roll, FOV, and (when
-    /// `volume_depth` is true) OpenGL `[0, 1]` clip-Z remapping.
+    /// Accounts for the focal point (the viewport's padding and the camera's
+    /// focus), center altitude, roll, FOV, and (when `volume_depth` is true)
+    /// OpenGL `[0, 1]` clip-Z remapping.
     #[must_use]
     pub fn camera_relative_projection(&self, origin_world: [f64; 3], volume_depth: bool) -> [f32; 16] {
         self.backend.camera_relative_projection(origin_world, volume_depth)
@@ -1657,12 +1666,61 @@ impl<'a> Frame<'a> {
         self.backend.ground_depth_texture()
     }
 
+    /// Directional shadow-map state for this frame, or `None` when shadows are
+    /// inactive (`light.shadow-intensity == 0`, no caster layer, or rendering a
+    /// terrain drape).
+    #[must_use]
+    pub fn shadow(&self) -> Option<FrameShadow<'a>> {
+        let (params, frame_receiver) = self.backend.shadow_frame()?;
+        Some(FrameShadow { backend: self.backend, params, frame_receiver })
+    }
+
     /// The shapes the frame's placement tested for its labels and icons, in
     /// the order it tested them. Empty unless a layer the frame draws reads
     /// them ([`Evaluation::reads_collision_shapes`]).
     pub fn collision_shapes(&self) -> impl ExactSizeIterator<Item = CollisionShape> + 'a {
         let backend = self.backend;
         (0..backend.collision_shape_count()).map(move |index| backend.collision_shape(index).unwrap_or_default())
+    }
+}
+
+/// Borrowed handle to the frame's directional shadow map and per-tile light
+/// projections.
+#[derive(Clone, Copy)]
+pub struct FrameShadow<'a> {
+    backend: &'a dyn FrameBackend,
+    params: ShadowParams,
+    frame_receiver: ShadowFrameReceiver,
+}
+
+impl FrameShadow<'_> {
+    /// Per-frame scalar shadow parameters.
+    #[must_use]
+    pub const fn params(&self) -> ShadowParams {
+        self.params
+    }
+
+    /// Per-frame affine shadow receiver transform shared by all tiles.
+    #[must_use]
+    pub const fn frame_receiver(&self) -> ShadowFrameReceiver {
+        self.frame_receiver
+    }
+
+    /// The depth-compare shadow-map texture to bind on shadow-receiving meshes.
+    pub fn map(&self) -> Result<Texture> {
+        self.backend.shadow_map_texture()
+    }
+
+    /// Light-space projection UBO for casting `tile_id`'s geometry into
+    /// [`Draws::shadow`].
+    pub fn caster_projection(&self, tile_id: TileId, transform: TileTransform) -> Result<ProjectionUbo> {
+        self.backend.shadow_caster_projection(tile_id, transform)
+    }
+
+    /// Compact per-tile affine shadow receiver coordinates (`32` bytes), paired
+    /// with [`frame_receiver`](Self::frame_receiver).
+    pub fn tile_receiver(&self, tile_id: TileId, transform: TileTransform) -> Result<ShadowTileReceiver> {
+        self.backend.shadow_tile_receiver(tile_id, transform)
     }
 }
 
@@ -1725,6 +1783,22 @@ impl<'a> View<'a> {
     pub fn tile_unit_translation(&self, tile_id: TileId, translate: Vec2, anchor: Alignment) -> Result<Vec2> {
         self.backend.tile_unit_translation(tile_id, translate, anchor)
     }
+
+    /// The [`GroundFrame`] at `(x, y)` in `tile_id`'s tile units, in the map's
+    /// projection: `None` where the projection has no location there or its
+    /// metric is singular (as at a cylindrical projection's poles). At an exact
+    /// pole where the projection is smooth (such as polar stereographic),
+    /// returns a grid-aligned metric frame.
+    pub fn tile_ground_frame(&self, tile_id: TileId, x: f64, y: f64) -> Result<Option<GroundFrame>> {
+        self.backend.tile_ground_frame(tile_id, x, y)
+    }
+
+    /// Meters of elevation per world unit used by the view's projection
+    /// matrices (terrain, extrusions, camera altitude).
+    #[must_use]
+    pub fn height_meters_per_world_unit(&self) -> f64 {
+        self.backend.height_meters_per_world_unit()
+    }
 }
 
 /// Borrowed GPU resource allocator valid during `create_tile_resources` and `prepare`.
@@ -1749,6 +1823,9 @@ impl<'a> Resources<'a> {
         self.backend.create_program(desc)
     }
 
+    /// Creates a ground-height sampler cache for [`GroundHeights::apply`]. The
+    /// cache holds GPU buffers, so plugins create it while rendering, never in
+    /// [`LayerPlugin::init`].
     pub fn create_ground_heights(&mut self) -> Result<GroundHeights> {
         self.backend.create_ground_heights()
     }
@@ -1827,6 +1904,13 @@ impl<'a> Draws<'a> {
         self.backend.main()
     }
 
+    /// Returns the depth-only shadow-caster draw group rendered before the
+    /// main pass when shadows are active.
+    #[must_use]
+    pub fn shadow(&mut self) -> DrawGroup<'_> {
+        self.backend.shadow()
+    }
+
     /// Returns a draw group targeting an offscreen [`Target`].
     #[must_use]
     pub fn target(&mut self, target: &Target) -> DrawGroup<'_> {
@@ -1879,9 +1963,7 @@ impl<'a> DrawGroup<'a> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // AfterGpu & raw GPU lending
-// ---------------------------------------------------------------------------
 
 /// Owned handle to a render session's post-GPU cleanup queue.
 ///
@@ -1978,9 +2060,7 @@ impl<'a> LendParameters<'a> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Query contexts (`HitCx`, `FrameQueryCx`)
-// ---------------------------------------------------------------------------
 
 /// Metadata snapshot for a tile-feature hit test ([`LayerInstance::hit`]).
 #[derive(Clone, Debug)]
@@ -2175,9 +2255,7 @@ impl<'a> FrameQueryCx<'a> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // LayerPlugin & LayerInstance traits
-// ---------------------------------------------------------------------------
 
 /// Custom style layer type implemented against the MapLibre Plugin SDK.
 ///
