@@ -210,6 +210,10 @@ run_windows = "cargo doc --no-deps --workspace {{ usage.args | default(value=[])
 description = "Regenerate the C library's bindings (ffi/c/src/generated) and the C plugin adapter's (ffi/plugin-c/src/sys/generated.rs) from its headers"
 run = "cargo run -q -p mln-rs-c-abi-gen"
 
+[tasks."generate:spirv"]
+description = "Compile Vulkan GLSL with Naga and glslc and validate the SPIR-V"
+run = "cargo run -p mln-rs-spirv"
+
 # From the files of deps.ucd, which it downloads first if `mise deps` hasn't.
 [tasks."generate:unicode-tables"]
 description = "Regenerate mln_engine's Arabic presentation forms and Bidi_Mirroring_Glyph table from the Unicode Character Database"

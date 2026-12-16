@@ -17,63 +17,95 @@ use mln_glsl::{ResourceUse, Stage};
 
 use super::helpers::{clear_color, vk_error};
 use super::{AttachmentKey, FramebufferKey, RenderPassKey, Shader, VulkanGpu};
-use crate::{shaders, vk_state};
+use crate::{offline, shaders, vk_state};
 
 impl VulkanGpu {
     /// Compiles the program of `key`.
     pub(super) fn compile(&self, key: &ShaderKey) -> Result<Shader, GpuError> {
-        let name = key.program().name;
-        let source = key.program().sources.glsl.ok_or_else(|| GpuError::Unsupported(format!("{name} has no GLSL")))?;
-        let defines = defines(key);
-
+        let program = key.program();
+        let name = program.name;
+        let invalid = |e: String| GpuError::Invalid(format!("{name}: {e}"));
+        let offline = offline::load(key).map_err(invalid)?;
         let mut bindings: [Vec<(u32, layout::Resource)>; DescriptorSetType::COUNT] = Default::default();
-        let mut reads: Vec<ShaderBinding> = Vec::new();
-        let mut modules = Vec::with_capacity(2);
-        let destroy = |modules: &[vk::ShaderModule]| {
-            // SAFETY: no pipeline is made from them yet.
-            unsafe {
-                for &module in modules {
-                    self.vk().destroy_shader_module(module, None);
-                }
+        let mut reads = Vec::new();
+        let mut bind = |kind: DescriptorSetType, binding, resource, size| {
+            let set = &mut bindings[kind as usize];
+            if !set.contains(&(binding, resource)) {
+                set.push((binding, resource));
             }
+            let read = match resource {
+                layout::Resource::Buffer(id) => ShaderBinding::Buffer { id, min_size: size },
+                layout::Resource::Texture(slot) | layout::Resource::Sampler(slot) => {
+                    ShaderBinding::Texture { slot, depth_compare: program.is_depth_compare(slot) }
+                }
+            };
+            ShaderBinding::merge(&mut reads, read);
         };
-        for stage in [Stage::Vertex, Stage::Fragment] {
-            let result = shaders::compose(source, key.program(), stage, &defines)
-                .and_then(|composed| shaders::compile_program(stage, &composed))
-                .map_err(|error| GpuError::Invalid(format!("{name}: {error}")))
-                .and_then(|compiled| {
-                    for &ResourceUse { set, binding, size } in &compiled.resources {
-                        let (kind, resource) = layout::resource_for(key.program(), set, binding)?;
-                        let set_bindings = &mut bindings[kind as usize];
-                        if !set_bindings.contains(&(binding, resource)) {
-                            set_bindings.push((binding, resource));
-                        }
-                        let shader_binding = match resource {
-                            layout::Resource::Buffer(id) => ShaderBinding::Buffer { id, min_size: size },
-                            layout::Resource::Texture(slot) | layout::Resource::Sampler(slot) => {
-                                ShaderBinding::Texture { slot, depth_compare: key.program().is_depth_compare(slot) }
-                            }
-                        };
-                        ShaderBinding::merge(&mut reads, shader_binding);
-                    }
-                    let create_info = vk::ShaderModuleCreateInfo::default().code(&compiled.spirv);
-                    // SAFETY: the code is the SPIR-V module naga wrote.
-                    unsafe { self.vk().create_shader_module(&create_info, None) }.map_err(vk_error(name))
-                });
-            match result {
-                Ok(module) => modules.push(module),
-                Err(error) => {
-                    destroy(&modules);
-                    return Err(error);
+        let mut unused = Vec::new();
+        let mut uniforms = None;
+        let runtime;
+        let [vert, frag] = if let Some(stages) = offline.as_ref() {
+            for buffer in key.buffers() {
+                let (kind, binding) = layout::buffer_binding(&buffer)
+                    .ok_or_else(|| GpuError::Invalid(format!("{name}: no binding for {}", buffer.name)))?;
+                bind(kind, binding, layout::Resource::Buffer(buffer.id), buffer.min_size() as u64);
+            }
+            for (slot, texture) in key.textures() {
+                bind(
+                    DescriptorSetType::DrawableImage,
+                    layout::image_texture_binding(slot),
+                    layout::Resource::Texture(slot),
+                    0,
+                );
+                if texture.sampled() {
+                    bind(
+                        DescriptorSetType::DrawableImage,
+                        layout::image_sampler_binding(slot),
+                        layout::Resource::Sampler(slot),
+                        0,
+                    );
                 }
             }
+            if mln_glsl::vulkan::specializes(program) {
+                uniforms = Some(key.uniform_mask());
+                for (location, _, attribute) in program.locations() {
+                    if key.includes(attribute.variants) && !key.reads(attribute) {
+                        unused.push((location as u32, vk_state::format(attribute.format)));
+                    }
+                }
+            }
+            [stages.vertex.as_slice(), stages.fragment.as_slice()]
+        } else {
+            let source = program.sources.glsl.ok_or_else(|| GpuError::Unsupported(format!("{name} has no GLSL")))?;
+            let defines = defines(key);
+            let mut compile = |stage| {
+                let composed = shaders::compose(source, program, stage, &defines).map_err(invalid)?;
+                let compiled = shaders::compile_program(stage, &composed).map_err(invalid)?;
+                for &ResourceUse { set, binding, size } in &compiled.resources {
+                    let (kind, resource) = layout::resource_for(program, set, binding)?;
+                    bind(kind, binding, resource, size);
+                }
+                Ok::<_, GpuError>(compiled)
+            };
+            runtime = [compile(Stage::Vertex)?, compile(Stage::Fragment)?];
+            [runtime[0].spirv.as_slice(), runtime[1].spirv.as_slice()]
+        };
+        let create = |words: &[u32]| {
+            let info = vk::ShaderModuleCreateInfo::default().code(words);
+            // SAFETY: these are the validated embedded modules or naga's output.
+            unsafe { self.vk().create_shader_module(&info, None) }.map_err(vk_error(name))
+        };
+        let vertex = create(vert)?;
+        let fragment = create(frag).inspect_err(|_| {
+            // SAFETY: no pipeline uses this module yet.
+            unsafe { self.vk().destroy_shader_module(vertex, None) };
+        })?;
+        for set in &mut bindings {
+            set.sort_unstable_by_key(|&(binding, _)| binding);
         }
-        for set_bindings in &mut bindings {
-            set_bindings.sort_unstable_by_key(|&(binding, _)| binding);
-        }
-        self.device.set_debug_name(modules[0], &format!("{name}.vert"));
-        self.device.set_debug_name(modules[1], &format!("{name}.frag"));
-        Ok(Shader { program: key.program(), vertex: modules[0], fragment: modules[1], bindings, reads })
+        self.device.set_debug_name(vertex, &format!("{name}.vert"));
+        self.device.set_debug_name(fragment, &format!("{name}.frag"));
+        Ok(Shader { program, vertex, fragment, bindings, reads, uniforms, unused })
     }
 
     /// The render pass of `key`, made on first use.
@@ -239,6 +271,20 @@ impl VulkanGpu {
                 );
             }
         }
+        // Vulkan requires a binding for each input declared in SPIR-V,
+        // including those whose uses specialize away.
+        if !shader.unused.is_empty() {
+            let slot = input_bindings.len() as u32;
+            input_bindings.push(vk::VertexInputBindingDescription::default().binding(slot));
+            for &(location, format) in &shader.unused {
+                if !input_attributes.iter().any(|a| a.location == location) {
+                    input_attributes.push(
+                        vk::VertexInputAttributeDescription::default().location(location).binding(slot).format(format),
+                    );
+                }
+            }
+        }
+        let uniforms = shader.uniforms;
         let (name, vertex, fragment) = (shader.program.name, shader.vertex, shader.fragment);
         let render_pass = self.compatible_render_pass(desc.targets)?;
         Ok(PipelineInputs {
@@ -249,6 +295,7 @@ impl VulkanGpu {
             has_color: desc.targets.color.is_some(),
             has_depth_stencil: desc.targets.depth_stencil.is_some(),
             dynamic_line_width: self.line_widths.is_some(),
+            uniforms,
             vertex,
             fragment,
             render_pass,
@@ -372,6 +419,7 @@ pub(super) struct PipelineInputs {
     has_depth_stencil: bool,
     /// Whether draws set the line width.
     dynamic_line_width: bool,
+    uniforms: Option<u32>,
     vertex: vk::ShaderModule,
     fragment: vk::ShaderModule,
     render_pass: vk::RenderPass,
@@ -465,7 +513,7 @@ pub(super) fn build_pipeline(
     let dynamic_states = &dynamic_states[..4 + usize::from(inputs.dynamic_line_width)];
     let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(dynamic_states);
 
-    let shader_stages = [
+    let mut shader_stages = [
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::VERTEX)
             .module(inputs.vertex)
@@ -475,6 +523,14 @@ pub(super) fn build_pipeline(
             .module(inputs.fragment)
             .name(c"main"),
     ];
+    let entries = [vk::SpecializationMapEntry::default().constant_id(0).size(size_of::<u32>())];
+    let specialization;
+    if let Some(mask) = &inputs.uniforms {
+        specialization = vk::SpecializationInfo::default().map_entries(&entries).data(bytemuck::bytes_of(mask));
+        for stage in &mut shader_stages {
+            *stage = stage.specialization_info(&specialization);
+        }
+    }
     let create_info = vk::GraphicsPipelineCreateInfo::default()
         .stages(&shader_stages)
         .vertex_input_state(&vertex_input_state)

@@ -23,6 +23,7 @@ bench = []
 # The crate is empty on Apple platforms other than macOS and in the browser build.
 [target.'cfg(not(any(all(target_vendor = "apple", not(target_os = "macos")), target_family = "wasm")))'.dependencies]
 ash.workspace = true
+brotli-decompressor.workspace = true
 bytemuck.workspace = true
 gpu-allocator.workspace = true
 tracing.workspace = true
@@ -47,6 +48,7 @@ mln_builtins = { package = "mln-rs-builtins", path = "../../core/builtins", feat
   "gpu-conformance",
 ] }
 mln_engine = { package = "mln-rs-engine", path = "../../core/engine" }
+spirv.workspace = true
 tempfile.workspace = true
 
 [lints]

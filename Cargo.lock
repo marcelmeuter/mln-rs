@@ -3034,6 +3034,7 @@ dependencies = [
  "mln-rs-engine",
  "mln-rs-gfx",
  "naga",
+ "sha2",
 ]
 
 [[package]]
@@ -3289,6 +3290,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "mln-rs-spirv"
+version = "0.0.26"
+dependencies = [
+ "brotli",
+ "mln-rs-builtins",
+ "mln-rs-gfx",
+ "mln-rs-glsl",
+ "naga",
+ "parking_lot",
+ "tempfile",
+]
+
+[[package]]
 name = "mln-rs-style"
 version = "0.0.26"
 dependencies = [
@@ -3360,6 +3374,7 @@ name = "mln-rs-vulkan"
 version = "0.0.26"
 dependencies = [
  "ash",
+ "brotli-decompressor",
  "bytemuck",
  "gpu-allocator",
  "libc",
@@ -3369,6 +3384,7 @@ dependencies = [
  "mln-rs-glsl",
  "naga",
  "parking_lot",
+ "spirv",
  "tempfile",
  "tracing",
  "windows",

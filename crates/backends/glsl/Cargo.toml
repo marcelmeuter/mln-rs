@@ -18,7 +18,8 @@ doctest = false
 # The crate is empty on Apple platforms other than macOS and in the browser build.
 [target.'cfg(not(any(all(target_vendor = "apple", not(target_os = "macos")), target_family = "wasm")))'.dependencies]
 mln_gfx = { workspace = true, features = ["glsl"] }
-naga.workspace = true
+naga = { workspace = true, features = ["spv-out"] }
+sha2.workspace = true
 
 # The programs, which the tests compile.
 [target.'cfg(not(any(all(target_vendor = "apple", not(target_os = "macos")), target_family = "wasm")))'.dev-dependencies]

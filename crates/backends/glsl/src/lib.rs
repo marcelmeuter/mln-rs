@@ -1,11 +1,11 @@
 //! The Vulkan backend's GLSL and naga's front end for it.
 //!
 //! A program's GLSL ([`GlslSource`](mln_gfx::shaders::source::GlslSource))
-//! is Vulkan GLSL, written for naga's GLSL front end
-//! ([`Module::parse`]). Its clip space is y-up, as naga's IR is: a back end
-//! for a y-down clip space flips Y. A program's declarations, what each stage
-//! reads of its buffers, textures and attributes, come from the program
-//! ([`compose`]), and each stage starts with the engine's prelude.
+//! is Vulkan GLSL. The offline compiler and naga's GLSL front end
+//! ([`Module::parse`]) share the same declarations. The source uses y-up
+//! clip space and the Vulkan compilers flip Y. Each stage starts with the
+//! engine's prelude and declares the buffers, textures and attributes it
+//! reads from the program ([`compose`]).
 //!
 //! The descriptor sets ([`layout`]) are the global uniform buffers, a layer's
 //! buffers, a drawable's uniform buffers with the vertex buffers its shader
@@ -34,6 +34,7 @@ mod prelude;
 mod program;
 #[cfg(any(test, feature = "variants"))]
 pub mod variants;
+pub mod vulkan;
 
 pub use front_end::{Module, ResourceUse, naga_stage};
 pub use mln_gfx::shaders::program::Stage;

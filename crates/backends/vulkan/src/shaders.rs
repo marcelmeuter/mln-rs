@@ -1,28 +1,12 @@
-//! The Vulkan shaders: `mln_glsl`'s GLSL, which naga writes as SPIR-V when a
-//! program is first used.
+//! Runtime GLSL compilation for plugin programs and `compile_glsl`.
 
 use std::sync::Arc;
 
 use mln_gfx::gpu::OnceCache;
-use mln_gfx::shaders::program::Program;
-use mln_gfx::shaders::source::GlslSource;
+pub(crate) use mln_glsl::vulkan::compose;
+use mln_glsl::vulkan::write;
 use mln_glsl::{Module, ResourceUse, Stage};
 use naga::back::spv;
-
-/// Makes a fragment stage's `texture(sampler, uv)` sample with an explicit
-/// LOD bias of 0, which picks the same level as the implicit form: Adreno 6xx
-/// drivers can lose the device on implicit-LOD sampling. Other stages have no
-/// bias form.
-const FRAGMENT_DEFINES: &str = "#define texture(sampler, uv) texture(sampler, uv, 0.0)\n";
-
-/// `mln_glsl::compose` for Vulkan: the source of `stage` of `program`, with
-/// `defines` and the backend's own.
-pub(crate) fn compose(source: &GlslSource, program: &Program, stage: Stage, defines: &str) -> Result<String, String> {
-    match stage {
-        Stage::Vertex => mln_glsl::compose(source, program, stage, defines),
-        Stage::Fragment => mln_glsl::compose(source, program, stage, &format!("{FRAGMENT_DEFINES}{defines}")),
-    }
-}
 
 /// Compiles Vulkan GLSL, whose clip space is y-down, to SPIR-V 1.0, with the
 /// entry point `main`.
@@ -51,22 +35,6 @@ pub(crate) fn compile_program(stage: Stage, source: &str) -> Result<Arc<Compiled
         let spirv = write(stage, &module, spv::WriterFlags::ADJUST_COORDINATE_SPACE)?;
         Ok(Compiled { spirv, resources: module.resources()? })
     })
-}
-
-fn write(stage: Stage, module: &Module, flags: spv::WriterFlags) -> Result<Vec<u32>, String> {
-    let options = spv::Options {
-        lang_version: (1, 0),
-        // The shaders write no fragment depth.
-        flags: flags | spv::WriterFlags::LABEL_VARYINGS,
-        // No checks added around loops, indexes and integer divisions.
-        force_loop_bounding: false,
-        emit_int_div_checks: false,
-        ..spv::Options::default()
-    };
-    let pipeline_options =
-        spv::PipelineOptions { shader_stage: mln_glsl::naga_stage(stage), entry_point: "main".to_owned() };
-    spv::write_vec(&module.module, &module.info, &options, Some(&pipeline_options))
-        .map_err(|error| format!("{error:?}"))
 }
 
 #[cfg(test)]

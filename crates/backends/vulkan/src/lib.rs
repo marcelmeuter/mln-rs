@@ -2,8 +2,9 @@
 //! the `ash` bindings, with its shaders and the targets the renderer draws
 //! frames into.
 //!
-//! It allocates memory with gpu-allocator and compiles `mln_glsl`'s GLSL to
-//! SPIR-V with naga.
+//! It allocates memory with gpu-allocator. Map programs load embedded
+//! SPIR-V generated from Vulkan GLSL. Plugins can supply their own GLSL,
+//! which naga compiles on first use.
 //!
 //! A `RendererBackend` renders on a `Device`, which backends on any thread
 //! share, into an `OffscreenTarget`, a `SurfaceTarget`, a `BorrowedTarget` or
@@ -33,6 +34,7 @@ mod descriptor_set;
 pub mod device;
 pub mod exported_target;
 mod gpu;
+mod offline;
 mod pipeline_cache;
 mod renderer_backend;
 mod shaders;

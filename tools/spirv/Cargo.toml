@@ -1,0 +1,21 @@
+[package]
+name = "mln-rs-spirv"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+brotli.workspace = true
+mln_builtins.workspace = true
+mln_gfx.workspace = true
+mln_glsl.workspace = true
+naga.workspace = true
+parking_lot.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
