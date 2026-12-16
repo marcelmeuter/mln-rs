@@ -44,7 +44,7 @@ all_compile = false
 # The browser build: wasm-bindgen must match the wasm-bindgen crate in
 # Cargo.lock, and binaryen's wasm-opt shrinks the release build.
 # wasm-bindgen publishes no build for Windows on Arm, which runs the x64 one.
-"github:wasm-bindgen/wasm-bindgen" = { version = "0.2.130", platforms = { windows-arm64 = { asset_pattern = "wasm-bindgen-*-x86_64-pc-windows-msvc.tar.gz" } } }
+"github:wasm-bindgen/wasm-bindgen" = { version = "0.2.129", platforms = { windows-arm64 = { asset_pattern = "wasm-bindgen-*-x86_64-pc-windows-msvc.tar.gz" } } }
 "aqua:WebAssembly/binaryen" = "133"
 # The browser build's page (examples/web) and its check.
 "core:node" = "24.22.2"

@@ -397,10 +397,13 @@ objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
 ] }
 # examples/web: the browser's API through wasm-bindgen (whose CLI must be
 # this exact version).
-js-sys = { version = "0.3.107" }
-wasm-bindgen = { version = "=0.2.130" }
-wasm-bindgen-futures = { version = "0.4.80" }
-web-sys = { version = "0.3.107", features = [
+#
+# Fork: the versions Native Shell 0.10 builds with (wasm-bindgen 0.2.129),
+# so that an NSH app can link mln-rs; upstream pins 0.2.130.
+js-sys = { version = "0.3.106" }
+wasm-bindgen = { version = "=0.2.129" }
+wasm-bindgen-futures = { version = "0.4.79" }
+web-sys = { version = "0.3.106", features = [
   "AbortController",
   "AbortSignal",
   "Blob",
