@@ -66,7 +66,7 @@ impl VulkanGpu {
                     );
                 }
             }
-            if mln_glsl::vulkan::specializes(program) {
+            if !program.properties.is_empty() {
                 uniforms = Some(key.uniform_mask());
                 for (location, _, attribute) in program.locations() {
                     if key.includes(attribute.variants) && !key.reads(attribute) {

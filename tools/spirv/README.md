@@ -16,20 +16,18 @@ packs when deleting or renaming a program. The generator targets Vulkan 1.0,
 canonicalizes IDs so similar modules compress together, and validates each
 module. Compiler versions can change the bytes.
 
-These modules target SPIR-V 1.0 with the storage buffer extension the backend
-already enables. The Vulkan driver compiles them for its GPU when building
-pipelines. Device-specific pipeline caches stay local.
+The generator uses `glslc` for every map program. The resulting SPIR-V 1.0
+modules are portable across Vulkan devices. Each driver compiles them for its
+GPU when building pipelines. Device-specific pipeline caches stay local.
 
 ## Variants
 
 Projection, terrain and program defines can change the stage interfaces. Each
-combination gets a pair of modules. For up to three paint properties, Naga
-compiles each vertex layout separately so the GPU can omit unused inputs. Naga's
-SPIR-V writer requires all constants to be resolved, so `glslc` compiles larger
-property sets into a shared pair with Vulkan specialization constants. Constant
-0 is a 32-bit mask with one bit per property in declaration order. A set bit
-selects the uniform. The pipeline supplies a zero-stride vertex binding for
-inputs that are still declared but unused by the specialization.
+combination gets a pair of modules. Paint properties share that pair.
+Specialization constant 0 is a 32-bit mask with one bit per property in
+declaration order. A set bit selects the uniform. The pipeline supplies a
+zero-stride vertex binding for inputs that are still declared but unused by the
+specialization.
 
 Keep property guards outside `void main()` for declarations only. Inside `main`,
 use a single `#if defined(HAS_UNIFORM_u_color)` or its negation, optionally with

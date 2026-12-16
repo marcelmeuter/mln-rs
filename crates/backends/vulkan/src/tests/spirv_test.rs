@@ -104,16 +104,15 @@ fn check_stage(name: &str, words: &[u32]) {
         if opcode == spirv::Op::Capability as u32 {
             let capability = instruction[1];
             assert!(
-                [spirv::Capability::Shader, spirv::Capability::ImageQuery, spirv::Capability::Sampled1D]
+                [spirv::Capability::Shader, spirv::Capability::ImageQuery]
                     .iter()
                     .any(|&allowed| capability == allowed as u32),
                 "{name} requires capability {capability}"
             );
         }
-        if opcode == spirv::Op::Extension as u32 {
-            let bytes: Vec<_> = instruction[1..].iter().copied().flat_map(u32::to_le_bytes).collect();
-            let extension = std::ffi::CStr::from_bytes_until_nul(&bytes).unwrap();
-            assert_eq!(extension, c"SPV_KHR_storage_buffer_storage_class", "{name}");
+        assert_ne!(opcode, spirv::Op::Extension as u32, "{name} requires a SPIR-V extension");
+        if opcode == spirv::Op::MemberDecorate as u32 && instruction[3] == spirv::Decoration::BuiltIn as u32 {
+            assert_ne!(instruction[4], spirv::BuiltIn::PointSize as u32, "{name} declares gl_PointSize");
         }
         if opcode == spirv::Op::ImageSampleImplicitLod as u32 {
             let operands = instruction.get(5).copied().unwrap_or_default();
@@ -125,7 +124,7 @@ fn check_stage(name: &str, words: &[u32]) {
 
 #[test]
 fn paint_choices_specialize_the_same_modules_in_property_order() {
-    let program = map_programs().find(|p| vulkan::specializes(p) && p.sources.glsl.is_some()).unwrap();
+    let program = map_programs().find(|p| p.properties.len() >= 3 && p.sources.glsl.is_some()).unwrap();
     let key = ShaderKey::new(program);
     let mixed = program.variant_key([&program.properties[0], &program.properties[2]], key.projection());
     assert_eq!(key.uniform_mask(), 0);

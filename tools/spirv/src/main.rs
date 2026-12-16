@@ -101,33 +101,32 @@ fn compile(key: &ShaderKey, stage: Stage, temp: &Path) -> Result<Vec<u8>, String
         Ok(())
     };
     let source = program.sources.glsl.ok_or("missing GLSL")?;
-    let mut optimize = Command::new("spirv-opt");
-    optimize.arg("--target-env=vulkan1.0");
-    if vulkan::specializes(program) {
-        // Naga's SPIR-V writer requires overrides to be resolved before writing.
-        let mut header = format!("#extension GL_EXT_samplerless_texture_functions : require\n{defines}");
+    let mut header = format!("#extension GL_EXT_samplerless_texture_functions : require\n{defines}");
+    if !program.properties.is_empty() {
         header.push_str("layout(constant_id = 0) const uint mln_uniforms = 0u;\n");
-        if stage == Stage::Vertex {
-            header.push_str("#define main mln_main\n");
-        }
-        let mut text = specialize(program, &vulkan::compose(source, program, stage, &header)?)?;
-        // Vulkan's Y axis points down. The wrapper also flips early returns.
-        if stage == Stage::Vertex {
-            text.push_str("\n#undef main\nvoid main() { mln_main(); gl_Position.y = -gl_Position.y; }\n");
-        }
-        let input = temp.join(if stage == Stage::Vertex { "shader.vert" } else { "shader.frag" });
-        fs::write(&input, text).map_err(|e| e.to_string())?;
-        run(Command::new("glslc").args(["--target-env=vulkan1.0", "-O"]).arg(input).arg("-o").arg(&output))?;
-    } else {
-        let text = vulkan::compose(source, program, stage, &defines)?;
-        let module = mln_glsl::Module::parse(stage, &text)?;
-        let words = vulkan::write(stage, &module, naga::back::spv::WriterFlags::ADJUST_COORDINATE_SPACE)?;
-        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
-        fs::write(&output, bytes).map_err(|e| e.to_string())?;
-        optimize.args(["--eliminate-dead-functions", "--eliminate-dead-variables"]);
     }
+    if stage == Stage::Vertex {
+        // The default gl_PerVertex also declares gl_PointSize. Some drivers
+        // take a slower path even when the shader never writes it.
+        header.push_str("out gl_PerVertex { vec4 gl_Position; };\n#define main mln_main\n");
+    }
+    let mut text = vulkan::compose(source, program, stage, &header)?;
+    if !program.properties.is_empty() {
+        text = specialize(program, &text)?;
+    }
+    // Vulkan's Y axis points down. The wrapper also flips early returns.
+    if stage == Stage::Vertex {
+        text.push_str("\n#undef main\nvoid main() { mln_main(); gl_Position.y = -gl_Position.y; }\n");
+    }
+    let input = temp.join(if stage == Stage::Vertex { "shader.vert" } else { "shader.frag" });
+    fs::write(&input, text).map_err(|e| e.to_string())?;
+    run(Command::new("glslc").args(["--target-env=vulkan1.0", "-O"]).arg(input).arg("-o").arg(&output))?;
     // Stable IDs let Brotli share more code across variants.
-    run(optimize.arg("--canonicalize-ids").arg(&output).arg("-o").arg(&output))?;
+    run(Command::new("spirv-opt")
+        .args(["--target-env=vulkan1.0", "--canonicalize-ids"])
+        .arg(&output)
+        .arg("-o")
+        .arg(&output))?;
     run(Command::new("spirv-val").args(["--target-env", "vulkan1.0"]).arg(&output))?;
     fs::read(output).map_err(|e| e.to_string())
 }

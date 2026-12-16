@@ -3297,7 +3297,6 @@ dependencies = [
  "mln-rs-builtins",
  "mln-rs-gfx",
  "mln-rs-glsl",
- "naga",
  "parking_lot",
  "tempfile",
 ]

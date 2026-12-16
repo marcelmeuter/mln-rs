@@ -13,7 +13,6 @@ brotli.workspace = true
 mln_builtins.workspace = true
 mln_gfx.workspace = true
 mln_glsl.workspace = true
-naga.workspace = true
 parking_lot.workspace = true
 tempfile.workspace = true
 

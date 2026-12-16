@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use mln_gfx::gpu::OnceCache;
 pub(crate) use mln_glsl::vulkan::compose;
-use mln_glsl::vulkan::write;
 use mln_glsl::{Module, ResourceUse, Stage};
 use naga::back::spv;
 
@@ -35,6 +34,22 @@ pub(crate) fn compile_program(stage: Stage, source: &str) -> Result<Arc<Compiled
         let spirv = write(stage, &module, spv::WriterFlags::ADJUST_COORDINATE_SPACE)?;
         Ok(Compiled { spirv, resources: module.resources()? })
     })
+}
+
+fn write(stage: Stage, module: &Module, flags: spv::WriterFlags) -> Result<Vec<u32>, String> {
+    let options = spv::Options {
+        lang_version: (1, 0),
+        // The shaders write no fragment depth.
+        flags: flags | spv::WriterFlags::LABEL_VARYINGS,
+        // No checks added around loops, indexes and integer divisions.
+        force_loop_bounding: false,
+        emit_int_div_checks: false,
+        ..spv::Options::default()
+    };
+    let pipeline_options =
+        spv::PipelineOptions { shader_stage: mln_glsl::naga_stage(stage), entry_point: "main".to_owned() };
+    spv::write_vec(&module.module, &module.info, &options, Some(&pipeline_options))
+        .map_err(|error| format!("{error:?}"))
 }
 
 #[cfg(test)]

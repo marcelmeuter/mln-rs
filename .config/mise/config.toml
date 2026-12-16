@@ -211,7 +211,7 @@ description = "Regenerate the C library's bindings (ffi/c/src/generated) and the
 run = "cargo run -q -p mln-rs-c-abi-gen"
 
 [tasks."generate:spirv"]
-description = "Compile Vulkan GLSL with Naga and glslc and validate the SPIR-V"
+description = "Compile Vulkan GLSL with glslc and validate the SPIR-V"
 run = "cargo run -p mln-rs-spirv"
 
 # From the files of deps.ucd, which it downloads first if `mise deps` hasn't.
