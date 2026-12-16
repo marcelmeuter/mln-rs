@@ -436,3 +436,54 @@ fn reads_mesa_versions_from_gl_version_strings() {
     assert_eq!(mesa_version("(Core Profile) Mesa 26.1.0-devel (git-1234abcd)"), Some((26, 1)));
     assert_eq!(mesa_version("NVIDIA 580.65.06"), None);
 }
+
+#[test]
+fn dynamic_images_match_the_row_order_of_static_uploads() {
+    use std::sync::Arc;
+    let Some(mut gpu) = gpu() else { return };
+    let size = Size::new(2, 2);
+    let bytes = [1, 2, 3, 4, 11, 22, 33, 44, 55, 66, 77, 88, 91, 92, 93, 255];
+    let desc = TextureDesc {
+        label: "image",
+        size,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsage { sampled: true, copy_src: true, ..Default::default() },
+        mipmapped: false,
+    };
+    // SAFETY: the current context owns this new RGBA8 texture. Its
+    // storage stays intact until the readback completes.
+    let texture = gpu.with_gl(|gl| unsafe {
+        let name = gl.create_texture().unwrap();
+        gl.bind_texture(glow::TEXTURE_2D, Some(name));
+        gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, 2, 2);
+        gl.tex_sub_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            0,
+            0,
+            2,
+            2,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(Some(&bytes)),
+        );
+        name
+    });
+    // SAFETY: `texture` is a valid RGBA8 texture in the current context and
+    // stays intact until the readback finishes.
+    let image = unsafe { crate::GlImage::new(texture.0, size) };
+    let source: Arc<dyn std::any::Any + Send + Sync> = Arc::new(image);
+    let dest = gpu.create_texture(&desc).unwrap();
+    let copy = mln_gfx::gpu::TextureCopy { source: TextureRegion::whole(size), x: 0, y: 0 };
+    gpu.write_texture_from_gpu(dest, &source, &[copy]).unwrap();
+    drop(source);
+    // GL readback flips framebuffer rows. Compare in that coordinate
+    // system with the ordinary top-down style image upload.
+    let reference = gpu.create_texture(&desc).unwrap();
+    gpu.write_texture(reference, TextureRegion::whole(size), &bytes).unwrap();
+    let expected = read_texels(&mut gpu, reference, TextureRegion::whole(size)).unwrap();
+    assert_eq!(expected, [&bytes[8..], &bytes[..8]].concat());
+    assert_eq!(read_texels(&mut gpu, dest, TextureRegion::whole(size)).unwrap(), expected);
+    // SAFETY: all reads of this texture have finished.
+    gpu.with_gl(|gl| unsafe { gl.delete_texture(texture) });
+}

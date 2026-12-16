@@ -97,3 +97,46 @@ pub use wgl_surface_target::SurfaceTarget;
 
 #[cfg(test)]
 mod tests;
+
+/// A renderable RGBA8 2D texture, with the first row of the image at GL
+/// row zero. Finish writes before publication or use the renderer's context,
+/// and keep the texture immutable until all references are gone.
+pub struct GlImage {
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) texture: std::num::NonZeroU32,
+    #[cfg(target_family = "wasm")]
+    pub(crate) texture: WebTexture,
+    pub(crate) size: mln_gfx::Size,
+    owner: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl GlImage {
+    /// Imports a host GL texture from the renderer's context or share group.
+    ///
+    /// # Safety
+    /// `texture` must be a valid, renderable, single-sample RGBA8 2D texture
+    /// of `size` with row zero at the top. Keep its storage and contents
+    /// intact until the image is dropped; on another context, use a fresh
+    /// texture since the GPU may still have queued reads.
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub unsafe fn new(texture: std::num::NonZeroU32, size: mln_gfx::Size) -> Self {
+        Self { texture, size, owner: None }
+    }
+
+    /// Retains a `WebGLTexture` from the renderer's shared WebGL2 context.
+    /// The texture must be a renderable, single-sample RGBA8 2D texture of
+    /// `size` with row zero at the top, left immutable after publication.
+    #[cfg(target_family = "wasm")]
+    #[must_use]
+    pub fn new(texture: WebTexture, size: mln_gfx::Size) -> Self {
+        Self { texture, size, owner: None }
+    }
+
+    /// Keeps `owner` alive until all copies of this image have been issued.
+    #[must_use]
+    pub fn with_owner(mut self, owner: std::sync::Arc<dyn std::any::Any + Send + Sync>) -> Self {
+        self.owner = Some(owner);
+        self
+    }
+}

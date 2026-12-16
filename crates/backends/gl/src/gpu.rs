@@ -1217,6 +1217,75 @@ impl Gpu for GlGpu {
         Ok(self.textures.insert(Texture { object, size, format, usage, mipmapped }))
     }
 
+    fn write_texture_from_gpu(
+        &mut self,
+        texture: TextureId,
+        source: &Arc<dyn Any + Send + Sync>,
+        regions: &[mln_gfx::gpu::TextureCopy],
+    ) -> Result<(), GpuError> {
+        if self.pass.is_some() {
+            return Err(open_pass("copying an image"));
+        }
+        let image = source
+            .downcast_ref::<crate::GlImage>()
+            .ok_or_else(|| GpuError::Unsupported("expected a GL image".into()))?;
+        let entry = self.textures.get(texture).ok_or(GpuError::UnknownId("texture"))?;
+        let dest = entry.object.name().ok_or(GpuError::UnknownId("destination texture"))?;
+        if entry.format != TextureFormat::Rgba8Unorm || !entry.usage.sampled {
+            return Err(GpuError::Invalid("incompatible GL image destination".into()));
+        }
+        for copy in regions {
+            copy.validate(image.size, entry.size)?;
+        }
+        if regions.is_empty() {
+            return Ok(());
+        }
+        let desc = TextureDesc {
+            label: "dynamic image",
+            size: image.size,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage { render_target: true, ..TextureUsage::default() },
+            mipmapped: false,
+        };
+        self.current(|gpu| {
+            #[cfg(not(target_family = "wasm"))]
+            let src = {
+                let name = glow::NativeTexture(image.texture);
+                // SAFETY: the context is current. is_texture accepts any name.
+                if name == dest || !unsafe { gpu.context.gl().is_texture(name) } {
+                    return Err(GpuError::Invalid("invalid GL image".into()));
+                }
+                gpu.import_texture(name, &desc)
+            };
+            #[cfg(target_family = "wasm")]
+            let src = gpu.import_web_texture(image.texture.raw().clone(), &desc);
+            let result = gpu.framebuffer_of(Some(src), None, "dynamic image").map(|framebuffer| {
+                let (gl, state) = gpu.context.parts();
+                state.bind_framebuffer(gl, framebuffer);
+                state.activate_texture(gl, 0, Some(dest));
+                for copy in regions {
+                    let r = copy.source;
+                    // SAFETY: a complete framebuffer and an RGBA8 texture are
+                    // bound. Both rectangles have been checked.
+                    unsafe {
+                        gl.copy_tex_sub_image_2d(
+                            glow::TEXTURE_2D,
+                            0,
+                            copy.x as i32,
+                            copy.y as i32,
+                            r.x as i32,
+                            r.y as i32,
+                            r.size.width as i32,
+                            r.size.height as i32,
+                        );
+                    };
+                }
+            });
+            gpu.destroy(ResourceId::Texture(src))?;
+            result
+        })
+    }
+
     fn write_texture(&mut self, texture: TextureId, region: TextureRegion, data: &[u8]) -> Result<(), GpuError> {
         let entry = self.textures.get(texture).ok_or(GpuError::UnknownId("texture"))?;
         if !entry.usage.sampled {

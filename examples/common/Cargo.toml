@@ -15,6 +15,11 @@ publish = false
 name = "mln_example_common"
 
 [dependencies]
+velato = { version = "0.13", default-features = false }
+vello_cpu = { version = "0.2", default-features = false, features = [
+  "std",
+  "u8_pipeline",
+] }
 geo-types.workspace = true
 mln_builtins.workspace = true
 mln_camera_scale.workspace = true
@@ -35,6 +40,17 @@ serde.workspace = true
 serde_json.workspace = true
 serde_json_borrow.workspace = true
 tracing.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+mln_engine = { workspace = true, features = ["webgpu"] }
+mln_gfx.workspace = true
+mln_webgpu.workspace = true
+wgpu.workspace = true
+velato = { version = "0.13", features = ["wgpu"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+mln_engine = { workspace = true, features = ["metal"] }
+mln_mtl.workspace = true
 
 [lints]
 workspace = true

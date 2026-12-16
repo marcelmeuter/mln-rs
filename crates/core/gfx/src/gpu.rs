@@ -287,6 +287,27 @@ impl TextureDesc<'_> {
     }
 }
 
+/// One unscaled level-zero copy between textures.
+#[derive(Clone, Copy, Debug)]
+pub struct TextureCopy {
+    pub source: TextureRegion,
+    pub x: u32,
+    pub y: u32,
+}
+
+impl TextureCopy {
+    /// Checks both rectangles before encoding a copy of an RGBA8 image.
+    pub fn validate(&self, source: Size, destination: Size) -> Result<(), GpuError> {
+        if self.source.size.is_empty() {
+            return Err(GpuError::Invalid("empty image region".to_owned()));
+        }
+        self.source.bytes_per_row(source, TextureFormat::Rgba8Unorm)?;
+        TextureRegion { x: self.x, y: self.y, size: self.source.size }
+            .bytes_per_row(destination, TextureFormat::Rgba8Unorm)?;
+        Ok(())
+    }
+}
+
 /// The texels at `x`, `y` of `size` that a write replaces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextureRegion {
@@ -998,6 +1019,18 @@ pub trait Gpu {
     /// padding, to `region` of `texture`, which is
     /// [`sampled`](TextureUsage::sampled).
     fn write_texture(&mut self, texture: TextureId, region: TextureRegion, data: &[u8]) -> Result<(), GpuError>;
+    /// Copies premultiplied RGBA8 texels from a backend-native image into
+    /// a sampled RGBA8 texture, outside a pass. Coordinates use the same
+    /// row order as `write_texture`. Keep the source alive until completion.
+    fn write_texture_from_gpu(
+        &mut self,
+        _texture: TextureId,
+        _source: &Arc<dyn Any + Send + Sync>,
+        _regions: &[TextureCopy],
+    ) -> Result<(), GpuError> {
+        Err(GpuError::Unsupported("GPU image import".to_owned()))
+    }
+
     /// Writes the texels of `bitmap`, premultiplied RGBA8 as the browser
     /// decoded them, rows from the top and without a colour conversion, to
     /// the region of its size at `x`, `y` of `texture`, which is
