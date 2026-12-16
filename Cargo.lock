@@ -2610,6 +2610,7 @@ dependencies = [
  "mln-rs-style",
  "mln-rs-vulkan",
  "mln-rs-webgpu",
+ "mln-rs-wgpu",
  "parking_lot",
  "rstest",
  "serde_json",
@@ -2642,7 +2643,7 @@ dependencies = [
  "mln-rs-regex",
  "mln-rs-style",
  "mln-rs-vulkan",
- "mln-rs-webgpu",
+ "mln-rs-wgpu",
  "parking_lot",
  "percent-encoding",
  "pmtiles",
@@ -2855,7 +2856,7 @@ dependencies = [
  "mln-rs-mtl",
  "mln-rs-style",
  "mln-rs-vulkan",
- "mln-rs-webgpu",
+ "mln-rs-wgpu",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
@@ -2906,6 +2907,7 @@ dependencies = [
  "mln-rs-style",
  "mln-rs-vulkan",
  "mln-rs-webgpu",
+ "mln-rs-wgpu",
  "mln-rs-wire",
  "mlt-core",
  "objc2 0.6.5",
@@ -3262,7 +3264,7 @@ dependencies = [
  "mln-rs-runtime",
  "mln-rs-style",
  "mln-rs-vulkan",
- "mln-rs-webgpu",
+ "mln-rs-wgpu",
  "naga",
  "objc2-foundation 0.3.2",
  "parking_lot",
@@ -3411,6 +3413,17 @@ name = "mln-rs-webgpu"
 version = "0.0.26"
 dependencies = [
  "js-sys",
+ "mln-rs-gfx",
+ "tracing",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
+name = "mln-rs-wgpu"
+version = "0.0.26"
+dependencies = [
  "mln-rs-builtins",
  "mln-rs-engine",
  "mln-rs-gfx",
@@ -3418,9 +3431,6 @@ dependencies = [
  "parking_lot",
  "pollster",
  "tracing",
- "wasm-bindgen-futures",
- "web-sys",
- "web-time",
  "wgpu",
 ]
 
