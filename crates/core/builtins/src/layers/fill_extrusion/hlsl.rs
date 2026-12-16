@@ -1,6 +1,7 @@
-use crate::layers::pattern::HLSL_PATTERN_POS;
 use mln_engine::draw::shadow::hlsl::{SHADOW_PROJECT, SHADOW_SAMPLE};
 use mln_gfx::shaders::source::HlslSource;
+
+use crate::layers::pattern::HLSL_PATTERN_POS;
 
 const WALL_NORMAL: &str = r"
 // The normal at the end of a fill extrusion wall from its outline vertex's

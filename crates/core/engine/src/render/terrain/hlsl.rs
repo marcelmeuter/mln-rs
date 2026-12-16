@@ -1,5 +1,6 @@
-use crate::render::shadow::hlsl::{SHADOW_PROJECT, SHADOW_SAMPLE};
 use mln_gfx::shaders::source::HlslSource;
+
+use crate::render::shadow::hlsl::{SHADOW_PROJECT, SHADOW_SAMPLE};
 
 pub const GROUND_HEIGHT: &str = r"
 // The height in meters of the DEM's bordered texel at `texel`, clamped to the

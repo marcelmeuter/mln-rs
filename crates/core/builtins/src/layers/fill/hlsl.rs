@@ -1,5 +1,6 @@
-use crate::layers::pattern::HLSL_PATTERN_POS;
 use mln_gfx::shaders::source::HlslSource;
+
+use crate::layers::pattern::HLSL_PATTERN_POS;
 
 const ROUND_CORNER: &str = r"
 // Where the vertex at `pos` is with the corners rounded `distance` tile units

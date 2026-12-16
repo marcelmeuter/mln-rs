@@ -1,6 +1,5 @@
 use mln_engine::draw::shadow::hlsl::{SHADOW_PROJECT, SHADOW_SAMPLE};
-use mln_engine::shaders::terrain::hlsl::FOG;
-use mln_engine::shaders::terrain::hlsl::GROUND_HEIGHT;
+use mln_engine::shaders::terrain::hlsl::{FOG, GROUND_HEIGHT};
 use mln_gfx::shaders::source::HlslSource;
 
 const SHADING: &str = r"

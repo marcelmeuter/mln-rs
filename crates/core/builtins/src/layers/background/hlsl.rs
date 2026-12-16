@@ -1,5 +1,6 @@
-use crate::layers::pattern::HLSL_PATTERN_POS;
 use mln_gfx::shaders::source::HlslSource;
+
+use crate::layers::pattern::HLSL_PATTERN_POS;
 
 pub(crate) const BACKGROUND: HlslSource = HlslSource {
     shared: r"
