@@ -181,6 +181,7 @@ pub static FILL_EXTRUSION: Program = Program {
         .msl(&msl::FILL_EXTRUSION)
         .hlsl(&hlsl::FILL_EXTRUSION)
         .glsl(&glsl::FILL_EXTRUSION)
+        .spirv(include_bytes!("../../spirv/FillExtrusionShader.br"))
         .glsl_es(&glsl::FILL_EXTRUSION_ES)
         .defines(FILL_EXTRUSION_DEFINES),
 };
@@ -213,6 +214,7 @@ pub static FILL_EXTRUSION_INSTANCED: Program = Program {
         .msl(&msl::FILL_EXTRUSION_INSTANCED)
         .hlsl(&hlsl::FILL_EXTRUSION_INSTANCED)
         .glsl(&glsl::FILL_EXTRUSION_INSTANCED)
+        .spirv(include_bytes!("../../spirv/FillExtrusionInstancedShader.br"))
         .glsl_es(&glsl::FILL_EXTRUSION_INSTANCED_ES)
         .defines(FILL_EXTRUSION_DEFINES),
 };
@@ -249,6 +251,7 @@ pub static FILL_EXTRUSION_WALL: Program = Program {
         .wgsl(&wgsl::FILL_EXTRUSION_INSTANCED)
         .hlsl(&hlsl::FILL_EXTRUSION_INSTANCED)
         .glsl(&glsl::FILL_EXTRUSION_INSTANCED)
+        .spirv(include_bytes!("../../spirv/FillExtrusionInstancedShader.br"))
         .glsl_es(&glsl::FILL_EXTRUSION_INSTANCED_ES)
         .defines(FILL_EXTRUSION_DEFINES),
 };
@@ -280,6 +283,7 @@ pub static FILL_EXTRUSION_PULLED: Program = Program {
         .msl(&msl::FILL_EXTRUSION_PULLED)
         .hlsl(&hlsl::FILL_EXTRUSION_PULLED)
         .glsl(&glsl::FILL_EXTRUSION_PULLED)
+        .spirv(include_bytes!("../../spirv/FillExtrusionPulledShader.br"))
         .defines(FILL_EXTRUSION_DEFINES),
 };
 
@@ -311,6 +315,7 @@ pub static FILL_EXTRUSION_PATTERN: Program = Program {
         .msl(&msl::FILL_EXTRUSION_PATTERN)
         .hlsl(&hlsl::FILL_EXTRUSION_PATTERN)
         .glsl(&glsl::FILL_EXTRUSION_PATTERN)
+        .spirv(include_bytes!("../../spirv/FillExtrusionPatternShader.br"))
         .glsl_es(&glsl::FILL_EXTRUSION_PATTERN_ES)
         .defines(FILL_EXTRUSION_DEFINES),
 };
@@ -345,6 +350,7 @@ pub static FILL_EXTRUSION_PATTERN_INSTANCED: Program = Program {
         .msl(&msl::FILL_EXTRUSION_PATTERN_INSTANCED)
         .hlsl(&hlsl::FILL_EXTRUSION_PATTERN_INSTANCED)
         .glsl(&glsl::FILL_EXTRUSION_PATTERN_INSTANCED)
+        .spirv(include_bytes!("../../spirv/FillExtrusionPatternInstancedShader.br"))
         .glsl_es(&glsl::FILL_EXTRUSION_PATTERN_INSTANCED_ES)
         .defines(FILL_EXTRUSION_DEFINES),
 };
@@ -381,6 +387,7 @@ pub static FILL_EXTRUSION_PATTERN_WALL: Program = Program {
         .wgsl(&wgsl::FILL_EXTRUSION_PATTERN_INSTANCED)
         .hlsl(&hlsl::FILL_EXTRUSION_PATTERN_INSTANCED)
         .glsl(&glsl::FILL_EXTRUSION_PATTERN_INSTANCED)
+        .spirv(include_bytes!("../../spirv/FillExtrusionPatternInstancedShader.br"))
         .glsl_es(&glsl::FILL_EXTRUSION_PATTERN_INSTANCED_ES)
         .defines(FILL_EXTRUSION_DEFINES),
 };
@@ -413,5 +420,6 @@ pub static FILL_EXTRUSION_GROUND_OCCLUSION: Program = Program {
         .msl(&msl::FILL_EXTRUSION_GROUND_OCCLUSION)
         .hlsl(&hlsl::FILL_EXTRUSION_GROUND_OCCLUSION)
         .glsl(&glsl::FILL_EXTRUSION_GROUND_OCCLUSION)
+        .spirv(include_bytes!("../../spirv/FillExtrusionGroundOcclusionShader.br"))
         .glsl_es(&glsl::FILL_EXTRUSION_GROUND_OCCLUSION_ES),
 };

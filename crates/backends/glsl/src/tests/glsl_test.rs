@@ -1,5 +1,5 @@
-//! Parses and validates every program's GLSL with naga, as the backends
-//! compose it: `#version 450`, a `HAS_UNIFORM_u_<name>` define per property passed as a uniform,
+//! Checks the offline compiler's GLSL declarations with naga. The source has
+//! `#version 450`, a `HAS_UNIFORM_u_<name>` define per property passed as a uniform,
 //! `PROJECTION_GLOBE` for the globe variant, then the engine's declarations,
 //! the stage's prelude, the program's declarations and the stage's source.
 //! Also checks that the buffers,
@@ -278,7 +278,7 @@ fn every_stage_reads_what_it_declares() {
                     .unwrap_or_else(|error| panic!("{} ({stage:?}): {error}", program.name));
                 let resources = resources(&module.module).unwrap_or_else(|message| panic!("{message}"));
                 declared.extend(resources.bindings.into_keys());
-                read.extend(module.resources().unwrap().iter().map(|resource| (resource.set, resource.binding)));
+                read.extend(module.resources());
             }
             let unread: Vec<(u32, u32)> = declared.difference(&read).copied().collect();
             if !unread.is_empty() {

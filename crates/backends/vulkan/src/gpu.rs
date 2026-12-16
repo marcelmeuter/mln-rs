@@ -25,18 +25,17 @@ use mln_gfx::gpu::{
 };
 use mln_gfx::prepared::Prepared;
 use mln_gfx::shaders::bindings::TextureSlot;
+use mln_gfx::shaders::layout::{
+    self, DescriptorSetType, IMAGE_TEXTURE_COUNT, UBO_INDEX_PUSH_CONSTANT_SIZE, image_sampler_binding,
+    image_texture_binding,
+};
 use mln_gfx::shaders::program::Program;
 use mln_gfx::texture2d::SamplerState;
 use mln_gfx::types::{TextureFilterType, TextureWrapType};
 use mln_gfx::util_hash::HashMap;
-use mln_glsl::Stage;
-use mln_glsl::layout::{
-    self, DescriptorSetType, IMAGE_TEXTURE_COUNT, UBO_INDEX_PUSH_CONSTANT_SIZE, image_sampler_binding,
-    image_texture_binding,
-};
 
 use self::helpers::{aspect, levels, memory_barrier, ownership_barrier, resting_layout, texture_info, vk_error};
-use self::pipeline::{build_pipeline, defines};
+use self::pipeline::build_pipeline;
 use crate::allocation::{BufferAllocation, ImageAllocation, transition_image};
 use crate::custom_layer::{CustomLayerEncoder, CustomLayerPass};
 use crate::descriptor_set::{
@@ -44,7 +43,7 @@ use crate::descriptor_set::{
     build_pipeline_layout,
 };
 use crate::device::Device;
-use crate::{offline, shaders};
+use crate::offline;
 
 /// The sets each descriptor pool starts with room for.
 const DESCRIPTOR_POOL_SIZE: u32 = 256;
@@ -324,7 +323,7 @@ impl OpenPass {
 /// finished.
 ///
 /// Bindings are a descriptor set for each set of the shared pipeline layout
-/// that their shader uses (`mln_glsl::layout`), shared by bindings of the
+/// that their shader uses (`mln_gfx::shaders::layout`), shared by bindings of the
 /// same resources. `globalIndex` is a push constant.
 pub struct VulkanGpu {
     /// Before `device`: it drops while the device it frees memory on lives.
@@ -1826,7 +1825,7 @@ impl Gpu for VulkanGpu {
     }
 
     fn create_shader(&mut self, key: &ShaderKey) -> Result<ShaderId, GpuError> {
-        let shader = self.compile(key)?;
+        let shader = self.load_shader(key)?;
         Ok(self.shaders.insert(shader))
     }
 
@@ -1834,35 +1833,12 @@ impl Gpu for VulkanGpu {
         true
     }
 
-    /// Decompresses or compiles the stages on the job's thread.
+    /// Warm the same cache that `create_shader` reads. Errors are reported
+    /// there, on the thread requesting the shader.
     fn prepare_shader(&mut self, key: &ShaderKey) -> Option<CompileJob> {
-        let program = key.program();
-        let source = program.sources.glsl?;
         let key = key.clone();
         Some(Box::new(move || {
-            // A stage that fails or panics here fails as the shader's
-            // compile again, on the thread that makes it.
-            if std::panic::catch_unwind(|| {
-                if let Ok(modules) = offline::load(&key)
-                    && modules.is_some()
-                {
-                    return;
-                }
-                let defines = defines(&key);
-                for stage in [Stage::Vertex, Stage::Fragment] {
-                    if let Ok(composed) = shaders::compose(source, program, stage, &defines) {
-                        let _ = shaders::compile_program(stage, &composed);
-                    }
-                }
-            })
-            .is_err()
-            {
-                tracing::error!(
-                    target: crate::log_target::RENDER,
-                    program = program.name,
-                    "A prepared Vulkan shader compile panicked; create_shader compiles it"
-                );
-            }
+            let _ = offline::load(&key);
         }))
     }
 

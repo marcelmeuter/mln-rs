@@ -36,5 +36,6 @@ pub(crate) static GROUND_SHADOW: Program = Program {
         .msl(&msl::GROUND_SHADOW)
         .hlsl(&hlsl::GROUND_SHADOW)
         .glsl(&glsl::GROUND_SHADOW)
+        .spirv(include_bytes!("../../spirv/GroundShadowShader.br"))
         .glsl_es(&glsl::GROUND_SHADOW_ES),
 };

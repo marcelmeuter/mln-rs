@@ -57,6 +57,7 @@ pub static TERRAIN: Program = Program {
         .msl(&msl::TERRAIN)
         .hlsl(&hlsl::TERRAIN)
         .glsl(&glsl::TERRAIN)
+        .spirv(include_bytes!("../../spirv/TerrainShader.br"))
         .glsl_es(&glsl::TERRAIN_ES),
 };
 
@@ -79,5 +80,6 @@ pub static TERRAIN_DEPTH: Program = Program {
         .msl(&msl::TERRAIN_DEPTH)
         .hlsl(&hlsl::TERRAIN_DEPTH)
         .glsl(&glsl::TERRAIN_DEPTH)
+        .spirv(include_bytes!("../../spirv/TerrainDepthShader.br"))
         .glsl_es(&glsl::TERRAIN_DEPTH_ES),
 };

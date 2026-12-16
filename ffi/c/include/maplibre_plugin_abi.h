@@ -102,7 +102,7 @@ extern "C" {
 // NOLINTBEGIN(modernize-use-using,modernize-use-trailing-return-type)
 
 /** Current Plugin ABI version passed in `mln_plugin_host.abi_version`. */
-#define MLN_PLUGIN_ABI_VERSION 1u
+#define MLN_PLUGIN_ABI_VERSION 2u
 
 /** Default exported entry symbol for dynamically loaded native plugins. */
 #define MLN_PLUGIN_DEFAULT_SYMBOL "mln_plugin_entry"
@@ -247,6 +247,8 @@ typedef enum mln_plugin_host_op : uint32_t {
   MLN_PLUGIN_HOST_OP_CLOCK_NOW_NS = 0x0010u,
 
   /* 0x0100: Shader programs & ground-height caches */
+  /** For Vulkan, the JSON program descriptor supplies `spirv` as an array
+   * of bytes from the offline compiler. `glsl_es` supplies OpenGL ES. */
   MLN_PLUGIN_HOST_OP_PROGRAM_CREATE = 0x0101u,
   MLN_PLUGIN_HOST_OP_PROGRAM_RELEASE = 0x0102u,
   MLN_PLUGIN_HOST_OP_PROGRAM_BUFFER_ID = 0x0103u,

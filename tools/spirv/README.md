@@ -1,24 +1,55 @@
 # Vulkan shader generation
 
-The Vulkan backend embeds the engine and built-in layers' SPIR-V. Rebuild it
-after changing Vulkan GLSL, its prelude, program declarations, projections,
-property order or the generator. Install the Vulkan SDK (1.4.363.0) and put
-`glslc`, `spirv-opt` and `spirv-val` on `PATH`. From the workspace root run
+Vulkan loads precompiled SPIR-V from the program descriptor. Each crate ships
+its own modules. Install the Vulkan SDK (1.4.363.0) and put `glslc`, `spirv-opt`
+and `spirv-val` on `PATH` to regenerate them. From the workspace root run
 
 ```sh
 mise run generate:spirv
-cargo nextest run -p mln-rs-vulkan -p mln-rs-glsl
+cargo nextest run -p mln-rs-spirv -p mln-rs-vulkan -p mln-rs-glsl
 ```
 
-Commit the generated index and Brotli files under
-`crates/backends/vulkan/src/spirv` together with the sources. Remove obsolete
-packs when deleting or renaming a program. The generator targets Vulkan 1.0,
-canonicalizes IDs so similar modules compress together, and validates each
-module. Compiler versions can change the bytes.
+Regenerate after changing GLSL, its prelude, program declarations, projections,
+property order, mesh defines or the compiler. Commit the packs and the desktop
+overlay's `.spv` files with the sources. The generator targets Vulkan 1.0,
+canonicalizes IDs so similar stages compress together, and validates each
+module. Each driver compiles the portable modules for its GPU when building
+pipelines. Device-specific pipeline caches stay local.
 
-The generator uses `glslc` for every map program. The resulting SPIR-V 1.0
-modules are portable across Vulkan devices. Each driver compiles them for its
-GPU when building pipelines. Device-specific pipeline caches stay local.
+## Plugin SDK
+
+Plugin ABI 2 uses `ProgramDesc.spirv` in place of `glsl`. Rebuild native and
+WebAssembly plugins with the matching SDK. The JSON descriptor carries the pack
+as an array of bytes. `glsl_es` still supplies OpenGL and WebGL.
+
+Add `mln-rs-glsl` at the SDK's version to your build tool. Pass the program
+descriptor with `spirv: None`, the Vulkan GLSL stages, and every combination of
+`MeshDesc.extra_defines` the plugin will request. The compiler generates
+Mercator and globe modules with and without terrain. For example, a plugin with
+an optional shadow pass and a depth pass can generate its pack with
+
+```rust
+let pack = mln_glsl::compiler::compile_plugin(
+    &desc,
+    vertex,
+    fragment,
+    &[&[], &["SHADOWS"], &["DEPTH_ONLY"]],
+)?;
+std::fs::write("src/shader.br", pack)?;
+```
+
+Use `&[&[]]` for a program without defines. A valued define such as `"MODE=2"`
+must match the value requested at runtime. Pass
+`spirv: mln_plugin::program::vulkan_pack(include_bytes!("shader.br"))` in the
+plugin's descriptor. The in-tree plugins share their GLSL with OpenGL, so the
+generator takes their stages from `glsl_es` during layer initialization.
+
+Ship only validated packs from trusted build tools. A pack binds the compressed
+stages to the program's resource layout, input locations and property order. The
+loader checks its version, checksum, requested variant, SPIR-V framing,
+capabilities and stage entry points. Missing or incompatible modules return a
+shader error. A checksum detects accidental changes and does not authenticate
+plugin code.
 
 ## Variants
 
@@ -35,9 +66,3 @@ use a single `#if defined(HAS_UNIFORM_u_color)` or its negation, optionally with
 locals before the guard and assign them in each arm. Put other preprocessor
 conditions around the guard. The generator turns these guards into ordinary GLSL
 branches for specialization.
-
-The backend checks a fingerprint of the composed sources and variant layout
-before using a pack. It decompresses the pack on first use of a variant and
-caches only that pair. Plugins, extra named defines and unmatched sources use
-naga. The Vulkan tests check every map variant so stale packs cannot silently
-pass through the fallback in CI.

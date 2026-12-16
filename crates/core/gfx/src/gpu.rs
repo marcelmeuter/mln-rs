@@ -485,12 +485,6 @@ impl ShaderKey {
         u32::from(self.uniforms.bits())
     }
 
-    /// Whether the key adds defines outside the program's declared variants.
-    #[must_use]
-    pub fn has_extra_defines(&self) -> bool {
-        self.named.is_some()
-    }
-
     /// Each define it compiles with, by name with its value (`""` for none),
     /// in the order of their `NAME` or `NAME=value` text.
     #[must_use]

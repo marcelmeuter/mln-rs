@@ -3,8 +3,8 @@ use core::mem::offset_of;
 use bytemuck::{Pod, Zeroable};
 use mln_plugin::{
     AttributeDesc, AttributeFormat, BlockDesc, BlockMember, BlockMemberType, BufferDesc, BufferKind, ColorMode,
-    CullFaceMode, DepthMode, DrawMode, DrawOptions, DrawRange, Draws, Error, GlslEsSource, GlslSource, Host, Mesh,
-    MeshDesc, MslSource, PrepareCx, Program, ProgramDesc, ProjectionUniforms, ProjectionVariant, Result, ShaderStages,
+    CullFaceMode, DepthMode, DrawMode, DrawOptions, DrawRange, Draws, Error, GlslEsSource, Host, Mesh, MeshDesc,
+    MslSource, PrepareCx, Program, ProgramDesc, ProjectionUniforms, ProjectionVariant, Result, ShaderStages,
     TextureDesc, TextureRead, Variants, VertexAttribute, VertexBinding, WgslSource,
 };
 
@@ -55,6 +55,7 @@ pub(crate) fn starfield(host: &Host<'_>) -> Result<Program> {
             },
         ],
         &shaders::STARS,
+        include_bytes!("starfield.br"),
     )
 }
 
@@ -88,7 +89,7 @@ pub(crate) fn backdrop(host: &Host<'_>) -> Result<Program> {
         stages: ShaderStages::Fragment,
         variants: Variants::All,
     };
-    create(host, "BackdropShader", block, &[], &[texture], &shaders::BACKDROP)
+    create(host, "BackdropShader", block, &[], &[texture], &shaders::BACKDROP, include_bytes!("backdrop.br"))
 }
 
 fn create(
@@ -98,6 +99,7 @@ fn create(
     instances: &[AttributeDesc<'_>],
     textures: &[TextureDesc<'_>],
     sources: &shaders::Sources,
+    spirv: &[u8],
 ) -> Result<Program> {
     host.create_program(&ProgramDesc {
         name,
@@ -127,7 +129,7 @@ fn create(
         hlsl: Some(sources.hlsl),
         #[cfg(not(windows))]
         hlsl: None,
-        glsl: Some(GlslSource { vertex: sources.glsl_vertex, fragment: sources.glsl_fragment }),
+        spirv: mln_plugin::program::vulkan_pack(spirv),
         glsl_es: Some(GlslEsSource {
             vertex: sources.glsl_vertex,
             fragment: sources.glsl_fragment,

@@ -23,6 +23,7 @@ pub static CLIPPING_MASK: Program = Program {
         .msl(&msl::CLIPPING_MASK)
         .hlsl(&hlsl::CLIPPING_MASK)
         .glsl(&glsl::CLIPPING_MASK)
+        .spirv(include_bytes!("../spirv/ClippingMaskProgram.br"))
         .glsl_es(&glsl::CLIPPING_MASK_ES),
 };
 
@@ -42,6 +43,7 @@ pub static GLOBE_DEPTH: Program = Program {
         .msl(&msl::GLOBE_DEPTH)
         .hlsl(&hlsl::GLOBE_DEPTH)
         .glsl(&glsl::GLOBE_DEPTH)
+        .spirv(include_bytes!("../spirv/GlobeDepthShader.br"))
         .glsl_es(&glsl::GLOBE_DEPTH_ES),
 };
 
@@ -56,7 +58,13 @@ pub static SKY: Program = Program {
     textures: &[],
     properties: &[],
     defines: &[],
-    sources: Sources::NONE.wgsl(&wgsl::SKY).msl(&msl::SKY).hlsl(&hlsl::SKY).glsl(&glsl::SKY).glsl_es(&glsl::SKY_ES),
+    sources: Sources::NONE
+        .wgsl(&wgsl::SKY)
+        .msl(&msl::SKY)
+        .hlsl(&hlsl::SKY)
+        .glsl(&glsl::SKY)
+        .spirv(include_bytes!("../spirv/SkyShader.br"))
+        .glsl_es(&glsl::SKY_ES),
 };
 
 pub static ATMOSPHERE: Program = Program {
@@ -75,6 +83,7 @@ pub static ATMOSPHERE: Program = Program {
         .msl(&msl::ATMOSPHERE)
         .hlsl(&hlsl::ATMOSPHERE)
         .glsl(&glsl::ATMOSPHERE)
+        .spirv(include_bytes!("../spirv/AtmosphereShader.br"))
         .glsl_es(&glsl::ATMOSPHERE_ES),
 };
 
@@ -98,5 +107,6 @@ pub static LAYER_COMPOSITE: Program = Program {
         .msl(&msl::LAYER_COMPOSITE)
         .hlsl(&hlsl::LAYER_COMPOSITE)
         .glsl(&glsl::LAYER_COMPOSITE)
+        .spirv(include_bytes!("../spirv/LayerCompositeShader.br"))
         .glsl_es(&glsl::LAYER_COMPOSITE_ES),
 };

@@ -24,7 +24,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 /// `MLN_PLUGIN_ABI_VERSION` from `maplibre_plugin_abi.h`.
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 
 /// `MLN_PLUGIN_DEFAULT_SYMBOL` from `maplibre_plugin_abi.h`.
 pub const DEFAULT_SYMBOL: &str = "mln_plugin_entry";

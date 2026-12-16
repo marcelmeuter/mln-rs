@@ -10,10 +10,10 @@ The Vulkan backend: mln-rs's GPU interface on Vulkan through `ash`, its shaders,
 and the targets that frames are drawn into. It is empty on Apple platforms other
 than macOS and in the browser build.
 
-Map programs use embedded SPIR-V generated from Vulkan GLSL. After editing a
-shader or its declarations, run `mise run generate:spirv` as described in the
+Map programs and plugins supply SPIR-V compiled offline. After editing a shader
+or its declarations, run `mise run generate:spirv` as described in the
 [generator guide](../../../tools/spirv/README.md). Building and using the
-backend needs no shader tools. Plugins can still supply GLSL at runtime.
+backend needs no shader tools.
 
 Part of [mln-rs](https://github.com/maplibre/mln-rs), a MapLibre map renderer
 written in Rust. All its crates are released together, at the same version.

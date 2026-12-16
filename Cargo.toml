@@ -439,7 +439,7 @@ wgpu = { version = "30.0.1", default-features = false, features = [
   "webgpu",
 ] }
 # The Vulkan backend (crates/backends/vulkan): the bindings and the allocator that
-# wgpu's own Vulkan backend uses, and naga, at wgpu's versions.
+# wgpu's own Vulkan backend uses, at wgpu's versions.
 ash = { version = "0.38.0" }
 # The Vulkan backend on Windows: its D3D12 fences, and the D3D11 textures of
 # its exported rings on the DXGI adapter of the Vulkan GPU, at wgpu's version.
@@ -461,7 +461,7 @@ gpu-allocator = { version = "0.28.0", default-features = false, features = [
   "std",
   "vulkan",
 ] }
-# Vulkan enables SPIR-V output for the GLSL shaders in crates/backends/glsl.
+# The offline compiler's tests check GLSL declarations with naga.
 # The GLSL front end needs a module that only
 # `wgsl-in` or `spv-in` builds.
 naga = { version = "30.0.1", features = ["glsl-in", "wgsl-in"] }

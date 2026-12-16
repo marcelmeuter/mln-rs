@@ -1,6 +1,4 @@
-//! Shader compilation, render pass/framebuffer caching, and graphics pipeline creation for Vulkan.
-
-use std::fmt::Write as _;
+//! Shader modules, render pass/framebuffer caching, and graphics pipeline creation for Vulkan.
 
 use ash::vk;
 use mln_gfx::Size;
@@ -11,21 +9,20 @@ use mln_gfx::gpu::{
     FixedState, GpuError, LoadOp, PassDesc, PipelineDesc, ShaderKey, StoreOp, TargetFormats, TextureId, VertexStep,
 };
 use mln_gfx::prepared::Prepared;
+use mln_gfx::shaders::layout::{self, DescriptorSetType};
 use mln_gfx::types::CompareFunction;
-use mln_glsl::layout::{self, DescriptorSetType};
-use mln_glsl::{ResourceUse, Stage};
 
 use super::helpers::{clear_color, vk_error};
 use super::{AttachmentKey, FramebufferKey, RenderPassKey, Shader, VulkanGpu};
-use crate::{offline, shaders, vk_state};
+use crate::{offline, vk_state};
 
 impl VulkanGpu {
-    /// Compiles the program of `key`.
-    pub(super) fn compile(&self, key: &ShaderKey) -> Result<Shader, GpuError> {
+    /// Loads the stage pair and builds the binding table for `key`.
+    pub(super) fn load_shader(&self, key: &ShaderKey) -> Result<Shader, GpuError> {
         let program = key.program();
         let name = program.name;
         let invalid = |e: String| GpuError::Invalid(format!("{name}: {e}"));
-        let offline = offline::load(key).map_err(invalid)?;
+        let stages = offline::load(key).map_err(invalid)?;
         let mut bindings: [Vec<(u32, layout::Resource)>; DescriptorSetType::COUNT] = Default::default();
         let mut reads = Vec::new();
         let mut bind = |kind: DescriptorSetType, binding, resource, size| {
@@ -43,60 +40,42 @@ impl VulkanGpu {
         };
         let mut unused = Vec::new();
         let mut uniforms = None;
-        let runtime;
-        let [vert, frag] = if let Some(stages) = offline.as_ref() {
-            for buffer in key.buffers() {
-                let (kind, binding) = layout::buffer_binding(&buffer)
-                    .ok_or_else(|| GpuError::Invalid(format!("{name}: no binding for {}", buffer.name)))?;
-                bind(kind, binding, layout::Resource::Buffer(buffer.id), buffer.min_size() as u64);
-            }
-            for (slot, texture) in key.textures() {
+        for buffer in key.buffers() {
+            let (kind, binding) = layout::buffer_binding(&buffer)
+                .ok_or_else(|| GpuError::Invalid(format!("{name}: no binding for {}", buffer.name)))?;
+            bind(kind, binding, layout::Resource::Buffer(buffer.id), buffer.min_size() as u64);
+        }
+        for (slot, texture) in key.textures() {
+            bind(
+                DescriptorSetType::DrawableImage,
+                layout::image_texture_binding(slot),
+                layout::Resource::Texture(slot),
+                0,
+            );
+            if texture.sampled() {
                 bind(
                     DescriptorSetType::DrawableImage,
-                    layout::image_texture_binding(slot),
-                    layout::Resource::Texture(slot),
+                    layout::image_sampler_binding(slot),
+                    layout::Resource::Sampler(slot),
                     0,
                 );
-                if texture.sampled() {
-                    bind(
-                        DescriptorSetType::DrawableImage,
-                        layout::image_sampler_binding(slot),
-                        layout::Resource::Sampler(slot),
-                        0,
-                    );
+            }
+        }
+        if !program.properties.is_empty() {
+            uniforms = Some(key.uniform_mask());
+            for (location, _, attribute) in program.locations() {
+                if key.includes(attribute.variants) && !key.reads(attribute) {
+                    unused.push((location as u32, vk_state::format(attribute.format)));
                 }
             }
-            if !program.properties.is_empty() {
-                uniforms = Some(key.uniform_mask());
-                for (location, _, attribute) in program.locations() {
-                    if key.includes(attribute.variants) && !key.reads(attribute) {
-                        unused.push((location as u32, vk_state::format(attribute.format)));
-                    }
-                }
-            }
-            [stages.vertex.as_slice(), stages.fragment.as_slice()]
-        } else {
-            let source = program.sources.glsl.ok_or_else(|| GpuError::Unsupported(format!("{name} has no GLSL")))?;
-            let defines = defines(key);
-            let mut compile = |stage| {
-                let composed = shaders::compose(source, program, stage, &defines).map_err(invalid)?;
-                let compiled = shaders::compile_program(stage, &composed).map_err(invalid)?;
-                for &ResourceUse { set, binding, size } in &compiled.resources {
-                    let (kind, resource) = layout::resource_for(program, set, binding)?;
-                    bind(kind, binding, resource, size);
-                }
-                Ok::<_, GpuError>(compiled)
-            };
-            runtime = [compile(Stage::Vertex)?, compile(Stage::Fragment)?];
-            [runtime[0].spirv.as_slice(), runtime[1].spirv.as_slice()]
-        };
+        }
         let create = |words: &[u32]| {
             let info = vk::ShaderModuleCreateInfo::default().code(words);
-            // SAFETY: these are the validated embedded modules or naga's output.
+            // SAFETY: the pack contains validated SPIR-V for this program and stage.
             unsafe { self.vk().create_shader_module(&info, None) }.map_err(vk_error(name))
         };
-        let vertex = create(vert)?;
-        let fragment = create(frag).inspect_err(|_| {
+        let vertex = create(&stages.vertex)?;
+        let fragment = create(&stages.fragment).inspect_err(|_| {
             // SAFETY: no pipeline uses this module yet.
             unsafe { self.vk().destroy_shader_module(vertex, None) };
         })?;
@@ -548,13 +527,4 @@ pub(super) fn build_pipeline(
     let pipeline = unsafe { device.create_graphics_pipelines(cache, &[create_info], None) }
         .map_err(|(_, error)| vk_error(&format!("{name} pipeline"))(error))?[0];
     Ok(pipeline)
-}
-
-/// The `#define` lines of `key`'s defines.
-pub(super) fn defines(key: &ShaderKey) -> String {
-    let mut defines = String::new();
-    for (name, value) in &key.define_values() {
-        let _ = writeln!(defines, "#define {name} {value}");
-    }
-    defines
 }

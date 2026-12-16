@@ -370,12 +370,6 @@ pub struct HlslSourceJson {
     pub draw_offsets: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GlslSourceJson {
-    pub vertex: String,
-    pub fragment: String,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GlslEsMemberPrecisionJson {
     pub block_name: String,
@@ -428,7 +422,7 @@ pub struct ProgramDescJson {
     #[serde(default)]
     pub hlsl: Option<HlslSourceJson>,
     #[serde(default)]
-    pub glsl: Option<GlslSourceJson>,
+    pub spirv: Option<Vec<u8>>,
     #[serde(default)]
     pub glsl_es: Option<GlslEsSourceJson>,
 }

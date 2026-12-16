@@ -1,8 +1,8 @@
-//! GLSL shared by the offline Vulkan compiler and the plugin compiler.
+//! Vulkan shader composition and variant enumeration.
 
 use mln_gfx::gpu::ShaderKey;
 use mln_gfx::projection_variant::ProjectionVariant;
-use mln_gfx::shaders::program::{Define, Program, Stage, Variants};
+use mln_gfx::shaders::program::{Define, Program, Stage};
 use mln_gfx::shaders::source::GlslSource;
 use sha2::{Digest, Sha256};
 
@@ -20,9 +20,8 @@ pub fn compose(source: &GlslSource, program: &Program, stage: Stage, defines: &s
     }
 }
 
-/// Identifies both stages including their generated declarations and the
-/// order of bits in the variant index and paint specialization constant.
-/// A program supplied by a plugin can have the same name as a built-in.
+/// Identifies the composed stages, variant defines and paint bit order for
+/// freshness checks that run without the Vulkan SDK.
 pub fn fingerprint(program: &Program) -> Result<[u8; 32], String> {
     let source = program.sources.glsl.ok_or("missing GLSL")?;
     let mut digest = Sha256::new();
@@ -62,21 +61,4 @@ pub fn variants(program: &'static Program, projections: &[ProjectionVariant]) ->
         }
     }
     Ok(keys)
-}
-
-/// Projection and program defines select a module pair. Paint choices
-/// specialize the pair when Vulkan creates the pipeline.
-#[must_use]
-pub fn variant(key: &ShaderKey) -> Option<u32> {
-    if key.has_extra_defines() {
-        return None;
-    }
-    let projection = key.projection();
-    let mut index = u32::from(projection.is_globe()) | (u32::from(projection.stands()) << 1);
-    for (i, name) in key.program().variant_defines().into_iter().enumerate() {
-        if key.includes(Variants::Defined(name)) {
-            index |= 1u32.checked_shl(2 + u32::try_from(i).ok()?)?;
-        }
-    }
-    Some(index)
 }
