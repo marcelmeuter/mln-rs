@@ -1,7 +1,7 @@
 //! The D3D12 backend: `D3d12Gpu`, the backend's `mln_gfx::gpu::Gpu`, on the
 //! `windows` crate's bindings, with its shaders and offscreen frames.
 //!
-//! [`ShaderCompiler`] loads DXC from `dxcompiler.dll` at run time and
+//! `ShaderCompiler` loads DXC from `dxcompiler.dll` at run time and
 //! compiles each program's HLSL variants to DXIL.
 //!
 //! A `RendererBackend` renders on a `Device`, which backends on any thread
